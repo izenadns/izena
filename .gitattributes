@@ -1,0 +1,6 @@
+* text=auto eol=lf
+
+# Generated, committed sources. Change their inputs and run `make generate`.
+/internal/api/openapi.gen.go linguist-generated=true
+/internal/db/sqlc/** linguist-generated=true
+/web/src/lib/api/openapi.gen.ts linguist-generated=true
