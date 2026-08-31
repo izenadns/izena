@@ -1,0 +1,17 @@
+ScanGoModVersion = true
+
+[[IgnoredVulns]]
+id = "GO-2024-2476"
+reason = "False positive: Dex includes the TLS fix since v2.38.0; Go cannot map its release versions."
+
+[[IgnoredVulns]]
+id = "GHSA-m9hp-7r99-94h5"
+reason = "False positive: Dex includes the SAML fixes since v2.27.0; Go cannot map its release versions."
+
+[[IgnoredVulns]]
+id = "GHSA-vh7g-p26c-j2cw"
+reason = "False positive: Dex includes the authorization-code fix since v2.35.0; Go cannot map its release versions."
+
+[[IgnoredVulns]]
+id = "GO-2026-6911"
+reason = "Process Compose imports mcp-go/server, not the affected mcp-go/client/transport package."

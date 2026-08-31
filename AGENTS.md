@@ -25,14 +25,24 @@ machine-local material.
 - PostgreSQL for Izena application state.
 - PowerDNS Authoritative as the managed DNS provider; it remains the source of
   truth for DNS data.
-- Locked toolchains and package managers are defined by committed project files
-  (`go.mod`, frontend lockfiles, Dockerfiles) once those land.
+- Toolchains and package managers are locked by committed project files
+  (`go.mod`, frontend lockfiles, Dockerfiles). Use the root `Makefile` as the
+  workflow entrypoint.
 
 ## Common commands
 
-- Canonical Make targets are not committed yet. Do not invent alternate
-  build, test, or lint command surfaces. Prefer the root `Makefile` once it
-  exists (`make help` will list the supported targets).
+Use the root `Makefile` as the workflow authority (`make help` lists targets):
+
+- `make bootstrap` — check toolchains and install locked frontend dependencies
+- `make generate` / `make generate-check` — regenerate committed generated sources
+- `make fmt` / `make fmt-check`, `make lint`, `make security` — format and static checks
+- `make test`, `make test-integration`, `make test-e2e` — unit, integration, and browser tests
+- `make ci` — CI-equivalent checks available in the repository
+- `make build`, `make image` — production binary and container image
+- `make dev`, `make dev-api`, `make dev-web` — local development workflows
+
+Prefer these targets over inventing ad-hoc command lines. Run the nearest
+relevant check before broader suites.
 
 ## Durable architecture
 

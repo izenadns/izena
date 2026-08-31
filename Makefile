@@ -1,0 +1,124 @@
+.DEFAULT_GOAL := help
+
+GO_PACKAGES := ./api ./cmd/... ./internal/...
+
+BUILD_DATE ?= unknown
+COMMIT ?= unknown
+IMAGE_PLATFORMS ?= linux/amd64
+VERSION ?= dev
+
+BUILDINFO_PACKAGE := github.com/izenadns/izena/internal/buildinfo
+BUILD_LDFLAGS := -X $(BUILDINFO_PACKAGE).version=$(VERSION) \
+	-X $(BUILDINFO_PACKAGE).commit=$(COMMIT) \
+	-X $(BUILDINFO_PACKAGE).buildDate=$(BUILD_DATE)
+
+DEV_TUI ?= true
+PDNS_VERSION ?= 5.0
+export DEV_TUI PDNS_VERSION
+
+.PHONY: help bootstrap generate generate-check
+.PHONY: fmt fmt-backend fmt-frontend fmt-check fmt-check-backend fmt-check-frontend
+.PHONY: lint lint-backend lint-frontend security security-backend security-frontend
+.PHONY: test test-backend test-frontend test-integration test-e2e playwright-install
+.PHONY: build build-web image
+.PHONY: ci dev dev-api dev-web migration
+
+help: ## Show the canonical repository commands.
+	@awk 'BEGIN {FS = ":.*## "; print "Izena development commands:"} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-18s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+
+bootstrap: ## Check toolchains and install locked frontend dependencies.
+	@go_version="$$(go env GOVERSION)"; \
+	test "$$go_version" = go1.27.4 || { echo "Go 1.27.4 is required (found $$go_version)" >&2; exit 1; }
+	@node -e 'const expected = require("./web/package.json").engines.node; if (process.versions.node !== expected) { console.error(`Node.js ${expected} is required (found ${process.versions.node})`); process.exit(1) }'
+	@pnpm_version="$$(pnpm --version)"; test "$$pnpm_version" = 12.18.0 || { echo "pnpm 12.18.0 is required (found $$pnpm_version)" >&2; exit 1; }
+	@pnpm --dir web install --frozen-lockfile
+
+generate: ## Regenerate committed API and database types.
+	@go tool oapi-codegen --config api/oapi-codegen.yaml api/openapi.yaml
+	@go tool sqlc generate
+	@pnpm --dir web exec orval
+	@gofmt -w internal/api/openapi.gen.go
+
+generate-check: ## Regenerate sources and fail when committed output is stale.
+	@$(MAKE) generate
+	@git diff --exit-code HEAD -- api/openapi.yaml api/oapi-codegen.yaml internal/api internal/db/sqlc web/src/lib/api/openapi.gen.ts
+
+fmt: fmt-backend fmt-frontend ## Format Go and frontend source files.
+
+fmt-backend: ## Format Go source files.
+	@go tool goimports -w api cmd internal
+
+fmt-frontend: ## Format frontend source files.
+	@pnpm --dir web format
+
+fmt-check: fmt-check-backend fmt-check-frontend ## Fail when Go or frontend source is not formatted.
+
+fmt-check-backend: ## Fail when Go source is not formatted.
+	@unformatted="$$(go tool goimports -l api cmd internal)" || exit $$?; \
+	test -z "$$unformatted" || { printf 'Run make fmt-backend for:\n%s\n' "$$unformatted" >&2; exit 1; }
+
+fmt-check-frontend: ## Fail when frontend source is not formatted.
+	@pnpm --dir web format:check
+
+lint: lint-backend lint-frontend ## Run the configured backend and frontend linters.
+
+lint-backend: ## Run the configured Go linters.
+	@go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 config verify
+	@go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run $(GO_PACKAGES)
+
+lint-frontend: ## Run frontend lint and type checks.
+	@pnpm --dir web lint
+
+security: security-backend security-frontend ## Scan application and development dependencies for known vulnerabilities.
+
+security-backend: ## Scan Go application and development dependencies.
+	@go run github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.1 scan source \
+		--config osv-scanner.toml --no-call-analysis=go --lockfile go.mod
+
+security-frontend: ## Scan frontend dependencies for known vulnerabilities.
+	@pnpm --dir web audit --audit-level=high
+
+test: test-backend test-frontend ## Run infrastructure-free unit tests.
+
+test-backend: ## Run Go unit tests with the race detector.
+	@go test -race $(GO_PACKAGES)
+
+test-frontend: ## Run frontend unit tests.
+	@pnpm --dir web test
+
+# Serialize tests that share a disposable PowerDNS server.
+test-integration: ## Run integration tests without starting Docker implicitly.
+	@go test -p 1 -tags=integration ./cmd/... ./internal/...
+
+test-e2e: ## Run browser interaction tests with stubbed API responses.
+	@pnpm --dir web test:e2e
+
+playwright-install: ## Install the Chromium browser used by browser E2E tests.
+	@pnpm --dir web exec playwright install chromium
+
+build: build-web ## Build the production Go binary.
+	@mkdir -p bin
+	@go build -ldflags "$(BUILD_LDFLAGS)" -o bin/izena ./cmd/izena
+
+build-web: ## Build the static browser client.
+	@pnpm --dir web build
+
+image: ## Build the production container image.
+	@docker buildx build --platform "$(IMAGE_PLATFORMS)" \
+		--build-arg VERSION="$(VERSION)" --build-arg COMMIT="$(COMMIT)" \
+		--build-arg BUILD_DATE="$(BUILD_DATE)" --load -t izena:$(VERSION) .
+
+ci: fmt-check lint security generate-check test test-e2e ## Run the repository checks currently available in CI.
+
+dev: ## Start the complete development stack in a TUI (PDNS_VERSION=5.0 or 5.1).
+	@./dev/environment.sh
+
+dev-api: ## Run the Go API with automatic rebuild and restart.
+	@go tool air -c dev/air.toml
+
+dev-web: ## Run the browser client with Vite HMR.
+	@pnpm --dir web dev --port "$${IZENA_WEB_PORT:-5173}" --strictPort
+
+migration: ## Create a migration (NAME=snake_case_name).
+	@test -n "$(NAME)" || { echo 'NAME is required' >&2; exit 2; }
+	@go tool tern new --migrations internal/db/migrations "$(NAME)"

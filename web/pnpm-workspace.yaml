@@ -1,0 +1,14 @@
+minimumReleaseAge: 0
+audit:
+  ignore:
+    # Repository-controlled build/test globs; awaiting an upstream fix.
+    # https://github.com/advisories/GHSA-fc5q-39xc-vjpf
+    - GHSA-fc5q-39xc-vjpf
+overrides:
+  vite@*: npm:@voidzero-dev/vite-plus-core@1.6.0
+  vitest@*: 5.1.0
+peerDependencyRules:
+  allowedVersions:
+    vite: 1.6.0
+allowBuilds:
+  esbuild: true
