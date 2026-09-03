@@ -1,0 +1,43 @@
+model
+  schema 1.2
+
+type user
+
+type group
+  relations
+    define member: [user]
+
+type service_account
+
+type system
+  relations
+    # Global administrators may be users, groups, or service accounts. A
+    # group is represented by its member userset so membership changes are
+    # reflected immediately without copying grants into application state.
+    define admin: [user, group#member, service_account]
+
+type environment
+  relations
+    define system: [system]
+    define owner: [user, group#member, service_account] or admin from system
+    define admin: [user, group#member, service_account] or owner
+    define operator: [user, service_account, group#member] or admin
+    define viewer: [user, service_account, group#member] or operator
+
+# A zone is a live PowerDNS object. Its identifier is a bounded digest of the
+# environment id, server id and opaque PowerDNS zone id; the original values are
+# carried in the relationship condition context by the application adapter.
+type zone
+  relations
+    define environment: [environment]
+    define zone_admin: [user with server_zone_scope, service_account with server_zone_scope, group#member with server_zone_scope]
+    define zone_operator: [user with server_zone_scope, service_account with server_zone_scope, group#member with server_zone_scope]
+    define zone_viewer: [user with server_zone_scope, service_account with server_zone_scope, group#member with server_zone_scope]
+    define owner: owner from environment
+    define admin: admin from environment or zone_admin or owner
+    define operator: operator from environment or zone_operator or admin
+    define viewer: viewer from environment or zone_viewer or operator
+
+condition server_zone_scope(grant_environment: string, grant_server: string, grant_zone: string, requested_environment: string, requested_server: string, requested_zone: string) {
+  grant_environment == requested_environment && grant_server == requested_server && grant_zone == requested_zone
+}
