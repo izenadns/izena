@@ -1,0 +1,8 @@
+package: api
+# The oapi-codegen version is pinned by the go tool directive in go.mod.
+# Keep all generated Go in this transport-only package.
+generate:
+  chi-server: true
+  strict-server: true
+  models: true
+output: internal/api/openapi.gen.go

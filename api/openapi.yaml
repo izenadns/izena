@@ -1,0 +1,3213 @@
+openapi: 3.1.0
+info:
+  title: Izena API
+  version: 0.0.0
+  description: Public API for administering Izena and its PowerDNS servers.
+servers:
+  - url: /api/v1
+security:
+  - browserSession: []
+    dexSession: []
+  - serviceAccountBearer: []
+paths:
+  /system/version:
+    get:
+      operationId: getSystemVersion
+      security: []
+      description: Returns build metadata independently of browser sessions or bearer credentials.
+      tags:
+        - system
+      responses:
+        '200':
+          description: Build metadata for the running application.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SystemVersion'
+        '400': { $ref: '#/components/responses/BadRequest' }
+  /system/capabilities:
+    get:
+      operationId: getSystemCapabilities
+      security:
+        - browserSession: []
+          dexSession: []
+      tags: [system]
+      description: Returns the current browser user's system administration capability. Server operations still authorize each request independently.
+      responses:
+        '200':
+          description: The browser user's system capability.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SystemCapabilities'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /session:
+    get:
+      operationId: getSession
+      security:
+        - browserSession: []
+          dexSession: []
+      tags:
+        - session
+      responses:
+        '200':
+          description: The authenticated browser session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Session'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401':
+          description: No active session.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: The authenticated user must change the bootstrap password before using the API.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: The session service is unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /session/activity:
+    post:
+      operationId: recordSessionActivity
+      security:
+        - browserSession: []
+          dexSession: []
+      tags: [session]
+      description: Record user activity on the current Dex browser session. Extends its sliding idle deadline without changing its absolute deadline. Passive reads and background polling do not extend the session.
+      responses:
+        '200':
+          description: The canonical Dex session deadlines after recording activity.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SessionLifetime' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /environments:
+    get:
+      operationId: listEnvironments
+      tags:
+        - environments
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      parameters:
+        - name: search
+          in: query
+          required: false
+          schema:
+            type: string
+            maxLength: 128
+            pattern: '^[^\x00]*$'
+            default: ''
+            description: Match environment names.
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+            minimum: 1
+            maximum: 100
+            default: 100
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+            minimum: 0
+            default: 0
+      responses:
+        '200':
+          description: Environments visible to the authenticated principal, including parents of authorized servers or zones. Filtering precedes pagination and totals.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EnvironmentPage'
+        '400':
+          description: Invalid pagination parameters.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: No active session.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: The principal is not allowed to list environments.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Environment or authorization service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    post:
+      operationId: createEnvironment
+      tags:
+        - environments
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EnvironmentCreateRequest'
+      responses:
+        '201':
+          description: The created environment.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Environment'
+        '400':
+          description: Invalid environment fields.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: No active session.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: The principal is not a system administrator.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Environment or authorization service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /environments/{environment_id}:
+    parameters:
+      - name: environment_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      operationId: getEnvironment
+      tags:
+        - environments
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '200':
+          description: The visible environment, including parent context for authorized servers and zones. Parent visibility does not grant an environment-wide role.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Environment'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401':
+          description: No active session.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: The principal is not allowed to view this environment.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: The environment does not exist or is not visible.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Environment or authorization service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    patch:
+      operationId: updateEnvironment
+      tags:
+        - environments
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EnvironmentPatch'
+      responses:
+        '200':
+          description: The updated environment.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Environment'
+        '400':
+          description: Invalid environment fields.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: No active session.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: The principal is not allowed to manage the environment.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: The environment does not exist or is not visible.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Environment or authorization service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    delete:
+      operationId: deleteEnvironment
+      tags:
+        - environments
+      responses:
+        '204':
+          description: Environment metadata was deleted.
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401':
+          description: No active session.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Only an environment owner may delete the environment.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: The environment does not exist or is not visible.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Dependent resources must be removed first.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Environment or authorization service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /users/me/password:
+    post:
+      operationId: changeMyPassword
+      tags:
+        - identity
+      security:
+        - browserSession: []
+          dexSession: []
+      description: Cookie-authenticated requests must include the X-CSRF-Token header returned by GET /session.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PasswordChangeRequest'
+      responses:
+        '204':
+          description: Password changed and the bootstrap requirement cleared.
+        '400':
+          description: The password is invalid.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: No active session.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: The request is blocked by the password-change or CSRF gate.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: This user is managed by its external identity provider.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: The identity service could not update the password.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /users:
+    get:
+      operationId: listUsers
+      tags:
+        - users
+      parameters:
+        - name: search
+          in: query
+          required: false
+          description: Case-insensitive literal substring search over email addresses and display names.
+          schema:
+            type: string
+            maxLength: 128
+            pattern: '^[^\x00]*$'
+            default: ''
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [active, disabled, deleting]
+            description: Return only users with this account status.
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+            minimum: 1
+            maximum: 100
+            default: 50
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+            minimum: 0
+            default: 0
+      responses:
+        '200':
+          description: A bounded page of sanitized users.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserPage'
+        '400':
+          description: The pagination or search parameters are invalid.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: No active session.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: The principal is not a system administrator.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: The identity or authorization service is unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    post:
+      operationId: createUser
+      tags:
+        - users
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UserCreateRequest'
+      responses:
+        '201':
+          description: The sanitized user record.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+        '400':
+          description: The user fields, authentication source, or password are invalid.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: No active session.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: The principal is not a system administrator.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: The email is already in use or reserved for the selected authentication source.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: The identity or persistence service is unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /users/me/tokens:
+    get:
+      operationId: listPersonalTokens
+      tags: [users]
+      security: [{ browserSession: [], dexSession: [] }]
+      responses:
+        '200':
+          description: The current user's credential metadata. Secrets are never returned by lists.
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/PersonalToken' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    post:
+      operationId: createPersonalToken
+      tags: [users]
+      security: [{ browserSession: [], dexSession: [] }]
+      description: Create an automation credential bound to the current user. A non-empty grant list defines its explicit access ceiling; an empty list inherits the user's live permissions. The effective access is checked against the user's current access on every request. The credential cannot administer the global directory or create further credentials.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, grants]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 128, pattern: '^[^\x00]*$' }
+                grants:
+                  type: array
+                  maxItems: 100
+                  description: >-
+                    Leave empty to inherit the owner's live permissions,
+                    including later grants and removals. Otherwise each entry
+                    independently limits one environment-wide, server-wide,
+                    or selected-zone permission.
+                  items: { $ref: '#/components/schemas/PersonalTokenGrant' }
+      responses:
+        '201':
+          description: OAuth2 client credentials and an initial access token, returned once.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PersonalTokenCreation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /users/me/tokens/{token_id}:
+    parameters:
+      - { name: token_id, in: path, required: true, schema: { type: string, format: uuid } }
+    delete:
+      operationId: deletePersonalToken
+      tags: [users]
+      security: [{ browserSession: [], dexSession: [] }]
+      responses:
+        '204': { description: The current user's credential is permanently deleted. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /users/me/tokens/{token_id}/disable:
+    parameters:
+      - { name: token_id, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      operationId: disablePersonalToken
+      tags: [users]
+      security: [{ browserSession: [], dexSession: [] }]
+      responses:
+        '200':
+          description: The disabled credential metadata.
+          content: { application/json: { schema: { $ref: '#/components/schemas/PersonalToken' } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /users/me/tokens/{token_id}/enable:
+    parameters:
+      - { name: token_id, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      operationId: enablePersonalToken
+      tags: [users]
+      security: [{ browserSession: [], dexSession: [] }]
+      responses:
+        '200':
+          description: The enabled credential metadata.
+          content: { application/json: { schema: { $ref: '#/components/schemas/PersonalToken' } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /users/me/tokens/{token_id}/grants:
+    parameters:
+      - { name: token_id, in: path, required: true, schema: { type: string, format: uuid } }
+    put:
+      operationId: replacePersonalTokenGrants
+      tags: [users]
+      security: [{ browserSession: [], dexSession: [] }]
+      description: Replace the role and scope limits on one of the current user's personal tokens, including disabled tokens. An empty list inherits the user's live permissions. A scope limits access by resource identifier and never grants access on its own.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PersonalTokenGrantReplacementRequest' }
+      responses:
+        '200':
+          description: The updated personal token metadata.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PersonalToken' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /users/{user_id}:
+    parameters:
+      - name: user_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      operationId: getUser
+      tags:
+        - users
+      responses:
+        '200':
+          description: The sanitized user record.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401':
+          description: No active session.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: The principal is not a system administrator.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: The user does not exist.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: The identity or authorization service is unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    patch:
+      operationId: updateUser
+      tags:
+        - users
+      description: Change the display name of a local user. The login email is fixed at creation.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UserProfilePatch'
+      responses:
+        '200':
+          description: The updated sanitized user record.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+        '400':
+          description: The display name is missing or invalid.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: No active session.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: The principal is not a system administrator.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: The user does not exist.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: The profile is provider-managed or deletion is in progress.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: The identity or persistence service is unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /users/{user_id}/password:
+    parameters:
+      - name: user_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    post:
+      operationId: resetUserPassword
+      tags:
+        - users
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PasswordResetRequest'
+      responses:
+        '204':
+          description: The password was replaced and the user must change it at next sign-in.
+        '400':
+          description: The password is invalid.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: No active session.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Only a system administrator may reset another user's password.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: The user does not exist.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: The user's password is provider-managed or deletion is in progress.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: The identity or persistence service is unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /users/{user_id}/disable:
+    parameters:
+      - name: user_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    post:
+      operationId: disableUser
+      description: Disable another user, revoke their browser sessions, and disable their personal credentials. Environment grants and group memberships are retained.
+      tags:
+        - users
+      responses:
+        '200':
+          description: The disabled sanitized user record.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+        '400':
+          description: The user identifier is invalid.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: No active session.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: The principal is not a system administrator.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: The user does not exist.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Disabling would remove the last environment owner or global administrator, or deletion is in progress.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: The identity, authorization, or session service is unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /users/{user_id}/enable:
+    parameters:
+      - name: user_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    post:
+      operationId: enableUser
+      description: Enable a disabled user and restore access through their retained grants and memberships. Existing browser sessions and personal credentials remain unusable.
+      tags:
+        - users
+      responses:
+        '200':
+          description: The enabled sanitized user record.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+        '400':
+          description: The user identifier is invalid.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: No active session.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: The principal is not a system administrator.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: The user does not exist.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503':
+          description: The identity or authorization service is unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  # Directory identities are global. Environment authorization is exposed
+  # separately as OpenFGA-backed grants below.
+  /groups:
+    get:
+      operationId: listGroups
+      tags: [groups]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      parameters:
+        - name: search
+          in: query
+          required: false
+          description: Case-insensitive literal substring search over names and descriptions.
+          schema: { type: string, maxLength: 128, pattern: '^[^\x00]*$', default: '' }
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, format: int32, minimum: 1, maximum: 100, default: 50 }
+        - name: offset
+          in: query
+          required: false
+          schema: { type: integer, format: int32, minimum: 0, default: 0 }
+      responses:
+        '200':
+          description: Global directory groups.
+          content: { application/json: { schema: { $ref: '#/components/schemas/GroupPage' } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    post:
+      operationId: createGroup
+      tags: [groups]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/GroupCreateRequest' } } }
+      responses:
+        '201':
+          description: The created global group.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Group' } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /groups/{group_id}:
+    parameters:
+      - $ref: '#/components/parameters/GroupId'
+    get:
+      operationId: getGroup
+      tags: [groups]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '200':
+          description: A global directory group.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Group' } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    patch:
+      operationId: updateGroup
+      tags: [groups]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/GroupPatch' } } }
+      responses:
+        '200':
+          description: The updated global directory group.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Group' } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    delete:
+      operationId: deleteGroup
+      description: Remove the group and its grants. If cleanup fails, retry deletion; removed grants are not restored.
+      tags: [groups]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '204': { description: The global group and its OpenFGA grants were removed. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /groups/{group_id}/members:
+    parameters:
+      - $ref: '#/components/parameters/GroupId'
+    get:
+      operationId: listGroupMembers
+      tags: [groups]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '200':
+          description: Users in the global group.
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/User' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    put:
+      operationId: replaceGroupMembers
+      tags: [groups]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/GroupMembersReplaceRequest' } } }
+      responses:
+        '200':
+          description: The group with its new membership.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Group' } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+
+  /service-accounts:
+    get:
+      operationId: listGlobalServiceAccounts
+      tags: [service-accounts]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      parameters:
+        - name: search
+          in: query
+          required: false
+          description: Case-insensitive literal substring search over names and descriptions.
+          schema: { type: string, maxLength: 128, pattern: '^[^\x00]*$', default: '' }
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, format: int32, minimum: 1, maximum: 100, default: 50 }
+        - name: offset
+          in: query
+          required: false
+          schema: { type: integer, format: int32, minimum: 0, default: 0 }
+      responses:
+        '200':
+          description: Global directory service accounts.
+          content: { application/json: { schema: { $ref: '#/components/schemas/GlobalServiceAccountPage' } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    post:
+      operationId: createGlobalServiceAccount
+      tags: [service-accounts]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/GlobalServiceAccountCreateRequest' } } }
+      responses:
+        '201':
+          description: The created global service account.
+          content: { application/json: { schema: { $ref: '#/components/schemas/GlobalServiceAccount' } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /service-accounts/{service_account_id}:
+    parameters:
+      - $ref: '#/components/parameters/ServiceAccountId'
+    get:
+      operationId: getGlobalServiceAccount
+      tags: [service-accounts]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '200':
+          description: A global directory service account.
+          content: { application/json: { schema: { $ref: '#/components/schemas/GlobalServiceAccount' } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    patch:
+      operationId: updateGlobalServiceAccount
+      description: Update the profile of a service account. An account being deleted cannot be edited.
+      tags: [service-accounts]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/GlobalServiceAccountPatch' } } }
+      responses:
+        '200':
+          description: The updated global directory service account.
+          content: { application/json: { schema: { $ref: '#/components/schemas/GlobalServiceAccount' } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    delete:
+      operationId: deleteGlobalServiceAccount
+      description: Permanently delete another service account. Deletion retains an inactive identity until credential and authorization cleanup succeeds. A deletion in progress cannot be enabled.
+      tags: [service-accounts]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '204': { description: The global service account and its tokens were removed. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /service-accounts/{service_account_id}/enable:
+    parameters:
+      - $ref: '#/components/parameters/ServiceAccountId'
+    post:
+      operationId: enableGlobalServiceAccount
+      tags: [service-accounts]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '200':
+          description: The enabled global directory service account.
+          content: { application/json: { schema: { $ref: '#/components/schemas/GlobalServiceAccount' } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /service-accounts/{service_account_id}/disable:
+    parameters:
+      - $ref: '#/components/parameters/ServiceAccountId'
+    post:
+      operationId: disableGlobalServiceAccount
+      description: Disable another service account.
+      tags: [service-accounts]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '200':
+          description: The disabled global directory service account. Its tokens are disabled and can be re-enabled individually after the account is re-enabled.
+          content: { application/json: { schema: { $ref: '#/components/schemas/GlobalServiceAccount' } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /service-accounts/{service_account_id}/tokens:
+    parameters:
+      - $ref: '#/components/parameters/ServiceAccountId'
+    get:
+      operationId: listGlobalServiceAccountTokens
+      tags: [service-accounts]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '200':
+          description: Token metadata for a global service account. Secrets are never returned.
+          content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/APIToken' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    post:
+      operationId: createGlobalServiceAccountToken
+      tags: [service-accounts]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/APITokenCreateRequest' } } }
+      responses:
+        '201':
+          description: OAuth2 client credentials and an initial access token, returned once. Use client_credentials at token_endpoint to obtain subsequent tokens.
+          content: { application/json: { schema: { $ref: '#/components/schemas/APITokenCreation' } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /service-accounts/{service_account_id}/tokens/{token_id}:
+    parameters:
+      - $ref: '#/components/parameters/ServiceAccountId'
+      - $ref: '#/components/parameters/TokenId'
+    delete:
+      operationId: deleteGlobalServiceAccountToken
+      tags: [service-accounts]
+      description: Deletion is refused if it would leave the installation without a usable global administrator or an environment without a usable owner.
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '204': { description: The service-account token is permanently deleted. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /service-accounts/{service_account_id}/tokens/{token_id}/disable:
+    parameters:
+      - $ref: '#/components/parameters/ServiceAccountId'
+      - $ref: '#/components/parameters/TokenId'
+    post:
+      operationId: disableGlobalServiceAccountToken
+      tags: [service-accounts]
+      description: Disabling is refused if it would leave the installation without a usable global administrator or an environment without a usable owner.
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '200':
+          description: The disabled token metadata.
+          content: { application/json: { schema: { $ref: '#/components/schemas/APIToken' } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /service-accounts/{service_account_id}/tokens/{token_id}/enable:
+    parameters:
+      - $ref: '#/components/parameters/ServiceAccountId'
+      - $ref: '#/components/parameters/TokenId'
+    post:
+      operationId: enableGlobalServiceAccountToken
+      tags: [service-accounts]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '200':
+          description: The enabled token metadata.
+          content: { application/json: { schema: { $ref: '#/components/schemas/APIToken' } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /environments/{environment_id}/grants:
+    parameters:
+      - $ref: '#/components/parameters/EnvironmentId'
+    get:
+      operationId: listEnvironmentGrants
+      tags: [access]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '200':
+          description: OpenFGA-backed access grants for this environment.
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/EnvironmentGrant' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    post:
+      operationId: createEnvironmentGrant
+      tags: [access]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/EnvironmentGrantCreateRequest' } } }
+      responses:
+        '201':
+          description: The created environment grant.
+          content: { application/json: { schema: { $ref: '#/components/schemas/EnvironmentGrant' } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /system/administrators:
+    get:
+      operationId: listGlobalAdministrators
+      tags: [access]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '200':
+          description: Global administrator identities.
+          content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/GlobalAdministrator' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /system/administrators/{principal_kind}/{principal_id}:
+    parameters:
+      - $ref: '#/components/parameters/PrincipalKind'
+      - $ref: '#/components/parameters/PrincipalId'
+    put:
+      operationId: grantGlobalAdministrator
+      tags: [access]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '204': { description: The principal is a global administrator. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    delete:
+      operationId: revokeGlobalAdministrator
+      description: Revoke a global administrator grant. An administrator cannot revoke their own direct grant.
+      tags: [access]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '204': { description: The principal is no longer a global administrator. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /environments/{environment_id}/grantable-identities:
+    parameters:
+      - $ref: '#/components/parameters/EnvironmentId'
+    get:
+      operationId: listGrantableIdentities
+      tags: [access]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      parameters:
+        - $ref: '#/components/parameters/IdentitySearch'
+        - name: principal_kind
+          in: query
+          schema: { type: string, enum: [user, group, service_account] }
+        - $ref: '#/components/parameters/IdentityLimit'
+        - $ref: '#/components/parameters/IdentityOffset'
+      responses:
+        '200':
+          description: Active global identities that can receive a role in this environment, filtered by search and optional principal kind, ordered by name, kind and ID.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GrantableIdentityPage' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /environments/{environment_id}/grants/{principal_kind}/{principal_id}/{role}:
+    parameters:
+      - $ref: '#/components/parameters/EnvironmentId'
+      - $ref: '#/components/parameters/PrincipalKind'
+      - $ref: '#/components/parameters/PrincipalId'
+      - name: role
+        in: path
+        required: true
+        schema: { $ref: '#/components/schemas/EnvironmentRole' }
+    patch:
+      operationId: updateEnvironmentGrant
+      tags: [access]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/EnvironmentGrantPatch' } } }
+      responses:
+        '200':
+          description: The updated environment grant.
+          content: { application/json: { schema: { $ref: '#/components/schemas/EnvironmentGrant' } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    delete:
+      operationId: deleteEnvironmentGrant
+      tags: [access]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '204': { description: The environment grant was removed. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /environments/{environment_id}/servers:
+    parameters:
+      - $ref: '#/components/parameters/EnvironmentId'
+    get:
+      operationId: listServers
+      tags: [servers]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+            minimum: 1
+            maximum: 100
+            default: 50
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+            minimum: 0
+            default: 0
+      responses:
+        '200':
+          description: A bounded page of authorized PowerDNS servers attached to the environment. Selected-zone access includes its containing server without granting access to sibling zones. Filtering precedes pagination and totals.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServerPage'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    post:
+      operationId: createServer
+      tags: [servers]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ServerCreateRequest'
+      responses:
+        '201':
+          description: The created server. Credentials are never returned.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Server'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /environments/{environment_id}/servers/{server_id}:
+    parameters:
+      - $ref: '#/components/parameters/EnvironmentId'
+      - $ref: '#/components/parameters/ServerId'
+    get:
+      operationId: getServer
+      tags: [servers]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '200':
+          description: The visible server configuration without credentials. Visibility through a selected zone does not grant a whole-server role.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Server'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    patch:
+      operationId: updateServer
+      description: Updates the name or credentials of an existing connection. Add a new connection to change its API endpoint or PowerDNS server identifier.
+      tags: [servers]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ServerPatch'
+      responses:
+        '200':
+          description: The updated server without credentials.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Server'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    delete:
+      operationId: deleteServer
+      tags: [servers]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '204': { description: The server connection and its selected-zone grants were removed. PowerDNS state is unchanged. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /environments/{environment_id}/servers/{server_id}/test:
+    parameters:
+      - $ref: '#/components/parameters/EnvironmentId'
+      - $ref: '#/components/parameters/ServerId'
+    post:
+      operationId: testServer
+      tags: [servers]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '200':
+          description: The live server capability result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServerTestResult'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /environments/{environment_id}/servers/{server_id}/zones:
+    parameters:
+      - $ref: '#/components/parameters/EnvironmentId'
+      - $ref: '#/components/parameters/ServerId'
+    get:
+      operationId: listZones
+      tags: [zones]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '200':
+          description: Current authorized zones from PowerDNS, with effective roles. A server scope includes all its zones; selected-zone scopes include only those exact zones.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Zone'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    post:
+      operationId: createZone
+      tags: [zones]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ZoneCreateRequest'
+      responses:
+        '201':
+          description: The zone created in PowerDNS.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Zone'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /environments/{environment_id}/servers/{server_id}/zones/{zone_id}:
+    parameters:
+      - $ref: '#/components/parameters/EnvironmentId'
+      - $ref: '#/components/parameters/ServerId'
+      - $ref: '#/components/parameters/ZoneId'
+    get:
+      operationId: getZone
+      tags: [zones]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '200':
+          description: Current zone state and RRsets from PowerDNS.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Zone'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    patch:
+      operationId: updateZone
+      description: >-
+        Update zone kind. Kind-only transitions from native or primary to
+        secondary are unsupported because this operation cannot configure
+        transfer primaries. They return 422 secondary_conversion_unsupported
+        without an upstream mutation. Keeping the kind of an existing secondary
+        is a read-only no-op; its transfer configuration is left untouched.
+        If an accepted update cannot be read back, return 502 (504 on timeout)
+        rather than reporting that the update was rejected. Read the current
+        zone state before deciding whether to retry.
+      tags: [zones]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ZonePatch'
+      responses:
+        '200':
+          description: The updated zone.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Zone'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    delete:
+      operationId: deleteZone
+      description: >-
+        Remove the selected-zone grants before deleting the zone. If PowerDNS
+        returns an error, the grants stay removed.
+      tags: [zones]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '204': { description: The zone was deleted from PowerDNS. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/rrsets:
+    parameters:
+      - $ref: '#/components/parameters/EnvironmentId'
+      - $ref: '#/components/parameters/ServerId'
+      - $ref: '#/components/parameters/ZoneId'
+    put:
+      operationId: replaceRRset
+      tags: [rrsets]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RRsetReplaceRequest'
+      responses:
+        '200':
+          description: The replaced RRset read back from PowerDNS.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RRset'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    delete:
+      operationId: deleteRRset
+      tags: [rrsets]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      parameters:
+        - $ref: '#/components/parameters/RRsetName'
+        - $ref: '#/components/parameters/RRsetType'
+      responses:
+        '204': { description: The RRset was deleted from PowerDNS. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/dnssec:
+    parameters:
+      - $ref: '#/components/parameters/EnvironmentId'
+      - $ref: '#/components/parameters/ServerId'
+      - $ref: '#/components/parameters/ZoneId'
+    get:
+      operationId: getDNSSEC
+      tags: [dnssec]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '200':
+          description: Current DNSSEC state.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DNSSEC'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    put:
+      operationId: updateDNSSEC
+      tags: [dnssec]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DNSSECPutRequest'
+      responses:
+        '200':
+          description: The resulting DNSSEC state.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DNSSEC'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/actions/rectify:
+    parameters:
+      - $ref: '#/components/parameters/EnvironmentId'
+      - $ref: '#/components/parameters/ServerId'
+      - $ref: '#/components/parameters/ZoneId'
+    post:
+      operationId: rectifyZone
+      tags: [actions]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '200': { description: PowerDNS accepted and completed the rectify request synchronously; Izena does not track later DNS convergence., content: { application/json: { schema: { $ref: '#/components/schemas/ActionResult' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/actions/notify:
+    parameters:
+      - $ref: '#/components/parameters/EnvironmentId'
+      - $ref: '#/components/parameters/ServerId'
+      - $ref: '#/components/parameters/ZoneId'
+    post:
+      operationId: notifyZone
+      tags: [actions]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '200': { description: PowerDNS accepted the notify request synchronously; NOTIFY delivery and later convergence are not tracked by Izena., content: { application/json: { schema: { $ref: '#/components/schemas/ActionResult' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/actions/axfr:
+    parameters:
+      - $ref: '#/components/parameters/EnvironmentId'
+      - $ref: '#/components/parameters/ServerId'
+      - $ref: '#/components/parameters/ZoneId'
+    post:
+      operationId: axfrZone
+      tags: [actions]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '200': { description: PowerDNS accepted the AXFR request synchronously. Izena does not track transfer completion., content: { application/json: { schema: { $ref: '#/components/schemas/ActionResult' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /environments/{environment_id}/audit-events:
+    parameters:
+      - $ref: '#/components/parameters/EnvironmentId'
+      - $ref: '#/components/parameters/AuditLimit'
+      - $ref: '#/components/parameters/AuditCursor'
+      - $ref: '#/components/parameters/AuditActor'
+      - $ref: '#/components/parameters/AuditActorKind'
+      - $ref: '#/components/parameters/AuditServerID'
+      - $ref: '#/components/parameters/AuditAction'
+      - $ref: '#/components/parameters/AuditResourceType'
+      - $ref: '#/components/parameters/AuditZoneID'
+      - $ref: '#/components/parameters/AuditSearch'
+      - $ref: '#/components/parameters/AuditStatus'
+      - $ref: '#/components/parameters/AuditFrom'
+      - $ref: '#/components/parameters/AuditTo'
+    get:
+      operationId: listAuditEvents
+      tags: [audit]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '200':
+          description: Audit events exposed by the application API.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditPage'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /audit-events:
+    parameters:
+      - $ref: '#/components/parameters/AuditLimit'
+      - $ref: '#/components/parameters/AuditCursor'
+      - $ref: '#/components/parameters/AuditActor'
+      - $ref: '#/components/parameters/AuditActorKind'
+      - $ref: '#/components/parameters/AuditServerID'
+      - $ref: '#/components/parameters/AuditAction'
+      - $ref: '#/components/parameters/AuditResourceType'
+      - $ref: '#/components/parameters/AuditZoneID'
+      - $ref: '#/components/parameters/AuditSearch'
+      - $ref: '#/components/parameters/AuditStatus'
+      - $ref: '#/components/parameters/AuditFrom'
+      - $ref: '#/components/parameters/AuditTo'
+    get:
+      operationId: listSystemAuditEvents
+      tags: [audit]
+      summary: List system-wide audit events
+      description: Audit events across all environments. This endpoint is restricted to system administrators.
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '200':
+          description: Audit events exposed by the application API.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditPage'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /environments/{environment_id}/servers/{server_id}/audit-events:
+    parameters:
+      - $ref: '#/components/parameters/EnvironmentId'
+      - $ref: '#/components/parameters/ServerId'
+      - $ref: '#/components/parameters/AuditLimit'
+      - $ref: '#/components/parameters/AuditCursor'
+      - $ref: '#/components/parameters/AuditActor'
+      - $ref: '#/components/parameters/AuditActorKind'
+      - $ref: '#/components/parameters/AuditAction'
+      - $ref: '#/components/parameters/AuditResourceType'
+      - $ref: '#/components/parameters/AuditZoneID'
+      - $ref: '#/components/parameters/AuditSearch'
+      - $ref: '#/components/parameters/AuditStatus'
+      - $ref: '#/components/parameters/AuditFrom'
+      - $ref: '#/components/parameters/AuditTo'
+    get:
+      operationId: listServerAuditEvents
+      tags: [audit]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '200':
+          description: Audit events exposed by the application API.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditPage'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /environments/{environment_id}/audit-filter-choices:
+    parameters:
+      - $ref: '#/components/parameters/EnvironmentId'
+      - $ref: '#/components/parameters/AuditFilterChoiceDimension'
+      - $ref: '#/components/parameters/AuditFilterChoiceLimit'
+      - $ref: '#/components/parameters/AuditFilterChoiceCursor'
+      - $ref: '#/components/parameters/AuditActor'
+      - $ref: '#/components/parameters/AuditActorKind'
+      - $ref: '#/components/parameters/AuditServerID'
+      - $ref: '#/components/parameters/AuditAction'
+      - $ref: '#/components/parameters/AuditResourceType'
+      - $ref: '#/components/parameters/AuditZoneID'
+      - $ref: '#/components/parameters/AuditSearch'
+      - $ref: '#/components/parameters/AuditStatus'
+      - $ref: '#/components/parameters/AuditFrom'
+      - $ref: '#/components/parameters/AuditTo'
+    get:
+      operationId: listEnvironmentAuditFilterChoices
+      tags: [audit]
+      summary: List contextual environment audit filter choices
+      description: |
+        Returns distinct choices from the complete authorized audit history,
+        independently of event pagination. The requested dimension ignores its own
+        active filter: actor ignores both actor and actor_kind; action ignores
+        action; server ignores the server_id query filter; status ignores status.
+        All other audit filters, including q, resource_type, zone_id and date
+        bounds, still apply.
+        Authorization is identical to the corresponding audit event list, including
+        bearer credential ceilings; server history does not require a live server.
+        Labels use the latest known safe historical audit snapshots, so deleted
+        actors and detached servers remain available without live directory joins.
+        Choices are ordered by their stable value, not by a mutable display label.
+        Cursor pages seek after the previous value; concurrent audit writes can
+        introduce new choices and no frozen snapshot is promised. A selected value
+        excluded by another active filter may be absent from this response; clients
+        retain that selection using its previous label or the stable value.
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '200':
+          description: A bounded page of distinct audit filter choices.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditFilterChoicePage'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /audit-filter-choices:
+    parameters:
+      - $ref: '#/components/parameters/AuditFilterChoiceDimension'
+      - $ref: '#/components/parameters/AuditFilterChoiceLimit'
+      - $ref: '#/components/parameters/AuditFilterChoiceCursor'
+      - $ref: '#/components/parameters/AuditActor'
+      - $ref: '#/components/parameters/AuditActorKind'
+      - $ref: '#/components/parameters/AuditServerID'
+      - $ref: '#/components/parameters/AuditAction'
+      - $ref: '#/components/parameters/AuditResourceType'
+      - $ref: '#/components/parameters/AuditZoneID'
+      - $ref: '#/components/parameters/AuditSearch'
+      - $ref: '#/components/parameters/AuditStatus'
+      - $ref: '#/components/parameters/AuditFrom'
+      - $ref: '#/components/parameters/AuditTo'
+    get:
+      operationId: listSystemAuditFilterChoices
+      tags: [audit]
+      summary: List contextual system audit filter choices
+      description: |
+        Returns distinct choices from the complete authorized audit history,
+        independently of event pagination. The requested dimension ignores its own
+        active filter: actor ignores both actor and actor_kind; action ignores
+        action; server ignores the server_id query filter; status ignores status.
+        All other audit filters, including q, resource_type, zone_id and date
+        bounds, still apply.
+        Authorization is identical to the corresponding audit event list, including
+        bearer credential ceilings; server history does not require a live server.
+        Labels use the latest known safe historical audit snapshots, so deleted
+        actors and detached servers remain available without live directory joins.
+        Choices are ordered by their stable value, not by a mutable display label.
+        Cursor pages seek after the previous value; concurrent audit writes can
+        introduce new choices and no frozen snapshot is promised. A selected value
+        excluded by another active filter may be absent from this response; clients
+        retain that selection using its previous label or the stable value.
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '200':
+          description: A bounded page of distinct audit filter choices.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditFilterChoicePage'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+components:
+  securitySchemes:
+    browserSession:
+      type: apiKey
+      in: cookie
+      name: izena_session
+    dexSession:
+      type: apiKey
+      in: cookie
+      name: izena_dex
+      description: Native Dex authentication proof, required together with the Izena browser binding.
+    serviceAccountBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT access token
+      description: Every request is validated through the configured token issuer. Native Izena bearer secrets are not accepted.
+  parameters:
+    EnvironmentId:
+      name: environment_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    ServiceAccountId:
+      name: service_account_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    GroupId:
+      name: group_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    PrincipalKind:
+      name: principal_kind
+      in: path
+      required: true
+      schema: { type: string, enum: [user, group, service_account] }
+    PrincipalId:
+      name: principal_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    TokenId:
+      name: token_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    ServerId:
+      name: server_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    ZoneId:
+      name: zone_id
+      in: path
+      required: true
+      schema: { type: string, minLength: 1, maxLength: 255 }
+    RRsetName:
+      name: name
+      in: query
+      required: true
+      schema: { type: string, minLength: 1, maxLength: 255 }
+    RRsetType:
+      name: type
+      in: query
+      required: true
+      schema: { type: string, minLength: 1, maxLength: 64 }
+    AuditLimit:
+      name: limit
+      in: query
+      required: false
+      description: Maximum number of audit events to return per cursor page (default 20).
+      schema: { type: integer, format: int32, minimum: 1, maximum: 100, default: 20 }
+    AuditCursor:
+      name: cursor
+      in: query
+      required: false
+      schema: { type: string, minLength: 1, maxLength: 512 }
+    AuditActor:
+      name: actor
+      in: query
+      required: false
+      description: Historical actor UUID. Requires actor_kind=user or actor_kind=service_account.
+      schema: { type: string, format: uuid }
+    AuditActorKind:
+      name: actor_kind
+      in: query
+      required: false
+      description: Historical actor kind. Combine user or service_account with actor for an exact actor identity; system must omit actor because system events have no actor UUID.
+      schema: { type: string, enum: [user, service_account, system] }
+    AuditFilterChoiceDimension:
+      name: dimension
+      in: query
+      required: true
+      description: The filter whose distinct choices are requested; its own active filter is ignored.
+      schema: { type: string, enum: [actor, action, server, status] }
+    AuditFilterChoiceLimit:
+      name: limit
+      in: query
+      required: false
+      description: Maximum number of distinct choices in this cursor page (default 100).
+      schema: { type: integer, format: int32, minimum: 1, maximum: 100, default: 100 }
+    AuditFilterChoiceCursor:
+      name: cursor
+      in: query
+      required: false
+      description: Opaque cursor returned for the same choice dimension and filter context. Contains the dimension and last stable choice value; event-list cursors are not valid here.
+      schema: { type: string, minLength: 1, maxLength: 512 }
+    AuditServerID:
+      name: server_id
+      in: query
+      required: false
+      schema: { type: string, format: uuid }
+    AuditSearch:
+      name: q
+      in: query
+      required: false
+      description: Case-insensitive search over audit action, resource identity, and safe display details.
+      schema: { type: string, minLength: 1, maxLength: 200 }
+    AuditAction:
+      name: action
+      in: query
+      required: false
+      schema: { type: string, minLength: 1, maxLength: 100 }
+    AuditResourceType:
+      name: resource_type
+      in: query
+      required: false
+      schema: { type: string, minLength: 1, maxLength: 100 }
+    AuditZoneID:
+      name: zone_id
+      in: query
+      required: false
+      schema: { type: string, minLength: 1, maxLength: 255 }
+    AuditStatus:
+      name: status
+      in: query
+      required: false
+      schema: { type: string, enum: [started, succeeded, failed] }
+    AuditFrom:
+      name: from
+      in: query
+      required: false
+      schema: { type: string, format: date-time }
+    AuditTo:
+      name: to
+      in: query
+      required: false
+      schema: { type: string, format: date-time }
+    IdentitySearch:
+      name: search
+      in: query
+      required: false
+      description: Case-insensitive literal substring search over names, email addresses and descriptions.
+      schema: { type: string, maxLength: 128, pattern: '^[^\x00]*$' }
+    IdentityLimit:
+      name: limit
+      in: query
+      required: false
+      schema: { type: integer, format: int32, minimum: 1, maximum: 100, default: 50 }
+    IdentityOffset:
+      name: offset
+      in: query
+      required: false
+      schema: { type: integer, format: int32, minimum: 0, default: 0 }
+  responses:
+    BadRequest:
+      description: The request is invalid.
+      content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
+    Unauthorized:
+      description: Authentication is required or invalid.
+      content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
+    Forbidden:
+      description: The principal is authenticated but not allowed to perform this operation.
+      content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
+    NotFound:
+      description: The resource does not exist or is not visible to the principal.
+      content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
+    Conflict:
+      description: The requested state conflicts with existing state.
+      content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
+    UnprocessableEntity:
+      description: PowerDNS rejected the requested operation or does not support it. Problem detail includes the upstream rejection reason when available.
+      content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
+    BadGateway:
+      description: PowerDNS authentication failed or the upstream returned an error.
+      content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
+    GatewayTimeout:
+      description: The PowerDNS operation exceeded its deadline.
+      content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
+    ServiceUnavailable:
+      description: A required project-owned dependency is unavailable.
+      content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
+  schemas:
+    SystemVersion:
+      type: object
+      required:
+        - version
+        - commit
+        - build_date
+      properties:
+        version:
+          type: string
+        commit:
+          type: string
+        build_date:
+          type: string
+    SystemCapabilities:
+      type: object
+      required: [is_system_admin]
+      properties:
+        is_system_admin:
+          type: boolean
+          description: Whether the authenticated user can manage system-wide administration resources.
+    SessionLifetime:
+      type: object
+      required: [idle_expires_at, absolute_expires_at]
+      properties:
+        idle_expires_at: { type: string, format: date-time }
+        absolute_expires_at: { type: string, format: date-time }
+    Session:
+      type: object
+      required:
+        - idle_expires_at
+        - absolute_expires_at
+        - user_id
+        - email
+        - display_name
+        - password_change_required
+        - password_policy
+        - csrf_token
+        - enabled_identity_providers
+        - identity_provider
+      properties:
+        idle_expires_at: { type: string, format: date-time }
+        absolute_expires_at: { type: string, format: date-time }
+        identity_provider:
+          $ref: '#/components/schemas/IdentityProviderKind'
+          description: The authentication source used for this account.
+        enabled_identity_providers:
+          type: array
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/IdentityProviderKind'
+        user_id:
+          type: string
+          format: uuid
+        email:
+          type: string
+          format: email
+        display_name:
+          type: string
+        password_change_required:
+          type: boolean
+        password_policy:
+          $ref: '#/components/schemas/PasswordPolicy'
+        csrf_token:
+          type: string
+    PasswordPolicy:
+      type: object
+      additionalProperties: false
+      required:
+        - min_length
+        - max_length
+      properties:
+        min_length:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 72
+        max_length:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 72
+    Environment:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - name
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        role:
+          $ref: '#/components/schemas/EnvironmentRole'
+          description: The caller's environment-wide role. Omitted when visibility comes only from a server or zone scope.
+    EnvironmentPage:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+        - total
+        - limit
+        - offset
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Environment'
+        total:
+          type: integer
+          format: int64
+          minimum: 0
+        limit:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 100
+        offset:
+          type: integer
+          format: int32
+          minimum: 0
+    EnvironmentCreateRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - name
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+          pattern: '^[^\x00]*$'
+    EnvironmentPatch:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+          pattern: '^[^\x00]*$'
+    EnvironmentRole:
+      type: string
+      enum: [owner, admin, operator, viewer]
+    PasswordChangeRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - new_password
+      properties:
+        new_password:
+          type: string
+          minLength: 1
+          writeOnly: true
+          format: password
+          maxLength: 72
+    User:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - email
+        - display_name
+        - status
+        - must_change_password
+        - created_at
+        - updated_at
+        - identity_provider
+      properties:
+        identity_provider:
+          $ref: '#/components/schemas/IdentityProviderKind'
+        id:
+          type: string
+          format: uuid
+        email:
+          type: string
+          format: email
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        status:
+          type: string
+          enum: [active, disabled, deleting]
+          description: Deleting identities are inactive and deletion can be retried.
+        must_change_password:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        disabled_at:
+          type: [string, 'null']
+          format: date-time
+    UserPage:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+        - total
+        - limit
+        - offset
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/User'
+        total:
+          type: integer
+          format: int64
+          minimum: 0
+        limit:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 100
+        offset:
+          type: integer
+          format: int32
+          minimum: 0
+    UserCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [email, display_name, identity_provider]
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 320
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 200
+          pattern: '^[^\x00]*$'
+        identity_provider:
+          $ref: '#/components/schemas/IdentityProviderKind'
+        password:
+          type: string
+          minLength: 1
+          maxLength: 72
+          writeOnly: true
+          format: password
+          description: Required for local users. Must be omitted for OIDC and LDAP users.
+    IdentityProviderKind:
+      type: string
+      enum: [local, oidc, ldap]
+    UserProfilePatch:
+      type: object
+      additionalProperties: false
+      required: [display_name]
+      properties:
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 200
+          pattern: '^[^\x00]*$'
+    PasswordResetRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - password
+      properties:
+        password:
+          type: string
+          minLength: 1
+          maxLength: 72
+          writeOnly: true
+          format: password
+    Group:
+      type: object
+      additionalProperties: false
+      required: [id, name, description, member_ids, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string, minLength: 1, maxLength: 200 }
+        description: { type: string, maxLength: 1000 }
+        member_ids:
+          type: array
+          maxItems: 1000
+          items: { type: string, format: uuid }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    GroupPage:
+      type: object
+      additionalProperties: false
+      required: [items, total, limit, offset]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/Group' } }
+        total: { type: integer, format: int64, minimum: 0 }
+        limit: { type: integer, format: int32, minimum: 1, maximum: 100 }
+        offset: { type: integer, format: int32, minimum: 0 }
+    GroupCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 200, pattern: '^[^\x00]*$' }
+        description: { type: string, maxLength: 1000, pattern: '^[^\x00]*$' }
+    GroupPatch:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        name: { type: string, minLength: 1, maxLength: 200, pattern: '^[^\x00]*$' }
+        description: { type: string, maxLength: 1000, pattern: '^[^\x00]*$' }
+    GroupMembersReplaceRequest:
+      type: object
+      additionalProperties: false
+      required: [user_ids]
+      properties:
+        user_ids:
+          type: array
+          maxItems: 1000
+          items: { type: string, format: uuid }
+    GlobalServiceAccount:
+      type: object
+      additionalProperties: false
+      required: [id, name, description, status, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string, minLength: 1, maxLength: 128 }
+        description: { type: string, maxLength: 1000 }
+        status:
+          type: string
+          enum: [active, disabled, deleting]
+          description: Deleting identities are inactive and deletion can be retried.
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        disabled_at: { type: [string, 'null'], format: date-time }
+    GlobalServiceAccountPage:
+      type: object
+      additionalProperties: false
+      required: [items, total, limit, offset]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/GlobalServiceAccount' } }
+        total: { type: integer, format: int64, minimum: 0 }
+        limit: { type: integer, format: int32, minimum: 1, maximum: 100 }
+        offset: { type: integer, format: int32, minimum: 0 }
+    GlobalServiceAccountCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 128, pattern: '^[^\x00]*$' }
+        description: { type: string, maxLength: 1000, pattern: '^[^\x00]*$' }
+    GlobalServiceAccountPatch:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        name: { type: string, minLength: 1, maxLength: 128, pattern: '^[^\x00]*$' }
+        description: { type: string, maxLength: 1000, pattern: '^[^\x00]*$' }
+    EnvironmentGrant:
+      type: object
+      additionalProperties: false
+      required: [principal_kind, principal_id, role, scope, zone_targets]
+      properties:
+        principal_kind: { type: string, enum: [user, group, service_account] }
+        principal_id: { type: string, format: uuid }
+        principal_name: { type: string, maxLength: 200 }
+        principal_email: { type: string, format: email, maxLength: 320 }
+        role: { $ref: '#/components/schemas/EnvironmentRole' }
+        scope: { $ref: '#/components/schemas/EnvironmentGrantScope' }
+        zone_targets:
+          type: array
+          maxItems: 100
+          items: { $ref: '#/components/schemas/ZoneGrantTarget' }
+    ZoneGrantTarget:
+      type: object
+      additionalProperties: false
+      description: One exact PowerDNS connection and opaque zone identifier within the environment.
+      required: [server_id, zone_id]
+      properties:
+        server_id: { type: string, format: uuid }
+        zone_id: { type: string, minLength: 1, maxLength: 255 }
+    EnvironmentGrantScope:
+      type: string
+      enum: [all_zones, selected_zones]
+    GlobalAdministrator:
+      type: object
+      additionalProperties: false
+      required: [principal_kind, principal_id]
+      properties:
+        principal_kind: { type: string, enum: [user, group, service_account] }
+        principal_id: { type: string, format: uuid }
+        principal_name: { type: string, maxLength: 200 }
+        principal_email: { type: string, format: email, maxLength: 320 }
+    EnvironmentGrantCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [principal_kind, principal_id, role, scope]
+      properties:
+        principal_kind: { type: string, enum: [user, group, service_account] }
+        principal_id: { type: string, format: uuid }
+        role: { $ref: '#/components/schemas/EnvironmentRole' }
+        scope: { $ref: '#/components/schemas/EnvironmentGrantScope' }
+        zone_targets:
+          type: array
+          maxItems: 100
+          items: { $ref: '#/components/schemas/ZoneGrantTarget' }
+    EnvironmentGrantPatch:
+      type: object
+      additionalProperties: false
+      required: [scope]
+      properties:
+        role: { $ref: '#/components/schemas/EnvironmentRole' }
+        scope: { $ref: '#/components/schemas/EnvironmentGrantScope' }
+        zone_targets:
+          type: array
+          maxItems: 100
+          items: { $ref: '#/components/schemas/ZoneGrantTarget' }
+    GrantableIdentity:
+      type: object
+      additionalProperties: false
+      required: [principal_kind, principal_id, name, status]
+      properties:
+        principal_kind: { type: string, enum: [user, group, service_account] }
+        principal_id: { type: string, format: uuid }
+        name: { type: string, maxLength: 200 }
+        email: { type: string, format: email, maxLength: 320 }
+        status: { type: string, enum: [active] }
+    GrantableIdentityPage:
+      type: object
+      additionalProperties: false
+      required: [items, total, limit, offset]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/GrantableIdentity' } }
+        total: { type: integer, format: int64, minimum: 0 }
+        limit: { type: integer, format: int32, minimum: 1, maximum: 100 }
+        offset: { type: integer, format: int32, minimum: 0 }
+    APITokenStatus:
+      type: string
+      enum: [provisioning, active, disabled, revoking]
+      description: Credentials in provisioning or revoking are inactive. Delete an unfinished credential to clean it up.
+    APIToken:
+      type: object
+      additionalProperties: false
+      required: [id, service_account_id, name, created_at, status]
+      properties:
+        id: { type: string, format: uuid }
+        service_account_id: { type: string, format: uuid }
+        name: { type: string, minLength: 1, maxLength: 128 }
+        created_at: { type: string, format: date-time }
+        status: { $ref: '#/components/schemas/APITokenStatus' }
+        disabled_at: { type: [string, 'null'], format: date-time }
+    PersonalTokenGrant:
+      type: object
+      additionalProperties: false
+      description: One independently scoped permission in the credential's ceiling.
+      required: [environment_id, role]
+      properties:
+        environment_id: { type: string, format: uuid }
+        role: { type: string, enum: [owner, admin, operator, viewer] }
+        server_id: { type: string, format: uuid, description: Select one server; omit it for an environment-wide grant. }
+        zone_id: { type: string, minLength: 1, maxLength: 255, description: Exact PowerDNS zone within server_id. Omit for every zone on that server. Selected-zone owner grants are not supported. }
+    PersonalToken:
+      type: object
+      additionalProperties: false
+      required: [id, user_id, name, created_at, grants, status]
+      properties:
+        id: { type: string, format: uuid }
+        user_id: { type: string, format: uuid }
+        name: { type: string, minLength: 1, maxLength: 128 }
+        created_at: { type: string, format: date-time }
+        status: { $ref: '#/components/schemas/APITokenStatus' }
+        disabled_at: { type: [string, 'null'], format: date-time }
+        grants: { type: array, maxItems: 100, items: { $ref: '#/components/schemas/PersonalTokenGrant' } }
+    PersonalTokenGrantReplacementRequest:
+      type: object
+      additionalProperties: false
+      required: [grants]
+      properties:
+        grants:
+          type: array
+          maxItems: 100
+          description: Replaces the complete grant list. Leave empty to inherit the owner's live permissions.
+          items: { $ref: '#/components/schemas/PersonalTokenGrant' }
+    PersonalTokenCreation:
+      type: object
+      additionalProperties: false
+      required: [id, user_id, name, created_at, grants, token, client_id, client_secret, token_endpoint]
+      properties:
+        id: { type: string, format: uuid }
+        user_id: { type: string, format: uuid }
+        name: { type: string, minLength: 1, maxLength: 128 }
+        created_at: { type: string, format: date-time }
+        grants: { type: array, maxItems: 100, items: { $ref: '#/components/schemas/PersonalTokenGrant' } }
+        token: { type: string, readOnly: true, minLength: 1, maxLength: 16384 }
+        client_id: { type: string }
+        client_secret: { type: string, readOnly: true }
+        token_endpoint: { type: string, format: uri }
+    APITokenCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 128, pattern: '^[^\x00]*$', description: Token name. Must contain non-whitespace text. }
+    APITokenCreation:
+      type: object
+      additionalProperties: false
+      required: [id, service_account_id, name, created_at, token, client_id, client_secret, token_endpoint]
+      properties:
+        id: { type: string, format: uuid }
+        service_account_id: { type: string, format: uuid }
+        name: { type: string, minLength: 1, maxLength: 128 }
+        created_at: { type: string, format: date-time }
+        token:
+          type: string
+          minLength: 1
+          maxLength: 16384
+          description: Initial access token. Rejected when inactive. Obtain new tokens using the returned OAuth2 client credentials.
+          readOnly: true
+        client_id: { type: string, description: OAuth2 client identifier. }
+        client_secret: { type: string, writeOnly: false, readOnly: true, description: 'OAuth2 client secret, returned only at creation.' }
+        token_endpoint: { type: string, format: uri, description: OAuth2 endpoint for the client_credentials grant. }
+    Server:
+      type: object
+      additionalProperties: false
+      required: [id, environment_id, name, base_url, server_id, api_key_configured, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        environment_id: { type: string, format: uuid }
+        name: { type: string, minLength: 1, maxLength: 200 }
+        base_url:
+          type: string
+          format: uri
+          maxLength: 2048
+          description: PowerDNS origin with an optional reverse proxy prefix. Do not include /api/v1; Izena appends the API path.
+        server_id: { type: string, minLength: 1, maxLength: 255 }
+        role:
+          type: string
+          enum: [owner, admin, operator, viewer]
+          description: Effective whole-server role on read/list responses. Absent when visible only through selected-zone access.
+        api_key_configured: { type: boolean }
+        ca_bundle_configured: { type: boolean }
+        discovered_daemon_type: { type: [string, 'null'], maxLength: 100 }
+        discovered_version: { type: [string, 'null'], maxLength: 100 }
+        last_test_status:
+          anyOf:
+            - { type: string, enum: [passed, failed] }
+            - { type: 'null' }
+        last_test_code: { type: [string, 'null'], maxLength: 100 }
+        last_tested_at: { type: [string, 'null'], format: date-time }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    ServerPage:
+      type: object
+      additionalProperties: false
+      required: [items, total, limit, offset]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Server'
+        total:
+          type: integer
+          format: int64
+          minimum: 0
+        limit:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 100
+        offset:
+          type: integer
+          format: int32
+          minimum: 0
+    ServerCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [name, base_url, server_id, api_key]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 200 }
+        base_url:
+          type: string
+          format: uri
+          maxLength: 2048
+          description: PowerDNS origin with an optional reverse proxy prefix. Do not include /api/v1; Izena appends the API path.
+        server_id: { type: string, minLength: 1, maxLength: 255 }
+        api_key:
+          type: string
+          minLength: 1
+          maxLength: 4096
+          writeOnly: true
+          format: password
+        ca_bundle_pem:
+          type: string
+          maxLength: 65536
+          writeOnly: true
+    ServerPatch:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        name: { type: string, minLength: 1, maxLength: 200 }
+        api_key:
+          type: string
+          minLength: 1
+          maxLength: 4096
+          writeOnly: true
+          format: password
+        ca_bundle_pem:
+          type: string
+          maxLength: 65536
+          writeOnly: true
+    ServerTestResult:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status: { type: string, enum: [passed, failed] }
+        code: { type: [string, 'null'], maxLength: 100 }
+        detail: { type: [string, 'null'], maxLength: 1000 }
+        daemon_type: { type: [string, 'null'], maxLength: 100 }
+        version: { type: [string, 'null'], maxLength: 100 }
+    Zone:
+      type: object
+      additionalProperties: false
+      required: [id, name, kind, rrsets]
+      properties:
+        id: { type: string, minLength: 1, maxLength: 255, description: Opaque PowerDNS zone identifier. }
+        name: { type: string, minLength: 1, maxLength: 255 }
+        kind: { type: string, enum: [native, primary, secondary] }
+        role:
+          type: string
+          enum: [owner, admin, operator, viewer]
+          description: Effective role on read/list responses, combining current environment, server and selected-zone grants within credential scope.
+        serial: { type: [integer, 'null'], format: int64, minimum: 0 }
+        dnssec: { type: [boolean, 'null'], description: 'Current PowerDNS zone signing configuration when reported. Missing or null means unknown, not unsigned. This is not proof of active keys or valid signatures; use the DNSSEC operation for key diagnostics.' }
+        rrsets:
+          type: array
+          items: { $ref: '#/components/schemas/RRset' }
+    ZoneCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [name, kind]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 255 }
+        kind: { type: string, enum: [native, primary, secondary] }
+        nameservers:
+          type: array
+          maxItems: 32
+          items: { type: string, minLength: 1, maxLength: 255 }
+    ZonePatch:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      properties:
+        kind: { type: string, enum: [native, primary, secondary] }
+    RRset:
+      type: object
+      additionalProperties: false
+      required: [name, type, ttl, records, comments]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 255 }
+        type: { type: string, minLength: 1, maxLength: 64 }
+        ttl: { type: integer, format: int64, minimum: 0, maximum: 2147483647 }
+        records:
+          type: array
+          maxItems: 10000
+          items: { $ref: '#/components/schemas/RRsetRecord' }
+        comments:
+          type: array
+          maxItems: 10000
+          items: { $ref: '#/components/schemas/RRsetComment' }
+    RRsetReplaceRequest:
+      type: object
+      additionalProperties: false
+      required: [name, type, ttl, records, comments]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 255 }
+        type: { type: string, minLength: 1, maxLength: 64 }
+        ttl: { type: integer, format: int64, minimum: 0, maximum: 2147483647 }
+        records:
+          type: array
+          minItems: 1
+          maxItems: 10000
+          items: { $ref: '#/components/schemas/RRsetRecord' }
+        comments:
+          type: array
+          maxItems: 10000
+          items: { $ref: '#/components/schemas/RRsetComment' }
+    RRsetRecord:
+      type: object
+      additionalProperties: false
+      required: [content, disabled]
+      properties:
+        content: { type: string, minLength: 1, maxLength: 65535 }
+        disabled: { type: boolean }
+    RRsetComment:
+      type: object
+      additionalProperties: false
+      required: [content, account, modified_at]
+      properties:
+        content: { type: string, maxLength: 65535 }
+        account: { type: string, maxLength: 255 }
+        modified_at: { type: string, format: date-time }
+    DNSSEC:
+      type: object
+      additionalProperties: false
+      required: [enabled]
+      properties:
+        enabled: { type: boolean }
+        active: { type: boolean }
+        keys:
+          type: array
+          description: >-
+            Public DNSSEC key metadata reported by PowerDNS. Private key
+            material is never returned by this API.
+          items:
+            $ref: '#/components/schemas/DNSSECKey'
+    DNSSECKey:
+      type: object
+      additionalProperties: false
+      required: [id, key_type, active, published, dnskey, key_tag]
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 0
+        key_type:
+          type: string
+          enum: [ksk, zsk, csk]
+        active: { type: boolean }
+        published: { type: boolean }
+        key_tag:
+          description: DNSKEY key tag computed from the public key metadata.
+          type: integer
+          format: int32
+          minimum: 0
+          maximum: 65535
+        algorithm:
+          type: string
+          maxLength: 64
+        bits:
+          type: integer
+          format: int32
+          minimum: 0
+          maximum: 65535
+        dnskey:
+          type: string
+          maxLength: 65535
+          description: Public DNSKEY presentation value. Private key material is never returned.
+        ds:
+          type: array
+          maxItems: 8
+          description: DS records generated by PowerDNS for this key.
+          items:
+            type: string
+            maxLength: 2048
+    DNSSECPutRequest:
+      type: object
+      additionalProperties: false
+      required: [enabled]
+      properties:
+        enabled: { type: boolean }
+    ActionResult:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status: { type: string, enum: [accepted, completed] }
+    AuditFilterChoice:
+      type: object
+      additionalProperties: false
+      required: [value, label]
+      properties:
+        value:
+          type: string
+          minLength: 1
+          maxLength: 100
+          description: Stable identity. Actor choices encode user:<uuid>, service_account:<uuid>, or system; pass the UUID as actor and its prefix as actor_kind, while system uses only actor_kind=system. Server choices are UUIDs; action and status choices use their literal audit values.
+        label:
+          type: string
+          minLength: 1
+          maxLength: 1024
+          description: Safe historical display label, falling back to the stable identity when no usable snapshot exists.
+    AuditFilterChoicePage:
+      type: object
+      additionalProperties: false
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          maxItems: 100
+          items: { $ref: '#/components/schemas/AuditFilterChoice' }
+        next_cursor:
+          type: [string, 'null']
+          maxLength: 512
+          x-go-type: '*string'
+          x-go-type-skip-optional-pointer: true
+    AuditPage:
+      type: object
+      additionalProperties: false
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          maxItems: 100
+          items: { $ref: '#/components/schemas/AuditEvent' }
+        next_cursor:
+          type: [string, 'null']
+          maxLength: 512
+          x-go-type: '*string'
+          x-go-type-skip-optional-pointer: true
+    AuditEvent:
+      type: object
+      description: Historical identifiers and captured names are snapshots, independent of live resources and retained after their deletion.
+      additionalProperties: false
+      required: [id, actor_kind, action, resource_type, status, request_id, details, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        environment_id: { type: [string, 'null'], format: uuid }
+        environment_name: { type: [string, 'null'], maxLength: 200 }
+        actor_kind: { type: string, enum: [user, service_account, system] }
+        actor_id: { type: [string, 'null'], format: uuid }
+        actor_name: { type: [string, 'null'], maxLength: 200 }
+        actor_email: { type: [string, 'null'], maxLength: 320 }
+        action: { type: string, minLength: 1, maxLength: 100 }
+        resource_type: { type: string, minLength: 1, maxLength: 100 }
+        resource_id: { type: [string, 'null'], maxLength: 255 }
+        server_id: { type: [string, 'null'], format: uuid }
+        server_name: { type: [string, 'null'], maxLength: 200 }
+        server_slug: { type: [string, 'null'], maxLength: 255 }
+        service_account_id: { type: [string, 'null'], format: uuid }
+        service_account_name: { type: [string, 'null'], maxLength: 200 }
+        user_name: { type: [string, 'null'], maxLength: 200 }
+        user_email: { type: [string, 'null'], maxLength: 320 }
+        user_id: { type: [string, 'null'], format: uuid }
+        resource_name: { type: [string, 'null'], maxLength: 255 }
+        zone_id: { type: [string, 'null'], maxLength: 255 }
+        rrset_name: { type: [string, 'null'], maxLength: 255 }
+        rrset_type: { type: [string, 'null'], maxLength: 64 }
+        status: { type: string, enum: [started, succeeded, failed] }
+        request_id: { type: string, minLength: 1, maxLength: 128 }
+        details:
+          type: object
+          additionalProperties: { type: string }
+        error_code: { type: [string, 'null'], maxLength: 100 }
+        created_at: { type: string, format: date-time }
+        completed_at: { type: [string, 'null'], format: date-time }
+    Problem:
+      type: object
+      additionalProperties: false
+      required:
+        - type
+        - title
+        - status
+        - detail
+        - code
+        - request_id
+        - errors
+      properties:
+        type:
+          type: string
+          format: uri-reference
+        title:
+          type: string
+        status:
+          type: integer
+          minimum: 400
+          maximum: 599
+        detail:
+          type: string
+          maxLength: 2000
+        code:
+          type: string
+          minLength: 1
+          maxLength: 100
+        request_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        errors:
+          type: array
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/ProblemError'
+    ProblemError:
+      type: object
+      additionalProperties: false
+      required: [code, message]
+      properties:
+        code: { type: string, minLength: 1, maxLength: 100 }
+        message: { type: string, minLength: 1, maxLength: 1000 }
+        field: { type: [string, 'null'], maxLength: 255 }
