@@ -41,7 +41,7 @@ with account as (
     update izena.api_tokens as token
     set status = 'disabled', disabled_at = account.disabled_at
     from account
-    where account.status in ('disabled', 'deleting') and token.service_account_id = account.id
+    where account.status = 'disabled' and token.service_account_id = account.id
         and token.status = 'active'
 )
 select id, name, status, created_at, updated_at, disabled_at, description from account;
