@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <title>Sign in – {{ issuer }}</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <link rel="preload" href="{{ url .ReqPath "theme/fonts/space-grotesk-400.woff2" }}" as="font" type="font/woff2" crossorigin>
+    <link rel="preload" href="{{ url .ReqPath "theme/fonts/space-grotesk-500.woff2" }}" as="font" type="font/woff2" crossorigin>
+    <link rel="preload" href="{{ url .ReqPath "theme/fonts/space-grotesk-600.woff2" }}" as="font" type="font/woff2" crossorigin>
+    <link rel="preload" href="{{ url .ReqPath "theme/fonts/space-grotesk-700.woff2" }}" as="font" type="font/woff2" crossorigin>
+    <link href="{{ url .ReqPath "static/main.css" }}" rel="stylesheet">
+    <link href="{{ url .ReqPath "theme/styles.css" }}" rel="stylesheet">
+    <link rel="icon" href="{{ url .ReqPath "theme/favicon.svg" }}" type="image/svg+xml">
+  </head>
+
+  <body class="theme-body">
+    <header class="theme-navbar">
+      <div class="theme-navbar__logo-wrap">
+        <span class="theme-navbar__logo" aria-hidden="true">IZ</span>
+      </div>
+      <div class="theme-navbar__brand">{{ issuer }}</div>
+    </header>
+
+    <main class="dex-container">
+      <div class="theme-main-column">

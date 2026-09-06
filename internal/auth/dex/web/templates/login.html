@@ -1,0 +1,21 @@
+{{ template "header.html" . }}
+
+<section class="theme-panel" aria-labelledby="dex-login-title">
+  <div class="theme-panel__header">
+    <h1 id="dex-login-title" class="theme-heading">Sign in to {{ issuer }}</h1>
+  </div>
+
+  <div class="theme-panel__body theme-provider-list">
+    {{ $primaryOIDC := extra "primary_oidc_connector_id" }}
+    {{ range $c := .Connectors }}
+    {{ if and (eq $c.Type "oidc") (eq $c.ID $primaryOIDC) }}
+    <a class="theme-provider" href="{{ $c.URL }}" target="_self">
+      <span class="theme-provider__mark" aria-hidden="true"></span>
+      <span class="theme-provider__label">Sign in with OIDC</span>
+    </a>
+    {{ end }}
+    {{ end }}
+  </div>
+</section>
+
+{{ template "footer.html" . }}

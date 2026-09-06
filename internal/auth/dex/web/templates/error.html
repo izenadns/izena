@@ -1,0 +1,12 @@
+{{ template "header.html" . }}
+
+<section class="theme-panel" aria-labelledby="dex-error-title">
+  <div class="theme-panel__header">
+    <h1 id="dex-error-title" class="theme-heading">{{ .ErrType }}</h1>
+  </div>
+  <div class="theme-panel__body">
+    <div class="dex-error-box" role="alert">{{ .ErrMsg }}</div>
+  </div>
+</section>
+
+{{ template "footer.html" . }}

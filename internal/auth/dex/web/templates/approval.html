@@ -1,0 +1,35 @@
+{{ template "header.html" . }}
+
+<section class="theme-panel" aria-labelledby="dex-approval-title">
+  <div class="theme-panel__header">
+    <h1 id="dex-approval-title" class="theme-heading">Grant access</h1>
+  </div>
+
+  <div class="theme-panel__body">
+    {{ if .Scopes }}
+    <p class="theme-request"><strong>{{ .Client }}</strong> would like to:</p>
+    <ul class="dex-list">
+      {{ range $scope := .Scopes }}
+      <li>{{ $scope }}</li>
+      {{ end }}
+    </ul>
+    {{ else }}
+    <p class="theme-request"><strong>{{ .Client }}</strong> has not requested any personal information.</p>
+    {{ end }}
+  </div>
+
+  <div class="theme-panel__actions">
+    <form method="post">
+      <input type="hidden" name="req" value="{{ .AuthReqID }}"/>
+      <input type="hidden" name="approval" value="approve">
+      <button type="submit" class="dex-btn theme-btn--primary">Grant access</button>
+    </form>
+    <form method="post">
+      <input type="hidden" name="req" value="{{ .AuthReqID }}"/>
+      <input type="hidden" name="approval" value="rejected">
+      <button type="submit" class="dex-btn theme-btn--secondary">Cancel</button>
+    </form>
+  </div>
+</section>
+
+{{ template "footer.html" . }}

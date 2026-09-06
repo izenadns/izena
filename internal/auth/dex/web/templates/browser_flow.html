@@ -1,0 +1,15 @@
+{{ template "header.html" . }}
+
+<section class="theme-panel" aria-labelledby="browser-flow-title">
+  <div class="theme-panel__header">
+    <h1 id="browser-flow-title" class="theme-heading">Starting Izena</h1>
+  </div>
+  <div class="theme-panel__body" role="status" aria-live="polite">
+    <p id="browser-flow-status">Starting Izena…</p>
+    <noscript><p>Enable JavaScript to sign in.</p></noscript>
+  </div>
+</section>
+
+<script src="/static/browser-flow.js" defer></script>
+
+{{ template "footer.html" . }}

@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg
+   width="24"
+   height="24"
+   viewBox="0 0 24 24"
+   role="img"
+   aria-labelledby="title"
+   version="1.1"
+   id="svg4"
+   xmlns="http://www.w3.org/2000/svg"
+   xmlns:svg="http://www.w3.org/2000/svg"
+   xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+   xmlns:cc="http://creativecommons.org/ns#"
+   xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <defs
+     id="defs4" />
+  <title
+     id="title">IZ</title>
+  <rect
+     style="fill:#153b2d;fill-opacity:1;stroke-width:0;stroke-linejoin:round;paint-order:markers stroke fill"
+     id="rect4"
+     width="24"
+     height="24"
+     x="0"
+     y="-7.1054274e-15" />
+  <g
+     fill="#d5b460"
+     id="g4"
+     transform="translate(-15.687,-15.932)">
+    <path
+       d="M 25.63,33.882 V 31.026 L 31.512,24.26 V 23.988 H 25.8 v -2.006 h 8.058 v 2.856 l -5.882,6.766 v 0.272 h 5.916 v 2.006 z"
+       id="path4" />
+    <path
+       d="m 21.482,33.882 v -11.9 h 2.244 v 11.9 z"
+       id="path3" />
+  </g>
+  <metadata
+     id="metadata4">
+    <rdf:RDF>
+      <cc:Work
+         rdf:about="">
+        <dc:title>IZ</dc:title>
+      </cc:Work>
+    </rdf:RDF>
+  </metadata>
+</svg>

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"strings"
 	"sync"
 
 	"github.com/coreos/go-oidc/v3/oidc"
@@ -20,9 +19,7 @@ import (
 // of the public application listener. The provider's verifier still checks issuer,
 // audience, signature, expiry, and nonce on every callback.
 type OIDCClient struct {
-	issuerURL      string
-	redirectURL    string
-	secret         func(func(clientID string, secret []byte) error) error
+	runtime        *Runtime
 	httpClient     *http.Client
 	connectorKinds map[string]string
 
@@ -73,31 +70,19 @@ func oidcIdentityFromClaims(issuer, subject string, value dexIdentityClaims, con
 	}, nil
 }
 
-func newOIDCClient(issuerURL, redirectURL string, secret func(func(string, []byte) error) error, httpClient *http.Client, connectorKinds map[string]string) (*OIDCClient, error) {
-	if strings.TrimSpace(issuerURL) == "" || strings.TrimSpace(redirectURL) == "" || secret == nil || httpClient == nil {
-		return nil, session.ErrOIDCProvider
-	}
-	return &OIDCClient{issuerURL: strings.TrimRight(issuerURL, "/"), redirectURL: redirectURL, secret: secret, httpClient: httpClient, connectorKinds: connectorKinds}, nil
-}
-
 func (c *OIDCClient) AuthorizationURL(ctx context.Context, state, nonce, verifier string) (string, error) {
 	provider, err := c.providerFor(ctx)
-	if err != nil {
+	if err != nil || !c.runtime.ready() {
 		return "", session.ErrOIDCProvider
 	}
-	var result string
-	err = c.secret(func(clientID string, secret []byte) error {
-		config := oauth2.Config{ClientID: clientID, ClientSecret: string(secret), Endpoint: provider.Endpoint(), RedirectURL: c.redirectURL, Scopes: []string{tokens.ScopeOpenID, tokens.ScopeEmail, tokens.ScopeProfile, tokens.ScopeFederatedID}}
-		result = config.AuthCodeURL(state,
-			oauth2.SetAuthURLParam("nonce", nonce),
-			oauth2.S256ChallengeOption(verifier),
-		)
-		return nil
-	})
-	if err != nil {
-		return "", session.ErrOIDCProvider
+	config := oauth2.Config{
+		ClientID: clientID, Endpoint: provider.Endpoint(), RedirectURL: c.runtime.issuerURL + "/auth/callback",
+		Scopes: []string{tokens.ScopeOpenID, tokens.ScopeEmail, tokens.ScopeProfile, tokens.ScopeFederatedID},
 	}
-	return result, nil
+	return config.AuthCodeURL(state,
+		oauth2.SetAuthURLParam("nonce", nonce),
+		oauth2.S256ChallengeOption(verifier),
+	), nil
 }
 
 func (c *OIDCClient) Exchange(ctx context.Context, code, verifier, nonce string) (session.OIDCLogin, error) {
@@ -108,10 +93,10 @@ func (c *OIDCClient) Exchange(ctx context.Context, code, verifier, nonce string)
 	}
 	var identity claims.Identity
 	var sessionID string
-	err = c.secret(func(clientID string, secret []byte) error {
+	err = c.runtime.withClientSecret(func(secret []byte) error {
 		endpoint := provider.Endpoint()
 		endpoint.AuthStyle = oauth2.AuthStyleInHeader
-		config := oauth2.Config{ClientID: clientID, ClientSecret: string(secret), Endpoint: endpoint, RedirectURL: c.redirectURL}
+		config := oauth2.Config{ClientID: clientID, ClientSecret: string(secret), Endpoint: endpoint, RedirectURL: c.runtime.issuerURL + "/auth/callback"}
 		token, exchangeErr := config.Exchange(ctx, code, oauth2.VerifierOption(verifier))
 		if exchangeErr != nil {
 			return exchangeErr
@@ -124,13 +109,13 @@ func (c *OIDCClient) Exchange(ctx context.Context, code, verifier, nonce string)
 		if verifyErr != nil || idToken.Nonce != nonce {
 			return session.ErrOIDCIdentity
 		}
-		var claims dexIdentityClaims
-		if claimsErr := idToken.Claims(&claims); claimsErr != nil {
+		var wire dexIdentityClaims
+		if claimsErr := idToken.Claims(&wire); claimsErr != nil {
 			return claimsErr
 		}
 		var identityErr error
-		identity, identityErr = oidcIdentityFromClaims(idToken.Issuer, idToken.Subject, claims, c.connectorKinds)
-		sessionID = claims.SessionID
+		identity, identityErr = oidcIdentityFromClaims(idToken.Issuer, idToken.Subject, wire, c.connectorKinds)
+		sessionID = wire.SessionID
 		return identityErr
 	})
 	if err != nil {
@@ -148,7 +133,7 @@ func (c *OIDCClient) providerFor(ctx context.Context) (*oidc.Provider, error) {
 	if c.provider != nil {
 		return c.provider, nil
 	}
-	provider, err := oidc.NewProvider(oidc.ClientContext(ctx, c.httpClient), c.issuerURL)
+	provider, err := oidc.NewProvider(oidc.ClientContext(ctx, c.httpClient), c.runtime.issuerURL)
 	if err != nil {
 		return nil, fmt.Errorf("discover oidc provider: %w", err)
 	}

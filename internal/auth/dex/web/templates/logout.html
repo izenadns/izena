@@ -1,0 +1,21 @@
+{{ template "header.html" . }}
+
+<section class="theme-panel" aria-labelledby="dex-logout-title">
+  <div class="theme-panel__header">
+    <h1 id="dex-logout-title" class="theme-heading">{{ if .ShowConfirmation }}Sign out{{ else if .LoggedOut }}Signed out{{ else }}No active session{{ end }}</h1>
+  </div>
+
+  {{ if .ShowConfirmation }}
+  <form class="theme-panel__body theme-form-row" method="post" action="{{ .ReqPath }}">
+    <button type="submit" class="dex-btn theme-btn--primary">Sign out</button>
+  </form>
+  {{ end }}
+
+  {{ if .BackURL }}
+  <div class="theme-panel__body">
+    <a class="dex-btn theme-btn--secondary" href="{{ .BackURL }}">Back to application</a>
+  </div>
+  {{ end }}
+</section>
+
+{{ template "footer.html" . }}
