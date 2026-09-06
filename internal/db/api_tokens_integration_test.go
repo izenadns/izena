@@ -83,6 +83,14 @@ func TestOwnerCredentialDisablePreservesOtherOwnersAndExistingState(t *testing.T
 	}
 
 	for _, record := range records {
+		accountStatus, tokenStatus, err := p.ServiceAccountTokenState(ctx, ownerID, record.ID)
+		if record.ServiceAccountID == ownerID {
+			if err != nil || accountStatus != "active" || tokenStatus != record.Status {
+				t.Fatalf("owned service account token state = %q, %q, %v", accountStatus, tokenStatus, err)
+			}
+		} else if !errors.Is(err, db.ErrAPITokenNotFound) {
+			t.Fatalf("token outside the account scope = %v, want not found", err)
+		}
 		if record.ServiceAccountID != otherID {
 			continue
 		}

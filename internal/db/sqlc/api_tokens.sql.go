@@ -183,6 +183,30 @@ func (q *Queries) GetActiveAPIToken(ctx context.Context, id pgtype.UUID) (IzenaA
 	return i, err
 }
 
+const getServiceAccountTokenState = `-- name: GetServiceAccountTokenState :one
+select account.status as account_status, token.status as token_status
+from izena.api_tokens token
+join izena.service_accounts account on account.id = token.service_account_id
+where account.id = $1 and token.id = $2
+`
+
+type GetServiceAccountTokenStateParams struct {
+	AccountID pgtype.UUID `json:"account_id"`
+	TokenID   pgtype.UUID `json:"token_id"`
+}
+
+type GetServiceAccountTokenStateRow struct {
+	AccountStatus string `json:"account_status"`
+	TokenStatus   string `json:"token_status"`
+}
+
+func (q *Queries) GetServiceAccountTokenState(ctx context.Context, arg GetServiceAccountTokenStateParams) (GetServiceAccountTokenStateRow, error) {
+	row := q.db.QueryRow(ctx, getServiceAccountTokenState, arg.AccountID, arg.TokenID)
+	var i GetServiceAccountTokenStateRow
+	err := row.Scan(&i.AccountStatus, &i.TokenStatus)
+	return i, err
+}
+
 const listAPITokensByServiceAccount = `-- name: ListAPITokensByServiceAccount :many
 select id, service_account_id, name, created_at, user_id, disabled_at, status, grants
 from izena.api_tokens

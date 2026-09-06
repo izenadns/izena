@@ -83,6 +83,20 @@ func (p *Pool) APITokenByID(ctx context.Context, id uuid.UUID) (APITokenRecord, 
 	return apiTokenRecord(token), nil
 }
 
+func (p *Pool) ServiceAccountTokenState(ctx context.Context, accountID, tokenID uuid.UUID) (string, APITokenStatus, error) {
+	state, err := p.queries(ctx).GetServiceAccountTokenState(ctx, sqlc.GetServiceAccountTokenStateParams{
+		AccountID: uuidParam(accountID),
+		TokenID:   uuidParam(tokenID),
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", ErrAPITokenNotFound
+	}
+	if err != nil {
+		return "", "", &Error{Operation: "load service account token state", Kind: ErrQuery, cause: err}
+	}
+	return state.AccountStatus, APITokenStatus(state.TokenStatus), nil
+}
+
 // ActiveAPIToken returns credentials whose application owner can use them now.
 func (p *Pool) ActiveAPIToken(ctx context.Context, id uuid.UUID) (APITokenRecord, error) {
 	token, err := p.queries(ctx).GetActiveAPIToken(ctx, uuidParam(id))

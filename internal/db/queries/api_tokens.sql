@@ -15,6 +15,12 @@ select *
 from izena.api_tokens
 where id = $1;
 
+-- name: GetServiceAccountTokenState :one
+select account.status as account_status, token.status as token_status
+from izena.api_tokens token
+join izena.service_accounts account on account.id = token.service_account_id
+where account.id = sqlc.arg(account_id) and token.id = sqlc.arg(token_id);
+
 -- name: GetActiveAPIToken :one
 select token.*
 from izena.api_tokens token
