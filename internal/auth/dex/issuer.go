@@ -226,11 +226,10 @@ func (i *Runtime) ensureClient(ctx context.Context, store dexstorage.Storage) ([
 }
 
 func (i *Runtime) allowedConnectorIDs() []string {
-	ids := i.passwordConnectorIDs()
-	for _, provider := range i.providers.Providers {
-		if provider.Type == "oidc" {
-			ids = append(ids, provider.ID)
-		}
+	providers := i.EnabledProviders()
+	ids := make([]string, 0, len(providers))
+	for _, provider := range providers {
+		ids = append(ids, provider.ID)
 	}
 	sort.Strings(ids)
 	return ids

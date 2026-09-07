@@ -10,9 +10,37 @@ import (
 	dexoidc "github.com/dexidp/dex/connector/oidc"
 	dexstorage "github.com/dexidp/dex/storage"
 	"github.com/izenadns/izena/internal/config"
+	"github.com/izenadns/izena/internal/identity"
 )
 
 var ErrProviderConfiguration = errors.New("dex provider configuration failed")
+
+// EnabledProviders describes the providers available to the browser client.
+func (i *Runtime) EnabledProviders() []identity.Provider {
+	providers := i.passwordProviders()
+	for _, provider := range i.providers.Providers {
+		if provider.Type == "oidc" {
+			providers = append(providers, identity.Provider{ID: provider.ID, Kind: provider.Type})
+		}
+	}
+	return providers
+}
+
+func (i *Runtime) passwordProviders() []identity.Provider {
+	var providers []identity.Provider
+	for _, method := range i.providers.EffectivePasswordMethodOrder() {
+		if method == "local" {
+			providers = append(providers, identity.Provider{ID: "local", Kind: "local"})
+			continue
+		}
+		for _, provider := range i.providers.Providers {
+			if provider.Type == method {
+				providers = append(providers, identity.Provider{ID: provider.ID, Kind: provider.Type})
+			}
+		}
+	}
+	return providers
+}
 
 func (i *Runtime) prepareProvider(p config.IdentityProvider) (dexstorage.Connector, error) {
 	var wire any

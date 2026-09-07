@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"context"
 	"errors"
 )
 
@@ -18,4 +19,18 @@ var ErrPasswordUnavailable = errors.New("password authority unavailable")
 type LocalIdentity struct {
 	UserID string
 	Email  string
+}
+
+type passwordActivation interface {
+	SetEnabled(context.Context, LocalIdentity, bool) error
+}
+
+// PasswordManager is the project-owned credential boundary for administrator
+// user operations. Implementations keep password hashes outside Izena.
+type PasswordManager interface {
+	passwordActivation
+	Create(context.Context, LocalIdentity, []byte) error
+	ReplacePassword(context.Context, LocalIdentity, []byte) error
+	ValidatePassword([]byte) error
+	RevokeSessions(context.Context, string) error
 }

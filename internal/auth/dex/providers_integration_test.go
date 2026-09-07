@@ -24,11 +24,11 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/izenadns/izena/internal/auth/claims"
 	"github.com/izenadns/izena/internal/auth/session"
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/db/migrations"
+	"github.com/izenadns/izena/internal/identity"
 	"github.com/izenadns/izena/internal/locking"
 	"github.com/izenadns/izena/internal/secrets"
 )
@@ -100,7 +100,11 @@ func testProviderLoginSession(t *testing.T, kind string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sessions, err := session.NewService(pool, pool, projectionReader{pool}, key, oidcClient, session.Config{AdmissionLocker: mutationLocker, Authority: runtime, LoginStateTimeout: time.Minute, CookieName: "izena_session"})
+	directory, err := identity.NewDirectory(pool, runtime.EnabledProviders())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions, err := session.NewService(pool, pool, directory, key, oidcClient, session.Config{AdmissionLocker: mutationLocker, Authority: runtime, LoginStateTimeout: time.Minute, CookieName: "izena_session"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,15 +228,6 @@ func testProviderLoginSession(t *testing.T, kind string) {
 	if _, err := sessions.Current(ctx, lastToken, lastNativeCookie); !errors.Is(err, session.ErrSessionExpired) {
 		t.Fatal("application cookie survived Dex session revocation")
 	}
-}
-
-type projectionReader struct{ pool *db.Pool }
-
-func (r projectionReader) ByID(ctx context.Context, id uuid.UUID) (db.UserRecord, error) {
-	return r.pool.UserByID(ctx, id)
-}
-func (r projectionReader) ResolveIdentity(ctx context.Context, identity claims.Identity) (db.UserRecord, error) {
-	return r.pool.ResolveUserIdentity(ctx, identity)
 }
 
 func providerCA(t *testing.T, server *httptest.Server) string {

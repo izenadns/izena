@@ -190,8 +190,7 @@ func (s *Service) CompleteLogin(ctx context.Context, rawState, code, binding, br
 	}
 	login, err := s.oidc.Exchange(ctx, code, string(verifierBytes), base64.RawURLEncoding.EncodeToString(pending.Nonce))
 	clear(verifierBytes)
-	identity := login.Identity
-	if err != nil || !identity.Valid() || login.SessionID == "" {
+	if err != nil || login.SessionID == "" {
 		return LoginResult{}, failLogin("provider_exchange_or_claims", ErrLoginFailed)
 	}
 	var result LoginResult

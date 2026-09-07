@@ -3,7 +3,6 @@ package dex
 import (
 	"net/http"
 	"net/url"
-	"slices"
 	"strings"
 	"time"
 
@@ -32,8 +31,14 @@ func (i *Runtime) handleCredentialLogin(writer http.ResponseWriter, request *htt
 	if startConnectorID == "" {
 		return false
 	}
-	connectorIDs := i.passwordConnectorIDs()
-	configured := slices.Contains(connectorIDs, startConnectorID)
+	providers := i.passwordProviders()
+	configured := false
+	for _, provider := range providers {
+		if provider.ID == startConnectorID {
+			configured = true
+			break
+		}
+	}
 	if !configured && startConnectorID != dexconnectors.LocalConnector {
 		return false
 	}
@@ -53,7 +58,7 @@ func (i *Runtime) handleCredentialLogin(writer http.ResponseWriter, request *htt
 	if authID == "" {
 		return false
 	}
-	if len(connectorIDs) == 1 {
+	if len(providers) == 1 {
 		return false
 	}
 
@@ -73,7 +78,8 @@ func (i *Runtime) handleCredentialLogin(writer http.ResponseWriter, request *htt
 
 	cache := server.Connectors()
 	email, password := request.Form.Get("login"), request.Form.Get("password")
-	for _, id := range connectorIDs {
+	for _, provider := range providers {
+		id := provider.ID
 		if !dexconnectors.ConnectorAllowed(client.AllowedConnectors, id) {
 			continue
 		}
@@ -124,23 +130,6 @@ func hasPromptNone(prompt string) bool {
 	return false
 }
 
-func (i *Runtime) passwordConnectorIDs() []string {
-	var ids []string
-	for _, method := range i.providers.EffectivePasswordMethodOrder() {
-		switch method {
-		case "local":
-			ids = append(ids, dexconnectors.LocalConnector)
-		case "ldap":
-			for _, provider := range i.providers.Providers {
-				if provider.Type == "ldap" {
-					ids = append(ids, provider.ID)
-				}
-			}
-		}
-	}
-	return ids
-}
-
 func (i *Runtime) firstAllowedPasswordConnector(request *http.Request) string {
 	store, err := i.storage.storeBackend()
 	if err != nil {
@@ -150,9 +139,9 @@ func (i *Runtime) firstAllowedPasswordConnector(request *http.Request) string {
 	if err != nil {
 		return ""
 	}
-	for _, id := range i.passwordConnectorIDs() {
-		if dexconnectors.ConnectorAllowed(client.AllowedConnectors, id) {
-			return id
+	for _, provider := range i.passwordProviders() {
+		if dexconnectors.ConnectorAllowed(client.AllowedConnectors, provider.ID) {
+			return provider.ID
 		}
 	}
 	return ""
