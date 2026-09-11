@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/izenadns/izena/internal/config"
+	"github.com/izenadns/izena/internal/requestcontext"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.opentelemetry.io/otel/trace"
@@ -240,7 +241,7 @@ func (c *checkedOutConnection) release() {
 	conn.Release()
 }
 
-func (c *checkedOutConnection) forceClose() {
+func (c *checkedOutConnection) forceClose(ctx context.Context) {
 	c.stateMu.Lock()
 	if c.released {
 		c.stateMu.Unlock()
@@ -250,7 +251,7 @@ func (c *checkedOutConnection) forceClose() {
 	conn := c.conn
 	c.stateMu.Unlock()
 	c.pool.unregisterConnection(c)
-	discardPoolConnection(conn)
+	discardPoolConnection(ctx, conn)
 }
 
 func (p *Pool) trackConnection(conn *pgxpool.Conn) *checkedOutConnection {
@@ -301,7 +302,7 @@ func (p *Pool) WithAdvisoryLockConnection(ctx context.Context, key int64, fn fun
 			return unlockSessionAdvisoryLock(ctx, raw, key)
 		})
 		if unlockErr != nil {
-			conn.forceClose()
+			conn.forceClose(ctx)
 			return
 		}
 		conn.release()
@@ -310,7 +311,7 @@ func (p *Pool) WithAdvisoryLockConnection(ctx context.Context, key int64, fn fun
 }
 
 func unlockSessionAdvisoryLock(ctx context.Context, conn *pgx.Conn, key int64) error {
-	unlockContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	unlockContext, cancel := requestcontext.Cleanup(ctx, time.Second)
 	defer cancel()
 	var released bool
 	err := conn.QueryRow(unlockContext, "select pg_advisory_unlock($1)", key).Scan(&released)
@@ -346,7 +347,7 @@ func (p *Pool) acquireSessionAdvisoryLockConnection(ctx context.Context, key int
 			// became unreadable (for example, if cancellation races with the
 			// response). Discard the connection rather than returning an
 			// unknown lock state to the application pool.
-			discardPoolConnection(conn)
+			discardPoolConnection(ctx, conn)
 			return nil, &Error{Operation: "acquire advisory lock", Kind: ErrQuery, cause: err}
 		}
 		if acquired {
@@ -372,12 +373,12 @@ func (p *Pool) acquireSessionAdvisoryLockConnection(ctx context.Context, key int
 	}
 }
 
-func discardPoolConnection(conn *pgxpool.Conn) {
+func discardPoolConnection(ctx context.Context, conn *pgxpool.Conn) {
 	if conn == nil {
 		return
 	}
 	raw := conn.Hijack()
-	closeContext, cancel := context.WithTimeout(context.Background(), time.Second)
+	closeContext, cancel := requestcontext.Cleanup(ctx, time.Second)
 	_ = raw.Close(closeContext)
 	cancel()
 }
@@ -406,7 +407,7 @@ func (p *Pool) forceCloseConnections() {
 	}
 	p.connectionsMu.Unlock()
 	for _, conn := range connections {
-		conn.forceClose()
+		conn.forceClose(context.Background())
 	}
 	for _, transaction := range transactions {
 		transaction.forceClose()

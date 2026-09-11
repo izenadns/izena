@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/izenadns/izena/internal/db/sqlc"
+	"github.com/izenadns/izena/internal/requestcontext"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -152,7 +153,7 @@ func (p *Pool) BeginWithAdvisoryLock(ctx context.Context, key int64) (*Transacti
 	defer cancel()
 	tx, err := conn.Begin(queryContext)
 	if err != nil {
-		discardPoolConnection(conn)
+		discardPoolConnection(ctx, conn)
 		return nil, &Error{Operation: "begin transaction", Kind: ErrQuery, cause: err}
 	}
 	transaction := &Transaction{tx: tx, pool: p, conn: conn, sessionLockKey: &key}
@@ -174,7 +175,7 @@ func (tx *Transaction) Commit(ctx context.Context) error {
 }
 
 func (tx *Transaction) Rollback(ctx context.Context) error {
-	queryContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), tx.pool.queryTimeout)
+	queryContext, cancel := requestcontext.Cleanup(ctx, tx.pool.queryTimeout)
 	defer cancel()
 	err := tx.tx.Rollback(queryContext)
 	tx.finish(queryContext)
@@ -203,7 +204,7 @@ func (tx *Transaction) finish(ctx context.Context) {
 	tx.pool.unregisterTransaction(tx)
 	if tx.sessionLockKey != nil {
 		if err := unlockSessionAdvisoryLock(ctx, conn.Conn(), *tx.sessionLockKey); err != nil {
-			discardPoolConnection(conn)
+			discardPoolConnection(ctx, conn)
 			return
 		}
 	}
