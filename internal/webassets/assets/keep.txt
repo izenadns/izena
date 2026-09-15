@@ -1,0 +1,1 @@
+This file keeps the Go embed directory present before the browser build runs.
