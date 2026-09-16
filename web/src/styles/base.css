@@ -1,0 +1,375 @@
+@layer base {
+  * {
+    box-sizing: border-box;
+    min-width: 0;
+  }
+
+  html,
+  body,
+  #root {
+    min-width: 320px;
+    min-height: 100vh;
+    margin: 0;
+  }
+
+  body {
+    background: var(--canvas);
+    color: var(--text);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  button,
+  input,
+  textarea,
+  select {
+    font: inherit;
+  }
+
+  button:not(:disabled),
+  a[href],
+  [role='button']:not([aria-disabled='true']),
+  [role='option']:not([aria-disabled='true']) {
+    cursor: pointer;
+  }
+
+  ::selection {
+    color: var(--text);
+    background: color-mix(in oklab, var(--primary) 22%, transparent);
+  }
+}
+
+.choice-row {
+  display: flex;
+  min-height: 28px;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.25rem 0.35rem;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.choice-row:hover {
+  background: var(--surface-muted);
+}
+
+.choice-row input {
+  accent-color: var(--primary-deep);
+}
+
+@utility label {
+  color: var(--text-faint);
+  font-family: var(--font-sans);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+@utility field-stack {
+  display: grid;
+  gap: 0.5rem;
+}
+
+@utility data-page-viewport {
+  min-height: calc(100dvh - 2.75rem);
+
+  @media (min-width: 768px) and (min-height: 704px) {
+    height: calc(100dvh - 2.75rem);
+    overflow: hidden;
+  }
+}
+
+@utility data-page-scroll {
+  @media (min-width: 768px) and (min-height: 704px) {
+    --data-page-header-top: 0px;
+    min-height: 0;
+    flex: 1;
+    overflow: auto;
+    overscroll-behavior: contain;
+  }
+}
+
+@utility data-page-workbench-scroll {
+  @media (min-width: 1024px) and (min-height: 704px) {
+    --data-page-header-top: 0px;
+    min-height: 0;
+    flex: 1;
+    overflow: auto;
+    overscroll-behavior: contain;
+  }
+}
+
+@utility data-page-table-head {
+  @media (min-width: 768px) and (min-height: 704px) {
+    position: sticky;
+    top: var(--data-page-header-top, 2.75rem);
+    z-index: 10;
+    background-clip: padding-box;
+  }
+}
+
+@utility data-page-workbench-table-head {
+  @media (min-width: 1024px) and (min-height: 704px) {
+    position: sticky;
+    top: var(--data-page-header-top, 2.75rem);
+    z-index: 10;
+    background-clip: padding-box;
+  }
+}
+
+@utility workbench-viewport {
+  @media (min-width: 1024px) and (min-height: 704px) {
+    height: calc(100dvh - 2.75rem);
+    min-height: 0;
+    overflow: hidden;
+  }
+}
+
+@utility workbench-layout {
+  @media (min-width: 1024px) and (min-height: 704px) {
+    height: 100%;
+    min-height: 0;
+  }
+}
+
+@utility workbench-main {
+  @media (min-width: 1024px) and (min-height: 704px) {
+    height: 100%;
+    min-height: 0;
+    overflow: hidden;
+  }
+}
+
+@utility workbench-pane {
+  @media (min-width: 1024px) and (min-height: 704px) {
+    position: sticky;
+    top: 2.75rem;
+    height: calc(100dvh - 2.75rem);
+    overflow-y: auto;
+  }
+}
+
+@utility workbench-index-controls {
+  @media (min-width: 1024px) and (min-height: 704px) {
+    position: sticky;
+    top: 0;
+    z-index: 10;
+  }
+}
+
+@utility chip-frame {
+  display: inline-flex;
+  border-width: 1px;
+  border-style: solid;
+}
+
+@utility label-chip {
+  @apply chip-frame inline-flex h-[21px] max-w-full min-w-0 items-center gap-1.5 px-1.5 py-0.5 font-sans text-[10px] leading-[15px] font-semibold tracking-[0.12em] uppercase;
+}
+
+@utility status-indicator {
+  display: inline-block;
+  flex: none;
+}
+
+@utility field-control {
+  @apply border-input bg-surface text-foreground placeholder:text-text-faint focus-visible:border-primary-deep w-full border outline-none focus-visible:shadow-[inset_0_0_0_1px_var(--primary-deep)] disabled:cursor-not-allowed disabled:opacity-55;
+}
+
+@utility field-display {
+  @apply border-border bg-surface text-foreground flex h-[30px] items-center border px-[0.6rem] font-mono text-[13px] leading-none;
+}
+
+@utility mono {
+  font-family: var(--font-mono);
+  font-feature-settings: 'zero' 1;
+  font-variant-numeric: slashed-zero tabular-nums;
+}
+
+@utility hatch {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    var(--border) 0 1px,
+    transparent 1px 7px
+  );
+}
+
+@utility gridlines {
+  background-image:
+    linear-gradient(to right, var(--border) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--border) 1px, transparent 1px);
+  background-size: 28px 28px;
+}
+
+@keyframes sweep {
+  from {
+    transform: translateX(-100%);
+  }
+
+  to {
+    transform: translateX(400%);
+  }
+}
+
+@utility sweep {
+  animation: sweep 3.2s linear infinite;
+}
+
+@layer components {
+  .page-surface {
+    @apply bg-canvas text-foreground min-h-full;
+  }
+
+  .page-body-copy {
+    @apply text-text-muted px-page-gutter py-5 text-[13px];
+  }
+
+  .page-message {
+    @apply text-text-muted px-page-gutter py-8 text-[13px];
+  }
+
+  .principal-name {
+    @apply flex items-center gap-2 font-semibold;
+  }
+
+  .record-type-label {
+    @apply inline-flex min-w-0 items-center gap-1.5 font-mono text-[11px] tracking-[0.04em] uppercase;
+  }
+
+  .record-type-marker {
+    @apply h-[11px] w-[3px] shrink-0;
+  }
+
+  .recent-activity-entry {
+    @apply mb-3 last:mb-0;
+  }
+
+  .page-section-bar {
+    @apply border-border px-page-gutter flex items-center justify-between border-b py-2.5;
+  }
+
+  .activity-resource-label {
+    @apply mono text-text-faint mt-0.5 truncate text-[11px];
+  }
+
+  .secondary-note {
+    @apply text-text-muted text-[12px];
+  }
+
+  .secondary-note-compact {
+    @apply text-text-muted text-[11px];
+  }
+
+  .overlay-panel-header {
+    @apply bg-surface border-border flex shrink-0 flex-col gap-2 border-b px-5 py-3.5 pr-20;
+  }
+
+  .overlay-panel-title {
+    @apply text-foreground font-display text-[17px] leading-none font-semibold tracking-tight;
+  }
+
+  .overlay-panel-footer {
+    @apply bg-surface border-border flex shrink-0 flex-wrap items-center justify-end gap-2 border-t px-5 py-3;
+  }
+
+  .overlay-panel-footer-pinned {
+    @apply mt-auto;
+  }
+
+  .overlay-close-control {
+    @apply text-text-faint hover:border-border-strong hover:text-foreground focus-visible:border-primary-deep border-border absolute top-3 right-4 border px-2 py-1 font-mono text-[11px] uppercase transition-colors focus-visible:outline-none disabled:pointer-events-none disabled:cursor-wait disabled:opacity-50;
+  }
+
+  .modal-top-aligned {
+    position: fixed;
+    z-index: 50;
+    top: 0;
+  }
+
+  .field-error {
+    @apply text-error font-sans text-[11px];
+  }
+
+  .technical-value {
+    @apply text-text-muted font-mono text-[11px];
+  }
+
+  .audit-detail-list {
+    @apply inline-flex flex-wrap items-center gap-x-1.5 gap-y-1;
+  }
+
+  .inline-key-value {
+    @apply chip-frame border-primary/30 max-w-full items-stretch overflow-hidden;
+  }
+
+  .inline-key-value-label {
+    @apply bg-primary/10 text-primary-deep inline-flex items-center px-1.5 py-0.5 font-sans text-[10px] leading-none font-semibold;
+  }
+
+  .inline-key-value-value {
+    @apply border-primary/30 text-foreground inline-flex min-w-0 items-center self-stretch border-l bg-transparent px-1.5 py-0.5 text-[11px] leading-tight break-all whitespace-pre-wrap;
+  }
+
+  .form-description {
+    @apply text-text-faint font-sans text-[11px];
+  }
+
+  .inspector-section-heading {
+    @apply border-border border-b px-4 py-3;
+  }
+
+  .empty-state-frame {
+    @apply bg-background text-foreground px-page-gutter py-14;
+  }
+
+  .rrset-comment {
+    @apply text-text-faint mt-1 block font-sans text-[11px] italic;
+
+    font-synthesis: style;
+  }
+
+  .record-value-disabled {
+    @apply text-text-faint line-through;
+  }
+
+  .token-secret-value {
+    @apply mt-2 font-mono break-all whitespace-pre-wrap select-all;
+  }
+
+  .token-section-separator {
+    @apply border-border mt-6 border-t pt-4;
+  }
+
+  .brand-mark {
+    @apply border-chrome-border bg-chrome-raised text-chrome-accent font-display flex w-14 shrink-0 items-center justify-center border-r text-[17px] leading-none font-bold;
+  }
+
+  .brand-wordmark {
+    @apply font-display text-[13px] font-semibold tracking-[0.28em] uppercase;
+  }
+
+  .table-sort-button {
+    @apply hover:text-foreground inline-flex items-center gap-1 uppercase;
+  }
+}
+
+@media (min-width: 640px) {
+  .modal-top-aligned {
+    top: 6rem;
+    bottom: auto;
+    max-height: calc(100dvh - 7.5rem);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+}

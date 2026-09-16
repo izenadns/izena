@@ -1,0 +1,108 @@
+@theme inline {
+  --color-background: var(--canvas);
+  --color-foreground: var(--text);
+  --color-card: var(--surface);
+  --color-card-foreground: var(--text);
+  --color-popover: var(--surface);
+  --color-popover-foreground: var(--text);
+  --color-primary: var(--primary);
+  --color-primary-deep: var(--primary-deep);
+  --color-primary-foreground: var(--on-primary);
+  --color-secondary: var(--surface);
+  --color-secondary-foreground: var(--text-muted);
+  --color-muted: var(--surface-muted);
+  --color-muted-foreground: var(--text-muted);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--text);
+  --color-destructive: var(--error);
+  --color-destructive-foreground: var(--on-primary);
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-input: var(--border);
+  --color-ring: var(--primary-deep);
+
+  --color-canvas: var(--canvas);
+  --color-surface: var(--surface);
+  --color-surface-muted: var(--surface-muted);
+  --color-text: var(--text);
+  --color-text-muted: var(--text-muted);
+  --color-text-faint: var(--text-faint);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-error: var(--error);
+  --color-categorical-violet: var(--categorical-violet);
+  --color-chrome: var(--chrome);
+  --color-chrome-raised: var(--chrome-raised);
+  --color-chrome-border: var(--chrome-border);
+  --color-chrome-text: var(--chrome-text);
+  --color-chrome-text-muted: var(--chrome-text-muted);
+  --color-chrome-accent: var(--chrome-accent);
+  --color-chrome-success: var(--chrome-success);
+  --color-record-address: var(--record-address);
+  --color-record-alias: var(--record-alias);
+  --color-record-authority: var(--record-authority);
+  --color-record-service: var(--record-service);
+  --color-record-mail: var(--record-mail);
+  --color-record-security: var(--record-security);
+  --color-record-metadata: var(--record-metadata);
+  --color-record-location: var(--record-location);
+  --color-record-meta: var(--record-meta);
+  --color-record-dynamic: var(--record-dynamic);
+  --color-record-unknown: var(--record-unknown);
+
+  --font-sans: 'Space Grotesk', ui-sans-serif, system-ui, sans-serif;
+  --font-display: 'Space Grotesk', ui-sans-serif, system-ui, sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, monospace;
+  --spacing-page-gutter: var(--page-gutter);
+  --radius-none: 0px;
+}
+
+:root {
+  --page-gutter: 20px;
+  --canvas: oklch(0.975 0.006 106);
+  --surface: oklch(0.995 0.002 106);
+  --surface-muted: oklch(0.945 0.008 108);
+  --border: oklch(0.885 0.009 120);
+  --border-strong: oklch(0.775 0.014 130);
+  --text: oklch(0.27 0.024 165);
+  --text-muted: oklch(0.44 0.018 165);
+  --text-faint: oklch(0.57 0.014 165);
+  --primary: oklch(0.52 0.09 168);
+  --primary-deep: oklch(0.41 0.075 170);
+  --success: oklch(0.55 0.1 152);
+  --warning: oklch(0.66 0.105 86);
+  --error: oklch(0.52 0.16 27);
+  --categorical-violet: oklch(0.46 0.1 288);
+  --chrome: oklch(0.265 0.048 166);
+  --chrome-raised: oklch(0.32 0.05 166);
+  --chrome-border: oklch(0.38 0.042 166);
+  --chrome-text: oklch(0.96 0.012 140);
+  --chrome-text-muted: oklch(0.77 0.028 150);
+  --chrome-accent: oklch(0.78 0.11 88);
+  --chrome-success: oklch(0.78 0.11 152);
+  --on-primary: oklch(0.99 0.003 106);
+  --record-address: oklch(0.52 0.09 168);
+  --record-alias: oklch(0.5 0.1 292);
+  --record-authority: oklch(0.48 0.085 198);
+  --record-service: oklch(0.52 0.09 240);
+  --record-mail: oklch(0.6 0.1 68);
+  --record-security: oklch(0.49 0.11 325);
+  --record-metadata: oklch(0.48 0.035 165);
+  --record-location: oklch(0.58 0.085 105);
+  --record-meta: oklch(0.5 0.03 250);
+  --record-dynamic: oklch(0.54 0.09 140);
+  --record-unknown: oklch(0.56 0.015 165);
+  --accent: color-mix(in oklab, var(--primary) 6%, var(--surface));
+
+  color: var(--text);
+  background: var(--canvas);
+  font-family: var(--font-sans);
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+}
+
+@media (width >= 48rem) {
+  :root {
+    --page-gutter: 32px;
+  }
+}
