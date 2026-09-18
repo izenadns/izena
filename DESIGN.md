@@ -250,13 +250,12 @@ Four layout families cover the product: overview with a status rail, operational
 
 ## Source Of Truth
 
-- This document is the normative design contract for upcoming interface work.
-- Implementation tokens, components, and layouts are not in the repository yet; treat paths below as the intended landing once the browser client exists:
-  - Tokens: `web/src/styles/tokens.css`
-  - Layout primitives: `web/src/components/layout/`
-  - Shared UI: `web/src/components/ui/`, `feedback/`, `forms/`, `collections/`, `navigation/`
-  - App shell: `web/src/app/shell/`
-- Until those land, do not invent a second visual system. Prefer the sharp, border-driven language described here over generic component-library defaults.
+- Tokens: `web/src/styles/tokens.css` (also wired through `web/src/styles/index.css` / `base.css`)
+- Fonts: `web/src/styles/fonts.css`
+- Layout primitives: `web/src/components/layout/`
+- Shared UI: `web/src/components/ui/`, `feedback/`, `forms/`, `collections/`, `navigation/`, `data-display/`
+
+When a generic library convention conflicts with this document, follow this document.
 
 ## Colors
 
@@ -296,7 +295,7 @@ Four layout families cover the product: overview with a status rail, operational
 | Dynamic | `{colors.record-dynamic}` | PowerDNS `LUA` |
 | Unknown | `{colors.record-unknown}` | `TYPE####`, private/unassigned |
 
-Color the mnemonic or a narrow mark — not the whole row. Health and validation stay a separate channel. When the record-type map lands in code, keep it aligned with these category tokens.
+Color the mnemonic or a narrow mark — not the whole row. Health and validation stay a separate channel. Keep the type→category map in code aligned with these tokens when that map lands.
 
 **The Sparse Signal Rule.** Accent and semantic color stay minority surface area. Prefer a 3px edge, 2px tick, or 6px square over a filled band.
 
@@ -323,13 +322,13 @@ Space Grotesk owns titles, navigation, buttons, tabs, filters, status words, rol
 
 Desktop-first, responsive stacking for dense inner panes. No left chrome strip.
 
-**Shell.** 44px sticky dark header: brand, environment navigation, environment selector, session menu, and any global administration links the product exposes. Horizontal nav at large widths; below that breakpoint, a Menu sheet. Keep session-menu items identical across breakpoints. Same 44px chrome height on app authentication surfaces.
+**Shell.** 44px sticky dark header: brand, environment navigation, Identities (system-administrator only), environment selector, and session menu. Horizontal nav at large widths; below that breakpoint, a Menu sheet with Global section order Identities → Environment → Manage environments. Keep session-menu items identical across breakpoints. Same 44px chrome height on app auth surfaces.
 
 **Page families**
 
 - Overview: fluid main + 320px status rail (`DashboardLayout`)
 - Workbench: 300px index + fluid main + 260px inspector (`WorkbenchLayout`); sticky panes on desktop, stack on small screens
-- Directory / audit / access: full-width data-page surfaces — title, optional summary band, filters/pagination, independently scrolling results, shared hatch terminus
+- Directory / audit / access / identities: `DataPageShell` — title, optional summary band, filters/pagination, independently scrolling results, shared 64px hatch terminus
 - Secondary panels: fluid primary + ~360px inspector when needed
 
 **Gutters and rhythm.** Page gutter 20px compact / 32px from `md` up. Align title, metrics, filters, pagination, and first table column to that gutter. Index/inspector columns use 16px internal gutter. Common stack: 4–20px; hero 28–36px. Fine-grained spacing — large gaps only for major sections.

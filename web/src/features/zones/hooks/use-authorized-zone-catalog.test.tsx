@@ -1,0 +1,113 @@
+// @vitest-environment jsdom
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { cleanup, renderHook, waitFor } from '@testing-library/react'
+import type { ReactNode } from 'react'
+import { afterEach, describe, expect, it, vi } from 'vite-plus/test'
+
+import { useAuthorizedZoneCatalog } from './use-authorized-zone-catalog'
+import { zoneChoiceOptions } from '../zone-choice-options'
+
+const environmentId = '11111111-1111-4111-8111-111111111111'
+const server = {
+  id: '22222222-2222-4222-8222-222222222222',
+  name: 'Primary',
+  last_test_status: 'passed',
+}
+const zone = {
+  id: 'opaque/zone?one',
+  name: 'example.test.',
+  kind: 'native',
+  rrsets: [],
+}
+const ok = (data: unknown) => Response.json(data, { status: 200 })
+
+function wrapper({ children }: { children: ReactNode }) {
+  return (
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      {children}
+    </QueryClientProvider>
+  )
+}
+
+afterEach(() => {
+  cleanup()
+  vi.restoreAllMocks()
+})
+
+describe('authorized zone choices', () => {
+  it('retains missing selected targets without duplicating known choices', () => {
+    const missingServer = '33333333-3333-4333-8333-333333333333'
+    const known = JSON.stringify([server.id, zone.id])
+    const missing = JSON.stringify([missingServer, zone.id])
+    expect(
+      zoneChoiceOptions(
+        [{ server_id: server.id, server_name: server.name, zone }],
+        [known, missing],
+      ),
+    ).toEqual([
+      { value: known, label: zone.name, group: server.name },
+      {
+        value: missing,
+        label: zone.id,
+        group: `Unavailable server · ${missingServer}`,
+      },
+    ])
+  })
+
+  it('includes full-environment zones when the owner has no explicit scoped tuples', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(((path: string) => {
+      path = new URL(path, 'https://izena.test').pathname
+
+      if (/^\/api\/v1\/environments\/[^/]+\/servers$/.test(path))
+        return Promise.resolve(ok({ items: [server], total: 1 }))
+      if (/^\/api\/v1\/environments\/[^/]+\/servers\/[^/]+\/zones$/.test(path))
+        return Promise.resolve(ok([zone]))
+      throw new Error(`unexpected catalog read ${path}`)
+    }) as never)
+    const { result } = renderHook(
+      () => useAuthorizedZoneCatalog(environmentId),
+      { wrapper },
+    )
+    await waitFor(() => expect(result.current.isPending).toBe(false))
+    expect(result.current.items).toEqual([
+      { server_id: server.id, server_name: server.name, zone },
+    ])
+    expect(result.current.isError).toBe(false)
+  })
+
+  it('uses the same filtered server and zone collections for selected-zone access', async () => {
+    const scopedZone = { ...zone, role: 'viewer' }
+    vi.spyOn(globalThis, 'fetch').mockImplementation(((path: string) => {
+      path = new URL(path, 'https://izena.test').pathname
+
+      if (/^\/api\/v1\/environments\/[^/]+\/servers$/.test(path))
+        return Promise.resolve(ok({ items: [server], total: 1 }))
+      if (/^\/api\/v1\/environments\/[^/]+\/servers\/[^/]+\/zones$/.test(path))
+        return Promise.resolve(ok([scopedZone]))
+      throw new Error(`unexpected catalog read ${path}`)
+    }) as never)
+    const { result } = renderHook(
+      () => useAuthorizedZoneCatalog(environmentId),
+      { wrapper },
+    )
+    await waitFor(() => expect(result.current.items).toHaveLength(1))
+    expect(result.current.items).toEqual([
+      { server_id: server.id, server_name: server.name, zone: scopedZone },
+    ])
+    expect(result.current.isError).toBe(false)
+  })
+
+  it('does not enumerate inventory while a zone picker is not requested', () => {
+    const read = vi.spyOn(globalThis, 'fetch')
+    const { result } = renderHook(
+      () => useAuthorizedZoneCatalog(environmentId, false),
+      { wrapper },
+    )
+    expect(result.current.isPending).toBe(false)
+    expect(read).not.toHaveBeenCalled()
+  })
+})

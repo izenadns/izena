@@ -12,6 +12,8 @@ export function Dialog(
   return <DialogPrimitive.Root {...props} />
 }
 
+export const DialogTrigger = DialogPrimitive.Trigger
+
 function DialogOverlay({
   ...props
 }: Omit<
