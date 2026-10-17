@@ -1,8 +1,32 @@
+import { formatDateTime } from '@/lib/format/date'
 import type { Server } from './api'
 
 type ServerConnectionStatus = {
   label: string
   variant: 'muted' | 'success' | 'error'
+}
+
+const relativeProbeTime = new Intl.RelativeTimeFormat('en', { style: 'short' })
+
+export function formatProbeDate(value: string | null | undefined): string {
+  if (!value) return 'Never'
+  return Number.isNaN(Date.parse(value)) ? 'Unknown' : formatDateTime(value)
+}
+
+export function formatProbeAge(
+  value: string | null | undefined,
+  now: number,
+): string | undefined {
+  if (!value) return undefined
+  const timestamp = Date.parse(value)
+  if (Number.isNaN(timestamp)) return undefined
+
+  const minutes = Math.floor((now - timestamp) / 60_000)
+  if (minutes < 1) return 'just now'
+  if (minutes < 60) return relativeProbeTime.format(-minutes, 'minute')
+  const hours = Math.floor(minutes / 60)
+  if (hours < 24) return relativeProbeTime.format(-hours, 'hour')
+  return relativeProbeTime.format(-Math.floor(hours / 24), 'day')
 }
 
 /**

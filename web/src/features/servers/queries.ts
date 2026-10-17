@@ -1,6 +1,7 @@
 import * as generated from '@/lib/api/openapi.gen'
 import { collectPaginatedItems } from '@/lib/api/pagination'
 import {
+  useMutation,
   useQuery,
   useQueryClient,
   type QueryClient,
@@ -55,18 +56,27 @@ export function useServerInventory(environmentId: string) {
   })
 }
 
-function invalidateServerQueries(
+function invalidateServerInventoryAndActivity(
   queryClient: QueryClient,
   environmentId: string,
-  serverId?: string,
 ): Promise<void> {
-  const invalidations = [
+  return Promise.all([
     queryClient.invalidateQueries({
       queryKey: queryKeys.servers.inventories(environmentId),
     }),
     queryClient.invalidateQueries({
       queryKey: queryKeys.audit.all(environmentId),
     }),
+  ]).then(() => undefined)
+}
+
+function invalidateServerQueries(
+  queryClient: QueryClient,
+  environmentId: string,
+  serverId?: string,
+): Promise<void> {
+  const invalidations = [
+    invalidateServerInventoryAndActivity(queryClient, environmentId),
   ]
   if (serverId)
     invalidations.push(
@@ -132,6 +142,36 @@ export function useTestServer() {
     mutation: {
       onSettled: (_result, _error, { environmentId, serverId }) =>
         invalidateServerQueries(queryClient, environmentId, serverId),
+    },
+  })
+}
+
+export function useTestServers() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    retry: false,
+    mutationFn: async ({
+      environmentId,
+      serverIds,
+    }: {
+      environmentId: string
+      serverIds: string[]
+    }) => {
+      const failures: { serverId: string; error: unknown }[] = []
+      for (const serverId of serverIds) {
+        try {
+          await generated.testServer(environmentId, serverId)
+        } catch (error) {
+          failures.push({ serverId, error })
+        }
+      }
+      await Promise.all([
+        invalidateServerInventoryAndActivity(queryClient, environmentId),
+        ...serverIds.map((serverId) =>
+          refreshServerSubtree(queryClient, environmentId, serverId),
+        ),
+      ])
+      return failures
     },
   })
 }

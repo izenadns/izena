@@ -127,3 +127,13 @@ export function useDeleteRRset() {
     },
   })
 }
+
+export function useNotifyZone() {
+  const queryClient = useQueryClient()
+  return generated.useNotifyZone({
+    mutation: {
+      onSettled: (_result, _error, { environmentId, serverId, zoneId }) =>
+        invalidateZones(queryClient, environmentId, serverId, zoneId),
+    },
+  })
+}

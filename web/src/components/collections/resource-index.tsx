@@ -1,4 +1,6 @@
-import type { ReactNode } from 'react'
+import { Children, type ReactElement, type ReactNode } from 'react'
+import { StatusIndicator } from '@/components/feedback/status-mark'
+import type { StatusTone } from '@/components/feedback/status-tone'
 
 /** Shared shell for searchable resource indexes in operational workbenches. */
 export function ResourceIndex({
@@ -28,20 +30,26 @@ export function ResourceIndex({
   )
 }
 
-/** Shared resource row, including its primary-title typography. */
+type MetadataItem = string | number | ReactElement | null
+
+/** Shared three-line row for workbench resource indexes. */
 export function ResourceIndexItem({
   title,
-  indicator,
-  children,
+  status,
+  metadata,
+  detail,
   selected = false,
   onClick,
 }: {
   title: ReactNode
-  indicator?: ReactNode
-  children: ReactNode
+  status: { tone: StatusTone; label: string }
+  metadata: readonly [MetadataItem?, MetadataItem?, MetadataItem?]
+  detail: ReactNode
   selected?: boolean
   onClick: () => void
 }) {
+  const items = metadata.filter((item) => item != null)
+
   return (
     <button
       type="button"
@@ -58,9 +66,21 @@ export function ResourceIndexItem({
         >
           {title}
         </span>
-        {indicator}
+        <StatusIndicator tone={status.tone} label={status.label} />
       </span>
-      {children}
+      <span
+        data-slot="resource-index-metadata"
+        className={`text-text-muted mt-1.5 gap-2 text-[10px] font-medium tracking-[0.1em] uppercase ${items.length === 3 ? 'grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]' : 'flex justify-between'}`}
+      >
+        {Children.map(items, (item) => (
+          <span className="truncate text-center first:text-left last:not-first:text-right">
+            {item}
+          </span>
+        ))}
+      </span>
+      <span className="text-text-faint mt-1 block truncate text-[10px]">
+        {detail}
+      </span>
     </button>
   )
 }

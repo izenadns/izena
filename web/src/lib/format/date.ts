@@ -16,6 +16,13 @@ export function formatDate(value: string): string {
   )
 }
 
+export function formatDateTime(value: string): string {
+  return new Intl.DateTimeFormat(undefined, {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  }).format(new Date(value))
+}
+
 export function formatUTCTime(value: string): string {
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return '—'
