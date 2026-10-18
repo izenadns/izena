@@ -1,7 +1,18 @@
 import * as generated from '@/lib/api/openapi.gen'
 import { queryKeys } from '@/lib/query/query-keys'
-import { useInfiniteQuery, type QueryClient } from '@tanstack/react-query'
-import { auditQueryParams, type AuditFilters } from './api'
+import {
+  queryOptions,
+  useInfiniteQuery,
+  type QueryClient,
+} from '@tanstack/react-query'
+import {
+  auditChoiceQueryParams,
+  auditQueryParams,
+  listAuditFilterChoices,
+  type AuditChoiceDimension,
+  type AuditFilters,
+} from './api'
+import { auditChoiceContext, collectAuditChoices } from './filter-choices'
 
 export function useEnvironmentAudit(
   environmentId: string,
@@ -76,7 +87,7 @@ export function useServerAudit(
   )
 }
 
-/** Invalidate event lists without evicting other resources. */
+/** Invalidate event lists and choice catalogs without evicting other resources. */
 export function invalidateAuditQueries(client: QueryClient): Promise<void> {
   return client
     .invalidateQueries({
@@ -89,4 +100,34 @@ export function invalidateAuditQueries(client: QueryClient): Promise<void> {
       },
     })
     .then(() => undefined)
+}
+
+export const auditFilterChoiceQueryOptions = (
+  environmentId: string,
+  dimension: AuditChoiceDimension,
+  filters: AuditFilters = {},
+) => {
+  const context = auditChoiceContext(filters, dimension)
+  return queryOptions({
+    queryKey: [
+      ...queryKeys.audit.all(environmentId),
+      'filter-choices',
+      dimension,
+      auditChoiceQueryParams(context),
+    ],
+    queryFn: ({ signal }) =>
+      collectAuditChoices(
+        (cursor) =>
+          listAuditFilterChoices(
+            environmentId,
+            dimension,
+            context,
+            cursor,
+            signal,
+          ),
+        signal,
+      ),
+    enabled: Boolean(environmentId),
+    staleTime: 15_000,
+  })
 }

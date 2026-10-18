@@ -1,7 +1,11 @@
 // @vitest-environment jsdom
 
 import * as transport from '@/lib/api/client'
-import { useCreateEnvironmentGrant } from '@/features/access/queries'
+import {
+  invalidateAuthorizationQueries,
+  useCreateEnvironmentGrant,
+} from '@/features/access/queries'
+import { auditFilterChoiceQueryOptions } from '@/features/audit/queries'
 import { queryKeys } from '@/lib/query/query-keys'
 import {
   QueryClient,
@@ -21,18 +25,17 @@ function setup() {
   const client = new QueryClient({
     defaultOptions: { mutations: { retry: false } },
   })
-  const alpha = queryKeys.audit.environment('alpha', { limit: 20 })
-  const beta = queryKeys.audit.server('beta', 'server', { limit: 20 })
-  for (const key of [alpha, beta])
-    client.setQueryData(key, { items: [], next_cursor: null })
+  const alpha = auditFilterChoiceQueryOptions('alpha', 'actor').queryKey
+  const beta = auditFilterChoiceQueryOptions('beta', 'action').queryKey
+  for (const key of [alpha, beta]) client.setQueryData(key, [])
   const wrapper = ({ children }: { children: ReactNode }) => (
     <QueryClientProvider client={client}>{children}</QueryClientProvider>
   )
   return { client, alpha, beta, wrapper }
 }
 
-describe('writes refresh audit events', () => {
-  it('an access grant refreshes events with the authorization-dependent resources', async () => {
+describe('writes refresh audit choices', () => {
+  it('an access grant refreshes choices with the authorization-dependent resources', async () => {
     vi.spyOn(transport, 'apiFetch').mockResolvedValue({} as never)
     const { client, alpha, beta, wrapper } = setup()
     const { result } = renderHook(() => useCreateEnvironmentGrant(), {
@@ -108,4 +111,24 @@ it('grant changes refresh mounted server and zone permissions before settling', 
     expect(result.current.zone.data.role).toBe('viewer')
   })
   client.clear()
+})
+
+function catalogs() {
+  const client = new QueryClient()
+  const keys = {
+    alpha: [...queryKeys.audit.all('alpha'), 'filter-choices', 'actor'],
+    server: [...queryKeys.audit.serverAll('alpha', 'server'), { limit: 5 }],
+    beta: [...queryKeys.audit.all('beta'), 'trail', {}],
+    directory: queryKeys.servers.catalog('alpha'),
+  }
+  for (const key of Object.values(keys)) client.setQueryData(key, [])
+  return { client, keys }
+}
+
+it('global user changes invalidate inactive historical choices in every audit scope', async () => {
+  const { client, keys } = catalogs()
+  await invalidateAuthorizationQueries(client)
+  for (const name of ['alpha', 'server', 'beta'] as const)
+    expect(client.getQueryState(keys[name])?.isInvalidated).toBe(true)
+  expect(client.getQueryState(keys.directory)?.isInvalidated).toBe(true)
 })
