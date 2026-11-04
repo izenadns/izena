@@ -107,6 +107,7 @@ func WriteProblem(writer http.ResponseWriter, status int, code, title, requestID
 func WriteError(writer http.ResponseWriter, request *http.Request, err error) {
 	status, code, detail := ClassifyError(err)
 	observability.SetErrorCode(request.Context(), code)
+	audit.SetRequestErrorDetail(request.Context(), detail)
 	var fields []api.ProblemError
 	var problem *ProblemError
 	if errors.As(err, &problem) {

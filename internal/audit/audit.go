@@ -187,7 +187,8 @@ type Completion struct {
 type requestMarkerKey struct{}
 
 type requestMarker struct {
-	recorded atomic.Bool
+	recorded    atomic.Bool
+	errorDetail atomic.Pointer[string]
 }
 
 // WithRequestMarker attaches a marker used by transport middleware to avoid
@@ -213,6 +214,22 @@ func MarkRequestRecorded(ctx context.Context) {
 func RequestRecorded(ctx context.Context) bool {
 	marker, ok := ctx.Value(requestMarkerKey{}).(*requestMarker)
 	return ok && marker.recorded.Load()
+}
+
+// SetRequestErrorDetail stores the published problem detail for fallback auditing.
+func SetRequestErrorDetail(ctx context.Context, detail string) {
+	if marker, ok := ctx.Value(requestMarkerKey{}).(*requestMarker); ok {
+		marker.errorDetail.Store(&detail)
+	}
+}
+
+func RequestErrorDetail(ctx context.Context) string {
+	if marker, ok := ctx.Value(requestMarkerKey{}).(*requestMarker); ok {
+		if detail := marker.errorDetail.Load(); detail != nil {
+			return *detail
+		}
+	}
+	return ""
 }
 
 type Store interface {
