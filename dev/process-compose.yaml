@@ -1,0 +1,99 @@
+version: "0.5"
+# Keep shell variables out of rendered commands and diagnostics.
+disable_env_expansion: true
+log_length: 2000
+shell:
+  shell_command: sh
+  shell_argument: -c
+
+processes:
+  session:
+    command: |
+      printf '%s\n' \
+        "Web origin: $IZENA_PUBLIC_URL" \
+        "API backend: $IZENA_DEV_API_URL" \
+        "Admin email: $IZENA_BOOTSTRAP_ADMIN_EMAIL" \
+        "Bootstrap password: $(cat "$IZENA_BOOTSTRAP_ADMIN_PASSWORD_FILE")" \
+        "PowerDNS API key: $IZENA_PDNS_API_KEY" \
+        "PowerDNS $PDNS_VERSION: $IZENA_PDNS_URL" \
+        "Primary: $IZENA_PDNS_PRIMARY_URL" \
+        "Secondary: $IZENA_PDNS_SECONDARY_URL" \
+        "OIDC fixture: http://127.0.0.1:$IZENA_OIDC_HOST_PORT/dex" \
+        "LDAP fixture (LDAPS): 127.0.0.1:$IZENA_LDAP_HOST_PORT" \
+        "Exit this session to remove its disposable containers and data volumes."
+
+  postgres:
+    command: docker compose up --no-deps --exit-code-from postgres postgres
+    shutdown:
+      command: docker compose stop --timeout 35 postgres
+      timeout_seconds: 40
+
+  idpf-oidc:
+    command: docker compose up --no-deps --exit-code-from idpf-oidc idpf-oidc
+    shutdown:
+      command: docker compose stop --timeout 35 idpf-oidc
+      timeout_seconds: 40
+
+  idpf-ldap:
+    command: docker compose up --no-deps --exit-code-from idpf-ldap idpf-ldap
+    shutdown:
+      command: docker compose stop --timeout 35 idpf-ldap
+      timeout_seconds: 40
+
+  pdns:
+    command: docker compose up --no-deps --exit-code-from pdns pdns
+    shutdown:
+      command: docker compose stop --timeout 35 pdns
+      timeout_seconds: 40
+
+  pdns-primary:
+    command: docker compose up --no-deps --exit-code-from pdns-primary pdns-primary
+    shutdown:
+      command: docker compose stop --timeout 35 pdns-primary
+      timeout_seconds: 40
+
+  pdns-secondary:
+    command: docker compose up --no-deps --exit-code-from pdns-secondary pdns-secondary
+    shutdown:
+      command: docker compose stop --timeout 35 pdns-secondary
+      timeout_seconds: 40
+
+  api:
+    command: make dev-api
+    depends_on:
+      postgres:
+        condition: process_started
+      idpf-oidc:
+        condition: process_started
+      idpf-ldap:
+        condition: process_started
+      pdns:
+        condition: process_started
+      pdns-primary:
+        condition: process_started
+      pdns-secondary:
+        condition: process_started
+    readiness_probe:
+      exec:
+        command: curl --fail --silent --output /dev/null "$IZENA_DEV_API_URL/health/ready"
+      period_seconds: 2
+      timeout_seconds: 5
+      failure_threshold: 120
+    shutdown:
+      signal: 2
+      timeout_seconds: 40
+
+  web:
+    command: make dev-web
+    depends_on:
+      api:
+        condition: process_healthy
+    readiness_probe:
+      exec:
+        command: curl --fail --silent --output /dev/null "http://127.0.0.1:$IZENA_WEB_PORT/"
+      period_seconds: 2
+      timeout_seconds: 5
+      failure_threshold: 60
+    shutdown:
+      signal: 2
+      timeout_seconds: 10

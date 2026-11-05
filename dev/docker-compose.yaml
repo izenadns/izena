@@ -1,0 +1,130 @@
+x-pdns: &pdns
+  # The pinned fixture digests select linux/amd64 images.
+  platform: linux/amd64
+  image: ${IZENA_PDNS_IMAGE:?set IZENA_PDNS_IMAGE}
+  environment:
+    IZENA_PDNS_API_KEY: ${IZENA_PDNS_API_KEY:?set IZENA_PDNS_API_KEY}
+  healthcheck:
+    test:
+      - CMD-SHELL
+      - >-
+        python3 -c "import os, urllib.request;
+        urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8081/api/v1/servers/localhost',
+        headers={'X-API-Key': os.environ['IZENA_PDNS_API_KEY']}), timeout=2).close()"
+    interval: 2s
+    timeout: 5s
+    retries: 15
+
+services:
+  postgres:
+    image: postgres:16-alpine@sha256:aa6cb33cf4c19c765cefcf48d96176258800870a9a1e930ad126200f9d825139
+    environment:
+      POSTGRES_DB: izena
+      POSTGRES_USER: izena
+      # Set a throwaway local value; never use a production credential here.
+      POSTGRES_PASSWORD: ${IZENA_POSTGRES_PASSWORD:?set IZENA_POSTGRES_PASSWORD}
+    ports:
+      - "127.0.0.1:${IZENA_POSTGRES_HOST_PORT:-55432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U izena -d izena"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+  idpf-oidc:
+    image: ghcr.io/xabinapal/identity-provider-fixtures/oidc@sha256:aad45bc629545cb8f5919494afcad0f89b3f5147f34bdd60b34c39f0b2ea00ed
+    environment:
+      OIDC_ISSUER: http://127.0.0.1:${IZENA_OIDC_HOST_PORT:-26001}/dex
+      OIDC_REDIRECT_URI: ${IZENA_PUBLIC_URL:-http://127.0.0.1:5173}/callback
+    ports:
+      - "127.0.0.1:${IZENA_OIDC_HOST_PORT:-26001}:5556"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:5556/dex/.well-known/openid-configuration"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+  idpf-ldap:
+    image: ghcr.io/xabinapal/identity-provider-fixtures/ldap@sha256:a8fc81803c6b96f262e32c728b55f9b14913c8311d3a2398b379f651d2fd87b0
+    ports:
+      - "127.0.0.1:${IZENA_LDAP_HOST_PORT:-27001}:636"
+    healthcheck:
+      test: ["CMD-SHELL", "ldapsearch -x -H ldap://127.0.0.1:389 -b dc=example,dc=test -s base dn >/dev/null"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  pdns:
+    <<: *pdns
+    command:
+      - --api=yes
+      - --api-key=${IZENA_PDNS_API_KEY:?set IZENA_PDNS_API_KEY}
+      - --webserver=yes
+      - --webserver-address=0.0.0.0
+      - --webserver-allow-from=${IZENA_PDNS_ALLOW_FROM:-127.0.0.1,10.253.0.0/24}
+      - --webserver-port=8081
+      - --launch=gsqlite3
+      - --gsqlite3-database=/var/lib/powerdns/pdns.sqlite3
+      - --local-address=0.0.0.0
+      - --local-port=5353
+    ports:
+      - "127.0.0.1:${IZENA_PDNS_HOST_PORT:-58081}:8081"
+      - "127.0.0.1:${IZENA_PDNS_DNS_HOST_PORT:-55353}:5353/tcp"
+      - "127.0.0.1:${IZENA_PDNS_DNS_HOST_PORT:-55353}:5353/udp"
+    volumes:
+      - pdns-data:/var/lib/powerdns
+  pdns-primary:
+    <<: *pdns
+    command:
+      - --api=yes
+      - --api-key=${IZENA_PDNS_API_KEY:?set IZENA_PDNS_API_KEY}
+      - --webserver=yes
+      - --webserver-address=0.0.0.0
+      - --webserver-allow-from=${IZENA_PDNS_ALLOW_FROM:-127.0.0.1,10.253.0.0/24}
+      - --webserver-port=8081
+      - --launch=gsqlite3
+      - --gsqlite3-database=/var/lib/powerdns/pdns.sqlite3
+      - --primary=yes
+      - --allow-axfr-ips=${IZENA_PDNS_SECONDARY_IP:-10.253.0.11}
+      - --local-address=0.0.0.0
+      - --local-port=5353
+    ports:
+      - "127.0.0.1:${IZENA_PDNS_PRIMARY_HOST_PORT:-58082}:8081"
+    networks:
+      default:
+        ipv4_address: ${IZENA_PDNS_PRIMARY_IP:-10.253.0.10}
+    volumes:
+      - pdns-primary-data:/var/lib/powerdns
+  pdns-secondary:
+    <<: *pdns
+    command:
+      - --api=yes
+      - --api-key=${IZENA_PDNS_API_KEY:?set IZENA_PDNS_API_KEY}
+      - --webserver=yes
+      - --webserver-address=0.0.0.0
+      - --webserver-allow-from=${IZENA_PDNS_ALLOW_FROM:-127.0.0.1,10.253.0.0/24}
+      - --webserver-port=8081
+      - --launch=gsqlite3
+      - --gsqlite3-database=/var/lib/powerdns/pdns.sqlite3
+      - --secondary=yes
+      - --local-address=0.0.0.0
+      - --local-port=5353
+    ports:
+      - "127.0.0.1:${IZENA_PDNS_SECONDARY_HOST_PORT:-58083}:8081"
+    networks:
+      default:
+        ipv4_address: ${IZENA_PDNS_SECONDARY_IP:-10.253.0.11}
+    volumes:
+      - pdns-secondary-data:/var/lib/powerdns
+
+volumes:
+  postgres-data:
+  pdns-data:
+  pdns-primary-data:
+  pdns-secondary-data:
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${IZENA_COMPOSE_SUBNET:-10.253.0.0/24}

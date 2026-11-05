@@ -1,0 +1,118 @@
+import type { Page } from '@playwright/test'
+import { mockEnvironmentCatalog } from './environment-catalog'
+export const environmentId = '11111111-1111-4111-8111-111111111111'
+
+export const session = {
+  user_id: '11111111-1111-4111-8111-111111111111',
+  email: 'operator@example.test',
+  display_name: 'Operator',
+  password_change_required: false,
+  identity_provider: 'local',
+  enabled_identity_providers: ['local', 'oidc'],
+  password_policy: { min_length: 12, max_length: 72 },
+  csrf_token: 'csrf-token',
+}
+
+export function problem(status: number) {
+  return {
+    type: 'about:blank',
+    title: status === 401 ? 'Unauthorized' : 'Request failed',
+    status,
+    detail: 'Authentication required',
+    code: 'authentication_required',
+    request_id: '',
+    errors: [],
+  }
+}
+
+export async function mockPowerDNSReads(page: Page, role = 'owner') {
+  const serverId = '77777777-7777-4777-8777-777777777777'
+  const prefix = `/api/v1/environments/${environmentId}`
+  await page.route(`**${prefix}/servers?*`, (route) =>
+    route.fulfill({
+      json: {
+        items: [
+          {
+            role,
+            id: serverId,
+            environment_id: environmentId,
+            name: 'Primary DNS',
+            base_url: 'https://dns.example.test',
+            server_id: 'localhost',
+            api_key_configured: true,
+            ca_bundle_configured: false,
+            last_test_status: 'passed',
+            last_test_code: 'ok',
+            created_at: '2026-01-01T00:00:00Z',
+            updated_at: '2026-01-01T00:00:00Z',
+          },
+        ],
+        total: 1,
+        limit: 100,
+        offset: 0,
+      },
+    }),
+  )
+  await page.route(`**${prefix}/servers/${serverId}/zones`, (route) =>
+    route.fulfill({
+      json: [
+        {
+          role,
+          id: 'example.test.',
+          name: 'example.test.',
+          kind: 'native',
+          serial: 12,
+          rrsets: [],
+        },
+      ],
+    }),
+  )
+  await page.route(`**${prefix}/servers/${serverId}/zones/*/dnssec`, (route) =>
+    route.fulfill({
+      json: { enabled: false, active: false, keys: [] },
+    }),
+  )
+  await page.route(`**${prefix}/servers/*/audit-events?*`, (route) =>
+    route.fulfill({ json: { items: [], next_cursor: null } }),
+  )
+}
+export async function mockSystemCapabilities(
+  page: Page,
+  isSystemAdmin = false,
+) {
+  await page.route('**/api/v1/system/capabilities', (route) =>
+    route.fulfill({ json: { is_system_admin: isSystemAdmin } }),
+  )
+}
+
+export async function mockApplicationReads(page: Page, isSystemAdmin = false) {
+  // Mocked tests must never contact a developer's live API. In particular,
+  // an unrelated real 401 would clear the mocked session's CSRF state.
+  // Scenario-specific handlers registered later take precedence.
+  await page.route('**/api/v1/**', (route) => route.abort('blockedbyclient'))
+  await mockSystemCapabilities(page, isSystemAdmin)
+  await mockEnvironmentCatalog(page, [])
+  await page.route('**/api/v1/**/audit-filter-choices?*', (route) =>
+    route.fulfill({ json: { items: [], next_cursor: null } }),
+  )
+  // The shell and overview compose live resource queries even when a test is
+  // exercising an unrelated workflow. Keep those reads deterministic;
+  // individual tests register more specific handlers for their scenario.
+  await page.route(
+    (url) => {
+      const pathname = new URL(url).pathname
+      return /^\/api\/v1\/environments\/[^/]+\/(servers|audit-events)$/.test(
+        pathname,
+      )
+    },
+    (route) => {
+      if (route.request().method() !== 'GET') return route.fallback()
+      const pathname = new URL(route.request().url()).pathname
+      if (pathname.endsWith('/audit-events'))
+        return route.fulfill({ json: { items: [], next_cursor: null } })
+      return route.fulfill({
+        json: { items: [], total: 0, limit: 100, offset: 0 },
+      })
+    },
+  )
+}

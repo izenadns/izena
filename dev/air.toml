@@ -1,0 +1,25 @@
+root = "."
+tmp_dir = ".tmp/air"
+# Configuration comes from the invoking environment, just as with go run.
+env_files = []
+
+[build]
+cmd = "go build -o ./.tmp/air/izena ./cmd/izena"
+entrypoint = ["./.tmp/air/izena"]
+include_dir = ["api", "cmd", "internal"]
+include_ext = ["*"]
+include_file = ["go.mod", "go.sum"]
+exclude_dir = [".git", ".tmp", "web", "vendor"]
+exclude_regex = ["_test\\.go$", "~$", "\\.sw[op]$"]
+exclude_unchanged = true
+delay = 300
+send_interrupt = true
+# Match the API's default graceful shutdown timeout.
+kill_delay = "30s"
+stop_on_error = true
+
+[misc]
+clean_on_exit = true
+
+[proxy]
+enabled = false
