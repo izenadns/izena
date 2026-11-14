@@ -1,0 +1,48 @@
+version: 2
+
+project_name: izena
+
+before:
+  hooks:
+    - make build-web
+
+builds:
+  - id: izena
+    main: ./cmd/izena
+    binary: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    no_unique_dist_dir: true
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w
+      - -X github.com/izenadns/izena/internal/buildinfo.version={{ .Version }}
+      - -X github.com/izenadns/izena/internal/buildinfo.commit={{ .Commit }}
+      - -X github.com/izenadns/izena/internal/buildinfo.buildDate={{ .CommitDate }}
+
+metadata:
+  mod_timestamp: '{{ .CommitTimestamp }}'
+
+archives:
+  - id: binaries
+    ids:
+      - izena
+    formats:
+      - binary
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+
+checksum:
+  name_template: checksums.txt
+
+# GoReleaser invokes the pinned syft tool installed by the release workflow.
+sboms:
+  - artifacts: binary
+    documents:
+      - "${artifact}.sbom.json"
+
+changelog:
+  disable: true

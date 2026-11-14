@@ -1,0 +1,264 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - CHANGELOG.md
+      - release-please-manifest.json
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CI: true
+  GOWORK: "off"
+
+jobs:
+  backend-formatting:
+    name: backend formatting
+    if: &run-checks >-
+      ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main')
+          || (github.event_name == 'pull_request'
+            && !(github.event.pull_request.head.repo.full_name == github.repository
+              && github.event.pull_request.head.ref == 'release-please--branches--main'
+              && github.event.pull_request.base.ref == 'main')) }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - &checkout
+        name: check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - &setup-go
+        name: set up go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.mod
+            go.sum
+      - name: check backend formatting
+        run: make fmt-check-backend
+
+  frontend-formatting:
+    name: frontend formatting
+    if: *run-checks
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - &setup-pnpm
+        name: install required pnpm version
+        run: npm install --global pnpm@12.18.0
+      - &setup-node
+        name: set up node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: web/package.json
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - &install-frontend-dependencies
+        name: install locked frontend dependencies
+        run: pnpm --dir web install --frozen-lockfile
+      - name: check frontend formatting
+        run: make fmt-check-frontend
+
+  backend-lint:
+    name: backend lint
+    if: *run-checks
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - *setup-go
+      - name: lint backend
+        run: make lint-backend
+
+  frontend-lint:
+    name: frontend lint and type checks
+    if: *run-checks
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - *setup-pnpm
+      - *setup-node
+      - *install-frontend-dependencies
+      - name: lint frontend
+        run: make lint-frontend
+
+  backend-security:
+    name: backend dependency security
+    if: *run-checks
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - *setup-go
+      - name: scan backend dependencies
+        run: make security-backend
+
+  frontend-security:
+    name: frontend dependency security
+    if: *run-checks
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - *setup-pnpm
+      - *setup-node
+      - *install-frontend-dependencies
+      - name: scan frontend dependencies
+        run: make security-frontend
+
+  backend-modules:
+    name: backend module dependencies
+    if: *run-checks
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - *setup-go
+      - name: check go module dependencies
+        run: make module-check
+
+  generated-sources:
+    name: generated source checks
+    if: *run-checks
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - *setup-go
+      - *setup-pnpm
+      - *setup-node
+      - name: install locked dependencies
+        run: make bootstrap
+      - name: check generated sources
+        run: make generate-check
+
+  backend-unit:
+    name: backend unit tests
+    needs: &static-checks
+      - backend-formatting
+      - frontend-formatting
+      - backend-lint
+      - frontend-lint
+      - backend-security
+      - frontend-security
+      - backend-modules
+      - generated-sources
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *setup-go
+      - name: run backend unit tests
+        run: make test-backend
+
+  frontend-unit:
+    name: frontend unit tests
+    needs: *static-checks
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - *setup-pnpm
+      - *setup-node
+      - *install-frontend-dependencies
+      - name: run frontend unit tests
+        run: make test-frontend
+
+  browser:
+    name: browser end-to-end tests
+    needs: &unit-tests [backend-unit, frontend-unit]
+    environment: &test-environment
+      name: ${{ github.event_name == 'pull_request' && 'pull-request-tests' || 'main-tests' }}
+      deployment: false
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *setup-pnpm
+      - *setup-node
+      - *install-frontend-dependencies
+      - name: install playwright chromium
+        run: pnpm --dir web exec playwright install --with-deps chromium
+      - name: run browser tests
+        run: make test-e2e
+
+  integration:
+    name: backend integration tests
+    needs: *unit-tests
+    environment: *test-environment
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        pdns: ['5.0', '5.1']
+    env:
+      PDNS_VERSION: ${{ matrix.pdns }}
+      COMPOSE_FILE: dev/docker-compose.yaml
+    steps:
+      - *checkout
+      - *setup-go
+      - name: configure test services
+        run: |
+          password="$(openssl rand -hex 24)"
+          echo "::add-mask::$password"
+          echo "IZENA_POSTGRES_PASSWORD=$password" >> "$GITHUB_ENV"
+          echo "IZENA_TEST_DATABASE_URL=postgres://izena:$password@127.0.0.1:55432/izena?sslmode=disable" >> "$GITHUB_ENV"
+          key="$(openssl rand -hex 24)"
+          echo "::add-mask::$key"
+          echo "IZENA_PDNS_API_KEY=$key" >> "$GITHUB_ENV"
+          image="$(./dev/pdns-image.sh "$PDNS_VERSION")"
+          echo "IZENA_PDNS_IMAGE=$image" >> "$GITHUB_ENV"
+      - name: run integration tests
+        env:
+          IZENA_PDNS_URL: http://127.0.0.1:58081
+          IZENA_PDNS_PRIMARY_URL: http://127.0.0.1:58082
+          IZENA_PDNS_PRIMARY_IP: 10.253.0.10
+          IZENA_PDNS_SECONDARY_URL: http://127.0.0.1:58083
+        run: |
+          docker compose up -d --wait postgres pdns pdns-primary pdns-secondary
+          make test-integration
+      - name: stop test services
+        if: always()
+        run: docker compose down --volumes
+
+  release-please:
+    name: update release pull request
+    needs: [browser, integration]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    steps:
+      - name: generate github app token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app-token
+        with:
+          client-id: ${{ vars.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+      - name: run release please
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          config-file: release-please-config.json
+          manifest-file: release-please-manifest.json
+          skip-github-release: true

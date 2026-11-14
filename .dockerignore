@@ -1,0 +1,39 @@
+# VCS metadata (not useful in the image build context)
+.git
+
+# Go build and test output
+/bin/
+/dist/
+/coverage/
+*.coverprofile
+*.test
+
+# Frontend dependencies and build output
+/.pnpm-store/
+/web/node_modules/
+/web/.vite-plus/
+/web/.vitest/
+/web/coverage/
+/web/playwright-report/
+/web/test-results/
+
+# Generated build-time web embed output
+/internal/webassets/assets/build/
+
+# Local development state and secrets
+/.local/
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.secret
+
+# Local Go workspace
+/go.work
+/go.work.sum
+
+# Tool caches and temporary output
+/.cache/
+/.tmp/
+/tmp/

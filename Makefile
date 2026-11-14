@@ -19,6 +19,7 @@ export DEV_TUI PDNS_VERSION
 .PHONY: help bootstrap generate generate-check
 .PHONY: fmt fmt-backend fmt-frontend fmt-check fmt-check-backend fmt-check-frontend
 .PHONY: lint lint-backend lint-frontend security security-backend security-frontend
+.PHONY: module-check
 .PHONY: test test-backend test-frontend test-integration test-e2e playwright-install
 .PHONY: build build-web image
 .PHONY: ci dev dev-api dev-web migration
@@ -78,6 +79,9 @@ security-backend: ## Scan Go application and development dependencies.
 security-frontend: ## Scan frontend dependencies for known vulnerabilities.
 	@pnpm --dir web audit --audit-level=high
 
+module-check: ## Check standalone module dependencies.
+	@GOWORK=off go mod tidy -diff
+
 test: test-backend test-frontend ## Run infrastructure-free unit tests.
 
 test-backend: ## Run Go unit tests with the race detector.
@@ -108,7 +112,7 @@ image: ## Build the production container image.
 		--build-arg VERSION="$(VERSION)" --build-arg COMMIT="$(COMMIT)" \
 		--build-arg BUILD_DATE="$(BUILD_DATE)" --load -t izena:$(VERSION) .
 
-ci: fmt-check lint security generate-check test test-e2e ## Run the repository checks currently available in CI.
+ci: fmt-check lint security module-check generate-check test test-e2e ## Run the repository checks currently available in CI.
 
 dev: ## Start the complete development stack in a TUI (PDNS_VERSION=5.0 or 5.1).
 	@./dev/environment.sh
