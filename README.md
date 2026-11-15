@@ -138,6 +138,8 @@ make bootstrap
 make dev
 ```
 
+In a second terminal, `make dev-seed` loads demo data into the running session.
+
 ## License
 
 [Apache License 2.0](LICENSE)

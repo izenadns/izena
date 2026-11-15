@@ -35,6 +35,7 @@ process_compose=$(go tool -n process-compose)
 fixture_dir=$(mktemp -d "${TMPDIR:-/tmp}/izena-dev.XXXXXX")
 compose_project=
 supervisor_pid=
+seed_registered=false
 
 cleanup() {
   cleanup_code=$?
@@ -46,6 +47,12 @@ cleanup() {
   if [ -n "${compose_project}" ]; then
     if ! docker compose down --timeout 35 --volumes >/dev/null; then
       echo "Failed to remove development Compose project ${compose_project}" >&2
+      if [ "${cleanup_code}" -eq 0 ]; then cleanup_code=1; fi
+    fi
+  fi
+  if [ "${seed_registered}" = true ]; then
+    if ! python3 "${project_root}/dev/seed.py" --unregister "${fixture_dir}"; then
+      echo "Failed to remove the development session descriptor" >&2
       if [ "${cleanup_code}" -eq 0 ]; then cleanup_code=1; fi
     fi
   fi
@@ -138,6 +145,12 @@ export IZENA_BOOTSTRAP_ADMIN_EMAIL="${IZENA_BOOTSTRAP_ADMIN_EMAIL:-admin@example
 export IZENA_BOOTSTRAP_ADMIN_DISPLAY_NAME="${IZENA_BOOTSTRAP_ADMIN_DISPLAY_NAME:-Izena Administrator}"
 export IZENA_BOOTSTRAP_ADMIN_PASSWORD_FILE="${fixture_dir}/admin-password"
 export IZENA_BOOTSTRAP_ENVIRONMENT_NAME="${IZENA_BOOTSTRAP_ENVIRONMENT_NAME:-Default}"
+openssl rand -hex 32 >"${fixture_dir}/service-account-secret"
+export IZENA_BOOTSTRAP_SERVICE_ACCOUNT_NAME="development-seeder"
+export IZENA_BOOTSTRAP_SERVICE_ACCOUNT_SECRET_FILE="${fixture_dir}/service-account-secret"
+
+python3 "${project_root}/dev/seed.py" --register "$$" "${fixture_dir}"
+seed_registered=true
 
 docker compose up -d --wait
 # Copy the disposable provider credentials once, after Compose reports healthy.

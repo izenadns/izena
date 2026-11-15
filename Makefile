@@ -22,7 +22,7 @@ export DEV_TUI PDNS_VERSION
 .PHONY: module-check
 .PHONY: test test-backend test-frontend test-integration test-e2e playwright-install
 .PHONY: build build-web image
-.PHONY: ci dev dev-api dev-web migration
+.PHONY: ci dev dev-api dev-web dev-seed migration
 
 help: ## Show the canonical repository commands.
 	@awk 'BEGIN {FS = ":.*## "; print "Izena development commands:"} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-18s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -122,6 +122,9 @@ dev-api: ## Run the Go API with automatic rebuild and restart.
 
 dev-web: ## Run the browser client with Vite HMR.
 	@pnpm --dir web dev --port "$${IZENA_WEB_PORT:-5173}" --strictPort
+
+dev-seed: ## Populate the running development session with optional demo data.
+	@./dev/seed.py
 
 migration: ## Create a migration (NAME=snake_case_name).
 	@test -n "$(NAME)" || { echo 'NAME is required' >&2; exit 2; }
