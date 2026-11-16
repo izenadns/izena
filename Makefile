@@ -12,6 +12,13 @@ BUILD_LDFLAGS := -X $(BUILDINFO_PACKAGE).version=$(VERSION) \
 	-X $(BUILDINFO_PACKAGE).commit=$(COMMIT) \
 	-X $(BUILDINFO_PACKAGE).buildDate=$(BUILD_DATE)
 
+RELEASE_ARTIFACTS := \
+	dist/izena_$(VERSION)_linux_amd64 \
+	dist/izena_$(VERSION)_linux_amd64.sbom.json \
+	dist/izena_$(VERSION)_linux_arm64 \
+	dist/izena_$(VERSION)_linux_arm64.sbom.json
+SHA256 := $(shell command -v sha256sum 2>/dev/null || printf 'shasum -a 256')
+
 DEV_TUI ?= true
 PDNS_VERSION ?= 5.0
 export DEV_TUI PDNS_VERSION
@@ -21,7 +28,7 @@ export DEV_TUI PDNS_VERSION
 .PHONY: lint lint-backend lint-frontend security security-backend security-frontend
 .PHONY: module-check
 .PHONY: test test-backend test-frontend test-integration test-e2e playwright-install
-.PHONY: build build-web image
+.PHONY: build build-web image release-checksums
 .PHONY: ci dev dev-api dev-web dev-seed migration
 
 help: ## Show the canonical repository commands.
@@ -100,9 +107,16 @@ test-e2e: ## Run browser interaction tests with stubbed API responses.
 playwright-install: ## Install the Chromium browser used by browser E2E tests.
 	@pnpm --dir web exec playwright install chromium
 
-build: build-web ## Build the production Go binary.
+build: bin/izena.sha256 ## Build the production Go binary and its checksum.
+
+bin/izena: build-web
 	@mkdir -p bin
-	@go build -ldflags "$(BUILD_LDFLAGS)" -o bin/izena ./cmd/izena
+	@go build -ldflags "$(BUILD_LDFLAGS)" -o "$@" ./cmd/izena
+
+release-checksums: $(addsuffix .sha256,$(RELEASE_ARTIFACTS)) ## Write checksums for the versioned binaries and SBOMs.
+
+%.sha256: %
+	@cd "$(@D)" && checksum="$$($(SHA256) -- "$(<F)")" && printf '%s\n' "$$checksum" > "$(@F)"
 
 build-web: ## Build the static browser client.
 	@pnpm --dir web build
