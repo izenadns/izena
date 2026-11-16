@@ -41,15 +41,14 @@ func (f readinessProbeFake) Ready(context.Context) (bool, error) { return f.read
 
 func newSessionTestUsers(t *testing.T) *identity.UserService {
 	t.Helper()
-	revoker := struct{ identity.SessionRevoker }{}
 	users, err := identity.NewUserService(
 		struct{ identity.Repository }{},
 		struct{ identity.PasswordManager }{},
 		struct{ identity.SystemAuthorizer }{},
 		struct{ identity.UserRelationships }{},
-		revoker,
+		struct{ identity.UserCredentialRevoker }{},
 		[]identity.Provider{{ID: "local", Kind: "local"}},
-		identity.PasswordSecurity{Locker: securityTestLocker{}, Sessions: revoker},
+		securityTestLocker{},
 	)
 	if err != nil {
 		t.Fatal(err)

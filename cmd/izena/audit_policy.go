@@ -25,6 +25,7 @@ var mutationPolicies = map[string]auditMutationPolicy{
 	"resetUserPassword":                {Action: audit.ActionUserResetPassword, ResourceType: "user", ResourceIDParameter: "user_id"},
 	"disableUser":                      {Action: audit.ActionUserDisable, ResourceType: "user", ResourceIDParameter: "user_id"},
 	"enableUser":                       {Action: audit.ActionUserEnable, ResourceType: "user", ResourceIDParameter: "user_id"},
+	"deleteUser":                       {Action: audit.ActionUserDelete, ResourceType: "user", ResourceIDParameter: "user_id"},
 	"changeMyPassword":                 {Action: audit.ActionPasswordChange, ResourceType: "user"},
 	"createGlobalServiceAccount":       {Action: audit.ActionGlobalServiceAccountCreate, ResourceType: "service_account"},
 	"updateGlobalServiceAccount":       {Action: audit.ActionGlobalServiceAccountUpdate, ResourceType: "service_account", ResourceIDParameter: "service_account_id", Transactional: true, RequiresMutationLock: true},

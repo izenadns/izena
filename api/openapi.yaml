@@ -721,6 +721,22 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Problem'
+    delete:
+      operationId: deleteUser
+      tags: [users]
+      description: Permanently remove another user, their grants, group membership, browser sessions and personal credentials. Audit history is retained. External identity-provider accounts are not deleted and may sign in again as a new user.
+      responses:
+        '204': { description: The user and its access credentials were deleted. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: Deleting would remove the last environment owner or global administrator.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /users/{user_id}/password:
     parameters:
       - name: user_id

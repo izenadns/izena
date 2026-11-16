@@ -3,6 +3,7 @@ package identity
 import (
 	"context"
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -37,17 +38,6 @@ func (r *userRelationshipsFake) Ensure(_ context.Context, principal authz.Princi
 	return nil
 }
 
-func (r *userRelationshipsFake) Delete(_ context.Context, principal authz.Principal, relation authz.Relation, resource authz.Resource) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	delete(r.values, r.key(principal, relation, resource))
-	if r.deleteFailAfterWrite {
-		r.deleteFailAfterWrite = false
-		return errors.New("relationship delete committed before failure")
-	}
-	return nil
-}
-
 func (r *userRelationshipsFake) ListMemberships(_ context.Context, principal authz.Principal) ([]authz.Relationship, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -77,6 +67,44 @@ func (r *userRelationshipsFake) has(principal authz.Principal, relation authz.Re
 	return r.values[r.key(principal, relation, resource)]
 }
 
+func (r *userRelationshipsFake) readPrincipalGrants(ctx context.Context, principal authz.Principal) ([]authz.Relationship, error) {
+	memberships, err := r.ListMemberships(ctx, principal)
+	if err != nil {
+		return nil, err
+	}
+	for _, grant := range r.zoneGrants {
+		if grant.Principal == principal {
+			memberships = append(memberships, grant)
+		}
+	}
+	return memberships, nil
+}
+
+func (r *userRelationshipsFake) DeletePrincipalGrants(ctx context.Context, principal authz.Principal) error {
+	grants, err := r.readPrincipalGrants(ctx, principal)
+	if err != nil {
+		return err
+	}
+	return r.deletePrincipalGrants(ctx, principal, grants)
+}
+
+func (r *userRelationshipsFake) deletePrincipalGrants(_ context.Context, principal authz.Principal, grants []authz.Relationship) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, grant := range grants {
+		delete(r.values, r.key(principal, grant.Relation, grant.Resource))
+	}
+	r.zoneGrants = slices.DeleteFunc(r.zoneGrants, func(grant authz.Relationship) bool {
+		return slices.Contains(grants, grant)
+	})
+	delete(r.values, r.key(principal, authz.RelationAdmin, authz.System("global")))
+	if r.deleteFailAfterWrite {
+		r.deleteFailAfterWrite = false
+		return errors.New("relationship delete committed before failure")
+	}
+	return nil
+}
+
 type userLifecycleFixture struct {
 	service       *UserService
 	users         *userRepositoryFake
@@ -92,7 +120,7 @@ func newUserLifecycleFixture(t *testing.T) *userLifecycleFixture {
 	f.users = &userRepositoryFake{users: []db.UserRecord{{ID: f.first, IdentityProvider: "local", Status: "active"}, {ID: f.second, IdentityProvider: "local", Status: "active"}}}
 	f.relationships = newUserRelationshipsFake()
 	var err error
-	f.service, err = NewUserService(f.users, &userPasswordFake{}, userAuthorizerFake{}, f.relationships, f.credentials, []Provider{{ID: "local", Kind: "local"}}, PasswordSecurity{Locker: &testPasswordLocker{}, Sessions: f.credentials})
+	f.service, err = NewUserService(f.users, &userPasswordFake{}, userAuthorizerFake{}, f.relationships, f.credentials, []Provider{{ID: "local", Kind: "local"}}, &testPasswordLocker{})
 	if err != nil {
 		t.Fatal(err)
 	}

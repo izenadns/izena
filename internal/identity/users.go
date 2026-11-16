@@ -30,15 +30,9 @@ type SystemAuthorizer interface {
 	RequireGlobalAdministrator(context.Context, authz.Principal) error
 }
 
-// SessionRevoker is kept separate from the user repository so session storage
-// remains an authentication concern.
-type SessionRevoker interface {
-	DeleteUserSessions(context.Context, uuid.UUID) error
-}
-
-type PasswordSecurity struct {
-	Locker   locking.Locker
-	Sessions SessionRevoker
+type UserCredentialRevoker interface {
+	RevokeBrowserSessions(context.Context, db.UserRecord) error
+	DeleteUserCredentials(context.Context, db.UserRecord) error
 }
 
 type Provider struct{ ID, Kind string }
@@ -53,23 +47,22 @@ type UserPage struct {
 // UserService owns user administration use cases and exposes only project
 // records. HTTP/generated API models are mapped at the transport boundary.
 type UserService struct {
-	users            Repository
-	passwords        PasswordManager
-	authorizer       SystemAuthorizer
-	relationships    UserRelationships
-	revoker          SessionRevoker
-	providers        []Provider
-	locker           locking.Locker
-	passwordSessions SessionRevoker
+	users         Repository
+	passwords     PasswordManager
+	authorizer    SystemAuthorizer
+	relationships UserRelationships
+	revoker       UserCredentialRevoker
+	providers     []Provider
+	locker        locking.Locker
 }
 
-func NewUserService(users Repository, passwords PasswordManager, authorizer SystemAuthorizer, relationships UserRelationships, revoker SessionRevoker, providers []Provider, security PasswordSecurity) (*UserService, error) {
-	if users == nil || passwords == nil || authorizer == nil || relationships == nil || revoker == nil || security.Locker == nil || security.Sessions == nil {
+func NewUserService(users Repository, passwords PasswordManager, authorizer SystemAuthorizer, relationships UserRelationships, revoker UserCredentialRevoker, providers []Provider, locker locking.Locker) (*UserService, error) {
+	if users == nil || passwords == nil || authorizer == nil || relationships == nil || revoker == nil || locker == nil {
 		return nil, ErrInvalidUser
 	}
 	return &UserService{
 		users: users, passwords: passwords, authorizer: authorizer,
-		relationships: relationships, revoker: revoker, providers: slices.Clone(providers), locker: security.Locker, passwordSessions: security.Sessions,
+		relationships: relationships, revoker: revoker, providers: slices.Clone(providers), locker: locker,
 	}, nil
 }
 
@@ -253,10 +246,7 @@ func (s *UserService) ResetPassword(ctx context.Context, actor authz.Principal, 
 		if current.IdentityProvider != "local" {
 			return ErrProviderManaged
 		}
-		if err := s.passwords.RevokeSessions(ctx, id.String()); err != nil {
-			return userPasswordError(err)
-		}
-		if err := s.passwordSessions.DeleteUserSessions(ctx, id); err != nil {
+		if err := s.revoker.RevokeBrowserSessions(ctx, current); err != nil {
 			return err
 		}
 		if err := s.users.SetUserMustChangePassword(ctx, id, true); err != nil {

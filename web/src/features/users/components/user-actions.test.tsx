@@ -20,6 +20,7 @@ const handlers = () => ({
   onResetPassword: vi.fn(),
   onEnable: vi.fn(),
   onDisable: vi.fn(),
+  onDelete: vi.fn(),
 })
 afterEach(cleanup)
 describe('user table actions', () => {
@@ -31,6 +32,7 @@ describe('user table actions', () => {
         {...callbacks}
         disablePending
         enablePending={false}
+        deletePending={false}
       />,
     )
     fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
@@ -47,6 +49,7 @@ describe('user table actions', () => {
         {...callbacks}
         disablePending={false}
         enablePending={false}
+        deletePending={false}
       />,
     )
     expect(
@@ -57,5 +60,7 @@ describe('user table actions', () => {
     ).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Enable' }))
     expect(callbacks.onEnable).toHaveBeenCalledOnce()
+    fireEvent.click(screen.getByRole('button', { name: 'Delete' }))
+    expect(callbacks.onDelete).toHaveBeenCalledOnce()
   })
 })

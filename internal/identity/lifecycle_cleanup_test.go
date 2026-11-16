@@ -65,7 +65,7 @@ func TestUserLifecycleRetentionFailureDoesNotRevokeCredentials(t *testing.T) {
 }
 
 func TestUserLifecycleRevalidatesAuthorityUnderLock(t *testing.T) {
-	for _, operation := range []string{"disable", "enable"} {
+	for _, operation := range []string{"disable", "enable", "delete"} {
 		t.Run(operation, func(t *testing.T) {
 			f := newUserLifecycleFixture(t)
 			if operation == "enable" {
@@ -85,8 +85,10 @@ func TestUserLifecycleRevalidatesAuthorityUnderLock(t *testing.T) {
 				_, err = f.service.Disable(t.Context(), f.actor, f.first)
 			case "enable":
 				_, err = f.service.Enable(t.Context(), f.actor, f.first)
+			case "delete":
+				err = f.service.Delete(t.Context(), f.actor, f.first)
 			}
-			if !errors.Is(err, authz.ErrForbidden) || f.users.users[0].Status != original || f.credentials.calls != 0 {
+			if !errors.Is(err, authz.ErrForbidden) || f.users.users[0].Status != original || f.credentials.calls != 0 || len(f.credentials.deleted) != 0 {
 				t.Fatal("a revoked actor changed identity state or credentials", err)
 			}
 		})

@@ -169,7 +169,11 @@ func newDependencies(cfg *config.Config, ctx context.Context, metrics *observabi
 			if err != nil {
 				return app.Services{}, err
 			}
-			userService, err := identity.NewUserService(pool, passwords, requestAuthorizer, relationships, pool, providers, identity.PasswordSecurity{Locker: mutationLocker, Sessions: pool})
+			credentialRevoker, err := identity.NewCredentialRevoker(pool, authentication)
+			if err != nil {
+				return app.Services{}, err
+			}
+			userService, err := identity.NewUserService(pool, passwords, requestAuthorizer, relationships, credentialRevoker, providers, mutationLocker)
 			if err != nil {
 				return app.Services{}, err
 			}

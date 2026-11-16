@@ -675,6 +675,73 @@ func TestCompletedBootstrapPreservesAdministratorProfileChanges(t *testing.T) {
 	}
 }
 
+func TestCompletedBootstrapAllowsAdministratorDeletion(t *testing.T) {
+	for _, retainConfiguration := range []bool{false, true} {
+		name := "without bootstrap configuration"
+		if retainConfiguration {
+			name = "with bootstrap configuration"
+		}
+		t.Run(name, func(t *testing.T) {
+			users := &bootstrapUsers{}
+			environments := &bootstrapEnvironments{}
+			passwords := &bootstrapPasswords{}
+			relationships := &bootstrapRelationships{}
+			state := &bootstrapState{values: make(map[string][]byte)}
+			initial := newBootstrapper(t, users, environments, passwords, relationships, state)
+			if err := initial.Start(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			originalMarker := string(state.values[bootstrapUserStateKey])
+			replacement := db.UserRecord{IdentityProvider: "local", IdentityProviderKind: "local",
+				ID: uuid.New(), Email: "replacement@example.test", NormalizedEmail: "replacement@example.test",
+				DisplayName: "Replacement administrator", Status: "active",
+			}
+			users.users = []db.UserRecord{replacement}
+			passwords.identities = []LocalIdentity{{UserID: replacement.ID.String(), Email: replacement.Email}}
+			relationships.relationships = []authz.Relationship{
+				{Principal: authz.User(replacement.ID.String()), Relation: authz.RelationAdmin, Resource: authz.System("global")},
+				{Principal: authz.User(replacement.ID.String()), Relation: authz.RelationOwner, Resource: authz.Environment(environments.environments[0].ID.String())},
+			}
+			bootstrapConfig := config.BootstrapConfig{}
+			if retainConfiguration {
+				bootstrapConfig = initial.config
+			}
+			restarted, err := NewBootstrapperWithTimeout(users, environments, passwords, relationships, state, bootstrapLocker{}, bootstrapConfig, nil, time.Minute, emptyBootstrapServiceAccount(), []Provider{{ID: "local", Kind: "local"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := restarted.Start(t.Context()); err != nil {
+				t.Fatalf("restart after deleting original administrator: %v", err)
+			}
+			if len(users.users) != 1 || users.users[0].ID != replacement.ID {
+				t.Fatal("restart did not preserve the replacement administrator")
+			}
+			if len(passwords.identities) != 1 || passwords.identities[0].UserID != replacement.ID.String() {
+				t.Fatal("restart recreated the deleted administrator's credential")
+			}
+			if len(relationships.relationships) != 2 {
+				t.Fatal("restart re-applied bootstrap authorization")
+			}
+			for _, relationship := range relationships.relationships {
+				if relationship.Principal.ID != replacement.ID.String() {
+					t.Fatal("restart restored access to the deleted administrator")
+				}
+			}
+			if string(state.values[bootstrapUserStateKey]) != originalMarker || string(state.values[bootstrapCompletedStateKey]) != "true" {
+				t.Fatal("restart rewrote completed bootstrap history")
+			}
+			state.values[bootstrapEnvironmentStateKey] = []byte("invalid")
+			invalid, err := NewBootstrapperWithTimeout(users, environments, passwords, relationships, state, bootstrapLocker{}, bootstrapConfig, nil, time.Minute, emptyBootstrapServiceAccount(), []Provider{{ID: "local", Kind: "local"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := invalid.Start(t.Context()); !errors.Is(err, ErrBootstrapCompletion) {
+				t.Fatalf("restart with malformed environment history: %v, want ErrBootstrapCompletion", err)
+			}
+		})
+	}
+}
+
 func TestBootstrapperRejectsExistingEnvironmentWithoutPartialMarker(t *testing.T) {
 	users := &bootstrapUsers{}
 	environments := &bootstrapEnvironments{environments: []db.EnvironmentRecord{{ID: uuid.New(), Name: "Existing"}}}

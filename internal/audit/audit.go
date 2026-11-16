@@ -42,6 +42,7 @@ const (
 	ActionUserResetPassword           Action = "user.reset_password"
 	ActionUserDisable                 Action = "user.disable"
 	ActionUserEnable                  Action = "user.enable"
+	ActionUserDelete                  Action = "user.delete"
 	ActionPasswordChange              Action = "auth.password_change"
 	ActionEnvironmentCreate           Action = "environment.create"
 	ActionEnvironmentUpdate           Action = "environment.update"
@@ -489,6 +490,7 @@ func knownAction(action Action) bool {
 		ActionUserResetPassword,
 		ActionUserDisable,
 		ActionUserEnable,
+		ActionUserDelete,
 		ActionPasswordChange,
 		ActionEnvironmentCreate,
 		ActionEnvironmentUpdate,

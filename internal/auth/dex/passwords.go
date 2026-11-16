@@ -51,32 +51,13 @@ func (a *PasswordAdapter) SetEnabled(ctx context.Context, identity directory.Loc
 	})
 	if errors.Is(err, dexstorage.ErrNotFound) {
 		if enabled {
-			return a.RevokeSessions(ctx, identity.UserID)
+			return nil // No stored block to clear.
 		}
 		err = store.CreateUserIdentity(ctx, dexstorage.UserIdentity{
 			UserID: identity.UserID, ConnectorID: "local", BlockedUntil: blockedUntil,
 		})
 	}
 	if err != nil {
-		return directory.ErrIdentityConflict
-	}
-	return a.RevokeSessions(ctx, identity.UserID)
-}
-
-// RevokeSessions ends every local browser session without blocking the user or
-// changing machine-credential lifecycle. Credential changes serialize this
-// with password sign-in completion through the shared identity mutation lock.
-func (a *PasswordAdapter) RevokeSessions(ctx context.Context, userID string) error {
-	if id, err := uuid.Parse(userID); err != nil || id == uuid.Nil {
-		return directory.ErrInvalidIdentity
-	}
-	store, err := a.store()
-	if err != nil {
-		return err
-	}
-	if err := revokeMatchingSessions(ctx, store, func(connectorID, upstreamID string) bool {
-		return connectorID == "local" && upstreamID == userID
-	}); err != nil {
 		return directory.ErrIdentityConflict
 	}
 	return nil
@@ -130,19 +111,27 @@ func (a *PasswordAdapter) Create(ctx context.Context, identity directory.LocalId
 	return nil
 }
 
-// Disable removes the local password record. A disabled Izena user therefore
-// cannot authenticate through Dex, and re-enablement must explicitly set a
-// fresh password through Create or Update.
-func (a *PasswordAdapter) Disable(ctx context.Context, email string) error {
-	if strings.TrimSpace(email) != email || email == "" {
-		return directory.ErrInvalidIdentity
+// Delete removes a local credential and its native identity after session
+// revocation. A missing credential is expected when retrying partial cleanup.
+func (a *PasswordAdapter) Delete(ctx context.Context, identity directory.LocalIdentity) error {
+	if err := validateIdentity(identity); err != nil {
+		return err
 	}
-	email = strings.ToLower(email)
 	store, err := a.store()
 	if err != nil {
 		return err
 	}
-	if err := store.DeletePassword(ctx, email); err != nil && !errors.Is(err, dexstorage.ErrNotFound) {
+	email := strings.ToLower(identity.Email)
+	password, err := store.GetPassword(ctx, email)
+	if !errors.Is(err, dexstorage.ErrNotFound) {
+		if err != nil || password.UserID != identity.UserID {
+			return directory.ErrIdentityConflict
+		}
+		if err := store.DeletePassword(ctx, email); err != nil && !errors.Is(err, dexstorage.ErrNotFound) {
+			return directory.ErrIdentityConflict
+		}
+	}
+	if err := store.DeleteUserIdentity(ctx, identity.UserID, "local"); err != nil && !errors.Is(err, dexstorage.ErrNotFound) {
 		return directory.ErrIdentityConflict
 	}
 	return nil

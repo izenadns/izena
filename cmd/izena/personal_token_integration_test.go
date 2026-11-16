@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/izenadns/izena/internal/auth/claims"
 	"github.com/izenadns/izena/internal/auth/dex"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/config"
@@ -93,7 +95,7 @@ func TestPersonalCredentialsUseRealDexOpenFGAAndPostgres(t *testing.T) {
 		if err := passwords.Create(ctx, binding, []byte(rand.Text())); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _ = passwords.Disable(context.Background(), binding.Email) })
+		t.Cleanup(func() { _ = passwords.Delete(context.Background(), binding) })
 		if _, err := pool.CreateUser(ctx, db.UserRecord{
 			IdentityProvider: "local", IdentityProviderKind: "local", ID: id,
 			Email: binding.Email, NormalizedEmail: binding.Email,
@@ -179,7 +181,11 @@ func TestPersonalCredentialsUseRealDexOpenFGAAndPostgres(t *testing.T) {
 	if err := authorization.Ensure(ctx, owner, authz.RelationOperator, resource); err != nil {
 		t.Fatal(err)
 	}
-	userService, err := identity.NewUserService(pool, passwords, requestAuthorizer, authorization, pool, []identity.Provider{{ID: "local", Kind: "local"}}, identity.PasswordSecurity{Locker: locker, Sessions: pool})
+	credentialRevoker, err := identity.NewCredentialRevoker(pool, authentication)
+	if err != nil {
+		t.Fatal(err)
+	}
+	userService, err := identity.NewUserService(pool, passwords, requestAuthorizer, authorization, credentialRevoker, []identity.Provider{{ID: "local", Kind: "local"}}, locker)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -373,6 +379,9 @@ func TestPersonalCredentialsUseRealDexOpenFGAAndPostgres(t *testing.T) {
 			if _, err := pool.ActiveAPIToken(ctx, token.ID); !errors.Is(err, db.ErrAPITokenNotFound) {
 				t.Fatalf("credential of a deleting account = %v; want not found", err)
 			}
+			if _, err := tokens.SetStatus(ctx, admin, account.ID, token.ID, true); !errors.Is(err, serviceaccount.ErrTokenLifecycleConflict) {
+				t.Fatalf("credential enable during account deletion = %v, want conflict", err)
+			}
 		}
 		if _, err := accounts.SetStatus(ctx, admin, account.ID, true); !errors.Is(err, serviceaccount.ErrServiceAccountStatusConflict) {
 			t.Fatalf("enable during deletion = %v, want conflict", err)
@@ -391,6 +400,86 @@ func TestPersonalCredentialsUseRealDexOpenFGAAndPostgres(t *testing.T) {
 		}
 		if rows, err := pool.ListAPITokensByServiceAccount(ctx, account.ID); err != nil || len(rows) != 0 {
 			t.Fatalf("retry retained credential references: %d, %v", len(rows), err)
+		}
+	})
+	t.Run("external session is revoked before its binding can be cleaned up", func(t *testing.T) {
+		id := uuid.New()
+		now := time.Now().UTC()
+		connector := "corporate"
+		email := id.String() + "@example.test"
+		if _, err := pool.CreateExternalIdentityReservation(ctx, db.UserRecord{
+			ID: id, IdentityProviderKind: "oidc", Email: email, NormalizedEmail: email,
+			DisplayName: "External user", Status: "active",
+		}, []string{connector}); err != nil {
+			t.Fatal(err)
+		}
+		projected, err := directory.ResolveIdentity(ctx, claims.Identity{
+			Issuer: authentication.IssuerURL(), ConnectorID: connector, ProviderKind: "oidc", Subject: uuid.NewString(),
+			UpstreamID: id.String(), Email: email, EmailVerified: true, DisplayName: "External user",
+		})
+		if err != nil || projected.ID != id {
+			t.Fatalf("resolve external identity: %v", err)
+		}
+		t.Cleanup(func() { _ = pool.DeleteUser(context.Background(), id) })
+		flowHash := sha256.Sum256([]byte(uuid.NewString()))
+		generation, err := pool.EnsureBrowserFlow(ctx, flowHash[:], now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tokenHash := sha256.Sum256([]byte(uuid.NewString()))
+		csrf := sha256.Sum256([]byte(uuid.NewString()))
+		nativeID := uuid.NewString()
+		if err := pool.CreateSessionForBrowserFlow(ctx, db.SessionRecord{
+			TokenHash: tokenHash[:], UserID: id, CSRFSecret: csrf[:],
+			ExpiresAt: now.Add(time.Hour), DexSessionID: nativeID,
+			BrowserFlowHash: flowHash[:],
+		}, generation); err != nil {
+			t.Fatal(err)
+		}
+		unavailable := errors.New("native authority unavailable")
+		native := &personalRevocationAuthority{
+			Runtime:  authentication,
+			key:      claims.UpstreamKey(authentication.IssuerURL(), connector, id.String()),
+			sessions: []string{nativeID, "native-only"}, err: unavailable,
+		}
+		credentialRevoker, err := identity.NewCredentialRevoker(pool, native)
+		if err != nil {
+			t.Fatal(err)
+		}
+		externalUsers, err := identity.NewUserService(pool, passwords, requestAuthorizer, authorization,
+			credentialRevoker,
+			[]identity.Provider{{ID: "local", Kind: "local"}, {ID: "corporate", Kind: "oidc"}},
+			locker)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := externalUsers.Disable(ctx, admin, id); !errors.Is(err, unavailable) {
+			t.Fatalf("Disable() = %v, want native revocation failure", err)
+		}
+		if current, err := pool.UserByID(ctx, id); err != nil || current.Status != "disabled" {
+			t.Fatalf("failed cleanup user status = %q, %v; want disabled", current.Status, err)
+		}
+		if len(native.sessions) != 2 {
+			t.Fatal("failed revocation changed native sessions")
+		}
+		native.err = nil
+		if _, err := externalUsers.Disable(ctx, admin, id); err != nil {
+			t.Fatal(err)
+		}
+		if len(native.sessions) != 0 {
+			t.Fatal("external native sessions survived user disable")
+		}
+		if _, err := externalUsers.Enable(ctx, admin, id); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := pool.SessionByTokenHash(ctx, tokenHash[:]); !errors.Is(err, db.ErrSessionNotFound) {
+			t.Fatalf("previous browser binding = %v, want revoked", err)
+		}
+		if err := externalUsers.Delete(ctx, admin, id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.UserByID(ctx, id); !errors.Is(err, db.ErrUserNotFound) {
+			t.Fatalf("deleted external user = %v, want not found", err)
 		}
 	})
 	if _, err := userService.Disable(ctx, admin, ownerID); err != nil {
@@ -414,7 +503,55 @@ func TestPersonalCredentialsUseRealDexOpenFGAAndPostgres(t *testing.T) {
 	if _, err := authenticate(string(created.Credential.AccessToken.Bytes())); err != nil {
 		t.Fatal("re-enabled personal credential was rejected")
 	}
+	if err := userService.Delete(ctx, owner, adminID); !errors.Is(err, authz.ErrForbidden) {
+		t.Fatal("a non-administrator deleted a user", err)
+	}
+	if err := userService.Delete(ctx, admin, adminID); !errors.Is(err, authz.ErrForbidden) {
+		t.Fatal("administrator could delete their own user", err)
+	}
 	if _, err := userService.Disable(ctx, admin, adminID); !errors.Is(err, authz.ErrForbidden) {
 		t.Fatal("administrator could disable their own user", err)
 	}
+	if err := authorization.Ensure(ctx, owner, authz.RelationOwner, resource); err != nil {
+		t.Fatal(err)
+	}
+	if err := userService.Delete(ctx, admin, ownerID); !errors.Is(err, authz.ErrLastOwner) {
+		t.Fatal("the last environment owner could be deleted", err)
+	}
+	if err := authorization.Ensure(ctx, admin, authz.RelationOwner, resource); err != nil {
+		t.Fatal(err)
+	}
+	if err := userService.Delete(ctx, admin, ownerID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.UserByID(ctx, ownerID); !errors.Is(err, db.ErrUserNotFound) {
+		t.Fatal("deleted user remains in the directory", err)
+	}
+	if _, err := authentication.MachineTokenID(ctx, string(created.Credential.AccessToken.Bytes())); err == nil {
+		t.Fatal("deleted user's Dex credential is still valid")
+	}
+	if tokens, err := pool.ListAPITokensByUser(ctx, ownerID); err != nil || len(tokens) != 0 {
+		t.Fatal("deleted user's personal tokens remain", err)
+	}
+
+	if memberships, err := authorization.ReadPrincipalEnvironmentGrants(ctx, owner, resource.ID); err != nil || len(memberships) != 0 {
+		t.Fatal("deleted user's memberships remain", err)
+	}
+}
+
+type personalRevocationAuthority struct {
+	*dex.Runtime
+	key      [sha256.Size]byte
+	sessions []string
+	err      error
+}
+
+func (a *personalRevocationAuthority) RevokeIdentitySessions(_ context.Context, key [sha256.Size]byte) error {
+	if a.err != nil {
+		return a.err
+	}
+	if key == a.key {
+		a.sessions = nil
+	}
+	return nil
 }

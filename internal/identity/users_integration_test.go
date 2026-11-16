@@ -55,6 +55,16 @@ func (integrationSystemAuthorizer) RequireGlobalAdministrator(context.Context, a
 	return nil
 }
 
+type integrationUserRevoker struct{ *db.Pool }
+
+func (r integrationUserRevoker) RevokeBrowserSessions(ctx context.Context, user db.UserRecord) error {
+	return r.DeleteUserSessions(ctx, user.ID)
+}
+
+func (integrationUserRevoker) DeleteUserCredentials(context.Context, db.UserRecord) error {
+	return identity.ErrUserProvisioning
+}
+
 func TestUserServiceUsesPostgreSQLAndDexStorage(t *testing.T) {
 	ctx := context.Background()
 	p, err := db.NewPool(integrationDatabaseURL(t), config.DatabaseConfig{
@@ -97,7 +107,7 @@ func TestUserServiceUsesPostgreSQLAndDexStorage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	service, err := identity.NewUserService(p, passwords, integrationSystemAuthorizer{}, integrationUserRelationships{}, p, providers, identity.PasswordSecurity{Locker: mutationLocker, Sessions: p})
+	service, err := identity.NewUserService(p, passwords, integrationSystemAuthorizer{}, integrationUserRelationships{}, integrationUserRevoker{p}, providers, mutationLocker)
 	if err != nil {
 		t.Fatalf("identity.NewUserService() error = %v", err)
 	}
@@ -119,7 +129,7 @@ func TestUserServiceUsesPostgreSQLAndDexStorage(t *testing.T) {
 		}
 		binding := identity.LocalIdentity{UserID: userID.String(), Email: email}
 		t.Cleanup(func() {
-			_ = passwords.Disable(ctx, email)
+			_ = passwords.Delete(ctx, binding)
 			_ = p.DeleteUser(ctx, userID)
 		})
 		actor := authz.User(uuid.NewString())
@@ -147,10 +157,13 @@ func TestUserServiceUsesPostgreSQLAndDexStorage(t *testing.T) {
 		t.Fatalf("created user = %+v, want an active temporary-password user", created)
 	}
 	t.Cleanup(func() {
-		_ = passwords.Disable(ctx, oldEmail)
 		_ = p.DeleteUser(ctx, created.ID)
 	})
 	authenticate := nativePasswordAuthentication(t, issuer, created.ID)
+	credentialRevoker, err := identity.NewCredentialRevoker(p, issuer)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !authenticate(oldEmail, oldPassword) {
 		t.Fatal("created password was rejected by native Dex login")
 	}
@@ -197,7 +210,7 @@ func TestUserServiceUsesPostgreSQLAndDexStorage(t *testing.T) {
 		}()
 		<-waiting
 	}}
-	service, err = identity.NewUserService(p, passwords, integrationSystemAuthorizer{}, integrationUserRelationships{}, p, []identity.Provider{{ID: "local", Kind: "local"}}, identity.PasswordSecurity{Locker: resetLocker, Sessions: p})
+	service, err = identity.NewUserService(p, passwords, integrationSystemAuthorizer{}, integrationUserRelationships{}, credentialRevoker, []identity.Provider{{ID: "local", Kind: "local"}}, resetLocker)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +232,7 @@ func TestUserServiceUsesPostgreSQLAndDexStorage(t *testing.T) {
 		t.Fatal("replacement password was rejected by native Dex login")
 	}
 
-	lifecycleService, err := identity.NewUserService(p, passwords, integrationSystemAuthorizer{}, integrationUserRelationships{}, p, []identity.Provider{{ID: "local", Kind: "local"}}, identity.PasswordSecurity{Locker: mutationLocker, Sessions: p})
+	lifecycleService, err := identity.NewUserService(p, passwords, integrationSystemAuthorizer{}, integrationUserRelationships{}, credentialRevoker, []identity.Provider{{ID: "local", Kind: "local"}}, mutationLocker)
 	if err != nil {
 		t.Fatalf("identity.NewUserService() error = %v", err)
 	}

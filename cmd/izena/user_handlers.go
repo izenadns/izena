@@ -8,6 +8,7 @@ import (
 	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/db"
+	"github.com/izenadns/izena/internal/httpserver"
 	"github.com/izenadns/izena/internal/identity"
 	openapi_types "github.com/oapi-codegen/runtime/types"
 )
@@ -115,6 +116,26 @@ func (h apiHandler) DisableUser(ctx context.Context, request api.DisableUserRequ
 	return api.DisableUser200JSONResponse(h.userResponse(user)), nil
 }
 
+func (h apiHandler) DeleteUser(ctx context.Context, request api.DeleteUserRequestObject) (api.DeleteUserResponseObject, error) {
+	actor, ok := requestPrincipal(ctx)
+	if !ok {
+		return nil, httpserver.ErrAuthenticationRequired
+	}
+	if err := h.users.Delete(ctx, actor, uuid.UUID(request.UserId)); err != nil {
+		switch {
+		case errors.Is(err, authz.ErrLastOwner):
+			return nil, problemError(409, "last_owner", "The last environment owner cannot be deleted")
+		case errors.Is(err, authz.ErrLastGlobalAdmin):
+			return nil, problemError(409, "last_global_admin", "The last global administrator cannot be deleted")
+		case errors.Is(err, identity.ErrInvalidUserInput), errors.Is(err, identity.ErrUserNotFound), errors.Is(err, authz.ErrForbidden):
+			return nil, err
+		default:
+			return nil, preserveSessionError(err, httpserver.ErrOperationUnavailable)
+		}
+	}
+	return api.DeleteUser204Response{}, nil
+}
+
 func (h apiHandler) EnableUser(ctx context.Context, request api.EnableUserRequestObject) (api.EnableUserResponseObject, error) {
 	principal, ok := requestPrincipal(ctx)
 	if !ok {
@@ -188,7 +209,7 @@ func updateUserError(err error) error {
 		return problemError(403, "forbidden", "You are not allowed to manage users")
 
 	default:
-		return operationFallbackError(err, "user_service_unavailable", "User service is temporarily unavailable")
+		return preserveSessionError(err, problemError(503, "user_service_unavailable", "User service is temporarily unavailable"))
 	}
 }
 

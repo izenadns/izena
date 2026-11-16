@@ -347,7 +347,9 @@ func (b *Bootstrapper) validateCompletedState(ctx context.Context) error {
 	case marked:
 		user, userErr := b.users.UserByID(ctx, userID)
 		if errors.Is(userErr, db.ErrUserNotFound) {
-			return ErrBootstrapCompletion
+			// The user may have been deleted after administration was transferred.
+			// Keep the marker as history without recreating credentials or access.
+			break
 		}
 		if userErr != nil {
 			return bootstrapFailure(ctx, "validate administrator marker", userErr)

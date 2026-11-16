@@ -81,26 +81,38 @@ func (r personalCreateFailure) CreateAPIToken(context.Context, db.APITokenRecord
 	return db.APITokenRecord{}, r.err
 }
 
-func TestPersonalCredentialDeletionRemovesMetadataAndIssuer(t *testing.T) {
-	id := uuid.New()
-	actor := authz.User(id.String())
-	tokens := &globalTokenTestRepository{}
-	authority := &fakeCredentialAuthority{tokens: make(map[string]uuid.UUID)}
-	relationships := &personalRelationships{}
-	service, err := NewPersonalTokenService(tokens, personalUsers{id: {ID: id, Status: "active"}}, relationships, authority, globalTokenTestLocker{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	created, err := service.Create(t.Context(), actor, "cli", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = service.Delete(t.Context(), actor, created.Record.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(tokens.rows) != 0 || len(authority.tokens) != 0 {
-		t.Fatalf("deleted credential retained metadata or issuer credential: %d, %d", len(tokens.rows), len(authority.tokens))
+func TestPersonalCredentialRevocation(t *testing.T) {
+	for _, deleteUser := range []bool{false, true} {
+		t.Run(map[bool]string{false: "token", true: "user"}[deleteUser], func(t *testing.T) {
+			id := uuid.New()
+			actor := authz.User(id.String())
+			tokens := &globalTokenTestRepository{}
+			authority := &fakeCredentialAuthority{tokens: make(map[string]uuid.UUID)}
+			relationships := &personalRelationships{}
+			service, err := NewPersonalTokenService(tokens, personalUsers{id: {ID: id, Status: "active"}}, relationships, authority, globalTokenTestLocker{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			created, err := service.Create(t.Context(), actor, "cli", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if deleteUser {
+				err = RevokeOwnerCredentials(t.Context(), authority, []db.APITokenRecord{created.Record})
+			} else {
+				err = service.Delete(t.Context(), actor, created.Record.ID)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(authority.tokens) != 0 {
+				t.Fatal("issuer credential still active")
+			}
+			_, retained := tokens.rows[created.Record.ID]
+			if retained != deleteUser {
+				t.Fatalf("credential reference retained = %t, want %t", retained, deleteUser)
+			}
+		})
 	}
 }
 

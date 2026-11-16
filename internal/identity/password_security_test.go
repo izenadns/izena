@@ -38,7 +38,7 @@ func TestAdministrativeResetRevokesSessionsBeforeReplacingPassword(t *testing.T)
 		}
 		return nil
 	}
-	service, err := NewUserService(repository, passwords, userAuthorizerFake{}, newUserRelationshipsFake(), revoker, []Provider{{ID: "local", Kind: "local"}}, PasswordSecurity{Locker: &testPasswordLocker{}, Sessions: revoker})
+	service, err := NewUserService(repository, passwords, userAuthorizerFake{}, newUserRelationshipsFake(), revoker, []Provider{{ID: "local", Kind: "local"}}, &testPasswordLocker{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,8 +48,8 @@ func TestAdministrativeResetRevokesSessionsBeforeReplacingPassword(t *testing.T)
 	if err := service.ResetPassword(t.Context(), authz.User("administrator"), id, []byte("replacement password")); err != nil {
 		t.Fatal(err)
 	}
-	if len(passwords.revoked) != 1 || passwords.revoked[0] != id.String() || revoker.calls != 1 || !repository.users[0].MustChangePassword {
-		t.Fatal("reset did not revoke both browser authorities and retain the change gate")
+	if revoker.calls != 1 || len(revoker.deleted) != 0 || len(passwords.updated) != 1 || !repository.users[0].MustChangePassword {
+		t.Fatal("reset did not revoke browser access and retain the password-change gate")
 	}
 }
 
@@ -80,7 +80,7 @@ func TestAdministrativeResetStopsOnRevocationFailure(t *testing.T) {
 	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", IdentityProviderKind: "local", ID: id, Email: "person@example.test", Status: "active"}}}
 	failure := errors.New("session revocation unavailable")
 	passwords, revoker := &userPasswordFake{}, &userSessionRevokerFake{err: failure}
-	service, err := NewUserService(repository, passwords, userAuthorizerFake{}, newUserRelationshipsFake(), revoker, []Provider{{ID: "local", Kind: "local"}}, PasswordSecurity{Locker: &testPasswordLocker{}, Sessions: revoker})
+	service, err := NewUserService(repository, passwords, userAuthorizerFake{}, newUserRelationshipsFake(), revoker, []Provider{{ID: "local", Kind: "local"}}, &testPasswordLocker{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,5 +91,3 @@ func TestAdministrativeResetStopsOnRevocationFailure(t *testing.T) {
 		t.Fatal("failed revocation changed the password or set the change requirement")
 	}
 }
-
-var _ SessionRevoker = (*userSessionRevokerFake)(nil)

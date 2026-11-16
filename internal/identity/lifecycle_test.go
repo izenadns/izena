@@ -2,9 +2,11 @@ package identity
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/izenadns/izena/internal/authz"
+	"github.com/izenadns/izena/internal/db"
 )
 
 func TestUserLifecycleRetriesCleanupWithoutSubtractingAnInactiveOwner(t *testing.T) {
@@ -74,5 +76,23 @@ func TestUserLifecycleDisableAndEnableRetainAssignments(t *testing.T) {
 	}
 	if checks != 2 {
 		t.Fatalf("disable and enable performed %d authorization checks; want one each", checks)
+	}
+}
+
+func TestUserLifecycleRetriesPartialDeletionWhileInactive(t *testing.T) {
+	f := newUserLifecycleFixture(t)
+	user, resource := authz.User(f.first.String()), authz.Environment("environment-1")
+	if err := f.relationships.Ensure(t.Context(), user, authz.RelationViewer, resource); err != nil {
+		t.Fatal(err)
+	}
+	f.relationships.deleteFailAfterWrite = true
+	if err := f.service.Delete(t.Context(), f.actor, f.first); err == nil || len(f.credentials.deleted) != 0 || f.users.users[0].Status != db.IdentityStatusDeleting {
+		t.Fatal("partial deletion did not fence the user before relationship cleanup")
+	}
+	if err := f.service.Delete(t.Context(), f.actor, f.first); err != nil || len(f.credentials.deleted) != 1 || f.relationships.has(user, authz.RelationViewer, resource) {
+		t.Fatal("retry did not complete deletion", err)
+	}
+	if _, err := f.users.UserByID(t.Context(), f.first); !errors.Is(err, db.ErrUserNotFound) {
+		t.Fatal("deleted user remains", err)
 	}
 }

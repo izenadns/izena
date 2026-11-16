@@ -23,6 +23,7 @@ import { UserActions } from '@/features/users/components/user-actions'
 import { UserFormSheet } from '@/features/users/components/user-form-sheet'
 import { IdentityStatusMark } from '@/features/identities/components/identity-status-mark'
 import {
+  useDeleteUser,
   useDisableUser,
   useEnableUser,
   useUsers,
@@ -156,6 +157,7 @@ export function IdentitiesPage({
   )
   const [selectedUser, setSelectedUser] = useState<User | undefined>()
   const [disableUser, setDisableUser] = useState<User | null>(null)
+  const [deleteUser, setDeleteUser] = useState<User | null>(null)
   const [groupForm, setGroupForm] = useState<Group | 'create' | null>(null)
   const [accountForm, setAccountForm] = useState<
     GlobalServiceAccount | 'create' | null
@@ -168,6 +170,7 @@ export function IdentitiesPage({
     useState<GlobalServiceAccount | null>(null)
   const disable = useDisableUser()
   const enable = useEnableUser()
+  const removeUser = useDeleteUser()
   const removeGroup = useDeleteGroup()
   const removeAccount = useDeleteIdentityServiceAccount()
   const setAccountStatus = useSetIdentityServiceAccountStatus()
@@ -178,6 +181,7 @@ export function IdentitiesPage({
   const { reset: resetRevokeAdministrator } = revokeAdministrator
   const { reset: resetDisableUser } = disable
   const { reset: resetEnableUser, mutateAsync: enableUser } = enable
+  const { reset: resetRemoveUser } = removeUser
   const { reset: resetRemoveGroup } = removeGroup
   const { reset: resetRemoveAccount } = removeAccount
   const { reset: resetAccountStatus, mutateAsync: changeAccountStatus } =
@@ -325,6 +329,15 @@ export function IdentitiesPage({
                 user={user}
                 disablePending={disable.isPending}
                 enablePending={enable.isPending}
+                deletePending={removeUser.isPending}
+                onDelete={
+                  user.id === currentUserId
+                    ? undefined
+                    : () => {
+                        resetRemoveUser()
+                        setDeleteUser(user)
+                      }
+                }
                 onEdit={() => {
                   setSelectedUser(user)
                   setUserForm('edit')
@@ -366,6 +379,8 @@ export function IdentitiesPage({
       requestGlobalAdminChange,
       disable.isPending,
       enable.isPending,
+      removeUser.isPending,
+      resetRemoveUser,
       resetEnableUser,
       enableUser,
       resetDisableUser,
@@ -928,6 +943,26 @@ export function IdentitiesPage({
           if (!disableUser) return
           await disable.mutateAsync(disableUser.id)
           setDisableUser(null)
+        }}
+      />
+      <ConfirmDialog
+        open={deleteUser !== null}
+        onOpenChange={(open) => {
+          if (!open && !removeUser.isPending) setDeleteUser(null)
+        }}
+        title={`Delete ${deleteUser?.display_name ?? 'user'}?`}
+        content={
+          deleteUser?.identity_provider === 'local'
+            ? 'Permanently delete this user, access grants and credentials. Audit history is retained.'
+            : 'Delete this user, access grants and credentials. Audit history is retained. The external account can sign in again as a new user.'
+        }
+        confirmLabel="Delete user"
+        pending={removeUser.isPending}
+        error={removeUser.error?.message}
+        onConfirm={async () => {
+          if (!deleteUser) return
+          await removeUser.mutateAsync({ userId: deleteUser.id })
+          setDeleteUser(null)
         }}
       />
       <ConfirmDialog

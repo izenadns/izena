@@ -32,5 +32,5 @@ type PasswordManager interface {
 	Create(context.Context, LocalIdentity, []byte) error
 	ReplacePassword(context.Context, LocalIdentity, []byte) error
 	ValidatePassword([]byte) error
-	RevokeSessions(context.Context, string) error
+	Delete(context.Context, LocalIdentity) error
 }

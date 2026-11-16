@@ -575,6 +575,7 @@ func TestUserMutationsRequireCSRF(t *testing.T) {
 		{http.MethodPost, "/api/v1/users/" + userID + "/password", `{"password":"correct horse battery staple"}`},
 		{http.MethodPost, "/api/v1/users/" + userID + "/disable", ""},
 		{http.MethodPost, "/api/v1/users/" + userID + "/enable", ""},
+		{http.MethodDelete, "/api/v1/users/" + userID, ""},
 	}
 	for _, test := range cases {
 		t.Run(test.method+" "+test.path, func(t *testing.T) {

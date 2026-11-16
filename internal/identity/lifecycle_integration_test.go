@@ -63,7 +63,7 @@ func TestUserLifecycleUsesPostgreSQLAndOpenFGA(t *testing.T) {
 	credentials := &lifecycleTestCredentials{sessions: projectPool}
 	newService := func(locker locking.Locker, credentials *lifecycleTestCredentials) *identity.UserService {
 		t.Helper()
-		service, err := identity.NewUserService(projectPool, credentials, integrationSystemAuthorizer{}, authorization, credentials, providers, identity.PasswordSecurity{Locker: locker, Sessions: projectPool})
+		service, err := identity.NewUserService(projectPool, credentials, integrationSystemAuthorizer{}, authorization, credentials, providers, locker)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -319,6 +319,48 @@ func TestUserLifecycleUsesPostgreSQLAndOpenFGA(t *testing.T) {
 			t.Fatal("enable did not restore the user with retained scoped access")
 		}
 	})
+	t.Run("failed deletion stays inactive until cleanup is retried", func(t *testing.T) {
+		tokenID := uuid.New()
+		if _, err := projectPool.CreateAPIToken(ctx, db.APITokenRecord{Status: db.APITokenActive,
+			ID: tokenID, UserID: firstUser, Name: "Active before deletion", CreatedAt: time.Now(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := projectPool.ActiveAPIToken(ctx, tokenID); err != nil {
+			t.Fatal(err)
+		}
+		failure := errors.New("credential cleanup unavailable")
+		credentials.before = func(context.Context) error { return failure }
+		defer func() { credentials.before = nil }()
+		if err := service.Delete(ctx, actor, firstUser); !errors.Is(err, failure) {
+			t.Fatal("deletion hid a failed cleanup")
+		}
+		if current, err := projectPool.UserByID(ctx, firstUser); err != nil || current.Status != db.IdentityStatusDeleting {
+			t.Fatalf("failed deletion state = %q, %v", current.Status, err)
+		}
+		if token, err := projectPool.APITokenByID(ctx, tokenID); err != nil || token.DisabledAt != nil {
+			t.Fatalf("pending deletion changed the credential's disabled timestamp: %v, %v", token.DisabledAt, err)
+		}
+		if _, err := projectPool.ActiveAPIToken(ctx, tokenID); !errors.Is(err, db.ErrAPITokenNotFound) {
+			t.Fatalf("credential of a deleting user = %v; want not found", err)
+		}
+		if _, err := service.Enable(ctx, actor, firstUser); !errors.Is(err, identity.ErrUserDeleting) {
+			t.Fatal("a user with deletion in progress could be re-enabled")
+		}
+		credentials.before = nil
+		if err := service.Delete(ctx, actor, firstUser); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := projectPool.UserByID(ctx, firstUser); !errors.Is(err, db.ErrUserNotFound) {
+			t.Fatal("retried deletion left the user present")
+		}
+		if _, err := projectPool.APITokenByID(ctx, tokenID); !errors.Is(err, db.ErrAPITokenNotFound) {
+			t.Fatalf("deleted user's credential = %v; want not found", err)
+		}
+		if members, err := authorization.ListGroupMembers(ctx, groupID); err != nil || len(members) != 0 {
+			t.Fatalf("group membership after deleting its member = %+v, %v; want empty", members, err)
+		}
+	})
 
 }
 
@@ -326,15 +368,20 @@ func TestUserLifecycleUsesPostgreSQLAndOpenFGA(t *testing.T) {
 // in users_integration_test.go. Session revocation still uses real PostgreSQL.
 type lifecycleTestCredentials struct {
 	identity.PasswordManager
-	sessions identity.SessionRevoker
+	sessions *db.Pool
 	before   func(context.Context) error
 }
 
-func (c *lifecycleTestCredentials) DeleteUserSessions(ctx context.Context, id uuid.UUID) error {
+func (c *lifecycleTestCredentials) RevokeBrowserSessions(ctx context.Context, user db.UserRecord) error {
+	id := user.ID
 	if c.before != nil {
 		if err := c.before(ctx); err != nil {
 			return err
 		}
 	}
 	return c.sessions.DeleteUserSessions(ctx, id)
+}
+
+func (c *lifecycleTestCredentials) DeleteUserCredentials(ctx context.Context, user db.UserRecord) error {
+	return c.RevokeBrowserSessions(ctx, user)
 }

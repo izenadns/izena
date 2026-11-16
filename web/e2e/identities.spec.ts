@@ -510,6 +510,8 @@ test('lets a system administrator manage a local user without redisplaying passw
   let currentUser = managedUser
   let createBody: unknown
   let updateBody: unknown
+  let deleted = false
+  let rejectDelete = true
   await page.route('**/api/v1/session', (route) =>
     route.fulfill({ json: session }),
   )
@@ -518,8 +520,21 @@ test('lets a system administrator manage a local user without redisplaying passw
     const url = new URL(request.url())
     if (request.method() === 'GET')
       return route.fulfill({
-        json: { items: [currentUser], total: 1, limit: 50, offset: 0 },
+        json: {
+          items: deleted ? [] : [currentUser],
+          total: deleted ? 0 : 1,
+          limit: 50,
+          offset: 0,
+        },
       })
+    if (request.method() === 'DELETE') {
+      if (rejectDelete) {
+        currentUser = { ...currentUser, status: 'deleting' }
+        return route.fulfill({ status: 503, json: problem(503) })
+      }
+      deleted = true
+      return route.fulfill({ status: 204 })
+    }
     if (request.method() === 'POST' && url.pathname.endsWith('/disable')) {
       currentUser = { ...currentUser, status: 'disabled' }
       return route.fulfill({ json: currentUser })
@@ -602,6 +617,31 @@ test('lets a system administrator manage a local user without redisplaying passw
     page.getByRole('heading', { name: 'Reset password' }),
   ).toHaveCount(0)
   await expect(page.getByRole('textbox', { name: 'New password' })).toHaveCount(
+    0,
+  )
+  await page.getByRole('button', { name: 'Delete', exact: true }).click()
+  const deletion = page.getByRole('dialog', { name: 'Delete Alice Updated?' })
+  await deletion
+    .getByRole('button', { name: 'Delete user', exact: true })
+    .click()
+  await expect(deletion.getByRole('alert')).toBeVisible()
+  expect(deleted).toBe(false)
+  await page.keyboard.press('Escape')
+  await expect(deletion).not.toBeVisible()
+  const row = page.getByRole('row', { name: /Alice Updated/ })
+  await expect(row.getByText('Deleting', { exact: true })).toBeVisible()
+  await expect(
+    row.getByRole('button', {
+      name: /^(Edit|Enable|Disable|Reset password|Grant)$/,
+    }),
+  ).toHaveCount(0)
+  await row.getByRole('button', { name: 'Delete', exact: true }).click()
+  rejectDelete = false
+  await deletion
+    .getByRole('button', { name: 'Delete user', exact: true })
+    .click()
+  await expect(deletion).not.toBeVisible()
+  await expect(page.getByRole('table').getByText('Alice Updated')).toHaveCount(
     0,
   )
 })

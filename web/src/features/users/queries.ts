@@ -83,3 +83,10 @@ export function useDisableUser() {
 export function useEnableUser() {
   return useUserStatusMutation('enable')
 }
+
+export function useDeleteUser() {
+  const queryClient = useQueryClient()
+  return generated.useDeleteUser({
+    mutation: { onSettled: () => invalidateAuthorizationQueries(queryClient) },
+  })
+}

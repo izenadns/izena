@@ -393,7 +393,7 @@ with updated_user as (
     update izena.api_tokens token
     set status = 'disabled', disabled_at = updated_user.disabled_at
     from updated_user
-    where updated_user.status in ('disabled', 'deleting')
+    where updated_user.status = 'disabled'
       and token.user_id = updated_user.id and token.status = 'active'
 )
 select id, email, normalized_email, display_name, status, must_change_password, created_at, updated_at, disabled_at, identity_provider, identity_provider_kind, upstream_key
