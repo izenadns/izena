@@ -1,3 +1,6 @@
+import type { Zone } from './api'
+import { isManagedRRType, rrTypeIdentity } from './record-types'
+
 type RRFieldKind = 'text' | 'number' | 'select'
 
 type RRField = {
@@ -47,7 +50,7 @@ const raw: RRSchema = {
       label: 'Presentation-format content',
       kind: 'text',
       rest: true,
-      placeholder: 'value exactly as PowerDNS stores it',
+      placeholder: 'value exactly as the provider stores it',
     },
   ],
   note: 'This type is not in the structured editor yet; the value is sent verbatim.',
@@ -255,6 +258,19 @@ const rrSchemas: Record<string, RRSchema> = {
       },
     ],
   },
+}
+
+export function supportsRecordCreation(type: string): boolean {
+  const identity = rrTypeIdentity(type)
+  return identity !== 'SOA' && Object.hasOwn(rrSchemas, identity)
+}
+
+export function creatableRecordTypes(capabilities: Zone['capabilities']) {
+  return (capabilities?.record_types ?? []).filter(
+    (type) =>
+      supportsRecordCreation(type) &&
+      !isManagedRRType(type, capabilities?.managed_record_types),
+  )
 }
 
 export function schemaFor(type: string): RRSchema {

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -21,12 +22,14 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/access"
 	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/audit"
 	"github.com/izenadns/izena/internal/auth/session"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/config"
+	connectorhost "github.com/izenadns/izena/internal/connector"
 	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/db/migrations"
 	"github.com/izenadns/izena/internal/dns"
@@ -35,7 +38,6 @@ import (
 	"github.com/izenadns/izena/internal/httpserver"
 	"github.com/izenadns/izena/internal/identity"
 	"github.com/izenadns/izena/internal/locking"
-	"github.com/izenadns/izena/internal/pdns"
 	"github.com/izenadns/izena/internal/secrets"
 	"github.com/izenadns/izena/internal/server"
 )
@@ -91,11 +93,6 @@ func TestEnvironmentAdministrationUsesPostgreSQLOpenFGAAndHTTP(t *testing.T) {
 	if pdnsURL == "" || pdnsAPIKey == "" {
 		t.Fatal("IZENA_PDNS_URL and IZENA_PDNS_API_KEY must be set for server integration")
 	}
-	upstreamClients, err := pdns.NewTransportPool(pdns.DefaultTransportPoolCapacity, pdns.DefaultMaxConcurrentRequests)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = upstreamClients.Close(context.Background()) })
 
 	adminID, memberID := uuid.New(), uuid.New()
 	admin := db.UserRecord{IdentityProvider: "local", IdentityProviderKind: "local", ID: adminID, Email: fmt.Sprintf("%s@example.test", adminID), NormalizedEmail: fmt.Sprintf("%s@example.test", adminID), DisplayName: "Integration admin", Status: "active"}
@@ -134,9 +131,19 @@ func TestEnvironmentAdministrationUsesPostgreSQLOpenFGAAndHTTP(t *testing.T) {
 		t.Fatalf("session.NewService() error = %v", err)
 	}
 	mutationLocker := browserMutationLocker{locker: locker, sessions: sessions}
-	serverService, err := server.NewService(pool, requestAuthorizer, authorization, mutationLocker, masterKey, server.ClientFactoryFunc(func(clientConfig pdns.Config) (server.Client, error) {
-		return upstreamClients.NewClient(clientConfig)
-	}), server.Options{})
+	dnsProvider, err := connectorhost.OpenBundled("izena-connector-powerdns.wasm", connectorhost.HTTPOptions{ActionTimeout: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dnsProvider.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = dnsProvider.Close(ctx) })
+	registry, err := server.NewRegistry(dnsProvider)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverService, err := server.NewService(pool, requestAuthorizer, authorization, mutationLocker, masterKey, registry)
 	if err != nil {
 		t.Fatalf("server.NewService() error = %v", err)
 	}
@@ -518,12 +525,15 @@ func TestEnvironmentAdministrationUsesPostgreSQLOpenFGAAndHTTP(t *testing.T) {
 		proxy.ServeHTTP(writer, request)
 	}))
 	t.Cleanup(proxyServer.Close)
-	fixtureClient, err := pdns.NewClient(pdns.Config{BaseURL: proxyServer.URL, ServerID: "localhost", APIKey: pdnsAPIKey})
+	fixtureClient, err := dnsProvider.Connect(connector.ConnectionConfig{
+		Settings: map[string]string{"base_url": proxyServer.URL},
+		Secrets:  map[string]string{"api_key": pdnsAPIKey},
+	})
 	if err != nil {
-		t.Fatalf("pdns.NewClient() error = %v", err)
+		t.Fatal(err)
 	}
 	zoneName := "integration-" + uuid.New().String() + "."
-	zoneCreate, err := fixtureClient.Do(ctx, http.MethodPost, []string{"zones"}, []byte(fmt.Sprintf(`{"name":%q,"kind":"Native","nameservers":[%q]}`, zoneName, "ns1."+zoneName)))
+	zoneCreate, err := requestPowerDNSFixture(ctx, proxyServer.URL, pdnsAPIKey, http.MethodPost, []string{"zones"}, []byte(fmt.Sprintf(`{"name":%q,"kind":"Native","nameservers":[%q]}`, zoneName, "ns1."+zoneName)))
 	if err != nil {
 		t.Fatalf("create fixture zone: %v", err)
 	}
@@ -531,14 +541,16 @@ func TestEnvironmentAdministrationUsesPostgreSQLOpenFGAAndHTTP(t *testing.T) {
 		t.Fatalf("create fixture zone status = %d", zoneCreate.StatusCode)
 	}
 	t.Cleanup(func() {
-		_, _ = fixtureClient.Do(ctx, http.MethodDelete, []string{"zones", zoneName}, nil)
+		_, _ = requestPowerDNSFixture(ctx, proxyServer.URL, pdnsAPIKey, http.MethodDelete, []string{"zones", zoneName}, nil)
 	})
 	siblingZone := "sibling-" + uuid.NewString() + "."
-	if response, err := fixtureClient.Do(ctx, http.MethodPost, []string{"zones"}, []byte(fmt.Sprintf(`{"name":%q,"kind":"Native","nameservers":[%q]}`, siblingZone, "ns1."+siblingZone))); err != nil || response.StatusCode != http.StatusCreated && response.StatusCode != http.StatusOK {
+	if response, err := requestPowerDNSFixture(ctx, proxyServer.URL, pdnsAPIKey, http.MethodPost, []string{"zones"}, []byte(fmt.Sprintf(`{"name":%q,"kind":"Native","nameservers":[%q]}`, siblingZone, "ns1."+siblingZone))); err != nil || response.StatusCode != http.StatusCreated && response.StatusCode != http.StatusOK {
 		t.Fatalf("create sibling fixture zone: response=%+v error=%v", response, err)
 	}
-	t.Cleanup(func() { _, _ = fixtureClient.Do(ctx, http.MethodDelete, []string{"zones", siblingZone}, nil) })
-	beforeZones, err := fixtureClient.Do(ctx, http.MethodGet, []string{"zones"}, nil)
+	t.Cleanup(func() {
+		_, _ = requestPowerDNSFixture(ctx, proxyServer.URL, pdnsAPIKey, http.MethodDelete, []string{"zones", siblingZone}, nil)
+	})
+	beforeZones, err := requestPowerDNSFixture(ctx, proxyServer.URL, pdnsAPIKey, http.MethodGet, []string{"zones"}, nil)
 	if err != nil {
 		t.Fatalf("read fixture zones before server detach: %v", err)
 	}
@@ -546,7 +558,37 @@ func TestEnvironmentAdministrationUsesPostgreSQLOpenFGAAndHTTP(t *testing.T) {
 	if response := do(http.MethodGet, missingServers, ""); response.Code != http.StatusNotFound {
 		t.Fatalf("list servers in missing environment: %d, want 404", response.Code)
 	}
-	serverBody := fmt.Sprintf(`{"name":"fixture","base_url":%q,"server_id":"localhost","api_key":%q}`, proxyServer.URL, pdnsAPIKey)
+	catalog := do(http.MethodGet, "/api/v1/server-providers", "")
+	var providers []api.ServerProvider
+	if catalog.Code != http.StatusOK || json.Unmarshal(catalog.Body.Bytes(), &providers) != nil ||
+		len(providers) != 1 || providers[0].Id != "powerdns-authoritative" {
+		t.Fatalf("provider catalog status = %d, providers = %d", catalog.Code, len(providers))
+	}
+	var credentialField *api.ServerProviderField
+	for i := range providers[0].Fields {
+		if providers[0].Fields[i].Key == "api_key" {
+			credentialField = &providers[0].Fields[i]
+		}
+	}
+	if credentialField == nil || !credentialField.Secret || !credentialField.WriteOnly ||
+		!credentialField.Editable || credentialField.DefaultValue != nil {
+		t.Fatal("provider catalog did not describe a write-only editable credential")
+	}
+	serversPath := "/api/v1/environments/" + environmentID + "/servers"
+	for _, body := range []string{
+		`{"name":"invalid","connection":{"provider":"unknown"}}`,
+		`{"name":"invalid","connection":{"provider":"powerdns-authoritative","settings":{"base_url":"https://dns.example.test","api_key":"fixture-only"}}}`,
+		`{"name":"invalid","base_url":"https://dns.example.test","connection":{"provider":"powerdns-authoritative"}}`,
+	} {
+		if rejected := do(http.MethodPost, serversPath, body); rejected.Code != http.StatusBadRequest {
+			t.Fatalf("invalid provider configuration status = %d, want 400", rejected.Code)
+		}
+	}
+	serverBody := fmt.Sprintf(`{"name":"fixture","connection":{"provider":"powerdns-authoritative","settings":{"base_url":%q},"secrets":{"api_key":%q}}}`, proxyServer.URL, pdnsAPIKey)
+	legacyBody := fmt.Sprintf(`{"name":"fixture","base_url":%q,"server_id":"localhost","api_key":%q}`, proxyServer.URL, pdnsAPIKey)
+	if response := do(http.MethodPost, serversPath, legacyBody); response.Code != http.StatusBadRequest {
+		t.Fatalf("legacy server creation status = %d, want 400", response.Code)
+	}
 	if response := do(http.MethodPost, missingServers, serverBody); response.Code != http.StatusNotFound {
 		t.Fatalf("create server in missing environment: %d, want 404", response.Code)
 	}
@@ -569,10 +611,16 @@ func TestEnvironmentAdministrationUsesPostgreSQLOpenFGAAndHTTP(t *testing.T) {
 		t.Fatalf("created server = %+v, want a passed initial connection test", createdServer)
 	}
 	assertAuditEvent(serverResponse, audit.ActionServerCreate)
+	if response := do(http.MethodPatch, serversPath+"/"+createdServer.ID, `{"name":"changed","api_key":"request-only-placeholder"}`); response.Code != http.StatusBadRequest {
+		t.Fatalf("legacy server update status = %d, want 400", response.Code)
+	}
 	// Two Izena connections deliberately address the same live PowerDNS zone.
 	// A grant on one connection must not authorize the other one.
 	otherServer, err := serverService.Create(ctx, adminPrincipal, parsedEnvironmentID, server.CreateInput{
-		Name: "same-zone-other-connection", BaseURL: proxyServer.URL, ServerID: "localhost", APIKey: pdnsAPIKey,
+		Name: "same-zone-other-connection", Connection: server.ProviderConfiguration{
+			Provider: "powerdns-authoritative", Settings: map[string]string{"base_url": proxyServer.URL},
+			Secrets: map[string]string{"api_key": pdnsAPIKey},
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -609,9 +657,23 @@ func TestEnvironmentAdministrationUsesPostgreSQLOpenFGAAndHTTP(t *testing.T) {
 	t.Cleanup(func() {
 		_ = authorization.DeleteEnvironmentGrant(ctx, memberPrincipal, authz.RelationAdmin, environmentID, []authz.ZoneTarget{selectedTarget})
 	})
-	selectedPath := "/api/v1/environments/" + environmentID + "/servers/" + createdServer.ID + "/zones/" + zoneName
-	if response := doAs(memberPrincipal, http.MethodGet, selectedPath, ""); response.Code != http.StatusOK {
-		t.Fatalf("selected zone read = %d, want 200", response.Code)
+	discoveryServerPath := "/api/v1/environments/" + environmentID + "/servers/" + createdServer.ID
+	capabilitiesPath := discoveryServerPath + "/capabilities"
+	discovery := do(http.MethodGet, capabilitiesPath, "")
+	var discovered api.ServerCapabilities
+	if discovery.Code != http.StatusOK || json.Unmarshal(discovery.Body.Bytes(), &discovered) != nil ||
+		discovered.Provider != "powerdns-authoritative" || len(discovered.ZoneKinds) != 3 || !discovered.CustomRecordTypes {
+		t.Fatalf("server capabilities = %d, %+v", discovery.Code, discovered)
+	}
+	if response := doAs(memberPrincipal, http.MethodGet, capabilitiesPath, ""); response.Code != http.StatusNotFound {
+		t.Fatalf("selected-zone principal server capabilities = %d, want 404", response.Code)
+	}
+	selectedPath := discoveryServerPath + "/zones/" + zoneName
+	var selectedZone api.Zone
+	if response := doAs(memberPrincipal, http.MethodGet, selectedPath, ""); response.Code != http.StatusOK ||
+		json.Unmarshal(response.Body.Bytes(), &selectedZone) != nil || selectedZone.Capabilities == nil ||
+		!selectedZone.Capabilities.Dnssec.Inspect || len(selectedZone.Capabilities.RecordTypes) == 0 {
+		t.Fatalf("selected zone read = %d, capabilities = %+v", response.Code, selectedZone.Capabilities)
 	}
 	// Parent reads and standard inventories expose only the granted hierarchy.
 	assertHierarchy := func(t *testing.T, request func(string) *httptest.ResponseRecorder, serverCount int, serverRole, zoneRole string, exactZone bool) {
@@ -769,7 +831,7 @@ func TestEnvironmentAdministrationUsesPostgreSQLOpenFGAAndHTTP(t *testing.T) {
 		name := "alias-delete-" + uuid.NewString() + "."
 		nameservers := []string{"ns1." + name}
 		zone, err := zoneService.CreateZone(ctx, adminPrincipal, parsedEnvironmentID, createdServerID, dns.ZoneCreateInput{
-			Name: name, Kind: "native", Nameservers: &nameservers,
+			Name: name, Kind: "native", Settings: map[string][]string{"nameservers": nameservers},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -808,12 +870,16 @@ func TestEnvironmentAdministrationUsesPostgreSQLOpenFGAAndHTTP(t *testing.T) {
 	mutationZones := []string{mutationNative, mutationPrimary, mutationSecondary}
 	t.Cleanup(func() {
 		for _, name := range mutationZones {
-			_, _ = fixtureClient.Do(ctx, http.MethodDelete, []string{"zones", name}, nil)
+			_, _ = requestPowerDNSFixture(ctx, proxyServer.URL, pdnsAPIKey, http.MethodDelete, []string{"zones", name}, nil)
 		}
 	})
 	createMutationZone := func(name, kind, nameservers string) *httptest.ResponseRecorder {
 		t.Helper()
-		response := do(http.MethodPost, "/api/v1/environments/"+environmentID+"/servers/"+createdServer.ID+"/zones", fmt.Sprintf(`{"name":%q,"kind":%q,"nameservers":[%q]}`, name, kind, nameservers))
+		key := "nameservers"
+		if kind == "secondary" {
+			key = "transfer_primaries"
+		}
+		response := do(http.MethodPost, "/api/v1/environments/"+environmentID+"/servers/"+createdServer.ID+"/zones", fmt.Sprintf(`{"name":%q,"kind":%q,"settings":{%q:[%q]}}`, name, kind, key, nameservers))
 		if response.Code != http.StatusCreated || !strings.Contains(response.Body.String(), name) || !strings.Contains(response.Body.String(), fmt.Sprintf(`"kind":%q`, kind)) {
 			t.Fatalf("create %s zone status = %d; body = %s", kind, response.Code, response.Body.String())
 		}
@@ -839,14 +905,14 @@ func TestEnvironmentAdministrationUsesPostgreSQLOpenFGAAndHTTP(t *testing.T) {
 			if response.Code != http.StatusOK {
 				t.Fatalf("keep secondary = %d", response.Code)
 			}
-		} else if response.Code != http.StatusUnprocessableEntity || !strings.Contains(response.Body.String(), "secondary_conversion_unsupported") {
+		} else if response.Code != http.StatusUnprocessableEntity || !strings.Contains(response.Body.String(), "requires transfer primaries") {
 			t.Fatalf("kind-only secondary conversion = %d, want documented rejection", response.Code)
 		}
 		if target.id == mutationSecondary {
 			assertAuditEvent(response, audit.ActionZoneUpdate)
 		} else {
 			var status, errorCode string
-			if err := pool.QueryRow(ctx, "select status, error_code from izena.audit_events where request_id = $1 and action = $2", response.Header().Get(httpserver.RequestIDHeader), audit.ActionZoneUpdate).Scan(&status, &errorCode); err != nil || status != string(audit.StatusFailed) || errorCode != "secondary_conversion_unsupported" {
+			if err := pool.QueryRow(ctx, "select status, error_code from izena.audit_events where request_id = $1 and action = $2", response.Header().Get(httpserver.RequestIDHeader), audit.ActionZoneUpdate).Scan(&status, &errorCode); err != nil || status != string(audit.StatusFailed) || errorCode != "dns_provider_unsupported" {
 				t.Fatalf("rejected transition audit status/code = %q/%q, %v", status, errorCode, err)
 			}
 		}
@@ -857,7 +923,7 @@ func TestEnvironmentAdministrationUsesPostgreSQLOpenFGAAndHTTP(t *testing.T) {
 			}
 		}
 		requestsMu.Unlock()
-		upstream, err := fixtureClient.Do(ctx, http.MethodGet, []string{"zones", target.id}, nil)
+		upstream, err := requestPowerDNSFixture(ctx, proxyServer.URL, pdnsAPIKey, http.MethodGet, []string{"zones", target.id}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1041,7 +1107,9 @@ func TestEnvironmentAdministrationUsesPostgreSQLOpenFGAAndHTTP(t *testing.T) {
 	}
 	recoveryZone := "recovery-" + uuid.NewString() + "."
 	createMutationZone(recoveryZone, "native", "ns1."+recoveryZone)
-	t.Cleanup(func() { _, _ = fixtureClient.Do(ctx, http.MethodDelete, []string{"zones", recoveryZone}, nil) })
+	t.Cleanup(func() {
+		_, _ = requestPowerDNSFixture(ctx, proxyServer.URL, pdnsAPIKey, http.MethodDelete, []string{"zones", recoveryZone}, nil)
+	})
 	recoveryPath := "/api/v1/environments/" + environmentID + "/servers/" + createdServer.ID + "/zones/" + recoveryZone
 	recoveryTarget := authz.ZoneTarget{ServerID: createdServer.ID, ZoneID: recoveryZone}
 	t.Cleanup(func() {
@@ -1069,7 +1137,7 @@ func TestEnvironmentAdministrationUsesPostgreSQLOpenFGAAndHTTP(t *testing.T) {
 	if response := do(http.MethodDelete, recoveryPath, ""); response.Code != http.StatusNoContent {
 		t.Fatalf("delete retained upstream zone = %d, want 204", response.Code)
 	}
-	if _, err := fixtureClient.GetZone(ctx, recoveryZone); !errors.Is(err, pdns.ErrNotFound) {
+	if _, err := fixtureClient.GetZone(ctx, recoveryZone); !errors.Is(err, connector.ErrNotFound) {
 		t.Fatalf("zone should actually be gone: %v", err)
 	}
 	if allowed, err := authorization.CheckZone(ctx, memberPrincipal, authz.RelationViewer, environmentID, recoveryTarget); err != nil || allowed {
@@ -1103,7 +1171,7 @@ func TestEnvironmentAdministrationUsesPostgreSQLOpenFGAAndHTTP(t *testing.T) {
 	} else {
 		assertAuditEvent(response, audit.ActionServerTest)
 	}
-	if response := do(http.MethodPatch, "/api/v1/environments/"+environmentID+"/servers/"+createdServer.ID, fmt.Sprintf(`{"api_key":%q}`, pdnsAPIKey)); response.Code != http.StatusOK {
+	if response := do(http.MethodPatch, "/api/v1/environments/"+environmentID+"/servers/"+createdServer.ID, fmt.Sprintf(`{"connection":{"provider":"powerdns-authoritative","secrets":{"api_key":%q}}}`, pdnsAPIKey)); response.Code != http.StatusOK {
 		t.Fatalf("rotate server key status = %d; body = %s", response.Code, response.Body.String())
 	} else {
 		assertAuditEvent(response, audit.ActionServerUpdate)
@@ -1160,7 +1228,7 @@ func TestEnvironmentAdministrationUsesPostgreSQLOpenFGAAndHTTP(t *testing.T) {
 	if response := do(http.MethodGet, "/api/v1/environments/"+environmentID+"/servers/"+createdServer.ID, ""); response.Code != http.StatusNotFound {
 		t.Fatalf("get detached server status = %d; body = %s", response.Code, response.Body.String())
 	}
-	afterZones, err := fixtureClient.Do(ctx, http.MethodGet, []string{"zones"}, nil)
+	afterZones, err := requestPowerDNSFixture(ctx, proxyServer.URL, pdnsAPIKey, http.MethodGet, []string{"zones"}, nil)
 	if err != nil {
 		t.Fatalf("read fixture zones after server detach: %v", err)
 	}
@@ -1188,4 +1256,35 @@ type auditFinalizeFailureStore struct{ *db.Pool }
 
 func (auditFinalizeFailureStore) FinalizeAuditEvent(context.Context, uuid.UUID, db.AuditEventFinalization) (db.AuditEventRecord, error) {
 	return db.AuditEventRecord{}, audit.ErrAuditFinalization
+}
+
+type powerDNSFixtureResponse struct {
+	StatusCode int
+	Body       []byte
+}
+
+func requestPowerDNSFixture(ctx context.Context, base, key, method string, parts []string, payload []byte) (powerDNSFixtureResponse, error) {
+	endpoint := base + "/api/v1/servers/localhost"
+	for _, part := range parts {
+		endpoint += "/" + url.PathEscape(part)
+	}
+	request, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return powerDNSFixtureResponse{}, err
+	}
+	request.Header.Set("X-API-Key", key)
+	if len(payload) != 0 {
+		request.Header.Set("Content-Type", "application/json")
+	}
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	response, err := client.Do(request)
+	if err != nil {
+		return powerDNSFixtureResponse{}, err
+	}
+	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return powerDNSFixtureResponse{}, fmt.Errorf("PowerDNS fixture status %d", response.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, 4<<20))
+	return powerDNSFixtureResponse{StatusCode: response.StatusCode, Body: body}, err
 }

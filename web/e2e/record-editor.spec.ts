@@ -1,3 +1,5 @@
+import type { RRsetRecordInput } from '../src/lib/api/openapi.gen'
+import { zoneCapabilities } from './helpers/dns-capabilities'
 import { expect, test } from '@playwright/test'
 import { mockSystemCapabilities } from './helpers/application'
 
@@ -29,7 +31,7 @@ async function editor(
         name: string
         type: string
         ttl: number
-        records: { content: string; disabled: boolean }[]
+        records: RRsetRecordInput[]
         comments: typeof originalComments
       }
     | undefined
@@ -43,23 +45,33 @@ async function editor(
     id: serverId,
     environment_id: environmentId,
     name: 'Primary DNS',
-    base_url: 'https://dns.example.test',
-    server_id: 'localhost',
+    provider: 'fixture',
+    provider_name: 'Fixture DNS',
+    settings: {},
     last_test_status: 'passed',
-    api_key_configured: true,
-    ca_bundle_configured: false,
+    credential_configured: true,
+    configured_fields: [],
   }
   const zone = {
     role: 'owner',
     id: zoneId,
     name: zoneId,
     kind: 'native',
+    capabilities: zoneCapabilities('native'),
     rrsets: [
       {
         name: type === 'SOA' ? zoneId : owner,
         type,
         ttl: 300,
-        records: [{ content, disabled: type !== 'SOA' }],
+        records: [
+          {
+            content,
+            disabled: type !== 'SOA',
+            ...(type === 'SOA'
+              ? {}
+              : { options: { disabled: { boolean: true } } }),
+          },
+        ],
         comments: type === 'SOA' ? [] : comments,
       },
     ],
@@ -92,7 +104,7 @@ async function editor(
     route.fulfill({ json: server }),
   )
   await page.route(`**${prefix}/servers/${serverId}/zones`, (route) =>
-    route.fulfill({ json: [zone] }),
+    route.fulfill({ json: { items: [zone] } }),
   )
   await page.route(`**${zonePath}`, (route) => route.fulfill({ json: zone }))
   await page.route(`**${zonePath}/dnssec`, (route) =>
@@ -171,14 +183,8 @@ test('comment edits preserve multiline text and each duplicate comment attributi
   ])
 })
 
-for (const { timing, draftType } of [
-  { timing: 'already present', draftType: 'A' },
-  { timing: 'created while editing', draftType: 'A' },
-  { timing: 'already present', draftType: 'TYPE1' },
-] as const) {
-  test(`new RRset preserves an existing RRset ${timing}${draftType === 'A' ? '' : ' through a numeric alias'}`, async ({
-    page,
-  }) => {
+for (const timing of ['already present', 'created while editing']) {
+  test(`new RRset preserves an existing RRset ${timing}`, async ({ page }) => {
     const { dialog, submitted } = await editor(
       page,
       'A',
@@ -192,6 +198,7 @@ for (const { timing, draftType } of [
           json: {
             id: zoneId,
             name: zoneId,
+            capabilities: zoneCapabilities('native'),
             rrsets: [
               {
                 name: zoneId,
@@ -205,21 +212,7 @@ for (const { timing, draftType } of [
         }),
       )
     await dialog.getByLabel('Owner name', { exact: true }).fill(duplicateOwner)
-    if (draftType !== 'A') {
-      await dialog
-        .getByRole('combobox', { name: 'Record type', exact: true })
-        .click()
-      await page
-        .getByRole('option', { name: 'Other / raw', exact: true })
-        .click()
-      await dialog
-        .getByLabel('Custom record type', { exact: true })
-        .fill(draftType)
-    }
-    const contentField = dialog.getByLabel(
-      draftType === 'A' ? 'IPv4 address' : 'Presentation-format content',
-      { exact: true },
-    )
+    const contentField = dialog.getByLabel('IPv4 address', { exact: true })
     await contentField.fill('192.0.2.99')
     await dialog
       .getByRole('button', { name: 'Create RRset', exact: true })
@@ -232,67 +225,17 @@ for (const { timing, draftType } of [
   })
 }
 
-for (const { type, content } of [
-  {
-    type: 'TYPE6',
-    content: 'ns.example.test. hostmaster.example.test. 1 3600 600 86400 300',
-  },
-  { type: 'TYPE48', content: '257 3 13 AQID' },
-]) {
-  test(`new RRset rejects the managed numeric alias ${type}`, async ({
-    page,
-  }) => {
-    const { dialog, submitted } = await editor(
-      page,
-      'A',
-      '192.0.2.10',
-      'create',
-    )
-    await dialog.getByLabel('Owner name', { exact: true }).fill('@')
-    await dialog
-      .getByRole('combobox', { name: 'Record type', exact: true })
-      .click()
-    await page.getByRole('option', { name: 'Other / raw', exact: true }).click()
-    const customType = dialog.getByLabel('Custom record type', { exact: true })
-    await customType.fill(type)
-    await dialog
-      .getByLabel('Presentation-format content', { exact: true })
-      .fill(content)
-    await dialog
-      .getByRole('button', { name: 'Create RRset', exact: true })
-      .click()
-    await expect(customType).toHaveAttribute('aria-invalid', 'true')
-    await expect(
-      dialog.getByText('This record type is managed by PowerDNS.', {
-        exact: true,
-      }),
-    ).toBeVisible()
-    expect(submitted()).toBeUndefined()
-  })
-}
-
-test('new RRset accepts an unknown private numeric type', async ({ page }) => {
-  const { dialog, submitted } = await editor(page, 'A', '192.0.2.10', 'create')
-  await dialog.getByLabel('Owner name', { exact: true }).fill('private')
+test('new RRset offers only record types Izena can create', async ({
+  page,
+}) => {
+  const { dialog } = await editor(page, 'A', '192.0.2.10', 'create')
   await dialog
     .getByRole('combobox', { name: 'Record type', exact: true })
     .click()
-  await page.getByRole('option', { name: 'Other / raw', exact: true }).click()
-  await dialog
-    .getByLabel('Custom record type', { exact: true })
-    .fill('TYPE65280')
-  await dialog
-    .getByLabel('Presentation-format content', { exact: true })
-    .fill('\\# 4 01020304')
-  await dialog
-    .getByRole('button', { name: 'Create RRset', exact: true })
-    .click()
-  await expect(dialog).not.toBeVisible()
-  expect(submitted()).toMatchObject({
-    name: 'private.example.test.',
-    type: 'TYPE65280',
-    records: [{ content: '\\# 4 01020304', disabled: false }],
-  })
+  await expect(
+    page.getByRole('option', { name: /^(Other|DNSKEY|DS|SOA)/ }),
+  ).toHaveCount(0)
+  await expect(page.getByRole('option', { name: /^A / })).toBeVisible()
 })
 
 for (const record of [
@@ -344,7 +287,7 @@ for (const record of [
       .click()
     await expect(dialog).not.toBeVisible()
     expect(submitted()?.records).toEqual([
-      { content: record.expected, disabled: false },
+      { content: record.expected, options: { disabled: { boolean: false } } },
     ])
   })
 }
@@ -366,7 +309,14 @@ test('new RRset locks its draft while checking current zone data', async ({
   await page.route(`**${zonePath}`, async (route) => {
     startRead()
     await released
-    await route.fulfill({ json: { id: zoneId, name: zoneId, rrsets: [] } })
+    await route.fulfill({
+      json: {
+        id: zoneId,
+        name: zoneId,
+        capabilities: zoneCapabilities('native'),
+        rrsets: [],
+      },
+    })
   })
   await dialog
     .getByRole('button', { name: 'Create RRset', exact: true })
@@ -427,7 +377,7 @@ test('new RRset keeps its draft when the existence check fails and can retry', a
     .click()
   await expect(dialog).not.toBeVisible()
   expect(submitted()?.records).toEqual([
-    { content: '192.0.2.99', disabled: false },
+    { content: '192.0.2.99', options: { disabled: { boolean: false } } },
   ])
 })
 
@@ -479,7 +429,10 @@ test('structured SRV fields keep their identity while cleared or completed out o
     .click()
   await expect(dialog).not.toBeVisible()
   expect(submitted()?.records).toEqual([
-    { content: '12 0 65535 host.example.test.', disabled: true },
+    {
+      content: '12 0 65535 host.example.test.',
+      options: { disabled: { boolean: true } },
+    },
   ])
   expect(submitted()?.comments).toEqual(originalComments)
 })
@@ -508,7 +461,7 @@ test('multi-chunk TXT remains raw and survives a TTL-only edit verbatim', async 
     .click()
   await expect(dialog).not.toBeVisible()
   expect(submitted()?.records).toEqual([
-    { content: '"one" "two"', disabled: true },
+    { content: '"one" "two"', options: { disabled: { boolean: true } } },
   ])
   expect(submitted()?.ttl).toBe(600)
 })
@@ -574,8 +527,14 @@ test('validation focuses the actual invalid field in a later record without chan
     .click()
   await expect(dialog).not.toBeVisible()
   expect(submitted()?.records).toEqual([
-    { content: '10 0 443 host.example.test.', disabled: true },
-    { content: '20 0 8443 other.example.test.', disabled: false },
+    {
+      content: '10 0 443 host.example.test.',
+      options: { disabled: { boolean: true } },
+    },
+    {
+      content: '20 0 8443 other.example.test.',
+      options: { disabled: { boolean: false } },
+    },
   ])
 })
 
@@ -597,7 +556,7 @@ for (const record of [
       .click()
     await expect(dialog).not.toBeVisible()
     expect(submitted()?.records).toEqual([
-      { content: record.content, disabled: true },
+      { content: record.content, options: { disabled: { boolean: true } } },
     ])
   })
 }
@@ -673,7 +632,12 @@ for (const record of [
       .click()
     await expect(dialog).not.toBeVisible()
     expect(submitted()?.records).toEqual([
-      { content: record.content, disabled: record.type !== 'SOA' },
+      {
+        content: record.content,
+        ...(record.type === 'SOA'
+          ? {}
+          : { options: { disabled: { boolean: true } } }),
+      },
     ])
   })
 }
@@ -696,7 +660,9 @@ for (const content of [
       .getByRole('button', { name: 'Replace RRset', exact: true })
       .click()
     await expect(dialog).not.toBeVisible()
-    expect(submitted()?.records).toEqual([{ content, disabled: true }])
+    expect(submitted()?.records).toEqual([
+      { content, options: { disabled: { boolean: true } } },
+    ])
   })
 }
 
@@ -712,6 +678,6 @@ test('raw escaped TXT editing preserves escape layers and chunk boundaries', asy
     .click()
   await expect(dialog).not.toBeVisible()
   expect(submitted()?.records).toEqual([
-    { content: '"a\\"bx" "two"', disabled: true },
+    { content: '"a\\"bx" "two"', options: { disabled: { boolean: true } } },
   ])
 })

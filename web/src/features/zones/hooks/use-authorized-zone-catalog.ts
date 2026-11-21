@@ -14,8 +14,15 @@ export function useAuthorizedZoneCatalog(
       server_name: server.name,
       zone,
     })),
+    servers: workspace.servers,
     isPending: enabled && Boolean(environmentId) && pending,
     isError: enabled && Boolean(error),
     partial: workspace.zonesPartial,
+    pagination: workspace.pagination(),
+    retry: () => {
+      if (workspace.serversQuery.isError) void workspace.serversQuery.refetch()
+      for (const query of workspace.zoneQueries)
+        if (query.isError) void query.refetch()
+    },
   }
 }

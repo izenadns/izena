@@ -94,8 +94,9 @@ set status = $1,
     completed_at = $4,
     environment_id = coalesce(audit_events.environment_id, $5::uuid),
     server_id = coalesce(audit_events.server_id, $6::uuid),
-    zone_id = coalesce(audit_events.zone_id, $7::text)
-where id = $8
+    zone_id = coalesce(audit_events.zone_id, $7::text),
+    resource_id = coalesce(audit_events.resource_id, $8::text)
+where id = $9
   and audit_events.status = 'started'
 returning id, environment_id, actor_kind, actor_id, action, resource_type, resource_id,
     server_id, zone_id, rrset_name, rrset_type, status, request_id, details,
@@ -110,6 +111,7 @@ type FinalizeAuditEventParams struct {
 	EnvironmentID pgtype.UUID        `json:"environment_id"`
 	ServerID      pgtype.UUID        `json:"server_id"`
 	ZoneID        pgtype.Text        `json:"zone_id"`
+	ResourceID    pgtype.Text        `json:"resource_id"`
 	ID            pgtype.UUID        `json:"id"`
 }
 
@@ -122,6 +124,7 @@ func (q *Queries) FinalizeAuditEvent(ctx context.Context, arg FinalizeAuditEvent
 		arg.EnvironmentID,
 		arg.ServerID,
 		arg.ZoneID,
+		arg.ResourceID,
 		arg.ID,
 	)
 	var i IzenaAuditEvent

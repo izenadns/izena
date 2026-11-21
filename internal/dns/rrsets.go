@@ -19,15 +19,16 @@ const (
 	maxRRsetTTL                 = int64(2147483647)
 )
 
-// RRsetReplaceInput is the complete RRset a caller wants PowerDNS to own.
+// RRsetReplaceInput is the complete RRset a caller wants the provider to own.
 // The application never stores this state locally; it is validated and sent
 // to the authoritative server as one replacement operation.
 type RRsetReplaceInput struct {
-	Name     string
-	Type     string
-	TTL      int64
-	Records  []Record
-	Comments []Comment
+	Name         string
+	Type         string
+	TTL          int64
+	AutomaticTTL bool
+	Records      []Record
+	Comments     []Comment
 }
 
 func validateRRsetReplaceInput(input RRsetReplaceInput) (RRsetReplaceInput, error) {
@@ -35,7 +36,7 @@ func validateRRsetReplaceInput(input RRsetReplaceInput) (RRsetReplaceInput, erro
 	if err != nil {
 		return RRsetReplaceInput{}, err
 	}
-	if input.TTL < 0 || input.TTL > maxRRsetTTL {
+	if input.TTL < 0 || input.TTL > maxRRsetTTL || input.AutomaticTTL && input.TTL != 0 {
 		return RRsetReplaceInput{}, ErrZoneInput
 	}
 	if len(input.Records) == 0 || len(input.Records) > maxRRsetRecords || len(input.Comments) > maxRRsetComments {

@@ -3,8 +3,8 @@
 ## Purpose and authority
 
 Izena is a self-hosted web application and public API for administering
-PowerDNS Authoritative. It adds centralized authentication, authorization,
-server management, and auditability while leaving DNS ownership in PowerDNS.
+authoritative DNS. It adds centralized authentication, authorization,
+connection management, and auditability while leaving DNS ownership upstream.
 
 This file is the repository-wide operating contract for coding agents. Follow
 more specific `AGENTS.md` files only within their subtree. The root
@@ -23,8 +23,8 @@ machine-local material.
 - Embedded Dex for identity and OpenFGA for authorization (not separate
   production services; no production Node.js server).
 - PostgreSQL for Izena application state.
-- PowerDNS Authoritative as the managed DNS provider; it remains the source of
-  truth for DNS data.
+- Bundled Wasm DNS connectors behind a shared connector interface; each
+  connected provider remains the source of truth for DNS data.
 - Toolchains and package managers are locked by committed project files
   (`go.mod`, frontend lockfiles, Dockerfiles). Use the root `Makefile` as the
   workflow entrypoint.
@@ -34,6 +34,7 @@ machine-local material.
 Use the root `Makefile` as the workflow authority (`make help` lists targets):
 
 - `make bootstrap` — check toolchains and install locked frontend dependencies
+- `make prepare-connectors` — fetch, verify, and stage connector release artifacts
 - `make generate` / `make generate-check` — regenerate committed generated sources
 - `make fmt` / `make fmt-check`, `make lint`, `make security` — format and static checks
 - `make test`, `make test-integration`, `make test-e2e` — unit, integration, and browser tests
@@ -46,17 +47,17 @@ relevant check before broader suites.
 
 ## Durable architecture
 
-- PowerDNS Authoritative is the source of truth for zones, RRsets, DNSSEC
+- The connected DNS provider is the source of truth for zones, DNS records, DNSSEC
   state, and authoritative DNS behavior. This avoids split-brain state and
   makes Izena an administration layer rather than a second DNS control plane.
 - Do not add Izena shadow DNS tables, desired-state models, changesets,
   snapshots, reconciliation, drift detection, or automatic DNS rollback.
-- The production topology is one Go application plus PostgreSQL and the
-  PowerDNS servers it manages.
+- The production topology is one Go application and the DNS providers it
+  manages. Izena uses PostgreSQL.
 - The production application embeds the browser client, Dex identity
   implementation, and OpenFGA authorization engine. Do not turn them into
   separately deployed services or add a production Node.js server.
-- PostgreSQL stores Izena application state, not a copy of PowerDNS DNS state.
+- The application database stores Izena state. DNS state lives with the provider.
 - Audit events retain historical identifiers and captured names independently
   of live resources. Do not add foreign keys from audit events to those resources.
 - The browser uses the same public API as other clients. Do not create a
@@ -68,12 +69,24 @@ relevant check before broader suites.
 
 - Keep transport handlers thin. They validate and translate protocol data,
   call application services, and map results back to the transport.
-- Handlers do not query PostgreSQL or call PowerDNS directly.
+- Handlers do not query the application database or contact DNS providers directly.
 - Application and domain code do not depend on generated API types or vendor
   implementation packages.
-- Isolate Dex, OpenFGA, and the PowerDNS HTTP wire contract behind dedicated
-  project-owned adapters. No other package imports their implementation
-  details.
+- Isolate Dex and OpenFGA behind dedicated adapters.
+- Izena owns application workflows, authorization, and presentation. Its
+  backend uses the shared connector interface for DNS data and operations and
+  exposes the results through the public API. Izena bundles versioned Wasm
+  artifacts and supplies an origin-bound HTTP interface to each connector.
+- Each connector owns the translation between the shared interface and its
+  provider. It obtains, combines, and normalizes upstream data, applies
+  provider-specific validation, and translates upstream operations and errors.
+- Every capability describes what the connector can deliver for the requested
+  connection or resource. Before reporting a capability as unsupported, check
+  the provider interfaces that could fulfill it within the shared interface
+  and runtime limits. Distinguish unsupported operations from failed or
+  incomplete reads.
+  Exercise provider mappings in connector tests and equivalent connector results
+  in Izena tests.
 - Never read or write Dex or OpenFGA internal tables from application code.
 - Dex owns the browser authentication lifecycle. Izena may retain a CSRF/user
   binding, but must not add independent session expiry or retain OAuth tokens
@@ -161,32 +174,31 @@ relevant check before broader suites.
 ## Security and data handling
 
 - Never log, audit, commit, expose in errors, or place in fixtures: passwords or
-  password hashes; PowerDNS API keys; service-account token secrets or hashes;
+  password hashes; DNS provider credentials; service-account token secrets or hashes;
   session tokens or hashes; CSRF secrets; OIDC codes or tokens; encryption
   master keys; or database passwords. The local `make dev` session may display
-  its disposable bootstrap password and PowerDNS API key in its terminal logs;
+  its disposable bootstrap password and provider credentials in its terminal logs;
   never commit those values.
-- Store PowerDNS credentials encrypted and expose them as write-only values.
+- Store DNS provider credentials encrypted and expose them as write-only values.
 - Construct logs and audit events from explicit non-secret fields. Do not log
   request bodies, credentials, or arbitrary dependency errors, and do not rely
-  on keyword or regex redaction to make them safe. Preserve PowerDNS API
-  rejection reasons as diagnostics.
+  on keyword or regex redaction to make them safe. Preserve sanitized DNS provider rejection reasons as diagnostics.
 - Do not add a production TLS verification bypass.
 - Do not expose Dex administrative gRPC or OpenFGA network APIs.
 - Validate server URLs and other trust-boundary input before use.
 - Give authentication, authorization, secrets, migrations, dependencies, and
   release changes focused security review and tests.
 
-## PowerDNS integration
+## DNS provider integration
 
-- Use persisted server configuration and authenticate with `X-API-Key`.
-- Do not follow redirects while carrying a PowerDNS API key.
+- Use persisted connection settings and the connector's declared credentials.
+- Keep credential-bearing requests bound to the connection's origin and reject redirects.
 - Do not automatically retry mutations.
-- Treat PowerDNS zone identifiers as opaque.
-- Replace or delete complete RRsets rather than mutating individual record
-  fragments.
-- Read current DNS state from PowerDNS after client-driven cache invalidation or
-  refresh; do not persist it as application state.
+- Treat provider zone and record identifiers as opaque.
+- For providers that use RRsets, replace or delete the whole RRset. For providers
+  that use individual records, address each record by its provider ID.
+- Read current DNS state from the provider after client-driven cache invalidation
+  or refresh.
 
 ## Working discipline
 

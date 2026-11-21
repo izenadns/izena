@@ -124,8 +124,8 @@ func (r *Runtime) serverEnvironment(ctx context.Context, serverID string) (strin
 	if err != nil || id == uuid.Nil || id.String() != serverID {
 		return "", ErrInvalidResource
 	}
-	environment, err := r.pool.PDNSServerEnvironment(ctx, id)
-	if errors.Is(err, db.ErrPDNSServerNotFound) {
+	environment, err := r.pool.ServerEnvironment(ctx, id)
+	if errors.Is(err, db.ErrServerNotFound) {
 		return "", nil
 	}
 	if err != nil {

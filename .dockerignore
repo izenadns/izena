@@ -17,8 +17,11 @@
 /web/playwright-report/
 /web/test-results/
 
-# Generated build-time web embed output
+# Build-time embed files
 /internal/webassets/assets/build/
+/internal/connector/assets/build/
+/connectors/*.wasm
+/connectors/*.wasm.*
 
 # Local development state and secrets
 /.local/

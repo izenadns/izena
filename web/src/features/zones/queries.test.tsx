@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 import { queryKeys } from '@/lib/query/query-keys'
 import {
   useDeleteZone,
-  useNotifyZone,
+  useZoneAction,
   useReplaceRRset,
   zonesQueryOptions,
 } from './queries'
@@ -68,7 +68,7 @@ describe('zone mutations', () => {
           name: 'www.example.test.',
           type: 'A',
           ttl: 300,
-          records: [{ content: '192.0.2.10', disabled: false }],
+          records: [{ content: '192.0.2.10' }],
           comments: [],
         },
       })
@@ -153,12 +153,13 @@ describe('DNS workflow invalidation', () => {
     const wrapper = ({ children }: { children: ReactNode }) => (
       <QueryClientProvider client={client}>{children}</QueryClientProvider>
     )
-    const { result } = renderHook(() => useNotifyZone(), { wrapper })
+    const { result } = renderHook(() => useZoneAction(), { wrapper })
     await act(async () => {
       await result.current.mutateAsync({
         environmentId,
         serverId,
         zoneId,
+        action: 'notify',
       })
     })
     keys.forEach((key) =>

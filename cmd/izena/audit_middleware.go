@@ -330,8 +330,7 @@ func auditCompletion(action audit.Action, result any, actor authz.Principal) aud
 		completion.ServerID = &id
 		details["server_id"] = id.String()
 		details["server_name"] = response.Name
-		details["server_slug"] = response.ServerId
-		details["server_base_url"] = response.BaseUrl
+		details["server_provider"] = response.Provider
 		details["resource_name"] = response.Name
 	case api.CreateEnvironmentGrant201JSONResponse:
 		addGrantPrincipalDetails(details, response.PrincipalKind, response.PrincipalId, response.PrincipalName, response.PrincipalEmail)

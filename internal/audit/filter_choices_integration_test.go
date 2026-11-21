@@ -56,7 +56,7 @@ func TestAuditFilterChoicesPostgreSQLHistoryAndContext(t *testing.T) {
 	}
 	serverA, serverB, actorID := uuid.New(), uuid.New(), uuid.New()
 	for _, id := range []uuid.UUID{serverA, serverB} {
-		if _, err := pool.CreatePDNSServer(ctx, db.PDNSServerRecord{ID: id, EnvironmentID: environmentID, Name: id.String(), BaseURL: "http://127.0.0.1", ServerID: "localhost", APIKeyVersion: 1, APIKeyNonce: []byte{1}, APIKeyCiphertext: []byte{1}, CreatedAt: now, UpdatedAt: now, ConfigurationUpdatedAt: now}); err != nil {
+		if _, err := pool.CreateServer(ctx, db.ServerRecord{ID: id, EnvironmentID: environmentID, Name: id.String(), ProviderID: "powerdns-authoritative", TargetKey: "fixture", Settings: map[string]string{"base_url": "http://127.0.0.1", "server_id": "localhost"}, EncryptedSecrets: map[string]db.ServerSecret{"api_key": {Version: 1, Nonce: []byte{1}, Ciphertext: []byte{1}}}, CreatedAt: now, UpdatedAt: now, ConfigurationUpdatedAt: now}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -99,7 +99,7 @@ func TestAuditFilterChoicesPostgreSQLHistoryAndContext(t *testing.T) {
 	if err := pool.DeleteUser(ctx, actorID); err != nil {
 		t.Fatal(err)
 	}
-	if err := pool.DeletePDNSServer(ctx, environmentID, serverA); err != nil {
+	if err := pool.DeleteServer(ctx, environmentID, serverA); err != nil {
 		t.Fatal(err)
 	}
 	from, to := now.Add(-3*time.Hour), now.Add(time.Minute)
@@ -197,7 +197,7 @@ func TestAuditFilterChoicesPostgreSQLHistoryAndContext(t *testing.T) {
 	if err != nil || len(failed.Items) != 1 || failed.Items[0].ServerID != nil || failed.Items[0].Details["server_id"] != "" {
 		t.Fatalf("failed creation = %+v, err=%v; want no unknown server identity", failed, err)
 	}
-	if _, err := pool.CreatePDNSServer(ctx, db.PDNSServerRecord{ID: createdServerID, EnvironmentID: environmentID, Name: creationName, BaseURL: "http://127.0.0.1", ServerID: "localhost", APIKeyVersion: 1, APIKeyNonce: []byte{1}, APIKeyCiphertext: []byte{1}, CreatedAt: now, UpdatedAt: now, ConfigurationUpdatedAt: now}); err != nil {
+	if _, err := pool.CreateServer(ctx, db.ServerRecord{ID: createdServerID, EnvironmentID: environmentID, Name: creationName, ProviderID: "powerdns-authoritative", TargetKey: "fixture", Settings: map[string]string{"base_url": "http://127.0.0.1", "server_id": "localhost"}, EncryptedSecrets: map[string]db.ServerSecret{"api_key": {Version: 1, Nonce: []byte{1}, Ciphertext: []byte{1}}}, CreatedAt: now, UpdatedAt: now, ConfigurationUpdatedAt: now}); err != nil {
 		t.Fatal(err)
 	}
 	if err := service.Writer().Finalize(ctx, handle, StatusSucceeded, "", Completion{
@@ -205,7 +205,7 @@ func TestAuditFilterChoicesPostgreSQLHistoryAndContext(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := pool.DeletePDNSServer(ctx, environmentID, createdServerID); err != nil {
+	if err := pool.DeleteServer(ctx, environmentID, createdServerID); err != nil {
 		t.Fatal(err)
 	}
 	resourceID, unrelatedActorID := createdServerID.String(), uuid.New()

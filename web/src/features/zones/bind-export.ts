@@ -1,24 +1,37 @@
 import type { Zone } from './api'
+import { projectZoneRRsets } from './rrset-projection'
 import { compareRRsetsInCanonicalOrder } from './rrset-order'
 
-/** Render the live PowerDNS representation as a portable BIND zone file. */
+/** Export connector-supplied DNS records in BIND presentation format. */
 export function renderBindZone(zone: Zone): string {
   const lines = [
-    `; Exported by Izena from live PowerDNS state`,
+    `; Exported by Izena from live DNS state`,
+    '; Includes stored records and published records reported by the connector.',
+    '; Provider settings and other generated records may be absent.',
+    ...(zone.record_inventory_incomplete
+      ? ['; The connector reported an incomplete record inventory.']
+      : []),
     `$ORIGIN ${zone.name.endsWith('.') ? zone.name : `${zone.name}.`}`,
-    '$TTL 3600',
     '',
   ]
-  const rrsets = [...zone.rrsets].sort((left, right) =>
+  const rrsets = projectZoneRRsets(zone).sort((left, right) =>
     compareRRsetsInCanonicalOrder(left, right, zone.name),
   )
   for (const rrset of rrsets) {
     for (const record of rrset.records) {
       const owner =
         rrset.name === '@' || rrset.name === zone.name ? '@' : rrset.name
-      const disabled = record.disabled ? '; disabled ' : ''
+      const automatic = rrset.automatic_ttl === true
+      const ttl = automatic && rrset.ttl === 0 ? null : rrset.ttl
+      const annotations = [
+        record.disabled ? 'disabled' : '',
+        ttl === null ? (automatic ? 'automatic TTL' : 'unknown TTL') : '',
+      ].filter(Boolean)
+      const prefix = annotations.length ? `; ${annotations.join(', ')} ` : ''
+      const effective =
+        automatic && ttl !== null ? '\t; automatic TTL as reported' : ''
       lines.push(
-        `${disabled}${owner}\t${rrset.ttl}\tIN\t${rrset.type}\t${record.content}`,
+        `${prefix}${owner}\t${ttl === null ? '' : `${ttl}\t`}IN\t${rrset.type}\t${record.content}${effective}`,
       )
     }
     for (const comment of rrset.comments)

@@ -26,12 +26,12 @@ type DBPoolStats struct {
 type Metrics struct {
 	registry *prometheus.Registry
 
-	httpRequests  *prometheus.CounterVec
-	httpDuration  *prometheus.HistogramVec
-	pdnsRequests  *prometheus.CounterVec
-	pdnsDuration  *prometheus.HistogramVec
-	authzChecks   *prometheus.CounterVec
-	authzDuration *prometheus.HistogramVec
+	httpRequests        *prometheus.CounterVec
+	httpDuration        *prometheus.HistogramVec
+	dnsProviderRequests *prometheus.CounterVec
+	dnsProviderDuration *prometheus.HistogramVec
+	authzChecks         *prometheus.CounterVec
+	authzDuration       *prometheus.HistogramVec
 
 	dbMu    sync.RWMutex
 	dbStats func() DBPoolStats
@@ -41,8 +41,8 @@ func NewMetrics(info buildinfo.Info) *Metrics {
 	m := &Metrics{registry: prometheus.NewRegistry()}
 	m.httpRequests = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "izena_http_requests_total", Help: "Total HTTP requests handled by Izena."}, []string{"route", "method", "status_class"})
 	m.httpDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "izena_http_request_duration_seconds", Help: "HTTP request duration in seconds.", Buckets: prometheus.DefBuckets}, []string{"route", "method"})
-	m.pdnsRequests = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "izena_pdns_requests_total", Help: "Total PowerDNS requests issued by Izena."}, []string{"operation", "status_class"})
-	m.pdnsDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "izena_pdns_request_duration_seconds", Help: "PowerDNS request duration in seconds.", Buckets: prometheus.DefBuckets}, []string{"operation"})
+	m.dnsProviderRequests = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "izena_dns_provider_requests_total", Help: "Total DNS provider requests issued by Izena."}, []string{"provider", "operation", "status_class"})
+	m.dnsProviderDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "izena_dns_provider_request_duration_seconds", Help: "DNS provider request duration in seconds.", Buckets: prometheus.DefBuckets}, []string{"provider", "operation"})
 	m.authzChecks = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "izena_authz_checks_total", Help: "Total authorization checks performed by Izena."}, []string{"decision", "operation"})
 	m.authzDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "izena_authz_check_duration_seconds", Help: "Authorization check duration in seconds.", Buckets: prometheus.DefBuckets}, []string{"operation"})
 	// Build labels are attached to a dedicated constant collector so the
@@ -51,7 +51,7 @@ func NewMetrics(info buildinfo.Info) *Metrics {
 	build := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "izena_build_info", Help: "Build metadata for the running Izena process."}, []string{"version", "commit"})
 	build.WithLabelValues(metricLabel(info.Version, 128), metricLabel(info.Commit, 128)).Set(1)
 	m.registry.MustRegister(build)
-	m.registry.MustRegister(m.httpRequests, m.httpDuration, m.pdnsRequests, m.pdnsDuration, m.authzChecks, m.authzDuration)
+	m.registry.MustRegister(m.httpRequests, m.httpDuration, m.dnsProviderRequests, m.dnsProviderDuration, m.authzChecks, m.authzDuration)
 	m.registry.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "izena_audit_finalize_failures_total", Help: "Audit finalization failures observed by Izena."}, func() float64 { return float64(audit.FinalizationFailureCount()) }))
 	m.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "izena_db_pool_acquired_conns", Help: "Currently acquired PostgreSQL connections."}, func() float64 { return m.dbPoolStats().Acquired }))
 	m.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "izena_db_pool_idle_conns", Help: "Currently idle PostgreSQL connections."}, func() float64 { return m.dbPoolStats().Idle }))
@@ -100,7 +100,7 @@ func (m *Metrics) ObserveHTTP(route, method string, status int, duration time.Du
 	m.httpDuration.WithLabelValues(route, method).Observe(duration.Seconds())
 }
 
-func (m *Metrics) ObservePDNS(operation, class string, duration time.Duration) {
+func (m *Metrics) ObserveDNSProvider(provider, operation, class string, duration time.Duration) {
 	if m == nil {
 		return
 	}
@@ -111,8 +111,9 @@ func (m *Metrics) ObservePDNS(operation, class string, duration time.Duration) {
 	if class == "" {
 		class = "error"
 	}
-	m.pdnsRequests.WithLabelValues(operation, metricLabel(class, 16)).Inc()
-	m.pdnsDuration.WithLabelValues(operation).Observe(duration.Seconds())
+	provider = metricLabel(provider, 100)
+	m.dnsProviderRequests.WithLabelValues(provider, operation, metricLabel(class, 16)).Inc()
+	m.dnsProviderDuration.WithLabelValues(provider, operation).Observe(duration.Seconds())
 }
 
 func (m *Metrics) ObserveAuthz(operation, decision string, duration time.Duration) {

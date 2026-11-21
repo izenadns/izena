@@ -13,8 +13,7 @@ type RecordCategory =
   | 'unknown'
 
 // IANA codes: https://www.iana.org/assignments/dns-parameters#dns-parameters-4
-// ALIAS and LUA: https://github.com/PowerDNS/pdns/blob/master/pdns/qtype.cc
-const recordTypes: Record<string, readonly [number, RecordCategory]> = {
+const recordTypes: Record<string, readonly [number | null, RecordCategory]> = {
   A: [1, 'address'],
   AAAA: [28, 'address'],
   A6: [38, 'address'],
@@ -37,7 +36,7 @@ const recordTypes: Record<string, readonly [number, RecordCategory]> = {
   DNAME: [39, 'alias'],
   PTR: [12, 'alias'],
   'NSAP-PTR': [23, 'alias'],
-  ALIAS: [65401, 'alias'],
+  ALIAS: [null, 'alias'],
   NS: [2, 'authority'],
   SOA: [6, 'authority'],
   CSYNC: [62, 'authority'],
@@ -115,14 +114,15 @@ const recordTypes: Record<string, readonly [number, RecordCategory]> = {
   IXFR: [251, 'meta'],
   AXFR: [252, 'meta'],
   ANY: [255, 'meta'],
-  LUA: [65402, 'dynamic'],
-  ADDR: [65400, 'unknown'],
+  LUA: [null, 'dynamic'],
   DELEGPARAM: [54, 'unknown'],
   DELEG: [61440, 'unknown'],
 }
 
 const recordTypeNamesByCode = new Map(
-  Object.entries(recordTypes).map(([name, [code]]) => [code, name]),
+  Object.entries(recordTypes).flatMap(([name, [code]]) =>
+    code === null ? [] : [[code, name] as const],
+  ),
 )
 
 const legacyTypes = new Set([
@@ -177,25 +177,16 @@ export function rrTypeIdentity(type: string): string {
   return recordTypeNamesByCode.get(code) ?? `TYPE${code}`
 }
 
-const managedDNSSECRRTypes = new Set([
-  'CDNSKEY',
-  'CDS',
-  'DS',
-  'DLV',
-  'DNSKEY',
-  'KEY',
-  'NSEC',
-  'NSEC3',
-  'NSEC3PARAM',
-  'NXT',
-  'RRSIG',
-  'SIG',
-  'TA',
-])
-
-export function isManagedRRType(type: string): boolean {
-  const normalized = rrTypeIdentity(type)
-  return normalized === 'SOA' || managedDNSSECRRTypes.has(normalized)
+export function isManagedRRType(
+  type: string,
+  managedTypes: readonly string[] | undefined,
+): boolean {
+  const identity = rrTypeIdentity(type)
+  return (
+    identity === 'SOA' ||
+    managedTypes?.some((managed) => rrTypeIdentity(managed) === identity) ===
+      true
+  )
 }
 
 export function isLegacyRRType(type: string): boolean {
@@ -246,7 +237,7 @@ export function rrColor(type: string): string {
   return `var(--record-${rrCategory(type)})`
 }
 
-/** Canonical display order for RR types in the list and creation selector. */
+/** Canonical display order for RR types in the list. */
 export const rrTypeOrder = [
   'SOA',
   'DS',
@@ -274,10 +265,6 @@ export const rrTypeOrder = [
   'TLSA',
   'SSHFP',
 ] as const
-
-export const creatableRRTypes = rrTypeOrder.filter(
-  (type) => !isManagedRRType(type),
-)
 
 export const recordCategoryLabels: Record<RecordCategory, string> = {
   address: 'Address',

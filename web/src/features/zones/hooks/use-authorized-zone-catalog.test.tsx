@@ -58,6 +58,13 @@ describe('authorized zone choices', () => {
     ])
   })
 
+  it('keeps the known connection name for a selected zone outside the loaded choices', () => {
+    const retained = JSON.stringify([server.id, zone.id])
+    expect(zoneChoiceOptions([], [retained], [server])).toEqual([
+      { value: retained, label: zone.id, group: server.name },
+    ])
+  })
+
   it('includes full-environment zones when the owner has no explicit scoped tuples', async () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(((path: string) => {
       path = new URL(path, 'https://izena.test').pathname
@@ -65,7 +72,7 @@ describe('authorized zone choices', () => {
       if (/^\/api\/v1\/environments\/[^/]+\/servers$/.test(path))
         return Promise.resolve(ok({ items: [server], total: 1 }))
       if (/^\/api\/v1\/environments\/[^/]+\/servers\/[^/]+\/zones$/.test(path))
-        return Promise.resolve(ok([zone]))
+        return Promise.resolve(ok({ items: [zone] }))
       throw new Error(`unexpected catalog read ${path}`)
     }) as never)
     const { result } = renderHook(
@@ -87,7 +94,7 @@ describe('authorized zone choices', () => {
       if (/^\/api\/v1\/environments\/[^/]+\/servers$/.test(path))
         return Promise.resolve(ok({ items: [server], total: 1 }))
       if (/^\/api\/v1\/environments\/[^/]+\/servers\/[^/]+\/zones$/.test(path))
-        return Promise.resolve(ok([scopedZone]))
+        return Promise.resolve(ok({ items: [scopedZone] }))
       throw new Error(`unexpected catalog read ${path}`)
     }) as never)
     const { result } = renderHook(

@@ -9,18 +9,18 @@ import (
 	"github.com/izenadns/izena/internal/db"
 )
 
-var ErrInvalidServer = errors.New("invalid PowerDNS server")
+var ErrInvalidServer = errors.New("invalid DNS connection")
 
 // Store is the persistence boundary for server lifecycle operations. It
 // exposes encrypted credential columns only to the server service.
 type Store interface {
 	EnvironmentByID(context.Context, uuid.UUID) (db.EnvironmentRecord, error)
-	CreatePDNSServer(context.Context, db.PDNSServerRecord) (db.PDNSServerRecord, error)
-	PDNSServerByID(context.Context, uuid.UUID) (db.PDNSServerRecord, error)
-	PDNSServerRegistrations(context.Context, uuid.UUID, uuid.UUID) ([]db.PDNSServerRegistration, error)
-	ListPDNSServersByEnvironment(context.Context, uuid.UUID, []uuid.UUID, int, int) ([]db.PDNSServerRecord, int64, error)
-	DeletePDNSServer(context.Context, uuid.UUID, uuid.UUID) error
-	UpdatePDNSServer(context.Context, db.PDNSServerRecord, time.Time, time.Time) (db.PDNSServerRecord, error)
-	UpdatePDNSServerMetadata(context.Context, db.PDNSServerRecord, db.PDNSServerMetadataChanges) (db.PDNSServerRecord, error)
-	UpdatePDNSServerDiagnostics(context.Context, db.PDNSServerRecord, db.PDNSServerDiagnosticsRevision) (db.PDNSServerRecord, error)
+	CreateServer(context.Context, db.ServerRecord) (db.ServerRecord, error)
+	ServerByID(context.Context, uuid.UUID) (db.ServerRecord, error)
+	ServerRegistrations(context.Context, uuid.UUID, uuid.UUID) ([]db.ServerRegistration, error)
+	ListServersByEnvironment(context.Context, uuid.UUID, []uuid.UUID, int, int) ([]db.ServerRecord, int64, error)
+	DeleteServer(context.Context, uuid.UUID, uuid.UUID) error
+	UpdateServer(context.Context, db.ServerRecord, time.Time, time.Time, bool) (db.ServerRecord, error)
+	UpdateServerName(context.Context, db.ServerRecord) (db.ServerRecord, error)
+	UpdateServerDiagnostics(context.Context, db.ServerRecord, db.ServerDiagnosticsRevision) (db.ServerRecord, error)
 }

@@ -29,7 +29,7 @@ describe('audit spreadsheet export', () => {
         ...event,
         actor_name: 'Token operator',
         resource_name: 'Secret DNS',
-        error_code: 'powerdns_validation',
+        error_code: 'dns_provider_validation',
         details: {
           token_id: '55555555-5555-4555-8555-555555555555',
           credential_id: '66666666-6666-4666-8666-666666666666',
@@ -44,7 +44,7 @@ describe('audit spreadsheet export', () => {
     expect(csv).toContain(
       'error_detail=RRset token.example. has invalid content',
     )
-    expect(csv).not.toContain('PowerDNS rejected the request')
+    expect(csv).not.toContain('The DNS provider rejected the request')
   })
 
   it('uses immutable historical server snapshots and retains IDs without a choice catalog', () => {

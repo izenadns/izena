@@ -141,7 +141,7 @@ func auditPage(page audit.Page) api.AuditPage {
 			Action: api.AuditAction(event.Action), ResourceType: event.ResourceType, ResourceId: optionalStringPointer(event.ResourceID), ServerId: event.ServerID,
 			EnvironmentName: optionalStringPointer(event.Details["environment_name"]),
 			ActorName:       optionalStringPointer(event.Details["actor_name"]), ActorEmail: optionalStringPointer(event.Details["actor_email"]),
-			ServerName: optionalStringPointer(event.Details["server_name"]), ServerSlug: optionalStringPointer(event.Details["server_slug"]),
+			ServerName:       optionalStringPointer(event.Details["server_name"]),
 			ServiceAccountId: auditDetailUUID(event.Details, "service_account_id"), ServiceAccountName: optionalStringPointer(event.Details["service_account_name"]), UserId: auditDetailUUID(event.Details, "user_id"),
 			UserName: optionalStringPointer(event.Details["user_name"]), UserEmail: optionalStringPointer(event.Details["user_email"]),
 			ResourceName: optionalStringPointer(event.Details["resource_name"]),

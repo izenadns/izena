@@ -524,12 +524,17 @@ test('changing a token grant environment waits for its inventory before requesti
     kind: 'native',
     rrsets: [],
   }
+  const additionalZone = {
+    ...firstZone,
+    id: 'later-alpha.test.',
+    name: 'later-alpha.test.',
+  }
   let releaseInventory = () => {}
   const inventoryGate = new Promise<void>((resolve) => {
     releaseInventory = resolve
   })
   let secondInventoryStarted = false
-  const zoneReads: string[] = []
+  const zoneReads: [string, string | null][] = []
   await page.route('**/api/v1/**', (route) => {
     const url = new URL(route.request().url()),
       path = url.pathname
@@ -580,9 +585,14 @@ test('changing a token grant environment waits for its inventory before requesti
       return respond()
     }
     if (/\/servers\/[^/]+\/zones$/.test(path)) {
-      zoneReads.push(path)
+      const cursor = url.searchParams.get('cursor')
+      zoneReads.push([path, cursor])
+      if (path.includes(secondEnvironment))
+        return route.fulfill({ json: { items: [secondZone] } })
+      if (cursor === 'alpha-next')
+        return route.fulfill({ json: { items: [additionalZone] } })
       return route.fulfill({
-        json: [path.includes(secondEnvironment) ? secondZone : firstZone],
+        json: { items: [firstZone], next_cursor: 'alpha-next' },
       })
     }
     return route.abort('blockedbyclient')
@@ -607,13 +617,22 @@ test('changing a token grant environment waits for its inventory before requesti
     editor.getByRole('checkbox', { name: firstZone.name, exact: true }),
   ).toBeVisible()
   await page.keyboard.press('Escape')
+  await editor.getByRole('button', { name: 'Load more zones' }).click()
+  await expect(
+    editor.getByRole('button', { name: 'Load more zones' }),
+  ).toHaveCount(0)
+  await chooseZones.click()
+  await expect(
+    editor.getByRole('checkbox', { name: additionalZone.name }),
+  ).toBeVisible()
+  await page.keyboard.press('Escape')
   await editor
     .getByRole('combobox', { name: 'Environment', exact: true })
     .click()
   await page.getByRole('option', { name: 'Beta', exact: true }).click()
   await expect.poll(() => secondInventoryStarted).toBe(true)
   await expect(chooseZones).toBeDisabled()
-  expect(zoneReads).not.toContain(
+  expect(zoneReads.map(([path]) => path)).not.toContain(
     `/api/v1/environments/${secondEnvironment}/servers/${firstServer}/zones`,
   )
   releaseInventory()
@@ -626,8 +645,18 @@ test('changing a token grant environment waits for its inventory before requesti
     editor.getByRole('checkbox', { name: firstZone.name, exact: true }),
   ).toHaveCount(0)
   expect(zoneReads).toEqual([
-    `/api/v1/environments/${firstEnvironment}/servers/${firstServer}/zones`,
-    `/api/v1/environments/${secondEnvironment}/servers/${secondServer}/zones`,
+    [
+      `/api/v1/environments/${firstEnvironment}/servers/${firstServer}/zones`,
+      null,
+    ],
+    [
+      `/api/v1/environments/${firstEnvironment}/servers/${firstServer}/zones`,
+      'alpha-next',
+    ],
+    [
+      `/api/v1/environments/${secondEnvironment}/servers/${secondServer}/zones`,
+      null,
+    ],
   ])
 })
 
@@ -693,8 +722,9 @@ test('identifies personal-token zone targets for selected-zone access', async ({
   await page.route(`**${prefix}/servers/${serverId}`, (route) =>
     route.fulfill({ json: { id: serverId, name: serverName } }),
   )
-  await page.route(`**${prefix}/servers/${serverId}/zones`, (route) =>
-    route.fulfill({ json: [zone] }),
+  await page.route(
+    `**${prefix}/servers/${serverId}/zones/${encodeURIComponent(zoneId)}/metadata`,
+    (route) => route.fulfill({ json: zone }),
   )
   await page.goto('/tokens')
   const row = page.getByRole('row').filter({ hasText: 'Scoped report' })
@@ -829,7 +859,7 @@ for (const scope of ['zone', 'server'] as const) {
       scope === 'zone'
         ? dialog
             .getByRole('group', {
-              name: `Unavailable server · ${serverId}`,
+              name: 'Failed DNS',
               exact: true,
             })
             .getByRole('checkbox', { name: zoneId, exact: true })
@@ -842,7 +872,7 @@ for (const scope of ['zone', 'server'] as const) {
       scope === 'zone'
         ? dialog
             .getByRole('group', {
-              name: `Unavailable server · ${secondServerId}`,
+              name: 'Failed DNS',
               exact: true,
             })
             .getByRole('checkbox', { name: secondZoneId, exact: true })

@@ -25,10 +25,6 @@ import { serverConnectionStatus } from '@/features/servers/status'
 import { isApiError } from '@/lib/api/errors'
 import { useEnvironmentOverviewData } from '../hooks/use-environment-overview-data'
 
-function formatEndpoint(value: string): string {
-  return value.replace(/^https?:\/\//, '')
-}
-
 function OverviewContent({
   environment,
   overview,
@@ -210,7 +206,7 @@ function OverviewContent({
       ) : null}
       <section>
         <div className="page-section-bar">
-          <h2 className="label">PowerDNS Authoritative connections</h2>
+          <h2 className="label">DNS connections</h2>
           <span className="text-text-faint text-[11px]">
             {servers.length} of {overview.totalServers} shown · {healthyServers}{' '}
             reachable
@@ -235,11 +231,8 @@ function OverviewContent({
                   {server.name}
                 </div>
                 <div className="text-text-muted mt-1 flex flex-wrap gap-x-4 gap-y-1 text-[11px]">
-                  <span className="mono break-all">
-                    {formatEndpoint(server.base_url)}
-                  </span>
                   <span>
-                    PowerDNS{' '}
+                    {server.provider_name ?? 'DNS provider'}{' '}
                     <span className="mono">
                       {server.discovered_version ?? '—'}
                     </span>
@@ -312,7 +305,7 @@ export function OverviewPage({
         description={
           isApiError(overview.serversError)
             ? overview.serversError.message
-            : 'The PowerDNS server service did not return this environment.'
+            : 'The server service could not return connections for this environment.'
         }
       />
     )

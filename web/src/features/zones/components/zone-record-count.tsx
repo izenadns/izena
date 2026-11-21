@@ -1,5 +1,6 @@
 import type { Zone } from '../api'
 import { useZoneRRsets } from '../hooks/use-zone-rrsets'
+import { countRecordValues } from '../rrset-projection'
 
 export function ZoneRecordCount({
   environmentId,
@@ -12,13 +13,16 @@ export function ZoneRecordCount({
   zone: Zone
   measure: 'rrsets' | 'records'
 }) {
-  const { zoneQuery, dnssecQuery, signing, rrsets, projectionReady } =
-    useZoneRRsets(environmentId, serverId, zone)
-  if (!projectionReady)
-    return zoneQuery.isPending || (signing !== false && dnssecQuery.isPending)
-      ? '…'
-      : '—'
-  return measure === 'rrsets'
-    ? rrsets.length
-    : rrsets.reduce((total, item) => total + item.records.length, 0)
+  const { zoneQuery, rrsets, projectionReady } = useZoneRRsets(
+    environmentId,
+    serverId,
+    zone,
+  )
+  if (!projectionReady) return zoneQuery.isPending ? '…' : '—'
+  if (
+    measure === 'rrsets' &&
+    zoneQuery.data?.capabilities?.record_model === 'records'
+  )
+    return '—'
+  return measure === 'rrsets' ? rrsets.length : countRecordValues(rrsets)
 }

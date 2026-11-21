@@ -11,10 +11,12 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/audit"
 	"github.com/izenadns/izena/internal/authz"
+	connectorhost "github.com/izenadns/izena/internal/connector"
+	"github.com/izenadns/izena/internal/connectortest"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/pdns"
 	"github.com/izenadns/izena/internal/server"
 )
 
@@ -23,7 +25,7 @@ type auditMemoryStore struct {
 	err         error
 	finalizeErr error
 	environment map[uuid.UUID]db.EnvironmentRecord
-	servers     map[uuid.UUID]db.PDNSServerRecord
+	servers     map[uuid.UUID]db.ServerRecord
 }
 
 func (s *auditMemoryStore) EnvironmentByID(_ context.Context, id uuid.UUID) (db.EnvironmentRecord, error) {
@@ -34,10 +36,10 @@ func (s *auditMemoryStore) EnvironmentByID(_ context.Context, id uuid.UUID) (db.
 	return record, nil
 }
 
-func (s *auditMemoryStore) PDNSServerByID(_ context.Context, id uuid.UUID) (db.PDNSServerRecord, error) {
+func (s *auditMemoryStore) ServerByID(_ context.Context, id uuid.UUID) (db.ServerRecord, error) {
 	record, ok := s.servers[id]
 	if !ok {
-		return db.PDNSServerRecord{}, db.ErrPDNSServerNotFound
+		return db.ServerRecord{}, db.ErrServerNotFound
 	}
 	return record, nil
 }
@@ -89,6 +91,9 @@ func (s *auditMemoryStore) FinalizeAuditEvent(_ context.Context, id uuid.UUID, f
 			if s.events[index].ZoneID == nil {
 				s.events[index].ZoneID = finalization.ZoneID
 			}
+			if s.events[index].ResourceID == nil {
+				s.events[index].ResourceID = finalization.ResourceID
+			}
 			return s.events[index], nil
 		}
 	}
@@ -101,7 +106,7 @@ func TestAuditFinalizationFailureKeepsPowerDNSSuccessAndIncrementsCounter(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	mutator := &fakeZoneMutator{created: pdns.Zone{ID: "zone-id", Name: "example.org.", Kind: "primary"}}
+	mutator := &fakeZoneMutator{created: connector.Zone{ID: "zone-id", Name: "example.org.", Kind: "primary"}}
 	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{Authorizer: allowDNSAuthorizer{}, Audit: writer})
 	if err != nil {
 		t.Fatal(err)
@@ -130,7 +135,7 @@ func TestZoneMutationAuditsStartedAndFinalizedEvents(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			mutator := &fakeZoneMutator{created: pdns.Zone{ID: test.zoneID, Name: "example.org.", Kind: "primary"}}
+			mutator := &fakeZoneMutator{created: connector.Zone{ID: test.zoneID, Name: "example.org.", Kind: "primary"}}
 			service, err := newTestService(fakeServerReader{mutator: mutator}, Options{Authorizer: allowDNSAuthorizer{}, Audit: writer})
 			if err != nil {
 				t.Fatal(err)
@@ -158,8 +163,8 @@ func TestZoneAuditFinalizationRetainsHumanSnapshots(t *testing.T) {
 		environment: map[uuid.UUID]db.EnvironmentRecord{
 			environmentID: {ID: environmentID, Name: "Production"},
 		},
-		servers: map[uuid.UUID]db.PDNSServerRecord{
-			serverID: {ID: serverID, EnvironmentID: environmentID, Name: "Primary DNS", ServerID: "primary", BaseURL: "https://dns.example.test"},
+		servers: map[uuid.UUID]db.ServerRecord{
+			serverID: {ID: serverID, EnvironmentID: environmentID, Name: "Primary DNS", ProviderID: "powerdns-authoritative"},
 		},
 	}
 	writer, err := audit.NewWriter(store)
@@ -167,11 +172,11 @@ func TestZoneAuditFinalizationRetainsHumanSnapshots(t *testing.T) {
 		t.Fatal(err)
 	}
 	const zoneID = "opaque-zone-id"
-	mutator := &fakeZoneMutator{fakeZoneReader: fakeZoneReader{zone: pdns.Zone{ID: zoneID, Name: "example.org.", Kind: "primary"}}}
+	mutator := &fakeZoneMutator{fakeZoneReader: fakeZoneReader{zone: connector.Zone{ID: zoneID, Name: "example.org.", Kind: "primary"}}}
 	mutator.onDelete = func() {
 		delete(store.environment, environmentID)
 		delete(store.servers, serverID)
-		mutator.zone = pdns.Zone{}
+		mutator.zone = connector.Zone{}
 	}
 	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{Authorizer: allowDNSAuthorizer{}, Audit: writer})
 	if err != nil {
@@ -198,27 +203,27 @@ func TestZoneAuditFinalizationRetainsHumanSnapshots(t *testing.T) {
 
 func TestFailedZoneOperationsRetainKnownMetadata(t *testing.T) {
 	const zoneID = "opaque-zone-id"
-	zone := pdns.Zone{ID: zoneID, Name: "example.test.", Kind: "primary"}
+	zone := connector.Zone{ID: zoneID, Name: "example.test.", Kind: "primary"}
 	actor, environmentID, serverID := authz.User(uuid.NewString()), uuid.New(), uuid.New()
 	secondary := "secondary"
 	for _, test := range []struct {
 		name    string
-		mutator pdns.ZoneMutator
+		mutator connector.ZoneMutator
 		invoke  func(*Service) error
 		want    error
 		kind    string
 	}{
 		{
 			name: "rejected notification", kind: "primary", want: ErrZoneValidation,
-			mutator: &fakeActionMutator{fakeZoneMutator: &fakeZoneMutator{fakeZoneReader: fakeZoneReader{zone: zone}}, actionErr: &pdns.Error{Kind: pdns.ErrValidation}},
+			mutator: &fakeActionMutator{fakeZoneMutator: &fakeZoneMutator{fakeZoneReader: fakeZoneReader{zone: zone}, metadataActions: []connector.ZoneAction{connector.ActionNotify}}, actionErr: &connector.Error{Kind: connector.ErrValidation}},
 			invoke: func(service *Service) error {
 				_, err := service.NotifyZone(t.Context(), actor, environmentID, serverID, zoneID)
 				return err
 			},
 		},
 		{
-			name: "unsupported secondary conversion", kind: "primary", want: ErrSecondaryConversion,
-			mutator: &fakeZoneMutator{fakeZoneReader: fakeZoneReader{zone: zone}},
+			name: "unsupported secondary conversion", kind: "primary", want: ErrZoneUnsupported,
+			mutator: &fakeZoneMutator{updateResult: &connector.ZoneUpdateResult{Previous: &connector.ZoneMetadata{ID: zoneID, Name: zone.Name, Kind: zone.Kind}}, updateErr: connector.ErrUnsupported},
 			invoke: func(service *Service) error {
 				_, err := service.UpdateZone(t.Context(), actor, environmentID, serverID, zoneID, ZoneUpdateInput{Kind: secondary})
 				return err
@@ -226,7 +231,7 @@ func TestFailedZoneOperationsRetainKnownMetadata(t *testing.T) {
 		},
 		{
 			name: "secondary readback unavailable", kind: "secondary", want: ErrZoneTimeout,
-			mutator: &secondaryMetadataMutator{fakeZoneMutator: &fakeZoneMutator{fakeZoneReader: fakeZoneReader{err: &pdns.Error{Kind: pdns.ErrTimeout}}}},
+			mutator: &fakeZoneMutator{updateResult: &connector.ZoneUpdateResult{Previous: &connector.ZoneMetadata{ID: zoneID, Name: zone.Name, Kind: secondary}}, fakeZoneReader: fakeZoneReader{err: &connector.Error{Kind: connector.ErrTimeout}}},
 			invoke: func(service *Service) error {
 				_, err := service.UpdateZone(t.Context(), actor, environmentID, serverID, zoneID, ZoneUpdateInput{Kind: secondary})
 				return err
@@ -234,7 +239,7 @@ func TestFailedZoneOperationsRetainKnownMetadata(t *testing.T) {
 		},
 		{
 			name: "rejected deletion", kind: "primary", want: ErrZoneValidation,
-			mutator: &fakeZoneMutator{fakeZoneReader: fakeZoneReader{zone: zone}, deleteErr: &pdns.Error{Kind: pdns.ErrValidation}},
+			mutator: &fakeZoneMutator{fakeZoneReader: fakeZoneReader{zone: zone}, deleteErr: &connector.Error{Kind: connector.ErrValidation}},
 			invoke: func(service *Service) error {
 				return service.DeleteZone(t.Context(), actor, environmentID, serverID, zoneID)
 			},
@@ -274,7 +279,7 @@ func TestAuditFailurePreventsPowerDNSMutation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mutator := &fakeZoneMutator{created: pdns.Zone{ID: "zone-id", Name: "example.org.", Kind: "primary"}}
+	mutator := &fakeZoneMutator{created: connector.Zone{ID: "zone-id", Name: "example.org.", Kind: "primary"}}
 	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{Authorizer: allowDNSAuthorizer{}, Audit: writer})
 	if err != nil {
 		t.Fatal(err)
@@ -286,7 +291,7 @@ func TestAuditFailurePreventsPowerDNSMutation(t *testing.T) {
 }
 
 func TestMissingServerAuditPreservesRequestedIdentifiers(t *testing.T) {
-	store := &auditMemoryStore{environment: map[uuid.UUID]db.EnvironmentRecord{}, servers: map[uuid.UUID]db.PDNSServerRecord{}}
+	store := &auditMemoryStore{environment: map[uuid.UUID]db.EnvironmentRecord{}, servers: map[uuid.UUID]db.ServerRecord{}}
 	writer, err := audit.NewWriter(store)
 	if err != nil {
 		t.Fatal(err)
@@ -334,31 +339,36 @@ func TestPowerDNSTimeoutIsRecordedAsOutcomeUnknown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mutator := &fakeZoneMutator{createErr: &pdns.Error{Kind: pdns.ErrTimeout}}
+	mutator := &fakeZoneMutator{createErr: &connector.Error{Kind: connector.ErrTimeout}}
 	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{Authorizer: allowDNSAuthorizer{}, Audit: writer})
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, err = service.CreateZone(context.Background(), authz.User(uuid.NewString()), uuid.New(), uuid.New(), ZoneCreateInput{Name: "example.org.", Kind: "primary"})
-	if !errors.Is(err, ErrZoneMutationUncertain) || len(store.events) != 1 || store.events[0].Status != string(audit.StatusFailed) || store.events[0].ErrorCode == nil || *store.events[0].ErrorCode != "powerdns_outcome_unknown" {
+	if !errors.Is(err, ErrZoneMutationUncertain) || len(store.events) != 1 || store.events[0].Status != string(audit.StatusFailed) || store.events[0].ErrorCode == nil || *store.events[0].ErrorCode != "dns_provider_outcome_unknown" {
 		t.Fatalf("timeout result/event = %v / %#v", err, store.events)
 	}
 }
 
 func TestCreateZoneUnreadableResponseIsOutcomeUnknown(t *testing.T) {
+	provider := connectorhost.NewProvider(connectortest.Wasm(t), connectorhost.HTTPOptions{})
+	if err := provider.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = provider.Close(context.WithoutCancel(t.Context())) })
 	for _, test := range []struct {
 		name string
 		body string
 		kind error
 	}{
-		{name: "malformed JSON", body: "{", kind: pdns.ErrMalformed},
-		{name: "oversized response", body: strings.Repeat("x", 3*1024*1024), kind: pdns.ErrResponseTooLarge},
+		{name: "malformed JSON", body: "{", kind: connector.ErrMalformed},
+		{name: "oversized response", body: strings.Repeat("x", 32<<10), kind: connector.ErrResponseTooLarge},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var posts atomic.Int32
 			upstream := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
-				if request.Method != http.MethodPost || request.URL.Path != "/api/v1/servers/localhost/zones" {
-					t.Errorf("unexpected PowerDNS request: %s %s", request.Method, request.URL.Path)
+				if request.Method != http.MethodPost || request.URL.Path != "/create_zone" {
+					t.Errorf("unexpected fixture request: %s %s", request.Method, request.URL.Path)
 					response.WriteHeader(http.StatusNotFound)
 					return
 				}
@@ -368,7 +378,7 @@ func TestCreateZoneUnreadableResponseIsOutcomeUnknown(t *testing.T) {
 				_, _ = response.Write([]byte(test.body))
 			}))
 			defer upstream.Close()
-			client, err := pdns.NewClient(pdns.Config{BaseURL: upstream.URL, ServerID: "localhost"})
+			client, err := provider.Connect(connector.ConnectionConfig{Settings: map[string]string{"endpoint": upstream.URL}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -383,16 +393,16 @@ func TestCreateZoneUnreadableResponseIsOutcomeUnknown(t *testing.T) {
 			}
 			_, err = service.CreateZone(t.Context(), authz.User(uuid.NewString()), uuid.New(), uuid.New(), ZoneCreateInput{Name: "example.org.", Kind: "native"})
 			if posts.Load() != 1 {
-				t.Fatalf("PowerDNS POST count = %d, want one mutation", posts.Load())
+				t.Fatalf("fixture POST count = %d, want one mutation", posts.Load())
 			}
 			if !errors.Is(err, ErrZoneMutationUncertain) || !errors.Is(err, ErrZoneMalformed) || !errors.Is(err, test.kind) {
 				t.Fatalf("CreateZone() = %v, want uncertain malformed response preserving %v", err, test.kind)
 			}
-			if len(store.events) != 1 || store.events[0].Status != string(audit.StatusFailed) || store.events[0].ErrorCode == nil || *store.events[0].ErrorCode != "powerdns_outcome_unknown" {
+			if len(store.events) != 1 || store.events[0].Status != string(audit.StatusFailed) || store.events[0].ErrorCode == nil || *store.events[0].ErrorCode != "dns_provider_outcome_unknown" {
 				t.Fatalf("audit events = %#v, want one outcome-unknown event", store.events)
 			}
-			if pdns.ErrorStatusCode(err) != http.StatusCreated {
-				t.Fatalf("upstream status = %d, want 201 preserved", pdns.ErrorStatusCode(err))
+			if connector.ErrorStatusCode(err) != http.StatusCreated {
+				t.Fatalf("upstream status = %d, want 201 preserved", connector.ErrorStatusCode(err))
 			}
 		})
 	}
@@ -404,7 +414,7 @@ func TestPowerDNSValidationDiagnosticIsRecordedInAudit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mutator := &fakeZoneMutator{createErr: &pdns.Error{Kind: pdns.ErrValidation, StatusCode: 422, Code: "validation_failed", Detail: "rrset content is invalid"}}
+	mutator := &fakeZoneMutator{createErr: &connector.Error{Kind: connector.ErrValidation, StatusCode: 422, Code: "validation_failed", Detail: "rrset content is invalid"}}
 	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{Authorizer: allowDNSAuthorizer{}, Audit: writer})
 	if err != nil {
 		t.Fatal(err)
@@ -438,8 +448,8 @@ func TestRRsetAuditResourceIDFallsBackToBoundedFields(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			mutator := &fakeRRsetMutator{fakeZoneMutator: &fakeZoneMutator{fakeZoneReader: fakeZoneReader{zone: pdns.Zone{
-				RRsets: []pdns.RRset{{Name: longName, Type: "A", TTL: 300, Records: []pdns.Record{{Content: "192.0.2.1"}}}},
+			mutator := &fakeRRsetMutator{fakeZoneMutator: &fakeZoneMutator{fakeZoneReader: fakeZoneReader{zone: connector.Zone{
+				RRsets: []connector.RRset{{Name: longName, Type: "A", TTL: 300, Records: []connector.Record{{Content: "192.0.2.1"}}}},
 			}}}}
 			service, err := newTestService(fakeServerReader{mutator: mutator}, Options{Authorizer: allowDNSAuthorizer{}, Audit: writer})
 			if err != nil {

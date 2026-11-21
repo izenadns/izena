@@ -34,12 +34,13 @@ export function useEnvironmentOverviewData(
   const zonesByServer = new Map<string, Zone[]>()
   eligible.forEach((server, index) => {
     const query = zoneQueries[index]
-    if (query?.isSuccess) zonesByServer.set(server.id, query.data)
+    if (query?.isSuccess && !query.data.next_cursor)
+      zonesByServer.set(server.id, query.data.items)
   })
   const zonesReady =
     serversComplete &&
     eligible.length === servers.length &&
-    zoneQueries.every((query) => query.isSuccess)
+    zoneQueries.every((query) => query.isSuccess && !query.data.next_cursor)
   const zones = [...zonesByServer.values()].flat()
   const dnssecReady =
     zonesReady && zones.every((zone) => typeof zone.dnssec === 'boolean')

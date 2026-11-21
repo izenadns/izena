@@ -8,6 +8,7 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { useServerInventory } from '@/features/servers/queries'
+import { ZoneChoiceStatus } from '@/features/zones/components/zone-choice-status'
 import { useAuthorizedZoneCatalog } from '@/features/zones/hooks/use-authorized-zone-catalog'
 import { zoneChoiceOptions } from '@/features/zones/zone-choice-options'
 import { type TokenGrantDraft } from '../personal-token-draft'
@@ -36,7 +37,11 @@ export function TokenGrantEditor({
     value.selectedServers,
     (id) => ({ value: id, label: `Unavailable server · ${id}` }),
   )
-  const zoneOptions = zoneChoiceOptions(zones.items, value.selectedTargets)
+  const zoneOptions = zoneChoiceOptions(
+    zones.items,
+    value.selectedTargets,
+    zones.servers,
+  )
   const environmentOptions = retainSelectedOptions(
     environments.map((environment) => ({
       value: environment.id,
@@ -159,16 +164,6 @@ export function TokenGrantEditor({
       ) : null}
       {value.scope === 'zones' ? (
         <>
-          {zones.isError ? (
-            <p role="alert" className="field-error">
-              Zone choices are unavailable. Refresh the page and try again.
-            </p>
-          ) : zones.partial ? (
-            <p className="secondary-note-compact">
-              Some connections could not be reached. Only the zones shown here
-              can be selected.
-            </p>
-          ) : null}
           <CheckboxDropdown
             label="Choose zones"
             options={zoneOptions}
@@ -183,6 +178,7 @@ export function TokenGrantEditor({
                 : 'Choose an environment first'
             }
           />
+          <ZoneChoiceStatus zones={zones} disabled={disabled} />
         </>
       ) : null}
     </fieldset>

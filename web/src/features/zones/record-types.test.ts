@@ -37,14 +37,16 @@ describe('record taxonomy', () => {
 
 describe('managed record types', () => {
   it.each(['TYPE6', 'type0006', 'TYPE48'])(
-    '%s cannot bypass PowerDNS-managed record protection',
+    '%s cannot bypass provider-managed record protection',
     (type) => {
-      expect(isManagedRRType(type)).toBe(true)
+      expect(isManagedRRType(type, ['DNSKEY', 'DS', 'RRSIG', 'NSEC3'])).toBe(
+        true,
+      )
     },
   )
 
   it('keeps private numeric types editable', () => {
-    expect(isManagedRRType('TYPE65280')).toBe(false)
+    expect(isManagedRRType('TYPE65280', ['DNSKEY'])).toBe(false)
   })
 })
 
@@ -54,9 +56,9 @@ describe('record type identity', () => {
     [' type0001 ', 'A'],
     ['TYPE6', 'SOA'],
     ['TYPE48', 'DNSKEY'],
-    ['TYPE65400', 'ADDR'],
-    ['TYPE65401', 'ALIAS'],
-    ['TYPE65402', 'LUA'],
+    ['TYPE65400', 'TYPE65400'],
+    ['TYPE65401', 'TYPE65401'],
+    ['TYPE65402', 'TYPE65402'],
     ['TYPE065280', 'TYPE65280'],
     ['TYPE65280', 'TYPE65280'],
     ['TYPE65536', 'TYPE65536'],

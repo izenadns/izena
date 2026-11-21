@@ -6,11 +6,16 @@ import { SearchFilterBar } from '@/components/collections/search-filter-bar'
 import { Button } from '@/components/ui/button'
 import type { Server } from '@/features/servers/api'
 import { type ZoneEntry } from '../hooks/use-environment-zone-workspace'
-import { zoneKindOptions } from '../zone-kinds'
+import type { availableZoneKinds } from '../zone-kinds'
+import type { ZonePagination } from '../hooks/use-zone-pages'
+import { ZonePageControl } from './zone-page-control'
 
 export function ZoneIndex({
   entries,
   total,
+  incomplete,
+  pagination,
+  kinds,
   servers,
   zoneSearch,
   setZoneSearch,
@@ -26,6 +31,9 @@ export function ZoneIndex({
 }: {
   entries: ZoneEntry[]
   total: number
+  incomplete: boolean
+  pagination: ZonePagination
+  kinds: ReturnType<typeof availableZoneKinds>
   servers: Server[]
   zoneSearch: string
   setZoneSearch: (value: string) => void
@@ -43,50 +51,54 @@ export function ZoneIndex({
     <ResourceIndex
       label="DNS zones"
       controls={
-        <SearchFilterBar
-          layout="sidebar"
-          filters={[
-            {
-              id: 'dns-zone-search',
-              label: 'Zone search',
-              type: 'text',
-              value: zoneSearch,
-              placeholder: 'zone name…',
-              onValueChange: setZoneSearch,
-            },
-            {
-              id: 'dns-zone-server',
-              label: 'Server',
-              type: 'select',
-              value: serverFilter,
-              options: [
-                { value: 'all', label: 'any server' },
-                ...servers.map((server) => ({
-                  value: server.id,
-                  label: server.name,
-                })),
-              ],
-              onValueChange: setServerFilter,
-            },
-            {
-              id: 'dns-zone-kind',
-              label: 'Kind',
-              type: 'select',
-              value: kindFilter,
-              options: [
-                { value: 'all', label: 'any kind' },
-                ...zoneKindOptions,
-              ],
-              onValueChange: setKindFilter,
-            },
-          ]}
-          summary={`${entries.length} / ${total} zones`}
-          {...(zoneSearch || serverFilter !== 'all' || kindFilter !== 'all'
-            ? {
-                onClearFilters,
-              }
-            : {})}
-        />
+        <div className="grid gap-3">
+          <SearchFilterBar
+            layout="sidebar"
+            filters={[
+              {
+                id: 'dns-zone-search',
+                label: 'Zone search',
+                type: 'text',
+                value: zoneSearch,
+                placeholder: 'zone name…',
+                onValueChange: setZoneSearch,
+              },
+              {
+                id: 'dns-zone-server',
+                label: 'Server',
+                type: 'select',
+                value: serverFilter,
+                options: [
+                  { value: 'all', label: 'any server' },
+                  ...servers.map((server) => ({
+                    value: server.id,
+                    label: server.name,
+                  })),
+                ],
+                onValueChange: setServerFilter,
+              },
+              {
+                id: 'dns-zone-kind',
+                label: 'Kind',
+                type: 'select',
+                value: kindFilter,
+                options: [{ value: 'all', label: 'any kind' }, ...kinds],
+                onValueChange: setKindFilter,
+              },
+            ]}
+            summary={
+              incomplete
+                ? `${entries.length} matching loaded zones`
+                : `${entries.length} / ${total} zones`
+            }
+            {...(zoneSearch || serverFilter !== 'all' || kindFilter !== 'all'
+              ? {
+                  onClearFilters,
+                }
+              : {})}
+          />
+          <ZonePageControl pagination={pagination} />
+        </div>
       }
       footer={
         canCreateZone ? (
@@ -109,7 +121,9 @@ export function ZoneIndex({
                   : 'warning',
             label:
               typeof entry.zone.dnssec !== 'boolean'
-                ? 'DNSSEC configuration unknown'
+                ? entry.zone.dnssec_unavailable
+                  ? 'DNSSEC configuration unavailable'
+                  : 'DNSSEC configuration unknown'
                 : entry.zone.dnssec
                   ? 'Signed'
                   : 'Unsigned',
@@ -122,7 +136,9 @@ export function ZoneIndex({
               </>
             ) : null,
             typeof entry.zone.dnssec !== 'boolean'
-              ? 'DNSSEC unknown'
+              ? entry.zone.dnssec_unavailable
+                ? 'DNSSEC unavailable'
+                : 'DNSSEC unknown'
               : entry.zone.dnssec
                 ? 'Signed'
                 : 'Unsigned',

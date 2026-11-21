@@ -1,3 +1,10 @@
+import type {
+  DNSRecordInputOptions,
+  ZoneCapabilities,
+  RRsetRecordInput,
+  RecordOptionValue,
+} from '@/lib/api/openapi.gen'
+import { rrTypeIdentity } from './record-types'
 import {
   blankRecord,
   parseRecord,
@@ -11,8 +18,53 @@ export type RecordDraft = {
   key: string
   mode: 'structured' | 'raw'
   values: Record<string, string>
-  disabled: boolean
+  creating: boolean
+  options: DNSRecordInputOptions
   original?: { content: string; values: Readonly<Record<string, string>> }
+}
+
+export function recordOptions(
+  capabilities: ZoneCapabilities | undefined,
+  type: string,
+  draft: RecordDraft,
+) {
+  const recordType = rrTypeIdentity(type)
+  return (capabilities?.record_options ?? []).flatMap((field) => {
+    if (!draft.creating) {
+      const value = draft.options[field.key]
+      return value === undefined ? [] : [{ field, value }]
+    }
+    const creation = field.create
+    if (
+      !creation ||
+      (creation.types?.length && !creation.types.includes(recordType)) ||
+      creation.exclude_types?.includes(recordType)
+    )
+      return []
+    return [{ field, value: draft.options[field.key] ?? creation.default }]
+  })
+}
+
+export function updateRecordOption(
+  draft: RecordDraft,
+  key: string,
+  value: RecordOptionValue,
+): RecordDraft {
+  return { ...draft, options: { ...draft.options, [key]: value } }
+}
+
+export function requiresAutomaticTTL(
+  capabilities: ZoneCapabilities | undefined,
+  type: string,
+  drafts: readonly RecordDraft[],
+): boolean {
+  return drafts.some((draft) =>
+    recordOptions(capabilities, type, draft).some(
+      ({ field, value }) =>
+        field.requires_automatic_ttl !== undefined &&
+        value.boolean === field.requires_automatic_ttl,
+    ),
+  )
 }
 
 /** Only use structured fields when the existing presentation round-trips
@@ -21,7 +73,7 @@ export type RecordDraft = {
 export function recordDraft(
   type: string,
   content = '',
-  disabled = false,
+  options: DNSRecordInputOptions = {},
 ): RecordDraft {
   const schema = schemaFor(type)
   const parsed = parseRecord(type, content)
@@ -49,7 +101,8 @@ export function recordDraft(
     key: crypto.randomUUID(),
     mode: structured ? 'structured' : 'raw',
     values,
-    disabled,
+    creating: content === '',
+    options,
     ...(content !== '' ? { original: { content, values } } : {}),
   }
 }
@@ -104,9 +157,20 @@ export function rawRecordDraft(type: string, draft: RecordDraft): RecordDraft {
   }
 }
 
-export function recordPayload(type: string, drafts: readonly RecordDraft[]) {
-  return drafts.map((draft) => ({
-    content: recordContent(type, draft),
-    disabled: draft.disabled,
-  }))
+export function recordPayload(
+  type: string,
+  drafts: readonly RecordDraft[],
+  capabilities?: ZoneCapabilities,
+): RRsetRecordInput[] {
+  return drafts.map((draft) => {
+    const options = Object.fromEntries(
+      recordOptions(capabilities, type, draft)
+        .filter(({ field }) => !field.read_only)
+        .map(({ field, value }) => [field.key, value]),
+    )
+    return {
+      content: recordContent(type, draft),
+      ...(Object.keys(options).length ? { options } : {}),
+    }
+  })
 }

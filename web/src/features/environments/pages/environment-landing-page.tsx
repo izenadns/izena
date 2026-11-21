@@ -338,7 +338,7 @@ export function EnvironmentLandingPage({
           }
         }}
         title={`Delete ${removing?.name ?? 'environment'}?`}
-        content="This removes the environment metadata and access grants from Izena. PowerDNS connections and DNS zones are never modified by this operation."
+        content="This removes the environment metadata and access grants from Izena. DNS zones stay with their providers."
         confirmLabel="Delete environment"
         pendingLabel="Deleting…"
         pending={remove.isPending}

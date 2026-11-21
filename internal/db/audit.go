@@ -50,6 +50,7 @@ type AuditEventFinalization struct {
 	EnvironmentID *uuid.UUID
 	ServerID      *uuid.UUID
 	ZoneID        *string
+	ResourceID    *string
 }
 
 // AuditEventFilter is deliberately finite. Callers cannot provide SQL or an
@@ -106,6 +107,7 @@ func (p *Pool) FinalizeAuditEvent(ctx context.Context, id uuid.UUID, finalizatio
 		ID: uuidParam(id), Status: finalization.Status, Details: finalization.Details,
 		ErrorCode: errorCodeValue, CompletedAt: timestamptz(finalization.CompletedAt),
 		EnvironmentID: nullableUUID(finalization.EnvironmentID), ServerID: nullableUUID(finalization.ServerID), ZoneID: nullableText(finalization.ZoneID),
+		ResourceID: nullableText(finalization.ResourceID),
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return AuditEventRecord{}, ErrAuditEventNotFound

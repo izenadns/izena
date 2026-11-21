@@ -707,6 +707,16 @@ func (e *securityTestEnvironmentMutation) Create(ctx context.Context, _ authz.Pr
 	return environment.Environment{ID: uuid.New(), Name: name}, err
 }
 
+func TestOpenAPIAcceptsEncodedProviderZoneIdentifier(t *testing.T) {
+	server := newHTTPServer(&config.Config{}, t.Context(), httpDependencies{})
+	path := "/api/v1/environments/" + uuid.NewString() + "/servers/" + uuid.NewString() + "/zones/opaque%2Fzone%3Fone%23two"
+	response := httptest.NewRecorder()
+	server.Handler.ServeHTTP(response, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil))
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("encoded zone route status = %d, want 401", response.Code)
+	}
+}
+
 func TestOpenAPIValidationRejectsRequestsOutsideTheContract(t *testing.T) {
 	server := newHTTPServer(&config.Config{}, context.Background(), httpDependencies{})
 	environmentPath := "/api/v1/environments/" + uuid.NewString()
@@ -737,8 +747,9 @@ func TestOpenAPIValidationRejectsRequestsOutsideTheContract(t *testing.T) {
 		{name: "nul service account search", method: http.MethodGet, path: "/api/v1/service-accounts?search=a%00b"},
 		{name: "nul grantable identity search", method: http.MethodGet, path: environmentPath + "/grantable-identities?search=a%00b"},
 		{name: "missing zone kind", method: http.MethodPatch, path: zonePath, body: `{}`},
+		{name: "old flat zone setting", method: http.MethodPost, path: zonePath[:strings.LastIndex(zonePath, "/")], body: `{"name":"example.test","kind":"native","nameservers":["ns.example.test."]}`},
 		{name: "null zone kind", method: http.MethodPatch, path: zonePath, body: `{"kind":null}`},
-		{name: "invalid zone kind", method: http.MethodPatch, path: zonePath, body: `{"kind":"invalid"}`},
+		{name: "empty zone kind", method: http.MethodPatch, path: zonePath, body: `{"kind":""}`},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {

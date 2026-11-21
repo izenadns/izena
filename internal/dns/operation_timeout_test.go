@@ -8,9 +8,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/audit"
 	"github.com/izenadns/izena/internal/authz"
-	"github.com/izenadns/izena/internal/pdns"
 )
 
 type deadlineDNSLocker struct{}
@@ -69,7 +69,7 @@ type deadlineRRsetMutator struct{ *fakeZoneMutator }
 
 func (deadlineRRsetMutator) DeleteRRset(ctx context.Context, _, _, _ string) error {
 	<-ctx.Done()
-	return &pdns.Error{Kind: pdns.ErrTimeout, Cause: ctx.Err()}
+	return &connector.Error{Kind: connector.ErrTimeout, Cause: ctx.Err()}
 }
 
 func TestRRsetDeletionHonorsActionTimeout(t *testing.T) {
@@ -148,9 +148,9 @@ func TestMutationReadbackSharesOverallOperationTimeout(t *testing.T) {
 						t.Fatalf("request deadline = %v, want one deadline for both requests", deadline)
 					}
 				}
-				code := "powerdns_timeout"
+				code := "dns_provider_timeout"
 				if test.wantWrites > 0 {
-					code = "powerdns_outcome_unknown"
+					code = "dns_provider_outcome_unknown"
 				}
 				if len(store.events) != 1 || store.events[0].Status != string(audit.StatusFailed) || store.events[0].CompletedAt == nil || store.events[0].ErrorCode == nil || *store.events[0].ErrorCode != code {
 					t.Fatalf("expired operation did not finalize its failed audit event: %+v", store.events)
@@ -176,28 +176,32 @@ func (m *twoRequestMutator) request(ctx context.Context) error {
 	case <-time.After(6 * time.Second):
 		return nil
 	case <-ctx.Done():
-		return &pdns.Error{Kind: pdns.ErrTimeout, Cause: ctx.Err()}
+		return &connector.Error{Kind: connector.ErrTimeout, Cause: ctx.Err()}
 	}
 }
 
-func (m *twoRequestMutator) ReplaceRRset(ctx context.Context, _ string, _ pdns.RRsetReplaceInput) error {
+func (m *twoRequestMutator) ReplaceRRset(ctx context.Context, _ string, _ connector.RRsetReplaceInput) error {
 	m.writes++
 	return m.request(ctx)
 }
 
-func (m *twoRequestMutator) UpdateZone(ctx context.Context, _ string, _ pdns.ZoneUpdateInput) error {
+func (m *twoRequestMutator) UpdateZone(ctx context.Context, _ string, input connector.ZoneUpdateInput) (connector.ZoneUpdateResult, error) {
+	if input.Kind == "secondary" {
+		previous, err := m.GetZoneMetadata(ctx, "")
+		return connector.ZoneUpdateResult{Previous: &previous}, err
+	}
 	m.writes++
-	return m.request(ctx)
+	return connector.ZoneUpdateResult{Attempted: true}, m.request(ctx)
 }
 
-func (m *twoRequestMutator) GetZoneMetadata(ctx context.Context, _ string) (pdns.ZoneMetadata, error) {
-	return pdns.ZoneMetadata{Kind: m.kind}, m.request(ctx)
+func (m *twoRequestMutator) GetZoneMetadata(ctx context.Context, _ string) (connector.ZoneMetadata, error) {
+	return connector.ZoneMetadata{Kind: m.kind, DeleteZone: true}, m.request(ctx)
 }
 
-func (m *twoRequestMutator) GetZone(ctx context.Context, _ string) (pdns.Zone, error) {
-	return pdns.Zone{Kind: m.kind}, m.request(ctx)
+func (m *twoRequestMutator) GetZone(ctx context.Context, _ string) (connector.Zone, error) {
+	return connector.Zone{Kind: m.kind}, m.request(ctx)
 }
 
-func (m *twoRequestMutator) GetRRset(ctx context.Context, _, _, _ string) (pdns.RRset, error) {
-	return pdns.RRset{}, m.request(ctx)
+func (m *twoRequestMutator) GetRRset(ctx context.Context, _, _, _ string) (connector.RRset, error) {
+	return connector.RRset{}, m.request(ctx)
 }

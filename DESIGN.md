@@ -254,7 +254,8 @@ Four layout families cover the product: overview with a status rail, operational
 - Fonts: `web/src/styles/fonts.css`
 - Layout primitives: `web/src/components/layout/`
 - Shared UI: `web/src/components/ui/`, `feedback/`, `forms/`, `collections/`, `navigation/`, `data-display/`
-- Record-type category map: `web/src/features/zones/record-types.ts`
+- App shell: `web/src/app/shell/`
+- Record-type category map: `web/src/features/zones/record-types.ts` (`rrCategory` / `rrColor`)
 
 When a generic library convention conflicts with this document, follow this document.
 
@@ -285,7 +286,7 @@ When a generic library convention conflicts with this document, follow this docu
 | Category | Token | Examples |
 | --- | --- | --- |
 | Address | `{colors.record-address}` | `A`, `AAAA` |
-| Alias | `{colors.record-alias}` | `CNAME`, `PTR`, PowerDNS `ALIAS` |
+| Alias | `{colors.record-alias}` | `CNAME`, `PTR`, provider `ALIAS` |
 | Authority | `{colors.record-authority}` | `SOA`, `NS` |
 | Service | `{colors.record-service}` | `SRV`, `HTTPS` |
 | Mail | `{colors.record-mail}` | `MX` |
@@ -293,7 +294,7 @@ When a generic library convention conflicts with this document, follow this docu
 | Metadata | `{colors.record-metadata}` | `TXT` |
 | Location | `{colors.record-location}` | `LOC` |
 | Protocol / meta | `{colors.record-meta}` | `OPT`, `AXFR` |
-| Dynamic | `{colors.record-dynamic}` | PowerDNS `LUA` |
+| Dynamic | `{colors.record-dynamic}` | provider `LUA` |
 | Unknown | `{colors.record-unknown}` | `TYPE####`, private/unassigned |
 
 Color the mnemonic or a narrow mark — not the whole row. Health and validation stay a separate channel. Keep the full type→category map in `record-types.ts`; update that file and these tokens together when taxonomy changes.
@@ -336,7 +337,7 @@ Desktop-first, responsive stacking for dense inner panes. No left chrome strip.
 
 **Scroll.** On capable desktop heights, directory/audit keep heading/filters/pagination fixed while results scroll; table heads stick inside that viewport. Short/narrow viewports return to document flow so controls cannot consume the results area. Horizontal table overflow stays inside the results region.
 
-**Workbench content.** Servers and DNS share the Server connection inspector lead-in, three-line index rows (name + 8px status square, metadata line, muted detail), and one data-page shell. Order DNS header actions: More actions, primary create. Order Servers: Edit, Test connection.
+**Workbench content.** Servers and DNS share the Server connection inspector lead-in, three-line index rows (name + 8px status square, metadata line, muted detail), and one data-page shell. Order DNS header actions: More actions, configuration, primary create. Order Servers: Configure, Test connection.
 
 ## Elevation & Depth
 
@@ -373,9 +374,9 @@ Quick and mechanical. Hover ≈ 100ms; control border/background ≈ 120ms. Live
 
 **Tables and rows.** Border-separated rows, muted header surface, compact uppercase headings, shared action-column treatment. Technical columns unbroken where needed; primary name column takes remaining width. Hover = light primary tint. Shared table primitives own density; features supply column meaning only.
 
-**Record-type labels.** Mono mnemonic + category color via the shared record-type helpers. Unknown `TYPE####` uses `{colors.record-unknown}` and shows the numeric type.
+**Record-type labels.** Mono mnemonic + category color via `rrColor`. Unknown `TYPE####` uses `{colors.record-unknown}` and shows the numeric type.
 
-**Indexes and inspectors.** Selection: canvas row, 3px primary edge, primary text; health square stays separate. Inspectors use `InspectorSection` bands on a light surface rail — not floating cards. DNS zone inspector order: Server connection → SOA → Signing → Recent activity → Delete zone.
+**Indexes and inspectors.** Selection: canvas row, 3px primary edge, primary text; health square stays separate. Inspectors use `InspectorSection` bands on a light surface rail — not floating cards. DNS zone inspector order: Server connection → SOA → Signing → Recent activity → Delete zone (omit unread sections).
 
 **Empty states.** Shared operational empty state: two action-oriented steps, hairline connector, square markers, primary CTA (“Configure server” for first connection).
 

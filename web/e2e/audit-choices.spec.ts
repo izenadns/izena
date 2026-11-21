@@ -957,12 +957,15 @@ test('audit uses compact shared rows with keyboard-accessible technical details'
             actor_id: actorId(0),
             actor_kind: 'user',
             actor_name: 'Avery Reviewer',
-            action: 'zone.update',
-            resource_type: 'zone',
+            action: 'rrset.replace',
+            resource_type: 'rrset',
             resource_id: 'example.test.',
             status: 'failed',
-            error_code: 'powerdns_validation',
-            details: { review_note: 'Historical context preserved' },
+            error_code: 'invalid_request',
+            details: {
+              error_detail: 'The RRset request is invalid',
+              review_note: 'Historical context preserved',
+            },
             created_at: '2026-01-01T00:00:00Z',
           },
         ],
@@ -973,7 +976,9 @@ test('audit uses compact shared rows with keyboard-accessible technical details'
   await page.goto(auditPath)
   const row = page.getByRole('row').filter({ has: page.locator('td') })
   await expect(row.getByText('Avery Reviewer')).toBeVisible()
-  await expect(row.getByText('PowerDNS rejected the request')).toBeVisible()
+  await expect(
+    row.locator('p').filter({ hasText: /^The RRset request is invalid$/ }),
+  ).toBeVisible()
   const note = row.getByText('Historical context preserved')
   await expect(note).not.toBeVisible()
   const summary = row.locator('summary')
@@ -1018,7 +1023,7 @@ for (const width of [375, 1280]) {
                 ? 'a-different-zone.example.test.'
                 : 'example.test.',
               status: next ? 'failed' : 'succeeded',
-              error_code: next ? 'powerdns_validation' : null,
+              error_code: next ? 'dns_provider_validation' : null,
               details: { diagnostic },
               created_at: '2026-01-01T00:00:00Z',
             },
@@ -1060,7 +1065,7 @@ for (const width of [375, 1280]) {
       'Resource',
     ])
     const resource = row.getByRole('cell').last()
-    const error = resource.getByText('PowerDNS rejected the request', {
+    const error = resource.getByText('The DNS provider rejected the request', {
       exact: true,
     })
     await expect(error).toBeVisible()

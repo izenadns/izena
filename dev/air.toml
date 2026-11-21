@@ -4,13 +4,13 @@ tmp_dir = ".tmp/air"
 env_files = []
 
 [build]
-cmd = "go build -o ./.tmp/air/izena ./cmd/izena"
+cmd = "make prepare-connectors && CGO_ENABLED=0 go build -o ./.tmp/air/izena ./cmd/izena"
 entrypoint = ["./.tmp/air/izena"]
-include_dir = ["api", "cmd", "internal"]
+include_dir = ["api", "cmd", "connectors", "internal"]
 include_ext = ["*"]
-include_file = ["go.mod", "go.sum"]
-exclude_dir = [".git", ".tmp", "web", "vendor"]
-exclude_regex = ["_test\\.go$", "~$", "\\.sw[op]$"]
+include_file = ["connectors.tsv", "go.mod", "go.sum"]
+exclude_dir = [".git", ".tmp", "web", "vendor", "internal/connector/assets/build"]
+exclude_regex = ["\\.wasm\\.", "_test\\.go$", "~$", "\\.sw[op]$"]
 exclude_unchanged = true
 delay = 300
 send_interrupt = true

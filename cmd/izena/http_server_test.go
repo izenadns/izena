@@ -30,7 +30,7 @@ func TestMetricsRequireExplicitOptIn(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			cfg := &config.Config{Metrics: config.MetricsConfig{Enabled: test.enabled}}
 			metrics := observability.NewMetrics(buildinfo.Current())
-			metrics.ObservePDNS("GET zones", "2xx", time.Millisecond)
+			metrics.ObserveDNSProvider("powerdns-authoritative", "GET zones", "2xx", time.Millisecond)
 			handler := newHTTPServer(cfg, context.Background(), httpDependencies{Metrics: metrics}).Handler
 			for _, path := range []string{"/metrics", "/metrics/unknown"} {
 				response := httptest.NewRecorder()
@@ -45,7 +45,7 @@ func TestMetricsRequireExplicitOptIn(t *testing.T) {
 				if want == http.StatusOK && !strings.Contains(response.Body.String(), "izena_build_info") {
 					t.Fatal("explicit metrics opt-in did not expose the registry")
 				}
-				if want == http.StatusOK && !strings.Contains(response.Body.String(), `izena_pdns_requests_total{operation="GET zones",status_class="2xx"} 1`) {
+				if want == http.StatusOK && !strings.Contains(response.Body.String(), `izena_dns_provider_requests_total{operation="GET zones",provider="powerdns-authoritative",status_class="2xx"} 1`) {
 					t.Fatal("metrics endpoint did not expose the shared PowerDNS observations")
 				}
 			}

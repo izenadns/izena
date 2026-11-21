@@ -5,13 +5,13 @@ import (
 	"errors"
 
 	"github.com/google/uuid"
+	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/audit"
 	"github.com/izenadns/izena/internal/authz"
-	"github.com/izenadns/izena/internal/pdns"
 )
 
 func (s *Service) DeleteZone(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) error {
-	if environmentID == uuid.Nil || serverID == uuid.Nil || !validZoneID(zoneID) {
+	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidZoneID(zoneID) {
 		return ErrZoneInput
 	}
 	return s.lockMutation(ctx, func(ctx context.Context) error {
@@ -41,7 +41,7 @@ func (s *Service) deleteZoneLocked(ctx context.Context, actor authz.Principal, e
 		return mapped
 	}
 	metadata, err := mutator.GetZoneMetadata(ctx, zoneID)
-	if err != nil && !errors.Is(err, pdns.ErrNotFound) {
+	if err != nil && !errors.Is(err, connector.ErrNotFound) {
 		mapped := mapReaderError(err)
 		s.finishAudit(ctx, handle, mapped, audit.Completion{})
 		return mapped
@@ -54,7 +54,7 @@ func (s *Service) deleteZoneLocked(ctx context.Context, actor authz.Principal, e
 		s.finishAudit(ctx, handle, ErrZoneDependency, audit.Completion{Details: details})
 		return ErrZoneDependency
 	}
-	if err := mutator.DeleteZone(ctx, zoneID); err != nil && !errors.Is(err, pdns.ErrNotFound) {
+	if err := mutator.DeleteZone(ctx, zoneID); err != nil && !errors.Is(err, connector.ErrNotFound) {
 		mapped := mapMutationError(err)
 		s.finishAudit(ctx, handle, mapped, audit.Completion{Details: details})
 		return mapped

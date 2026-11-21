@@ -50,7 +50,10 @@ export function invalidateAuthorizationQueries(
   return Promise.all([
     client.invalidateQueries({ queryKey: queryKeys.auth.all }),
     client.invalidateQueries({ queryKey: queryKeys.users.all }),
-    client.invalidateQueries({ queryKey: queryKeys.environments.all }),
+    client.invalidateQueries({
+      queryKey: queryKeys.environments.all,
+      predicate: (query) => query.meta?.zoneContinuation !== true,
+    }),
     client.invalidateQueries({
       queryKey: ['identities'],
     }),

@@ -20,6 +20,7 @@ export function zoneChoiceOptions(
     zone: { id: string; name: string }
   }[],
   selected: readonly string[],
+  servers: readonly { id: string; name: string }[] = [],
 ) {
   const options = zones.map((item) => ({
     value: zoneChoiceValue({
@@ -31,10 +32,11 @@ export function zoneChoiceOptions(
   }))
   return retainSelectedOptions(options, selected, (value) => {
     const target = zoneChoiceTarget(value)
+    const server = servers.find(({ id }) => id === target.server_id)
     return {
       value,
       label: target.zone_id,
-      group: `Unavailable server · ${target.server_id}`,
+      group: server?.name ?? `Unavailable server · ${target.server_id}`,
     }
   })
 }

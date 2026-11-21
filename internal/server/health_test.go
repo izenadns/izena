@@ -10,13 +10,13 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/pdns"
 )
 
 type healthServerLister struct {
-	records []db.PDNSServerRecord
+	records []db.ServerRecord
 	err     error
 }
 
@@ -25,15 +25,15 @@ type periodicClient struct {
 	calls atomic.Int32
 }
 
-func (c *periodicClient) Probe(context.Context) (pdns.Profile, error) {
+func (c *periodicClient) Probe(context.Context) (connector.Profile, error) {
 	c.calls.Add(1)
-	return pdns.Profile{DaemonType: "Authoritative", Version: "5.0.0"}, nil
+	return connector.Profile{DaemonType: "Authoritative", Version: "5.0.0"}, nil
 }
 
-func (l healthServerLister) ListPDNSServerHealthBatch(_ context.Context, after uuid.UUID, limit int) ([]db.PDNSServerRecord, error) {
+func (l healthServerLister) ListServerHealthBatch(_ context.Context, after uuid.UUID, limit int) ([]db.ServerRecord, error) {
 	ordered := slices.Clone(l.records)
-	slices.SortFunc(ordered, func(a, b db.PDNSServerRecord) int { return bytes.Compare(a.ID[:], b.ID[:]) })
-	result := make([]db.PDNSServerRecord, 0, min(limit, len(ordered)))
+	slices.SortFunc(ordered, func(a, b db.ServerRecord) int { return bytes.Compare(a.ID[:], b.ID[:]) })
+	result := make([]db.ServerRecord, 0, min(limit, len(ordered)))
 	for _, record := range ordered {
 		if bytes.Compare(record.ID[:], after[:]) > 0 && len(result) < limit {
 			result = append(result, record)
@@ -44,17 +44,15 @@ func (l healthServerLister) ListPDNSServerHealthBatch(_ context.Context, after u
 
 func TestHealthMonitorChecksEveryConfiguredServer(t *testing.T) {
 	store := &serverTestStore{}
-	probe := &serverTestClient{profile: pdns.Profile{DaemonType: "Authoritative", Version: "5.0.0"}}
-	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{}, serverTestClientFactory{client: probe})
-	created, err := service.Create(context.Background(), authz.User("user"), uuid.New(), CreateInput{
-		Name: "primary", BaseURL: "https://dns.example.test", ServerID: "localhost", APIKey: "secret",
-	})
+	probe := &serverTestClient{profile: connector.Profile{DaemonType: "Authoritative", Version: "5.0.0"}}
+	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{}, testProviderForClient(probe))
+	created, err := service.Create(context.Background(), authz.User("user"), uuid.New(), powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
 	updatedAt := store.records[created.ID].UpdatedAt
 
-	monitor, err := NewHealthMonitor(service, healthServerLister{records: []db.PDNSServerRecord{store.records[created.ID]}}, time.Minute)
+	monitor, err := NewHealthMonitor(service, healthServerLister{records: []db.ServerRecord{store.records[created.ID]}}, time.Minute, 0)
 	if err != nil {
 		t.Fatalf("NewHealthMonitor() error = %v", err)
 	}
@@ -70,7 +68,7 @@ func TestHealthMonitorChecksEveryConfiguredServer(t *testing.T) {
 func TestHealthMonitorLogsAndContinuesWhenListingFails(t *testing.T) {
 	store := &serverTestStore{}
 	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{})
-	monitor, err := NewHealthMonitor(service, healthServerLister{err: errors.New("database unavailable")}, time.Minute)
+	monitor, err := NewHealthMonitor(service, healthServerLister{err: errors.New("database unavailable")}, time.Minute, 0)
 	if err != nil {
 		t.Fatalf("NewHealthMonitor() error = %v", err)
 	}
@@ -80,15 +78,15 @@ func TestHealthMonitorLogsAndContinuesWhenListingFails(t *testing.T) {
 func TestHealthMonitorMarksUnavailableCredentialsAsFailed(t *testing.T) {
 	store := &serverTestStore{}
 	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{})
-	created, err := service.Create(context.Background(), authz.User("user"), uuid.New(), CreateInput{
-		Name: "primary", BaseURL: "https://dns.example.test", ServerID: "localhost", APIKey: "secret",
-	})
+	created, err := service.Create(context.Background(), authz.User("user"), uuid.New(), powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
 	record := store.records[created.ID]
-	record.APIKeyVersion++
-	monitor, err := NewHealthMonitor(service, healthServerLister{records: []db.PDNSServerRecord{record}}, time.Minute)
+	credential := record.EncryptedSecrets["api_key"]
+	credential.Version++
+	record.EncryptedSecrets["api_key"] = credential
+	monitor, err := NewHealthMonitor(service, healthServerLister{records: []db.ServerRecord{record}}, time.Minute, 0)
 	if err != nil {
 		t.Fatalf("NewHealthMonitor() error = %v", err)
 	}
@@ -105,14 +103,12 @@ func TestHealthMonitorMarksUnavailableCredentialsAsFailed(t *testing.T) {
 func TestHealthMonitorRunsImmediatelyAndOnInterval(t *testing.T) {
 	store := &serverTestStore{}
 	probe := &periodicClient{}
-	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{}, serverTestClientFactory{client: probe})
-	created, err := service.Create(context.Background(), authz.User("user"), uuid.New(), CreateInput{
-		Name: "primary", BaseURL: "https://dns.example.test", ServerID: "localhost", APIKey: "secret",
-	})
+	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{}, testProviderForClient(probe))
+	created, err := service.Create(context.Background(), authz.User("user"), uuid.New(), powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
-	monitor, err := NewHealthMonitor(service, healthServerLister{records: []db.PDNSServerRecord{store.records[created.ID]}}, 5*time.Millisecond)
+	monitor, err := NewHealthMonitor(service, healthServerLister{records: []db.ServerRecord{store.records[created.ID]}}, 5*time.Millisecond, 0)
 	if err != nil {
 		t.Fatalf("NewHealthMonitor() error = %v", err)
 	}
@@ -135,15 +131,15 @@ func TestHealthMonitorRunsImmediatelyAndOnInterval(t *testing.T) {
 }
 
 func TestNewHealthMonitorRejectsInvalidDependencies(t *testing.T) {
-	if _, err := NewHealthMonitor(nil, healthServerLister{}, time.Minute); !errors.Is(err, ErrInvalidHealthMonitor) {
+	if _, err := NewHealthMonitor(nil, healthServerLister{}, time.Minute, 0); !errors.Is(err, ErrInvalidHealthMonitor) {
 		t.Fatalf("nil service error = %v, want ErrInvalidHealthMonitor", err)
 	}
 	store := &serverTestStore{}
 	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{})
-	if _, err := NewHealthMonitor(service, nil, time.Minute); !errors.Is(err, ErrInvalidHealthMonitor) {
+	if _, err := NewHealthMonitor(service, nil, time.Minute, 0); !errors.Is(err, ErrInvalidHealthMonitor) {
 		t.Fatalf("nil lister error = %v, want ErrInvalidHealthMonitor", err)
 	}
-	if _, err := NewHealthMonitor(service, healthServerLister{}, 0); !errors.Is(err, ErrInvalidHealthMonitor) {
+	if _, err := NewHealthMonitor(service, healthServerLister{}, 0, 0); !errors.Is(err, ErrInvalidHealthMonitor) {
 		t.Fatalf("zero interval error = %v, want ErrInvalidHealthMonitor", err)
 	}
 }

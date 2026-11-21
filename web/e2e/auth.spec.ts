@@ -220,7 +220,7 @@ test('redirects a mounted shell when polling discovers the password gate', async
   await page.goto('/')
   await expect(
     page.getByRole('heading', {
-      name: 'No PowerDNS Authoritative connection configured',
+      name: 'No DNS connections configured',
       exact: true,
     }),
   ).toBeVisible()
@@ -326,7 +326,7 @@ test('shows revoked environment access when opening environment administration',
   await page.goto(`/environments/${environmentId}`)
   await expect(
     page.getByRole('heading', {
-      name: 'No PowerDNS Authoritative connection configured',
+      name: 'No DNS connections configured',
       exact: true,
     }),
   ).toBeVisible()

@@ -16,7 +16,7 @@ import (
 type memoryStore struct {
 	events           []db.AuditEventRecord
 	environment      map[uuid.UUID]db.EnvironmentRecord
-	servers          map[uuid.UUID]db.PDNSServerRecord
+	servers          map[uuid.UUID]db.ServerRecord
 	users            map[uuid.UUID]db.UserRecord
 	accounts         map[uuid.UUID]db.ServiceAccountRecord
 	groups           map[uuid.UUID]db.GroupRecord
@@ -53,11 +53,11 @@ func (s *memoryStore) EnvironmentByID(_ context.Context, id uuid.UUID) (db.Envir
 	return record, nil
 }
 
-func (s *memoryStore) PDNSServerByID(_ context.Context, id uuid.UUID) (db.PDNSServerRecord, error) {
+func (s *memoryStore) ServerByID(_ context.Context, id uuid.UUID) (db.ServerRecord, error) {
 	s.serverReads++
 	record, ok := s.servers[id]
 	if !ok {
-		return db.PDNSServerRecord{}, db.ErrPDNSServerNotFound
+		return db.ServerRecord{}, db.ErrServerNotFound
 	}
 	return record, nil
 }
@@ -114,7 +114,7 @@ func TestWriterSelectsDisplayDetailsAndSupportsStartedFinalizedLifecycle(t *test
 	environmentID, serverID := uuid.New(), uuid.New()
 	store := &memoryStore{
 		environment: map[uuid.UUID]db.EnvironmentRecord{environmentID: {ID: environmentID}},
-		servers:     map[uuid.UUID]db.PDNSServerRecord{serverID: {ID: serverID, EnvironmentID: environmentID}},
+		servers:     map[uuid.UUID]db.ServerRecord{serverID: {ID: serverID, EnvironmentID: environmentID}},
 	}
 	writer, err := NewWriter(store)
 	if err != nil {
@@ -187,7 +187,7 @@ func TestWriterCapturesImmutableHumanSnapshots(t *testing.T) {
 		t.Run(target.kind, func(t *testing.T) {
 			store := &memoryStore{
 				environment: map[uuid.UUID]db.EnvironmentRecord{environmentID: {ID: environmentID, Name: "Production"}},
-				servers:     map[uuid.UUID]db.PDNSServerRecord{serverID: {ID: serverID, EnvironmentID: environmentID, Name: "Secret DNS", ServerID: "primary", BaseURL: "https://dns.example.test"}},
+				servers:     map[uuid.UUID]db.ServerRecord{serverID: {ID: serverID, EnvironmentID: environmentID, Name: "Secret DNS", ProviderID: "powerdns-authoritative"}},
 				users:       map[uuid.UUID]db.UserRecord{actorID: {ID: actorID, Email: "token-operator@example.test", DisplayName: "Token operator"}},
 			}
 			writer, err := NewWriter(store)
@@ -211,7 +211,7 @@ func TestWriterCapturesImmutableHumanSnapshots(t *testing.T) {
 			if err := json.Unmarshal(store.events[0].Details, &details); err != nil {
 				t.Fatal(err)
 			}
-			for key, want := range map[string]string{"environment_name": "Production", "server_id": serverID.String(), "server_name": "Secret DNS", "server_slug": "primary", "actor_id": actorID.String(), "actor_name": "Token operator", "actor_email": "token-operator@example.test", "resource_name": target.name} {
+			for key, want := range map[string]string{"environment_name": "Production", "server_id": serverID.String(), "server_name": "Secret DNS", "server_provider": "powerdns-authoritative", "actor_id": actorID.String(), "actor_name": "Token operator", "actor_email": "token-operator@example.test", "resource_name": target.name} {
 				if details[key] != want {
 					t.Fatalf("snapshot %s = %q, want %q (all details: %#v)", key, details[key], want, details)
 				}
@@ -255,7 +255,7 @@ func TestWriterFinalizationRetainsDeletedScopeAndActorSnapshots(t *testing.T) {
 	environmentID, serverID, actorID := uuid.New(), uuid.New(), uuid.New()
 	store := &memoryStore{
 		environment: map[uuid.UUID]db.EnvironmentRecord{environmentID: {ID: environmentID, Name: "Production"}},
-		servers:     map[uuid.UUID]db.PDNSServerRecord{serverID: {ID: serverID, EnvironmentID: environmentID, Name: "Primary DNS"}},
+		servers:     map[uuid.UUID]db.ServerRecord{serverID: {ID: serverID, EnvironmentID: environmentID, Name: "Primary DNS"}},
 		users:       map[uuid.UUID]db.UserRecord{actorID: {ID: actorID, DisplayName: "Operator", Email: "operator@example.test"}},
 	}
 	writer, err := NewWriter(store)
@@ -441,9 +441,9 @@ func TestWriterKeepsReferencesAndSnapshotsWithinRequestedEnvironment(t *testing.
 		t.Run(test.name, func(t *testing.T) {
 			store := &memoryStore{
 				environment: map[uuid.UUID]db.EnvironmentRecord{environmentID: {ID: environmentID, Name: "Production"}},
-				servers: map[uuid.UUID]db.PDNSServerRecord{
-					serverID:      {ID: serverID, EnvironmentID: environmentID, Name: "Primary DNS", BaseURL: "https://primary.example.test"},
-					otherServerID: {ID: otherServerID, EnvironmentID: otherEnvironmentID, Name: "Private DNS", BaseURL: "https://private.example.test"},
+				servers: map[uuid.UUID]db.ServerRecord{
+					serverID:      {ID: serverID, EnvironmentID: environmentID, Name: "Primary DNS", ProviderID: "powerdns-authoritative"},
+					otherServerID: {ID: otherServerID, EnvironmentID: otherEnvironmentID, Name: "Private DNS", ProviderID: "powerdns-authoritative"},
 				},
 			}
 			writer, err := NewWriter(store)
@@ -471,7 +471,7 @@ func TestWriterKeepsReferencesAndSnapshotsWithinRequestedEnvironment(t *testing.
 			if event.ServerID == nil || *event.ServerID != *wantServerID || event.Details["server_id"] != wantServerID.String() {
 				t.Fatalf("server reference = %v, details = %#v; want %v", event.ServerID, event.Details, wantServerID)
 			}
-			if (event.Details["server_name"] != "") != test.wantSnapshot || (event.Details["server_base_url"] != "") != test.wantSnapshot {
+			if (event.Details["server_name"] != "") != test.wantSnapshot || (event.Details["server_provider"] != "") != test.wantSnapshot {
 				t.Fatalf("server snapshot = %#v; want present %v", event.Details, test.wantSnapshot)
 			}
 			if !test.wantSnapshot && event.Details["resource_name"] != "" {
@@ -486,7 +486,7 @@ func (*memoryStore) BeginWithAdvisoryLock(context.Context, int64) (*db.Transacti
 	return nil, ErrAuditUnavailable
 }
 
-func TestWriterPreservesValidUnicodeNamesAndLongServerURLs(t *testing.T) {
+func TestWriterPreservesValidUnicodeNamesAndDropsObsoleteConnectionFields(t *testing.T) {
 	store := &memoryStore{}
 	writer, err := NewWriter(store)
 	if err != nil {
@@ -494,10 +494,16 @@ func TestWriterPreservesValidUnicodeNamesAndLongServerURLs(t *testing.T) {
 	}
 	name := strings.Repeat("界", 200)
 	endpoint := "https://dns.example.test/" + strings.Repeat("x", 1000)
-	metadata := map[string]string{"actor_name": name, "resource_name": name, "environment_name": name, "server_name": name, "server_base_url": endpoint}
+	metadata := map[string]string{"actor_name": name, "resource_name": name, "environment_name": name, "server_name": name, "server_base_url": endpoint, "server_slug": "obsolete"}
 	event, err := writer.Record(t.Context(), Input{Actor: authz.User(uuid.NewString()), Action: ActionServerTest, ResourceType: "server", RequestID: uuid.NewString(), Details: metadata}, StatusSucceeded, "")
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, obsolete := range []string{"server_base_url", "server_slug"} {
+		if _, exists := event.Details[obsolete]; exists {
+			t.Fatalf("obsolete %s was retained", obsolete)
+		}
+		delete(metadata, obsolete)
 	}
 	for key, want := range metadata {
 		if event.Details[key] != want {

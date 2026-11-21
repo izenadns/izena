@@ -48,6 +48,14 @@ export function DNSSECKeyDetails({ dnssec }: { dnssec: DNSSEC }) {
                   ? 'Active'
                   : 'Inactive',
           },
+          ...(dnssec.delegated === undefined
+            ? []
+            : [
+                {
+                  label: 'Delegation DS',
+                  value: dnssec.delegated ? 'Present' : 'Absent',
+                },
+              ]),
         ]}
       />
       {keys.map((key) => (
@@ -121,6 +129,9 @@ export function DNSSECKeyDetails({ dnssec }: { dnssec: DNSSEC }) {
       })}
       {keys.length === 0 && dsRecords.length === 0 ? (
         <p className="text-text-faint">No public key metadata was returned.</p>
+      ) : null}
+      {dnssec.keys_complete === false ? (
+        <p className="text-text-faint">Public key inventory is incomplete.</p>
       ) : null}
     </div>
   )

@@ -4,19 +4,19 @@ export function ServerActionButtons({
   canManage,
   testPending,
   onTest,
-  onEdit,
+  onConfigure,
 }: {
   canManage: boolean
   testPending: boolean
   onTest: () => void
-  onEdit: () => void
+  onConfigure: () => void
 }) {
   return (
     <div className="flex flex-wrap gap-2">
       {canManage ? (
         <>
-          <Button type="button" variant="secondary" onClick={onEdit}>
-            Edit
+          <Button type="button" variant="secondary" onClick={onConfigure}>
+            Configure
           </Button>
           <Button type="button" onClick={onTest} disabled={testPending}>
             {testPending ? 'Testing…' : 'Test connection'}

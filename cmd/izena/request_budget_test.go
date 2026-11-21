@@ -9,22 +9,22 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/audit"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/dns"
-	"github.com/izenadns/izena/internal/pdns"
 )
 
 type budgetAction struct {
-	pdns.ZoneMutator
+	connector.ZoneMutator
 	delay  time.Duration
 	writes int
 }
 
-func (*budgetAction) GetZoneMetadata(context.Context, string) (pdns.ZoneMetadata, error) {
-	return pdns.ZoneMetadata{ID: "example.org.", Name: "example.org.", Kind: "primary"}, nil
+func (*budgetAction) GetZoneMetadata(context.Context, string) (connector.ZoneMetadata, error) {
+	return connector.ZoneMetadata{ID: "example.org.", Name: "example.org.", Kind: "hosted", Actions: []connector.ZoneAction{connector.ActionRectify}}, nil
 }
 
 func (m *budgetAction) RectifyZone(ctx context.Context, _ string) error {
@@ -33,16 +33,16 @@ func (m *budgetAction) RectifyZone(ctx context.Context, _ string) error {
 	case <-time.After(m.delay):
 		return nil
 	case <-ctx.Done():
-		return &pdns.Error{Kind: pdns.ErrTimeout, Cause: ctx.Err()}
+		return &connector.Error{Kind: connector.ErrTimeout, Cause: ctx.Err()}
 	}
 }
 
 type budgetServerProvider struct {
 	actionHandlerServerProvider
-	mutator pdns.ZoneMutator
+	mutator connector.ZoneMutator
 }
 
-func (p budgetServerProvider) ClientForZoneMutation(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (pdns.ZoneMutator, error) {
+func (p budgetServerProvider) ClientForZoneMutation(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (connector.ZoneMutator, error) {
 	return p.mutator, nil
 }
 

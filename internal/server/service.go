@@ -3,45 +3,44 @@ package server
 import (
 	"context"
 	"errors"
+	"maps"
 	"math"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/locking"
-	"github.com/izenadns/izena/internal/pdns"
 	"github.com/izenadns/izena/internal/secrets"
 )
 
 var (
-	ErrServerNotFound   = errors.New("PowerDNS server not found")
-	ErrServerConflict   = errors.New("PowerDNS server conflicts with existing state")
-	ErrServerInput      = errors.New("invalid PowerDNS server input")
-	ErrServerCredential = errors.New("PowerDNS server credential is unavailable")
-	ErrServerChanged    = errors.New("PowerDNS server changed while update was running")
+	ErrServerNotFound   = errors.New("DNS server not found")
+	ErrServerConflict   = errors.New("DNS server conflicts with existing state")
+	ErrServerInput      = errors.New("invalid DNS server input")
+	ErrServerCredential = errors.New("DNS server credential is unavailable")
+	ErrServerChanged    = errors.New("DNS server changed while update was running")
 )
 
 const (
 	maxServerNameLength   = 200
 	defaultServerPageSize = 50
 	maxServerPageSize     = 100
-	maxAPIKeyLength       = 4096
-	maxCABundleLength     = 65536
 )
 
 // Server is the sanitized server model returned to transport callers. It has
 // no plaintext credential or encrypted envelope fields.
 type Server struct {
+	Provider             string
+	ProviderName         string
+	ConfiguredFields     []string
 	ID                   uuid.UUID
 	EnvironmentID        uuid.UUID
 	Name                 string
-	BaseURL              string
-	ServerID             string
-	APIKeyConfigured     bool
-	CABundleConfigured   bool
+	Settings             map[string]string
+	CredentialConfigured bool
 	DiscoveredDaemonType *string
 	DiscoveredVersion    *string
 	LastTestStatus       *string
@@ -61,25 +60,22 @@ type ServerPage struct {
 	Offset int
 }
 
-// Zone pairs live PowerDNS state with the authority used to include it in a
+// Zone pairs live DNS state with the authority used to include it in a
 // server's zone collection.
 type Zone struct {
-	pdns.Zone
+	Records []connector.IndividualRecord
+	connector.Zone
 	Role authz.Relation
 }
 
 type CreateInput struct {
-	Name        string
-	BaseURL     string
-	ServerID    string
-	APIKey      string
-	CABundlePEM string
+	Name       string
+	Connection ProviderConfiguration
 }
 
 type UpdateInput struct {
-	Name        *string
-	APIKey      *string
-	CABundlePEM *string
+	Name       *string
+	Connection *ProviderConfiguration
 }
 
 type TestResult struct {
@@ -88,25 +84,6 @@ type TestResult struct {
 	Detail     *string
 	DaemonType *string
 	Version    *string
-}
-
-// Client is the project-owned PowerDNS adapter used for server administration.
-type Client interface {
-	pdns.ZoneMutator
-	Probe(context.Context) (pdns.Profile, error)
-}
-
-type ClientFactory interface {
-	New(pdns.Config) (Client, error)
-}
-
-type ClientFactoryFunc func(pdns.Config) (Client, error)
-
-func (f ClientFactoryFunc) New(config pdns.Config) (Client, error) {
-	if f == nil {
-		return nil, pdns.ErrInvalidServer
-	}
-	return f(config)
 }
 
 type serverRelationships interface {
@@ -124,72 +101,22 @@ type authorizer interface {
 }
 
 type Service struct {
-	store          Store
-	locker         locking.Locker
-	authorizer     authorizer
-	relationships  serverRelationships
-	masterKey      secrets.MasterKey
-	clients        ClientFactory
-	clientTimeout  time.Duration
-	actionTimeout  time.Duration
-	maxIdleConns   int
-	maxIdlePerHost int
+	store         Store
+	locker        locking.Locker
+	authorizer    authorizer
+	relationships serverRelationships
+	masterKey     secrets.MasterKey
+	registry      *Registry
 }
 
-type Options struct {
-	ClientTimeout  time.Duration
-	ActionTimeout  time.Duration
-	MaxIdleConns   int
-	MaxIdlePerHost int
-}
-
-func NewService(store Store, authorizer authorizer, relationships serverRelationships, locker locking.Locker, masterKey secrets.MasterKey, clients ClientFactory, options Options) (*Service, error) {
-	if store == nil || authorizer == nil || relationships == nil || locker == nil || clients == nil {
+func NewService(store Store, authorizer authorizer, relationships serverRelationships, locker locking.Locker, masterKey secrets.MasterKey, registry *Registry) (*Service, error) {
+	if store == nil || authorizer == nil || relationships == nil || locker == nil || registry == nil {
 		return nil, ErrInvalidServer
 	}
-	service := &Service{
-		store: store, authorizer: authorizer, relationships: relationships, locker: locker, masterKey: masterKey, clients: clients,
-		clientTimeout: options.ClientTimeout,
-		actionTimeout: options.ActionTimeout, maxIdleConns: options.MaxIdleConns, maxIdlePerHost: options.MaxIdlePerHost,
-	}
-	return service, nil
-}
-
-// ListZones filters live PowerDNS state and projects roles from the same
-// request scope, resolved before loading credentials.
-func (s *Service) ListZones(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID) ([]Zone, error) {
-	if environmentID == uuid.Nil || serverID == uuid.Nil {
-		return nil, ErrServerInput
-	}
-	scope, err := s.readScope(ctx, actor, environmentID)
-	if err != nil {
-		return nil, err
-	}
-	serverKey := serverID.String()
-	if !scope.serverVisible(serverKey) {
-		return nil, authz.ErrNotFound
-	}
-	client, err := s.clientForRecord(ctx, environmentID, serverID)
-	if err != nil {
-		return nil, err
-	}
-	zones, err := client.ListZones(ctx)
-	if err != nil {
-		return nil, err
-	}
-	result := make([]Zone, 0, len(zones))
-	for _, zone := range zones {
-		role := scope.zoneRole(serverKey, zone.ID)
-		if role == "" {
-			continue
-		}
-		target := authz.ZoneTarget{ServerID: serverKey, ZoneID: zone.ID}
-		if !target.Valid() {
-			return nil, ErrServerInput
-		}
-		result = append(result, Zone{Zone: zone, Role: role})
-	}
-	return result, nil
+	return &Service{
+		store: store, authorizer: authorizer, relationships: relationships,
+		locker: locker, masterKey: masterKey, registry: registry,
+	}, nil
 }
 
 // ZoneTargetsExist validates selected-zone grants against live DNS on only
@@ -212,8 +139,8 @@ func (s *Service) ZoneTargetsExist(ctx context.Context, environmentID uuid.UUID,
 		byServer[serverID][target.ZoneID] = struct{}{}
 	}
 	for _, serverID := range serverIDs {
-		record, err := s.store.PDNSServerByID(ctx, serverID)
-		if errors.Is(err, db.ErrPDNSServerNotFound) {
+		record, err := s.store.ServerByID(ctx, serverID)
+		if errors.Is(err, db.ErrServerNotFound) {
 			return false, nil
 		}
 		if err != nil {
@@ -226,16 +153,12 @@ func (s *Service) ZoneTargetsExist(ctx context.Context, environmentID uuid.UUID,
 		if err != nil {
 			return false, err
 		}
-		zones, err := client.ListZones(ctx)
-		if err != nil {
-			return false, err
-		}
-		requested := byServer[serverID]
-		for _, zone := range zones {
-			delete(requested, zone.ID)
-		}
-		if len(requested) != 0 {
-			return false, nil
+		for zoneID := range byServer[serverID] {
+			if err := client.CheckZoneExists(ctx, zoneID); errors.Is(err, connector.ErrNotFound) {
+				return false, nil
+			} else if err != nil {
+				return false, err
+			}
 		}
 	}
 	return true, nil
@@ -245,26 +168,33 @@ func (s *Service) Create(ctx context.Context, actor authz.Principal, environment
 	if environmentID == uuid.Nil {
 		return Server{}, ErrServerInput
 	}
-	name, baseURL, serverID, apiKey, caBundle, err := normalizeCreateInput(input)
-	if err != nil {
-		return Server{}, err
+	name := strings.TrimSpace(input.Name)
+	if !validConnectionName(name) {
+		return Server{}, ErrServerInput
 	}
 	if err := s.authorizeCreate(ctx, actor, environmentID); err != nil {
 		return Server{}, err
 	}
-	record := db.PDNSServerRecord{
-		ID: uuid.New(), EnvironmentID: environmentID, Name: name, BaseURL: baseURL, ServerID: serverID,
-		CABundlePEM: optionalString(caBundle),
-	}
-	if _, err := pdns.NewClient(s.clientConfig(record, apiKey)); err != nil {
+	provider := s.registry.provider(input.Connection.Provider)
+	if provider == nil {
 		return Server{}, ErrServerInput
 	}
-	envelope, err := s.masterKey.Encrypt([]byte(apiKey), serverAAD(record.ID))
+	config, err := validateProviderConfiguration(provider, input.Connection, false)
 	if err != nil {
-		return Server{}, errors.Join(ErrServerInput, err)
+		return Server{}, err
 	}
-	record.APIKeyVersion, record.APIKeyNonce, record.APIKeyCiphertext = int16(envelope.Version), envelope.Nonce, envelope.Ciphertext
-	result := s.probeRecord(ctx, record, apiKey)
+	prepared, err := preparedSettings(ctx, provider, config.Settings)
+	if err != nil {
+		return Server{}, err
+	}
+	record := db.ServerRecord{
+		ID: uuid.New(), EnvironmentID: environmentID, Name: name,
+		ProviderID: config.Provider, TargetKey: prepared.TargetKey, Settings: prepared.Settings,
+	}
+	if err := s.encryptConnectionSecrets(&record, config.Secrets); err != nil {
+		return Server{}, err
+	}
+	result := s.probeRecord(ctx, record, config.Secrets, 0)
 	now := time.Now().UTC()
 	record = recordWithTestResult(record, result, now)
 	record.CreatedAt, record.UpdatedAt, record.ConfigurationUpdatedAt = now, now, now
@@ -288,15 +218,15 @@ func (s *Service) authorizeCreate(ctx context.Context, actor authz.Principal, en
 	return err
 }
 
-func (s *Service) insert(ctx context.Context, record db.PDNSServerRecord) (Server, error) {
-	record, err := s.store.CreatePDNSServer(ctx, record)
-	if errors.Is(err, db.ErrPDNSServerConflict) {
+func (s *Service) insert(ctx context.Context, record db.ServerRecord) (Server, error) {
+	record, err := s.store.CreateServer(ctx, record)
+	if errors.Is(err, db.ErrServerConflict) {
 		return Server{}, ErrServerConflict
 	}
 	if err != nil {
 		return Server{}, err
 	}
-	return serverFromRecord(record), nil
+	return s.serverFromRecord(record), nil
 }
 
 func (s *Service) List(ctx context.Context, actor authz.Principal, environmentID uuid.UUID, limit, offset int) (ServerPage, error) {
@@ -330,7 +260,7 @@ func (s *Service) List(ctx context.Context, actor authz.Principal, environmentID
 			allowedIDs = append(allowedIDs, id)
 		}
 	}
-	records, total, err := s.store.ListPDNSServersByEnvironment(ctx, environmentID, allowedIDs, limit, offset)
+	records, total, err := s.store.ListServersByEnvironment(ctx, environmentID, allowedIDs, limit, offset)
 	if err != nil {
 		return ServerPage{}, err
 	}
@@ -340,7 +270,7 @@ func (s *Service) List(ctx context.Context, actor authz.Principal, environmentID
 		if record.EnvironmentID != environmentID || !scope.serverVisible(id) {
 			return ServerPage{}, authz.ErrAuthorizationStore
 		}
-		value := serverFromRecord(record)
+		value := s.serverFromRecord(record)
 		value.Role = scope.serverRole(id)
 		page.Items = append(page.Items, value)
 	}
@@ -358,8 +288,8 @@ func (s *Service) Get(ctx context.Context, actor authz.Principal, environmentID,
 	if !scope.serverVisible(id.String()) {
 		return Server{}, authz.ErrNotFound
 	}
-	record, err := s.store.PDNSServerByID(ctx, id)
-	if errors.Is(err, db.ErrPDNSServerNotFound) {
+	record, err := s.store.ServerByID(ctx, id)
+	if errors.Is(err, db.ErrServerNotFound) {
 		return Server{}, ErrServerNotFound
 	}
 	if err != nil {
@@ -368,13 +298,13 @@ func (s *Service) Get(ctx context.Context, actor authz.Principal, environmentID,
 	if record.EnvironmentID != environmentID {
 		return Server{}, ErrServerNotFound
 	}
-	value := serverFromRecord(record)
+	value := s.serverFromRecord(record)
 	value.Role = scope.serverRole(id.String())
 	return value, nil
 }
 
 func (s *Service) Update(ctx context.Context, actor authz.Principal, environmentID, id uuid.UUID, input UpdateInput) (Server, error) {
-	if environmentID == uuid.Nil || id == uuid.Nil || input.Name == nil && input.APIKey == nil && input.CABundlePEM == nil {
+	if environmentID == uuid.Nil || id == uuid.Nil || input.Name == nil && input.Connection == nil {
 		return Server{}, ErrServerInput
 	}
 	var updated Server
@@ -390,8 +320,8 @@ func (s *Service) updateLocked(ctx context.Context, actor authz.Principal, envir
 	if err := s.authorizer.AuthorizeHidden(ctx, actor, authz.PermissionManageServer, authz.Server(id.String())); err != nil {
 		return Server{}, err
 	}
-	record, err := s.store.PDNSServerByID(ctx, id)
-	if errors.Is(err, db.ErrPDNSServerNotFound) {
+	record, err := s.store.ServerByID(ctx, id)
+	if errors.Is(err, db.ErrServerNotFound) {
 		return Server{}, ErrServerNotFound
 	}
 	if err != nil {
@@ -405,52 +335,74 @@ func (s *Service) updateLocked(ctx context.Context, actor authz.Principal, envir
 	if input.Name != nil {
 		record.Name = strings.TrimSpace(*input.Name)
 	}
-	if record.Name == "" || !utf8.ValidString(record.Name) || utf8.RuneCountInString(record.Name) > maxServerNameLength || strings.ContainsAny(record.Name, "\r\n\x00") {
+	if !validConnectionName(record.Name) {
 		return Server{}, ErrServerInput
 	}
-	if input.APIKey != nil {
-		if *input.APIKey == "" || len(*input.APIKey) > maxAPIKeyLength || strings.ContainsAny(*input.APIKey, "\r\n\x00") {
-			return Server{}, ErrServerInput
-		}
-		envelope, encryptErr := s.masterKey.Encrypt([]byte(*input.APIKey), serverAAD(record.ID))
-		if encryptErr != nil {
-			return Server{}, errors.Join(ErrServerCredential, encryptErr)
-		}
-		record.APIKeyVersion, record.APIKeyNonce, record.APIKeyCiphertext = int16(envelope.Version), envelope.Nonce, envelope.Ciphertext
-	}
-	if input.CABundlePEM != nil {
-		caBundle := *input.CABundlePEM
-		if len(caBundle) > maxCABundleLength || strings.ContainsAny(caBundle, "\x00") {
-			return Server{}, ErrServerInput
-		}
-		record.CABundlePEM = optionalString(caBundle)
-	}
-	if _, err := pdns.NewClient(s.clientConfig(record, "")); err != nil {
-		return Server{}, ErrServerInput
+	configurationChanged, err := s.applyConnectionPatch(ctx, &record, input.Connection)
+	if err != nil {
+		return Server{}, err
 	}
 	record.UpdatedAt = time.Now().UTC()
-	var updated db.PDNSServerRecord
-	if input.APIKey != nil {
+	var updated db.ServerRecord
+	switch {
+	case configurationChanged:
 		record.ConfigurationUpdatedAt = record.UpdatedAt
-		updated, err = s.store.UpdatePDNSServer(ctx, record, expectedUpdatedAt, expectedConfigurationUpdatedAt)
-	} else {
-		updated, err = s.store.UpdatePDNSServerMetadata(ctx, record, db.PDNSServerMetadataChanges{
-			NameSet: input.Name != nil, CABundleSet: input.CABundlePEM != nil,
-		})
+		updated, err = s.store.UpdateServer(ctx, record, expectedUpdatedAt, expectedConfigurationUpdatedAt, input.Name != nil)
+	case input.Name != nil:
+		updated, err = s.store.UpdateServerName(ctx, record)
+	default:
+		return s.serverFromRecord(record), nil
 	}
-	if errors.Is(err, db.ErrPDNSServerConflict) {
+	if errors.Is(err, db.ErrServerConflict) {
 		return Server{}, ErrServerConflict
 	}
-	if errors.Is(err, db.ErrPDNSServerNotFound) {
+	if errors.Is(err, db.ErrServerNotFound) {
 		return Server{}, ErrServerNotFound
 	}
-	if errors.Is(err, db.ErrPDNSServerChanged) {
+	if errors.Is(err, db.ErrServerChanged) {
 		return Server{}, ErrServerChanged
 	}
 	if err != nil {
 		return Server{}, err
 	}
-	return serverFromRecord(updated), nil
+	return s.serverFromRecord(updated), nil
+}
+
+func (s *Service) applyConnectionPatch(ctx context.Context, record *db.ServerRecord, input *ProviderConfiguration) (bool, error) {
+	if input == nil {
+		return false, nil
+	}
+	provider := s.registry.provider(record.ProviderID)
+	if input.Provider != record.ProviderID || provider == nil || len(input.Settings)+len(input.Secrets) == 0 {
+		return false, ErrServerInput
+	}
+	patch, err := validateProviderConfiguration(provider, *input, true)
+	if err != nil {
+		return false, err
+	}
+	settings := maps.Clone(record.Settings)
+	if settings == nil {
+		settings = make(map[string]string)
+	}
+	for field, value := range patch.Settings {
+		if value == "" {
+			delete(settings, field)
+		} else {
+			settings[field] = value
+		}
+	}
+	prepared, err := preparedSettings(ctx, provider, settings)
+	if err != nil || prepared.TargetKey != record.TargetKey {
+		return false, ErrServerInput
+	}
+	changed := !maps.Equal(record.Settings, prepared.Settings) || len(patch.Secrets) != 0
+	record.Settings = prepared.Settings
+	if len(patch.Secrets) != 0 {
+		if err := s.encryptConnectionSecrets(record, patch.Secrets); err != nil {
+			return false, err
+		}
+	}
+	return changed, nil
 }
 
 func (s *Service) Test(ctx context.Context, actor authz.Principal, environmentID, id uuid.UUID) (TestResult, error) {
@@ -460,8 +412,8 @@ func (s *Service) Test(ctx context.Context, actor authz.Principal, environmentID
 	if err := s.authorizer.AuthorizeHidden(ctx, actor, authz.PermissionManageServer, authz.Server(id.String())); err != nil {
 		return TestResult{}, err
 	}
-	record, err := s.store.PDNSServerByID(ctx, id)
-	if errors.Is(err, db.ErrPDNSServerNotFound) {
+	record, err := s.store.ServerByID(ctx, id)
+	if errors.Is(err, db.ErrServerNotFound) {
 		return TestResult{}, ErrServerNotFound
 	}
 	if err != nil {
@@ -470,24 +422,38 @@ func (s *Service) Test(ctx context.Context, actor authz.Principal, environmentID
 	if record.EnvironmentID != environmentID {
 		return TestResult{}, ErrServerNotFound
 	}
-	apiKey, err := s.decryptAPIKey(record)
+	credentials, err := s.decryptConnectionSecrets(record)
 	if err != nil {
 		return TestResult{}, err
 	}
-	return s.persistTestResultAt(ctx, record, s.probeRecord(ctx, record, apiKey), true)
+	return s.persistTestResultAt(ctx, record, s.probeRecord(ctx, record, credentials, 0), true)
 }
 
-func (s *Service) probeRecord(ctx context.Context, record db.PDNSServerRecord, apiKey string) TestResult {
-	client, err := s.clients.New(s.clientConfig(record, apiKey))
+func (s *Service) probeRecord(ctx context.Context, record db.ServerRecord, credentials map[string]string, backgroundTimeout time.Duration) TestResult {
+	client, err := s.connect(record, credentials)
 	if err != nil || client == nil {
 		return TestResult{Status: "failed", Code: stringPointer("invalid_server"), Detail: stringPointer("The server configuration is invalid")}
 	}
-	profile, probeErr := client.Probe(ctx)
+	profile, probeErr := probeConnection(ctx, client, backgroundTimeout)
 	result := TestResult{Status: "passed", Code: stringPointer("ok"), DaemonType: stringPointer(profile.DaemonType), Version: stringPointer(profile.Version)}
 	if probeErr != nil {
 		result = failedProbeResult(probeErr)
 	}
 	return result
+}
+
+func probeConnection(ctx context.Context, client connector.Client, backgroundTimeout time.Duration) (connector.Profile, error) {
+	if backgroundTimeout <= 0 {
+		return client.Probe(ctx)
+	}
+	if queued, ok := client.(interface {
+		ProbeBackground(context.Context, time.Duration) (connector.Profile, error)
+	}); ok {
+		return queued.ProbeBackground(ctx, backgroundTimeout)
+	}
+	ctx, cancel := context.WithTimeout(ctx, backgroundTimeout)
+	defer cancel()
+	return client.Probe(ctx)
 }
 
 // Delete detaches the connection and its selected-zone grants.
@@ -501,8 +467,8 @@ func (s *Service) Delete(ctx context.Context, actor authz.Principal, environment
 }
 
 func (s *Service) detach(ctx context.Context, actor authz.Principal, environmentID, id uuid.UUID) error {
-	record, err := s.store.PDNSServerByID(ctx, id)
-	missing := errors.Is(err, db.ErrPDNSServerNotFound)
+	record, err := s.store.ServerByID(ctx, id)
+	missing := errors.Is(err, db.ErrServerNotFound)
 	if err != nil && !missing {
 		return err
 	}
@@ -521,8 +487,8 @@ func (s *Service) detach(ctx context.Context, actor authz.Principal, environment
 		}
 	}
 	if !missing {
-		deleteErr := s.store.DeletePDNSServer(ctx, environmentID, id)
-		if deleteErr != nil && !errors.Is(deleteErr, db.ErrPDNSServerNotFound) {
+		deleteErr := s.store.DeleteServer(ctx, environmentID, id)
+		if deleteErr != nil && !errors.Is(deleteErr, db.ErrServerNotFound) {
 			return deleteErr
 		}
 	}
@@ -533,7 +499,7 @@ func (s *Service) detach(ctx context.Context, actor authz.Principal, environment
 	return err
 }
 
-func (s *Service) persistTestResultAt(ctx context.Context, record db.PDNSServerRecord, result TestResult, touchUpdatedAt bool) (TestResult, error) {
+func (s *Service) persistTestResultAt(ctx context.Context, record db.ServerRecord, result TestResult, touchUpdatedAt bool) (TestResult, error) {
 	observedAt := record.LastTestedAt
 	expectedConfigurationUpdatedAt := record.ConfigurationUpdatedAt
 	now := time.Now().UTC()
@@ -541,15 +507,15 @@ func (s *Service) persistTestResultAt(ctx context.Context, record db.PDNSServerR
 	if touchUpdatedAt {
 		record.UpdatedAt = now
 	}
-	updated, err := s.store.UpdatePDNSServerDiagnostics(ctx, record, db.PDNSServerDiagnosticsRevision{ConfigurationUpdatedAt: expectedConfigurationUpdatedAt, LastTestedAt: observedAt, MatchLastTestedAt: !touchUpdatedAt})
-	if errors.Is(err, db.ErrPDNSServerChanged) {
+	updated, err := s.store.UpdateServerDiagnostics(ctx, record, db.ServerDiagnosticsRevision{ConfigurationUpdatedAt: expectedConfigurationUpdatedAt, LastTestedAt: observedAt, MatchLastTestedAt: !touchUpdatedAt})
+	if errors.Is(err, db.ErrServerChanged) {
 		if !touchUpdatedAt {
 			// Newer diagnostics, configuration changes, or deletion supersede
 			// background work; there is no response to reconstruct.
 			return TestResult{}, nil
 		}
-		current, loadErr := s.store.PDNSServerByID(ctx, record.ID)
-		if errors.Is(loadErr, db.ErrPDNSServerNotFound) {
+		current, loadErr := s.store.ServerByID(ctx, record.ID)
+		if errors.Is(loadErr, db.ErrServerNotFound) {
 			return TestResult{}, ErrServerNotFound
 		}
 		if loadErr != nil {
@@ -559,7 +525,7 @@ func (s *Service) persistTestResultAt(ctx context.Context, record db.PDNSServerR
 		detail := "The server configuration changed while the connection test was running"
 		return TestResult{Status: "failed", Code: &code, Detail: &detail, DaemonType: cloneString(current.DiscoveredDaemonType), Version: cloneString(current.DiscoveredVersion)}, nil
 	}
-	if errors.Is(err, db.ErrPDNSServerNotFound) {
+	if errors.Is(err, db.ErrServerNotFound) {
 		return TestResult{}, ErrServerNotFound
 	}
 	if err != nil {
@@ -572,7 +538,7 @@ func (s *Service) persistTestResultAt(ctx context.Context, record db.PDNSServerR
 	return result, nil
 }
 
-func recordWithTestResult(record db.PDNSServerRecord, result TestResult, testedAt time.Time) db.PDNSServerRecord {
+func recordWithTestResult(record db.ServerRecord, result TestResult, testedAt time.Time) db.ServerRecord {
 	record.DiscoveredDaemonType, record.DiscoveredVersion = cloneString(result.DaemonType), cloneString(result.Version)
 	record.LastTestStatus, record.LastTestCode, record.LastTestedAt = stringPointer(result.Status), cloneString(result.Code), &testedAt
 	return record
@@ -580,38 +546,27 @@ func recordWithTestResult(record db.PDNSServerRecord, result TestResult, testedA
 
 func failedProbeResult(err error) TestResult {
 	code := probeErrorCode(err)
-	detail := "PowerDNS connection test failed"
+	detail := "DNS connection test failed"
 	return TestResult{Status: "failed", Code: &code, Detail: &detail}
 }
 
 func probeErrorCode(err error) string {
 	switch {
-	case errors.Is(err, pdns.ErrAuthentication):
+	case errors.Is(err, connector.ErrAuthentication):
 		return "authentication_failed"
-	case errors.Is(err, pdns.ErrUnsupported):
+	case errors.Is(err, connector.ErrUnsupported):
 		return "unsupported"
-	case errors.Is(err, pdns.ErrMalformed):
+	case errors.Is(err, connector.ErrMalformed):
 		return "malformed_response"
-	case errors.Is(err, pdns.ErrTimeout):
+	case errors.Is(err, connector.ErrTimeout):
 		return "timeout"
-	case errors.Is(err, pdns.ErrTLS):
+	case errors.Is(err, connector.ErrTLS):
 		return "tls_failure"
-	case errors.Is(err, pdns.ErrInvalidServer), errors.Is(err, pdns.ErrInvalidServerURL), errors.Is(err, pdns.ErrInvalidServerTLS):
+	case errors.Is(err, connector.ErrInvalidServer), errors.Is(err, connector.ErrInvalidServerURL), errors.Is(err, connector.ErrInvalidServerTLS):
 		return "invalid_server"
 	default:
 		return "unavailable"
 	}
-}
-
-func (s *Service) decryptAPIKey(record db.PDNSServerRecord) (string, error) {
-	if record.APIKeyVersion != int16(secrets.CurrentEnvelopeVersion) {
-		return "", errors.Join(ErrServerCredential, secrets.ErrUnsupportedVersion)
-	}
-	plaintext, err := s.masterKey.Decrypt(secrets.Envelope{Version: secrets.CurrentEnvelopeVersion, Nonce: record.APIKeyNonce, Ciphertext: record.APIKeyCiphertext}, serverAAD(record.ID))
-	if err != nil {
-		return "", errors.Join(ErrServerCredential, err)
-	}
-	return string(plaintext), nil
 }
 
 func stringPointer(value string) *string {
@@ -625,46 +580,30 @@ func dereferenceString(value *string) string {
 	return *value
 }
 
-func serverAAD(id uuid.UUID) []byte {
-	return []byte("pdns-server/" + id.String() + "/api-key")
-}
-
-func normalizeCreateInput(input CreateInput) (string, string, string, string, string, error) {
-	name := strings.TrimSpace(input.Name)
-	serverID := strings.TrimSpace(input.ServerID)
-	apiKey := input.APIKey
-	caBundle := input.CABundlePEM
-	if name == "" || !utf8.ValidString(name) || utf8.RuneCountInString(name) > maxServerNameLength || strings.ContainsAny(name, "\r\n\x00") {
-		return "", "", "", "", "", ErrServerInput
+func (s *Service) serverFromRecord(record db.ServerRecord) Server {
+	providerName := record.ProviderID
+	configured := make([]string, 0, len(record.Settings)+len(record.EncryptedSecrets))
+	publicSettings := make(map[string]string)
+	if provider := s.registry.provider(record.ProviderID); provider != nil {
+		description := provider.Describe()
+		providerName = description.Name
+		for _, field := range description.ConnectionFields {
+			if field.Secret {
+				if _, stored := record.EncryptedSecrets[field.Key]; stored {
+					configured = append(configured, field.Key)
+				}
+			} else if value := record.Settings[field.Key]; value != "" {
+				configured = append(configured, field.Key)
+				if !field.WriteOnly {
+					publicSettings[field.Key] = value
+				}
+			}
+		}
 	}
-	if serverID == "" || !utf8.ValidString(serverID) || len(serverID) > 255 || strings.ContainsAny(serverID, "\r\n\x00") {
-		return "", "", "", "", "", ErrServerInput
-	}
-	if apiKey == "" || len(apiKey) > maxAPIKeyLength || strings.ContainsAny(apiKey, "\r\n\x00") {
-		return "", "", "", "", "", ErrServerInput
-	}
-	if len(caBundle) > maxCABundleLength || strings.ContainsAny(caBundle, "\x00") {
-		return "", "", "", "", "", ErrServerInput
-	}
-	normalizedURL, err := pdns.NormalizeBaseURL(input.BaseURL)
-	if err != nil {
-		return "", "", "", "", "", ErrServerInput
-	}
-	return name, normalizedURL, serverID, apiKey, caBundle, nil
-}
-
-func optionalString(value string) *string {
-	if value == "" {
-		return nil
-	}
-	return &value
-}
-
-func serverFromRecord(record db.PDNSServerRecord) Server {
 	return Server{
-		ID: record.ID, EnvironmentID: record.EnvironmentID, Name: record.Name, BaseURL: record.BaseURL, ServerID: record.ServerID,
-		APIKeyConfigured:     len(record.APIKeyNonce) > 0 && len(record.APIKeyCiphertext) > 0,
-		CABundleConfigured:   record.CABundlePEM != nil && *record.CABundlePEM != "",
+		Provider: record.ProviderID, ProviderName: providerName, ConfiguredFields: configured,
+		ID: record.ID, EnvironmentID: record.EnvironmentID, Name: record.Name,
+		Settings: publicSettings, CredentialConfigured: len(record.EncryptedSecrets) != 0,
 		DiscoveredDaemonType: cloneString(record.DiscoveredDaemonType), DiscoveredVersion: cloneString(record.DiscoveredVersion),
 		LastTestStatus: cloneString(record.LastTestStatus), LastTestCode: cloneString(record.LastTestCode), LastTestedAt: cloneTime(record.LastTestedAt),
 		CreatedAt: record.CreatedAt, UpdatedAt: record.UpdatedAt,

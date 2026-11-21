@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/dns"
 )
 
@@ -54,7 +55,7 @@ func TestUpdateZoneMapsMutationUncertaintyBeforeBackendClassification(t *testing
 			if body.Status != test.wantStatus {
 				t.Fatalf("update problem = %+v, want %d", body, test.wantStatus)
 			}
-			if test.wantStatus == 502 && body.Detail != "The PowerDNS server could not confirm the zone update" {
+			if test.wantStatus == 502 && body.Detail != "The DNS provider could not confirm the zone update" {
 				t.Fatalf("unexpected diagnostic: %s", body.Detail)
 			}
 
@@ -69,9 +70,17 @@ func TestCreateZoneReportsUnconfirmedMutation(t *testing.T) {
 		wantStatus int
 		wantDetail string
 	}{
-		{name: "unreadable creation response", err: errors.Join(dns.ErrZoneMutationUncertain, dns.ErrZoneMalformed), wantStatus: 502, wantDetail: "The PowerDNS server could not confirm the zone creation"},
-		{name: "timeout", err: errors.Join(dns.ErrZoneMutationUncertain, dns.ErrZoneTimeout), wantStatus: 504, wantDetail: "The PowerDNS server timed out"},
-		{name: "authentication rejection", err: dns.ErrZoneAuthentication, wantStatus: 502, wantDetail: "The PowerDNS server could not create the zone"},
+		{
+			name: "created zone with incomplete settings",
+			err: errors.Join(dns.ErrZoneMutationUncertain, &connector.Error{
+				Kind: connector.ErrUnavailable, Detail: "The zone was created. Open the zone to check its settings.",
+			}),
+			wantStatus: 502,
+			wantDetail: "The zone was created. Open the zone to check its settings.",
+		},
+		{name: "unreadable creation response", err: errors.Join(dns.ErrZoneMutationUncertain, dns.ErrZoneMalformed), wantStatus: 502, wantDetail: "The DNS provider could not confirm the zone creation"},
+		{name: "timeout", err: errors.Join(dns.ErrZoneMutationUncertain, dns.ErrZoneTimeout), wantStatus: 504, wantDetail: "The DNS provider timed out"},
+		{name: "authentication rejection", err: dns.ErrZoneAuthentication, wantStatus: 502, wantDetail: "The DNS provider could not create the zone"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			body := handlerProblem(t, createZoneError(test.err))

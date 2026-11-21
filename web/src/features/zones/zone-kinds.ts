@@ -1,7 +1,13 @@
-export const zoneKindOptions = [
-  { value: 'native', label: 'Native' },
-  { value: 'primary', label: 'Primary' },
-  { value: 'secondary', label: 'Secondary' },
-] as const
+import type { Zone } from './api'
 
-export type ZoneKind = (typeof zoneKindOptions)[number]['value']
+export function availableZoneKinds(zones: Zone[], selected: string) {
+  const values = new Set(zones.map(({ kind }) => kind))
+  // Keep a URL-selected kind visible while its zone inventory loads.
+  if (selected !== 'all') values.add(selected)
+  return Array.from(values)
+    .sort()
+    .map((value) => ({
+      value,
+      label: value.charAt(0).toUpperCase() + value.slice(1),
+    }))
+}

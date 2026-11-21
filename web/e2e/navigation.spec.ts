@@ -238,20 +238,31 @@ test('switches environment context from an opaque zone deep link and remembers t
 }) => {
   const secondEnvironmentId = '22222222-2222-4222-8222-222222222222'
   const serverId = '33333333-3333-4333-8333-333333333333'
+  const primaryServer = {
+    role: 'viewer' as const,
+    id: serverId,
+    environment_id: environmentId,
+    name: 'Primary DNS',
+    provider: 'powerdns-authoritative',
+    provider_name: 'PowerDNS Authoritative',
+    settings: {
+      base_url: 'https://dns.example.test',
+      server_id: 'localhost',
+    },
+    credential_configured: true,
+    configured_fields: ['base_url', 'server_id', 'api_key'],
+    last_test_status: 'passed' as const,
+    last_test_code: 'ok',
+    last_tested_at: '2026-01-01T00:00:00Z',
+    created_at: '2026-01-01T00:00:00Z',
+    updated_at: '2026-01-01T00:00:00Z',
+  }
   await page.route(
     (url) => url.pathname === `/api/v1/environments/${environmentId}/servers`,
     (route) =>
       route.fulfill({
         json: {
-          items: [
-            {
-              role: 'viewer',
-              id: serverId,
-              environment_id: environmentId,
-              name: 'Primary DNS',
-              last_test_status: 'passed',
-            },
-          ],
+          items: [primaryServer],
           total: 1,
           limit: 100,
           offset: 0,
@@ -294,24 +305,7 @@ test('switches environment context from an opaque zone deep link and remembers t
   )
   await page.route(
     `**/api/v1/environments/${environmentId}/servers/${serverId}`,
-    (route) =>
-      route.fulfill({
-        json: {
-          role: 'viewer',
-          id: serverId,
-          environment_id: environmentId,
-          name: 'Primary DNS',
-          base_url: 'https://dns.example.test',
-          server_id: 'localhost',
-          api_key_configured: true,
-          ca_bundle_configured: false,
-          last_test_status: 'passed',
-          last_test_code: 'ok',
-          last_tested_at: '2026-01-01T00:00:00Z',
-          created_at: '2026-01-01T00:00:00Z',
-          updated_at: '2026-01-01T00:00:00Z',
-        },
-      }),
+    (route) => route.fulfill({ json: primaryServer }),
   )
   await page.route(
     (url) =>
@@ -341,14 +335,16 @@ test('switches environment context from an opaque zone deep link and remembers t
       `/api/v1/environments/${environmentId}/servers/${serverId}/zones`,
     (route) =>
       route.fulfill({
-        json: [
-          {
-            id: 'opaque/zone.',
-            name: 'opaque/zone.',
-            kind: 'native',
-            serial: 1,
-          },
-        ],
+        json: {
+          items: [
+            {
+              id: 'opaque/zone.',
+              name: 'opaque/zone.',
+              kind: 'native',
+              serial: 1,
+            },
+          ],
+        },
       }),
   )
   await page.goto(
@@ -367,7 +363,7 @@ test('switches environment context from an opaque zone deep link and remembers t
   await expect(page).toHaveURL(`/environments/${secondEnvironmentId}`)
   await expect(
     page.getByRole('heading', {
-      name: 'No PowerDNS Authoritative connection configured',
+      name: 'No DNS connections configured',
       exact: true,
     }),
   ).toBeVisible()

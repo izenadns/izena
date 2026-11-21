@@ -2,7 +2,7 @@ package dns
 
 import "context"
 
-// lockMutation orders authorization and the PowerDNS write with zone
+// lockMutation orders authorization and the upstream write with zone
 // creation, deletion and grant changes. An opaque zone ID can be reused.
 func (s *Service) lockMutation(ctx context.Context, mutate func(context.Context) error) error {
 	ctx, cancel := s.operationContext(ctx)

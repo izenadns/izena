@@ -9,9 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/config"
+	connectorhost "github.com/izenadns/izena/internal/connector"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/pdns"
 )
 
 type integrationReadinessProbe struct{}
@@ -38,11 +39,19 @@ func TestProductionReadinessTracksDatabaseOutage(t *testing.T) {
 
 	// A server can be unreachable while the Izena process remains healthy;
 	// PowerDNS availability is scoped to server operations, not global health.
-	pdnsClient, err := pdns.NewClient(pdns.Config{BaseURL: "http://127.0.0.1:1", Timeout: 10 * time.Millisecond})
+	provider, err := connectorhost.OpenBundled("izena-connector-powerdns.wasm", connectorhost.HTTPOptions{Timeout: 10 * time.Millisecond})
 	if err != nil {
-		t.Fatalf("pdns.NewClient() error = %v", err)
+		t.Fatal(err)
 	}
-	if _, err := pdnsClient.Do(ctx, http.MethodGet, []string{"servers"}, nil); err == nil {
+	if err := provider.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = provider.Close(context.WithoutCancel(ctx)) })
+	client, err := provider.Connect(connector.ConnectionConfig{Settings: map[string]string{"base_url": "http://127.0.0.1:1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Probe(ctx); err == nil {
 		t.Fatal("unreachable PowerDNS server unexpectedly succeeded")
 	}
 	assertProductionHealthStatus(t, httpServer, "/health/ready", http.StatusOK)

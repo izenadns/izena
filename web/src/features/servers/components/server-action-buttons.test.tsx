@@ -16,12 +16,12 @@ describe('ServerActionButtons', () => {
         canManage={false}
         testPending={false}
         onTest={onTest}
-        onEdit={vi.fn()}
+        onConfigure={vi.fn()}
       />,
     )
 
     expect(screen.queryByRole('button', { name: 'Test connection' })).toBeNull()
-    expect(screen.queryByRole('button', { name: 'Edit' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Configure' })).toBeNull()
     expect(screen.queryByRole('button', { name: 'Remove' })).toBeNull()
     expect(onTest).not.toHaveBeenCalled()
   })

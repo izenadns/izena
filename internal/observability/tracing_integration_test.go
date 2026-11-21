@@ -12,8 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/config"
-	"github.com/izenadns/izena/internal/pdns"
+	connectorhost "github.com/izenadns/izena/internal/connector"
+	"github.com/izenadns/izena/internal/connectortest"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 	tracecollector "go.opentelemetry.io/proto/otlp/collector/trace/v1"
@@ -31,7 +33,7 @@ func (c *grpcTraceCollector) Export(_ context.Context, request *tracecollector.E
 	return &tracecollector.ExportTraceServiceResponse{}, nil
 }
 
-func TestTracingExportsCorrelatedInboundAndPDNSSpans(t *testing.T) {
+func TestTracingExportsCorrelatedInboundAndConnectorSpans(t *testing.T) {
 	exports := make(chan *tracecollector.ExportTraceServiceRequest, 1)
 	collector := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if request.Header.Get("Content-Type") != "application/x-protobuf" {
@@ -52,10 +54,10 @@ func TestTracingExportsCorrelatedInboundAndPDNSSpans(t *testing.T) {
 	}))
 	defer collector.Close()
 
-	pdnsServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
-		writer.WriteHeader(http.StatusNoContent)
+	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		_, _ = writer.Write([]byte(`{"Value":{"Items":[]}}`))
 	}))
-	defer pdnsServer.Close()
+	defer upstream.Close()
 
 	tracing, err := NewTracing(context.Background(), config.TracingConfig{
 		Enabled: true, ExporterEndpoint: collector.URL, ExporterProtocol: "http/protobuf", SampleRatio: 1,
@@ -63,9 +65,14 @@ func TestTracingExportsCorrelatedInboundAndPDNSSpans(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewTracing() error = %v", err)
 	}
-	client, err := pdns.NewClient(pdns.Config{BaseURL: pdnsServer.URL, Tracer: tracing.Tracer()})
+	provider := connectorhost.NewProvider(connectortest.Wasm(t), connectorhost.HTTPOptions{Tracer: tracing.Tracer()})
+	if err := provider.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = provider.Close(context.WithoutCancel(t.Context())) })
+	client, err := provider.Connect(connector.ConnectionConfig{Settings: map[string]string{"endpoint": upstream.URL}})
 	if err != nil {
-		t.Fatalf("pdns.NewClient() error = %v", err)
+		t.Fatal(err)
 	}
 	parentTraceID, err := trace.TraceIDFromHex("4bf92f3577b34da6a3ce929d0e0e4736")
 	if err != nil {
@@ -79,8 +86,8 @@ func TestTracingExportsCorrelatedInboundAndPDNSSpans(t *testing.T) {
 	request := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/zones", nil)
 	propagation.TraceContext{}.Inject(trace.ContextWithRemoteSpanContext(context.Background(), parent), propagation.HeaderCarrier(request.Header))
 	tracing.HTTPMiddleware(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if _, err := client.Do(request.Context(), http.MethodGet, []string{"zones"}, nil); err != nil {
-			t.Errorf("pdns request error = %v", err)
+		if _, err := client.ListZonesPage(request.Context(), connector.PageInput{Limit: 25}); err != nil {
+			t.Errorf("connector request error = %v", err)
 		}
 		writer.WriteHeader(http.StatusNoContent)
 	})).ServeHTTP(httptest.NewRecorder(), request)
@@ -109,10 +116,10 @@ func TestTracingExportsCorrelatedInboundAndPDNSSpans(t *testing.T) {
 						if err != nil {
 							t.Fatalf("invalid exported inbound span ID: %v", err)
 						}
-					} else if span.Name == "pdns GET zones" {
+					} else if span.Name == "dns.provider list_zones_page" {
 						outboundTrace = spanTrace
 						if len(span.ParentSpanId) != 8 {
-							t.Fatalf("PDNS span parent ID length = %d, want 8", len(span.ParentSpanId))
+							t.Fatalf("connector span parent ID length = %d, want 8", len(span.ParentSpanId))
 						}
 						outboundParent, err = trace.SpanIDFromHex(hex.EncodeToString(span.ParentSpanId))
 						if err != nil {

@@ -16,6 +16,7 @@ ARG BUILD_DATE=unknown
 WORKDIR /src
 COPY . .
 COPY --from=web-builder /src/internal/webassets/assets/build internal/webassets/assets/build
+RUN make prepare-connectors
 ARG TARGETOS
 ARG TARGETARCH
 RUN --mount=type=cache,target=/go/pkg/mod \

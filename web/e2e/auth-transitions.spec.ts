@@ -1,3 +1,4 @@
+import { zoneCapabilities } from './helpers/dns-capabilities'
 import { expect, test } from '@playwright/test'
 import {
   environmentId,
@@ -71,9 +72,15 @@ for (const { workflow, failure } of [
         ? `/environments/${environmentId}/servers`
         : '/identities',
     )
-    await page.getByRole('button', { name: 'Edit', exact: true }).click()
+    await page
+      .getByRole('button', {
+        name: workflow === 'server connection' ? 'Configure' : 'Edit',
+        exact: true,
+      })
+      .click()
     const editor = page.getByRole('dialog', {
-      name: workflow === 'server connection' ? 'Edit connection' : 'Edit user',
+      name:
+        workflow === 'server connection' ? 'Configure connection' : 'Edit user',
       includeHidden: true,
     })
     const field = editor.getByRole('textbox', {
@@ -171,10 +178,13 @@ test('browser Back pauses an RRset draft when session revalidation fails and pre
     name,
     role: 'owner',
     kind: 'native',
+    capabilities: zoneCapabilities('native'),
     dnssec: false,
     rrsets: [],
   }))
-  await page.route(`**${zonePath}`, (route) => route.fulfill({ json: zones }))
+  await page.route(`**${zonePath}`, (route) =>
+    route.fulfill({ json: { items: zones } }),
+  )
   for (const zone of zones)
     await page.route(`**${zonePath}/${zone.id}`, (route) =>
       route.fulfill({ json: zone }),
@@ -243,7 +253,7 @@ test('browser Back pauses an RRset draft when session revalidation fails and pre
   expect(savedBody).toMatchObject({
     name: 'www.second.test.',
     type: 'A',
-    records: [{ content: '192.0.2.52', disabled: false }],
+    records: [{ content: '192.0.2.52' }],
   })
 })
 

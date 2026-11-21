@@ -1,4 +1,6 @@
+import { mockServerProviders } from './server-providers'
 import type { Page } from '@playwright/test'
+import { serverCapabilities } from './dns-capabilities'
 import { mockEnvironmentCatalog } from './environment-catalog'
 export const environmentId = '11111111-1111-4111-8111-111111111111'
 
@@ -37,10 +39,14 @@ export async function mockPowerDNSReads(page: Page, role = 'owner') {
             id: serverId,
             environment_id: environmentId,
             name: 'Primary DNS',
-            base_url: 'https://dns.example.test',
-            server_id: 'localhost',
-            api_key_configured: true,
-            ca_bundle_configured: false,
+            provider: 'powerdns-authoritative',
+            provider_name: 'PowerDNS Authoritative',
+            settings: {
+              base_url: 'https://dns.example.test',
+              server_id: 'localhost',
+            },
+            credential_configured: true,
+            configured_fields: ['base_url', 'server_id', 'api_key'],
             last_test_status: 'passed',
             last_test_code: 'ok',
             created_at: '2026-01-01T00:00:00Z',
@@ -55,16 +61,18 @@ export async function mockPowerDNSReads(page: Page, role = 'owner') {
   )
   await page.route(`**${prefix}/servers/${serverId}/zones`, (route) =>
     route.fulfill({
-      json: [
-        {
-          role,
-          id: 'example.test.',
-          name: 'example.test.',
-          kind: 'native',
-          serial: 12,
-          rrsets: [],
-        },
-      ],
+      json: {
+        items: [
+          {
+            role,
+            id: 'example.test.',
+            name: 'example.test.',
+            kind: 'native',
+            serial: 12,
+            rrsets: [],
+          },
+        ],
+      },
     }),
   )
   await page.route(`**${prefix}/servers/${serverId}/zones/*/dnssec`, (route) =>
@@ -90,7 +98,12 @@ export async function mockApplicationReads(page: Page, isSystemAdmin = false) {
   // an unrelated real 401 would clear the mocked session's CSRF state.
   // Scenario-specific handlers registered later take precedence.
   await page.route('**/api/v1/**', (route) => route.abort('blockedbyclient'))
+  await mockServerProviders(page)
   await mockSystemCapabilities(page, isSystemAdmin)
+  await page.route(
+    /\/api\/v1\/environments\/[^/]+\/servers\/[^/]+\/capabilities$/,
+    (route) => route.fulfill({ json: serverCapabilities }),
+  )
   await mockEnvironmentCatalog(page, [])
   await page.route('**/api/v1/**/audit-filter-choices?*', (route) =>
     route.fulfill({ json: { items: [], next_cursor: null } }),

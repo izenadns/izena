@@ -26,6 +26,7 @@ export type PaginationBarProps = {
   onPrevious: () => void
   onNext: () => void
   pending?: boolean
+  continuation?: ReactNode
   filters?: readonly SearchFilter[]
 }
 
@@ -42,6 +43,7 @@ export function PaginationBar({
   onPrevious,
   onNext,
   pending = false,
+  continuation,
   filters = [],
 }: PaginationBarProps) {
   return (
@@ -92,6 +94,7 @@ export function PaginationBar({
             Next
           </Button>
         </div>
+        {continuation}
       </ListControls>
     </div>
   )

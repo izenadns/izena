@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/google/uuid"
+	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/dns"
@@ -15,15 +16,31 @@ func (h apiHandler) ListZones(ctx context.Context, request api.ListZonesRequestO
 	if !ok {
 		return nil, problemError(401, "authentication_required", "Authentication required")
 	}
-	values, err := h.zones.ListZones(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId))
+	var input connector.PageInput
+	if request.Params.Limit != nil {
+		input.Limit = *request.Params.Limit
+		if input.Limit < 1 {
+			return nil, listZonesError(dns.ErrZoneInput)
+		}
+	}
+	if request.Params.Cursor != nil {
+		input.Cursor = *request.Params.Cursor
+		if input.Cursor == "" {
+			return nil, listZonesError(dns.ErrZoneInput)
+		}
+	}
+	page, err := h.zones.ListZones(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), input)
 	if err != nil {
 		return nil, listZonesError(err)
 	}
-	items := make([]api.Zone, 0, len(values))
-	for _, value := range values {
-		items = append(items, zoneResponse(value))
+	items := make([]api.Zone, 0, len(page.Items))
+	for _, value := range page.Items {
+		items = append(items, zoneResponse(dns.Zone{
+			ID: value.ID, Name: value.Name, Kind: value.Kind, Serial: value.Serial, Role: value.Role,
+			DNSSEC: value.DNSSEC, DNSSECUnavailable: value.DNSSECUnavailable,
+		}))
 	}
-	return api.ListZones200JSONResponse(items), nil
+	return api.ListZones200JSONResponse{Items: items, NextCursor: optionalStringPointer(page.NextCursor)}, nil
 }
 
 func (h apiHandler) CreateZone(ctx context.Context, request api.CreateZoneRequestObject) (api.CreateZoneResponseObject, error) {
@@ -34,8 +51,12 @@ func (h apiHandler) CreateZone(ctx context.Context, request api.CreateZoneReques
 	if request.Body == nil {
 		return nil, problemError(400, "invalid_zone", "The zone request is invalid")
 	}
+	var settings map[string][]string
+	if request.Body.Settings != nil {
+		settings = *request.Body.Settings
+	}
 	value, err := h.zones.CreateZone(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), dns.ZoneCreateInput{
-		Name: request.Body.Name, Kind: string(request.Body.Kind), Nameservers: request.Body.Nameservers,
+		Name: request.Body.Name, Kind: request.Body.Kind, Settings: settings,
 	})
 	if err != nil {
 		return nil, createZoneError(err)
@@ -55,6 +76,25 @@ func (h apiHandler) GetZone(ctx context.Context, request api.GetZoneRequestObjec
 	return api.GetZone200JSONResponse(zoneResponse(value)), nil
 }
 
+func (h apiHandler) GetZoneMetadata(ctx context.Context, request api.GetZoneMetadataRequestObject) (api.GetZoneMetadataResponseObject, error) {
+	principal, ok := requestPrincipal(ctx)
+	if !ok {
+		return nil, problemError(401, "authentication_required", "Authentication required")
+	}
+	zone, err := h.zones.GetZoneMetadata(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId)
+	if err != nil {
+		return nil, getZoneError(err)
+	}
+	result := api.GetZoneMetadata200JSONResponse{
+		Id: zone.ID, Name: zone.Name, Kind: zone.Kind, Role: api.ZoneSummaryRole(zone.Role),
+		Dnssec: zone.DNSSEC, Serial: zone.Serial,
+	}
+	if zone.DNSSECUnavailable {
+		result.DnssecUnavailable = &zone.DNSSECUnavailable
+	}
+	return result, nil
+}
+
 func (h apiHandler) UpdateZone(ctx context.Context, request api.UpdateZoneRequestObject) (api.UpdateZoneResponseObject, error) {
 	principal, ok := requestPrincipal(ctx)
 	if !ok {
@@ -64,7 +104,7 @@ func (h apiHandler) UpdateZone(ctx context.Context, request api.UpdateZoneReques
 		return nil, problemError(400, "invalid_zone", "The zone request is invalid")
 	}
 	value, err := h.zones.UpdateZone(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, dns.ZoneUpdateInput{
-		Kind: string(request.Body.Kind),
+		Kind: request.Body.Kind,
 	})
 	if err != nil {
 		return nil, updateZoneError(err)
@@ -88,7 +128,31 @@ func zoneResponse(value dns.Zone) api.Zone {
 	for _, rrset := range value.RRsets {
 		rrsets = append(rrsets, rrsetResponse(rrset))
 	}
-	result := api.Zone{Id: value.ID, Name: value.Name, Kind: api.ZoneKind(value.Kind), Serial: value.Serial, Rrsets: rrsets, Dnssec: value.DNSSEC}
+	result := api.Zone{Id: value.ID, Name: value.Name, Kind: value.Kind, Serial: value.Serial, Rrsets: rrsets, Dnssec: value.DNSSEC, Capabilities: zoneCapabilitiesResponse(value.Capabilities)}
+	if value.DNSSECUnavailable {
+		result.DnssecUnavailable = &value.DNSSECUnavailable
+	}
+	if value.DNSSECDetails != nil {
+		details := dnssecResponse(dns.DNSSEC(*value.DNSSECDetails))
+		result.DnssecDetails = &details
+	}
+	if len(value.PublishedRRsets) > 0 {
+		published := make([]api.PublishedRRset, 0, len(value.PublishedRRsets))
+		for _, rrset := range value.PublishedRRsets {
+			published = append(published, api.PublishedRRset{Name: rrset.Name, Type: rrset.Type, Ttl: rrset.TTL, Records: rrset.Records})
+		}
+		result.PublishedRrsets = &published
+	}
+	if value.RecordInventoryIncomplete {
+		result.RecordInventoryIncomplete = &value.RecordInventoryIncomplete
+	}
+	if value.Records != nil {
+		records := make([]api.DNSRecord, 0, len(value.Records))
+		for _, record := range value.Records {
+			records = append(records, dnsRecordResponse(record))
+		}
+		result.Records = &records
+	}
 	if value.Role != "" {
 		role := api.ZoneRole(value.Role)
 		result.Role = &role
@@ -96,11 +160,11 @@ func zoneResponse(value dns.Zone) api.Zone {
 	return result
 }
 
-func powerDNSRejectionDetail(err error, summary string) string {
+func providerRejectionDetail(err error, fallback string) string {
 	if diagnostic := dns.ErrorDetail(err); diagnostic != "" {
-		return summary + " " + diagnostic
+		return diagnostic
 	}
-	return summary
+	return fallback
 }
 
 func listZonesError(err error) error {
@@ -112,13 +176,13 @@ func listZonesError(err error) error {
 	case errors.Is(err, dns.ErrServerNotFound), errors.Is(err, authz.ErrNotFound):
 		return problemError(404, "server_not_found", "Server not found")
 	case errors.Is(err, dns.ErrZoneUnsupported):
-		return problemError(422, "unsupported_zone", powerDNSRejectionDetail(err, "The server returned an unsupported zone"))
+		return problemError(422, "unsupported_zone", providerRejectionDetail(err, "The server returned an unsupported zone"))
 	case errors.Is(err, dns.ErrZoneValidation):
-		return problemError(422, "pdns_validation_failed", powerDNSRejectionDetail(err, "PowerDNS rejected the zone request"))
+		return problemError(422, "zone_provider_validation_failed", providerRejectionDetail(err, "the DNS provider rejected the zone request"))
 	case errors.Is(err, dns.ErrZoneAuthentication), errors.Is(err, dns.ErrZoneMalformed), errors.Is(err, dns.ErrZoneUnavailable):
-		return problemError(502, "zone_upstream_failed", "The PowerDNS server could not provide zones")
+		return problemError(502, "zone_upstream_failed", "The DNS provider could not provide zones")
 	case errors.Is(err, dns.ErrZoneTimeout):
-		return problemError(504, "zone_upstream_timeout", "The PowerDNS server timed out")
+		return problemError(504, "zone_upstream_timeout", "The DNS provider timed out")
 	default:
 		return problemError(503, "zone_service_unavailable", "Zone service is temporarily unavailable")
 	}
@@ -135,13 +199,13 @@ func getZoneError(err error) error {
 	case errors.Is(err, dns.ErrZoneNotFound):
 		return problemError(404, "zone_not_found", "Zone not found")
 	case errors.Is(err, dns.ErrZoneUnsupported):
-		return problemError(422, "unsupported_zone", powerDNSRejectionDetail(err, "The server returned an unsupported zone"))
+		return problemError(422, "unsupported_zone", providerRejectionDetail(err, "The server returned an unsupported zone"))
 	case errors.Is(err, dns.ErrZoneValidation):
-		return problemError(422, "pdns_validation_failed", powerDNSRejectionDetail(err, "PowerDNS rejected the zone request"))
+		return problemError(422, "zone_provider_validation_failed", providerRejectionDetail(err, "the DNS provider rejected the zone request"))
 	case errors.Is(err, dns.ErrZoneAuthentication), errors.Is(err, dns.ErrZoneMalformed), errors.Is(err, dns.ErrZoneUnavailable):
-		return problemError(502, "zone_upstream_failed", "The PowerDNS server could not provide the zone")
+		return problemError(502, "zone_upstream_failed", "The DNS provider could not provide the zone")
 	case errors.Is(err, dns.ErrZoneTimeout):
-		return problemError(504, "zone_upstream_timeout", "The PowerDNS server timed out")
+		return problemError(504, "zone_upstream_timeout", "The DNS provider timed out")
 	default:
 		return problemError(503, "zone_service_unavailable", "Zone service is temporarily unavailable")
 	}
@@ -158,13 +222,17 @@ func createZoneError(err error) error {
 	case errors.Is(err, dns.ErrZoneConflict):
 		return problemError(409, "zone_exists", "A zone with that identity already exists")
 	case errors.Is(err, dns.ErrZoneUnsupported), errors.Is(err, dns.ErrZoneValidation):
-		return problemError(422, "invalid_zone", powerDNSRejectionDetail(err, "The zone request was rejected by PowerDNS"))
+		return problemError(422, "invalid_zone", providerRejectionDetail(err, "The zone request was rejected by the DNS provider"))
 	case errors.Is(err, dns.ErrZoneTimeout):
-		return problemError(504, "zone_upstream_timeout", "The PowerDNS server timed out")
+		return problemError(504, "zone_upstream_timeout", "The DNS provider timed out")
 	case errors.Is(err, dns.ErrZoneMutationUncertain):
-		return problemError(502, "zone_upstream_failed", "The PowerDNS server could not confirm the zone creation")
+		detail := dns.ErrorDetail(err)
+		if detail == "" {
+			detail = "The DNS provider could not confirm the zone creation"
+		}
+		return problemError(502, "zone_upstream_failed", detail)
 	case errors.Is(err, dns.ErrZoneAuthentication), errors.Is(err, dns.ErrZoneMalformed), errors.Is(err, dns.ErrZoneUnavailable):
-		return problemError(502, "zone_upstream_failed", "The PowerDNS server could not create the zone")
+		return problemError(502, "zone_upstream_failed", "The DNS provider could not create the zone")
 	default:
 		return preserveSessionError(err, problemError(503, "zone_service_unavailable", "Zone service is temporarily unavailable"))
 	}
@@ -172,24 +240,24 @@ func createZoneError(err error) error {
 
 func updateZoneError(err error) error {
 	switch {
-	case errors.Is(err, dns.ErrSecondaryConversion):
-		return problemError(422, "secondary_conversion_unsupported", "Cannot convert to secondary with a kind-only update. Transfer primaries must be configured; create a secondary with primary addresses or configure the existing zone directly in PowerDNS.")
 	case errors.Is(err, dns.ErrZoneInput):
 		return problemError(400, "invalid_zone", "The zone request is invalid")
 	case errors.Is(err, authz.ErrForbidden):
 		return problemError(403, "forbidden", "You are not allowed to update zones")
 	case errors.Is(err, dns.ErrZoneTimeout):
-		return problemError(504, "zone_upstream_timeout", "The PowerDNS server timed out")
+		return problemError(504, "zone_upstream_timeout", "The DNS provider timed out")
 	case errors.Is(err, dns.ErrZoneMutationUncertain):
-		return problemError(502, "zone_upstream_failed", "The PowerDNS server could not confirm the zone update")
+		return problemError(502, "zone_upstream_failed", "The DNS provider could not confirm the zone update")
 	case errors.Is(err, dns.ErrServerNotFound), errors.Is(err, authz.ErrNotFound):
 		return problemError(404, "server_not_found", "Server not found")
 	case errors.Is(err, dns.ErrZoneNotFound):
 		return problemError(404, "zone_not_found", "Zone not found")
+	case errors.Is(err, dns.ErrZoneConflict):
+		return problemError(409, "zone_conflict", "The zone changed during the update")
 	case errors.Is(err, dns.ErrZoneUnsupported), errors.Is(err, dns.ErrZoneValidation):
-		return problemError(422, "invalid_zone", powerDNSRejectionDetail(err, "The zone update was rejected by PowerDNS"))
+		return problemError(422, "invalid_zone", providerRejectionDetail(err, "The zone update was rejected by the DNS provider"))
 	case errors.Is(err, dns.ErrZoneAuthentication), errors.Is(err, dns.ErrZoneMalformed), errors.Is(err, dns.ErrZoneUnavailable):
-		return problemError(502, "zone_upstream_failed", "The PowerDNS server could not update the zone")
+		return problemError(502, "zone_upstream_failed", "The DNS provider could not update the zone")
 	default:
 		return problemError(503, "zone_service_unavailable", "Zone service is temporarily unavailable")
 	}
@@ -206,11 +274,11 @@ func deleteZoneError(err error) error {
 	case errors.Is(err, dns.ErrZoneNotFound):
 		return problemError(404, "zone_not_found", "Zone not found")
 	case errors.Is(err, dns.ErrZoneValidation), errors.Is(err, dns.ErrZoneUnsupported):
-		return problemError(422, "invalid_zone", powerDNSRejectionDetail(err, "The zone deletion was rejected by PowerDNS"))
+		return problemError(422, "invalid_zone", providerRejectionDetail(err, "The zone deletion was rejected by the DNS provider"))
 	case errors.Is(err, dns.ErrZoneTimeout):
-		return problemError(504, "zone_upstream_timeout", "The PowerDNS server timed out")
+		return problemError(504, "zone_upstream_timeout", "The DNS provider timed out")
 	case errors.Is(err, dns.ErrZoneAuthentication), errors.Is(err, dns.ErrZoneMalformed), errors.Is(err, dns.ErrZoneUnavailable), errors.Is(err, dns.ErrZoneMutationUncertain):
-		return problemError(502, "zone_upstream_failed", "The PowerDNS server could not delete the zone")
+		return problemError(502, "zone_upstream_failed", "The DNS provider could not delete the zone")
 	default:
 		return preserveSessionError(err, problemError(503, "zone_service_unavailable", "Zone service is temporarily unavailable"))
 	}

@@ -2,14 +2,13 @@ import {
   paginationSearchDefaults,
   parsePaginationSearch,
   parseSortingSearch,
-  searchChoice,
   searchText,
   type PaginationSearch,
 } from '@/lib/routing/table-search'
 export type ServerSearch = PaginationSearch & {
   serverQ: string
   q: string
-  kind: 'all' | 'native' | 'primary' | 'secondary'
+  kind: string
   sort: string
   server?: string
 }
@@ -27,11 +26,7 @@ export function parseServerSearch(
     ...parsePaginationSearch(search),
     serverQ: searchText(search.serverQ),
     q: searchText(search.q),
-    kind: searchChoice(
-      search.kind,
-      ['all', 'native', 'primary', 'secondary'] as const,
-      'all',
-    ),
+    kind: searchText(search.kind) || 'all',
     sort: parseSortingSearch(
       search.sort,
       ['name', 'kind', 'serial', 'dnssec'],

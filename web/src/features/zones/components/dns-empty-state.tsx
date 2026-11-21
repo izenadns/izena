@@ -49,12 +49,12 @@ export function DnsEmptyState({
   const unavailable = variant === 'unavailable'
 
   const title = unavailable
-    ? 'No PowerDNS server is available'
+    ? 'No DNS server is available'
     : partial
       ? 'The zone list is incomplete'
       : 'This environment has no zones yet'
   const blocked = unavailable
-    ? 'Zone creation stays disabled until at least one configured connection answers the PowerDNS API.'
+    ? 'Zone creation stays disabled until at least one configured connection can reach its DNS provider.'
     : !canCreateZone
       ? 'Ask an environment owner to create the first zone.'
       : undefined
@@ -74,7 +74,8 @@ export function DnsEmptyState({
     : [
         {
           label: 'Create a zone',
-          detail: 'Set the zone name, kind and nameservers in PowerDNS.',
+          detail:
+            'Choose a zone kind and fill in the fields from its provider.',
         },
         {
           label: 'Sign the zone',
@@ -87,7 +88,7 @@ export function DnsEmptyState({
       title={title}
       description={
         partial
-          ? 'Some PowerDNS connections could not be read; this list may be incomplete.'
+          ? 'Some DNS connections could not be read; this list may be incomplete.'
           : undefined
       }
       blocked={blocked}

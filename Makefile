@@ -28,7 +28,7 @@ export DEV_TUI PDNS_VERSION
 .PHONY: lint lint-backend lint-frontend security security-backend security-frontend
 .PHONY: module-check
 .PHONY: test test-backend test-frontend test-integration test-e2e playwright-install
-.PHONY: build build-web image release-checksums
+.PHONY: build build-web image prepare-connectors release-checksums
 .PHONY: ci dev dev-api dev-web dev-seed migration
 
 help: ## Show the canonical repository commands.
@@ -70,7 +70,7 @@ fmt-check-frontend: ## Fail when frontend source is not formatted.
 
 lint: lint-backend lint-frontend ## Run the configured backend and frontend linters.
 
-lint-backend: ## Run the configured Go linters.
+lint-backend: prepare-connectors ## Run the configured Go linters.
 	@go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 config verify
 	@go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run $(GO_PACKAGES)
 
@@ -91,14 +91,14 @@ module-check: ## Check standalone module dependencies.
 
 test: test-backend test-frontend ## Run infrastructure-free unit tests.
 
-test-backend: ## Run Go unit tests with the race detector.
+test-backend: prepare-connectors ## Run Go unit tests with the race detector.
 	@go test -race $(GO_PACKAGES)
 
 test-frontend: ## Run frontend unit tests.
 	@pnpm --dir web test
 
 # Serialize tests that share a disposable PowerDNS server.
-test-integration: ## Run integration tests without starting Docker implicitly.
+test-integration: prepare-connectors ## Run integration tests without starting Docker implicitly.
 	@go test -p 1 -tags=integration ./cmd/... ./internal/...
 
 test-e2e: ## Run browser interaction tests with stubbed API responses.
@@ -109,14 +109,57 @@ playwright-install: ## Install the Chromium browser used by browser E2E tests.
 
 build: bin/izena.sha256 ## Build the production Go binary and its checksum.
 
-bin/izena: build-web
+bin/izena: prepare-connectors build-web
 	@mkdir -p bin
-	@go build -ldflags "$(BUILD_LDFLAGS)" -o "$@" ./cmd/izena
+	@CGO_ENABLED=0 go build -ldflags "$(BUILD_LDFLAGS)" -o "$@" ./cmd/izena
 
 release-checksums: $(addsuffix .sha256,$(RELEASE_ARTIFACTS)) ## Write checksums for the versioned binaries and SBOMs.
 
 %.sha256: %
 	@cd "$(@D)" && checksum="$$($(SHA256) -- "$(<F)")" && printf '%s\n' "$$checksum" > "$(@F)"
+
+prepare-connectors: ## Fetch, verify, and stage the connector release artifacts.
+	@set -eu; \
+	mkdir -p connectors; \
+	cd connectors; \
+	bundle=../internal/connector/assets/build; \
+	mkdir -p "$$bundle"; \
+	wanted=; temp=; \
+	trap 'if [ -n "$$temp" ]; then rm -f "$$temp"; fi' EXIT; \
+	verify() { printf '%s  %s\n' "$$checksum" "$$1" | $(SHA256) -c -; }; \
+	stage() { \
+		if cmp -s "$$1" "$$2"; then return; fi; \
+		temp="$$(mktemp "$$2.XXXXXX")"; \
+		cp "$$1" "$$temp"; \
+		chmod 0644 "$$temp"; \
+		mv -f "$$temp" "$$2"; \
+		temp=; \
+	}; \
+	while read -r repository version checksum extra || [ -n "$$repository" ]; do \
+		case "$$repository" in ''|\#*) continue ;; esac; \
+		if [ -n "$$extra" ] || ! printf '%s %s %s\n' "$$repository" "$$version" "$$checksum" | \
+			grep -Eq '^[[:alnum:]][[:alnum:]-]*/[[:alnum:]][[:alnum:]_.-]* v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.+-]+)? [0-9a-f]{64}$$'; then \
+			printf 'Invalid connector manifest row for %s\n' "$$repository" >&2; exit 1; \
+		fi; \
+		artifact="$$(basename "$$repository").wasm"; \
+		case " $$wanted " in *" $$artifact "*) printf 'Duplicate connector artifact: %s\n' "$$artifact" >&2; exit 1 ;; esac; \
+		wanted="$$wanted $$artifact"; \
+		if [ ! -f "$$artifact" ] || ! verify "$$artifact" >/dev/null 2>&1; then \
+			temp="$$(mktemp "$$artifact.XXXXXX")"; \
+			curl --fail --silent --show-error --location --retry 3 --connect-timeout 10 --max-time 120 \
+				--output "$$temp" "https://github.com/$$repository/releases/download/$$version/$$artifact"; \
+			verify "$$temp"; \
+			chmod 0644 "$$temp"; \
+			mv -f "$$temp" "$$artifact"; \
+			temp=; \
+		fi; \
+		stage "$$artifact" "$$bundle/$$artifact"; \
+	done < ../connectors.tsv; \
+	test -n "$$wanted" || { printf 'No connectors in connectors.tsv\n' >&2; exit 1; }; \
+	for file in *.wasm .*.wasm .wasm "$$bundle"/*.wasm "$$bundle"/.*.wasm "$$bundle"/.wasm; do \
+		artifact="$$(basename "$$file")"; \
+		case " $$wanted " in *" $$artifact "*) ;; *) rm -f -- "$$file" ;; esac; \
+	done
 
 build-web: ## Build the static browser client.
 	@pnpm --dir web build

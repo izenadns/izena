@@ -15,6 +15,7 @@ import { Input } from '@/components/ui/input'
 import { SheetFooter } from '@/components/ui/sheet'
 import { useDebouncedValue } from '@/hooks/use-debounced-value'
 import { useAuthorizedZoneCatalog } from '@/features/zones/hooks/use-authorized-zone-catalog'
+import { ZoneChoiceStatus } from '@/features/zones/components/zone-choice-status'
 import {
   zoneChoiceOptions,
   zoneChoiceTarget,
@@ -119,7 +120,11 @@ export function GrantFormSheet({
     principalOptions.unshift(selectedPrincipal)
   }
   const selectedZoneTargets = values.zone_targets.map(zoneChoiceValue)
-  const zoneOptions = zoneChoiceOptions(zones.items, selectedZoneTargets)
+  const zoneOptions = zoneChoiceOptions(
+    zones.items,
+    selectedZoneTargets,
+    zones.servers,
+  )
   const close = () => {
     if (!pending) onClose()
   }
@@ -275,18 +280,6 @@ export function GrantFormSheet({
                       Choose each zone by its name. The server name is shown
                       when a zone exists on more than one connection.
                     </p>
-                    {zones.isError ? (
-                      <p className="field-error" role="alert">
-                        Zone choices could not be loaded. Refresh the page to
-                        try again.
-                      </p>
-                    ) : null}
-                    {zones.partial && !zones.isError ? (
-                      <p className="secondary-note-compact">
-                        Some connections are unavailable. Only the zones shown
-                        can be selected.
-                      </p>
-                    ) : null}
                     <CheckboxDropdown
                       label="Choose zones"
                       options={zoneOptions}
@@ -298,6 +291,7 @@ export function GrantFormSheet({
                         form.setFieldValue('zone_targets', targets)
                       }}
                     />
+                    <ZoneChoiceStatus zones={zones} disabled={pending} />
                   </>
                 ) : null}
               </div>

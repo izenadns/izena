@@ -46,6 +46,11 @@ export const queryKeys = {
       ] as const,
     detail: (environmentId: string, serverId: string) =>
       ['environments', environmentId, 'servers', serverId] as const,
+    capabilities: (environmentId: string, serverId: string) =>
+      [
+        ...queryKeys.servers.detail(environmentId, serverId),
+        'capabilities',
+      ] as const,
   },
   zones: {
     all: (environmentId: string, serverId: string) =>

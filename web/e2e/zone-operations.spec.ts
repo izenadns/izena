@@ -1,4 +1,4 @@
-import { openZoneActions } from './helpers/zone-actions'
+import { zoneCapabilities } from './helpers/dns-capabilities'
 import { expect, test } from '@playwright/test'
 import {
   environmentId,
@@ -8,13 +8,14 @@ import {
   session,
 } from './helpers/application'
 import { mockEnvironmentCatalog } from './helpers/environment-catalog'
+import { openZoneActions } from './helpers/zone-actions'
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off' })
 test.beforeEach(async ({ page }) => mockApplicationReads(page))
 
 test.describe('PowerDNS zone operations and audit', () => {
   test.beforeEach(async ({ page }) => mockPowerDNSReads(page))
-  test('keeps DNSSEC and notification UI distinct and scopes audit', async ({
+  test('shows the actions supported by each zone kind and scopes audit', async ({
     page,
   }) => {
     const serverId = '77777777-7777-4777-8777-777777777777'
@@ -28,6 +29,7 @@ test.describe('PowerDNS zone operations and audit', () => {
     let dnssecUpdateObserved = false
     let dnssecUnknown = false
     let dnssecUnavailable = false
+    let zoneDetailReads = 0
     let zoneKind: 'native' | 'primary' | 'secondary' = 'primary'
     const auditRequests: URL[] = []
     await mockEnvironmentCatalog(page, [environment])
@@ -49,10 +51,14 @@ test.describe('PowerDNS zone operations and audit', () => {
                 id: serverId,
                 environment_id: environmentId,
                 name: 'Primary DNS',
-                base_url: 'https://dns.example.test',
-                server_id: 'localhost',
-                api_key_configured: true,
-                ca_bundle_configured: false,
+                provider: 'powerdns-authoritative',
+                provider_name: 'PowerDNS Authoritative',
+                settings: {
+                  base_url: 'https://dns.example.test',
+                  server_id: 'localhost',
+                },
+                credential_configured: true,
+                configured_fields: ['base_url', 'server_id', 'api_key'],
                 discovered_daemon_type: 'authoritative',
                 discovered_version: '4.9.0',
                 last_test_status: 'passed',
@@ -66,10 +72,14 @@ test.describe('PowerDNS zone operations and audit', () => {
                 id: otherServerId,
                 environment_id: environmentId,
                 name: 'Secondary DNS',
-                base_url: 'https://secondary.example.test',
-                server_id: 'secondary',
-                api_key_configured: true,
-                ca_bundle_configured: false,
+                provider: 'powerdns-authoritative',
+                provider_name: 'PowerDNS Authoritative',
+                settings: {
+                  base_url: 'https://secondary.example.test',
+                  server_id: 'secondary',
+                },
+                credential_configured: true,
+                configured_fields: ['base_url', 'server_id', 'api_key'],
                 discovered_daemon_type: null,
                 discovered_version: null,
                 last_test_status: null,
@@ -91,23 +101,27 @@ test.describe('PowerDNS zone operations and audit', () => {
         `/api/v1/environments/${environmentId}/servers/${serverId}/zones`,
       (route) =>
         route.fulfill({
-          json: [
-            {
-              role: 'owner',
-              id: zoneId,
-              name: zoneId,
-              kind: zoneKind,
-              serial: 12,
-              rrsets: [],
-            },
-          ],
+          json: {
+            items: [
+              {
+                role: 'owner',
+                id: zoneId,
+                name: zoneId,
+                kind: zoneKind,
+                capabilities: zoneCapabilities(zoneKind),
+                serial: 12,
+                dnssec: dnssecUpdateObserved,
+                rrsets: [],
+              },
+            ],
+          },
         }),
     )
     await page.route(
       (url) =>
         new URL(url).pathname ===
         `/api/v1/environments/${environmentId}/servers/${otherServerId}/zones`,
-      (route) => route.fulfill({ json: [] }),
+      (route) => route.fulfill({ json: { items: [] } }),
     )
     await page.route(
       `**/api/v1/environments/${environmentId}/servers/${serverId}`,
@@ -118,10 +132,14 @@ test.describe('PowerDNS zone operations and audit', () => {
             id: serverId,
             environment_id: environmentId,
             name: 'Primary DNS',
-            base_url: 'https://dns.example.test',
-            server_id: 'localhost',
-            api_key_configured: true,
-            ca_bundle_configured: false,
+            provider: 'powerdns-authoritative',
+            provider_name: 'PowerDNS Authoritative',
+            settings: {
+              base_url: 'https://dns.example.test',
+              server_id: 'localhost',
+            },
+            credential_configured: true,
+            configured_fields: ['base_url', 'server_id', 'api_key'],
             last_test_status: 'passed',
             last_test_code: 'ok',
             last_tested_at: '2026-01-01T00:00:00Z',
@@ -132,40 +150,37 @@ test.describe('PowerDNS zone operations and audit', () => {
     )
     await page.route(
       `**/api/v1/environments/${environmentId}/servers/${serverId}/zones/${encodeURIComponent(zoneId)}`,
-      (route) =>
-        route.fulfill({
+      (route) => {
+        zoneDetailReads++
+        return route.fulfill({
           json: {
             role: 'owner',
             id: zoneId,
             name: zoneId,
             kind: zoneKind,
+            capabilities: zoneCapabilities(zoneKind),
             serial: 12,
+            dnssec: dnssecUpdateObserved,
+            dnssec_details: dnssecUnavailable
+              ? undefined
+              : dnssecUnknown
+                ? { enabled: true }
+                : {
+                    enabled: dnssecUpdateObserved,
+                    active: dnssecUpdateObserved,
+                  },
             rrsets: [],
           },
-        }),
+        })
+      },
     )
     await page.route(
       `**/api/v1/environments/${environmentId}/servers/${serverId}/zones/${encodeURIComponent(zoneId)}/dnssec`,
-      async (route) => {
-        if (dnssecUnavailable)
-          return route.fulfill({
-            status: 501,
-            contentType: 'application/problem+json',
-            body: JSON.stringify({
-              ...problem(501),
-              detail: 'DNSSEC is not available for this server.',
-              code: 'unsupported_operation',
-            }),
-          })
-        if (dnssecUnknown) return route.fulfill({ json: { enabled: true } })
-        if (route.request().method() === 'PUT') {
-          expect(route.request().postDataJSON()).toEqual({ enabled: true })
-          dnssecUpdateObserved = true
-          return route.fulfill({ json: { enabled: true, active: true } })
-        }
-        return route.fulfill({
-          json: { enabled: dnssecUpdateObserved, active: dnssecUpdateObserved },
-        })
+      (route) => {
+        expect(route.request().method()).toBe('PUT')
+        expect(route.request().postDataJSON()).toEqual({ enabled: true })
+        dnssecUpdateObserved = true
+        return route.fulfill({ json: { enabled: true, active: true } })
       },
     )
     await page.route(
@@ -174,6 +189,10 @@ test.describe('PowerDNS zone operations and audit', () => {
           `/api/v1/environments/${environmentId}/servers/${serverId}/zones/${encodeURIComponent(zoneId)}/actions/`,
         ),
       (route) => {
+        if (new URL(route.request().url()).pathname.endsWith('/actions/axfr')) {
+          expect(route.request().method()).toBe('POST')
+          return route.fulfill({ json: { status: 'accepted' } })
+        }
         return route.fulfill({
           status: 503,
           contentType: 'application/problem+json',
@@ -228,18 +247,21 @@ test.describe('PowerDNS zone operations and audit', () => {
       `/environments/${environmentId}/zones?server=${encodeURIComponent(serverId)}&zone=${encodeURIComponent(zoneId)}`,
     )
     await page.getByRole('button', { name: 'Secure zone', exact: true }).click()
+    const readsBeforeChange = zoneDetailReads
     await page
       .getByRole('dialog')
       .getByRole('button', { name: 'Secure zone', exact: true })
       .click()
     await expect.poll(() => dnssecUpdateObserved).toBe(true)
     await expect(
-      page.getByRole('button', { name: 'Unsign zone' }),
+      page.getByRole('button', { name: 'Disable DNSSEC' }),
     ).toBeVisible()
+    expect(zoneDetailReads).toBe(readsBeforeChange + 1)
 
     const primaryActions = await openZoneActions(page)
     await expect(primaryActions.getByRole('button')).toHaveText([
       'Refresh zone',
+      'Rectify zone',
       'Notify servers',
       'Export BIND',
     ])
@@ -271,8 +293,18 @@ test.describe('PowerDNS zone operations and audit', () => {
     const secondaryActions = await openZoneActions(page)
     await expect(secondaryActions.getByRole('button')).toHaveText([
       'Refresh zone',
+      'Request AXFR',
       'Export BIND',
     ])
+    await secondaryActions
+      .getByRole('button', { name: 'Request AXFR', exact: true })
+      .click()
+    const axfrResponse = page.waitForResponse('**/actions/axfr')
+    await page
+      .getByRole('dialog')
+      .getByRole('button', { name: 'Request AXFR', exact: true })
+      .click()
+    expect((await axfrResponse).status()).toBe(200)
     dnssecUnknown = true
     await page.reload()
     await page.getByRole('button', { name: 'View DNSSEC details' }).click()

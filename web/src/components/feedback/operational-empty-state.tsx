@@ -9,7 +9,7 @@ type OperationalEmptyStep = {
 
 /**
  * Shared empty-state geometry for operational resources such as environments,
- * PowerDNS connections, and zones. The content remains page-owned while the
+ * DNS connections, and zones. The content remains page-owned while the
  * hatch rail, blocked callout, and connected action guide stay consistent.
  */
 export function OperationalEmptyState({

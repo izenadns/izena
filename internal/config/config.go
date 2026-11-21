@@ -54,7 +54,8 @@ type Config struct {
 	Database          DatabaseConfig          `json:"database"`
 	Session           SessionConfig           `json:"session"`
 	Bootstrap         BootstrapConfig         `json:"bootstrap"`
-	PDNS              PDNSConfig              `json:"pdns"`
+	DNS               DNSConfig               `json:"dns"`
+	UpstreamHTTP      UpstreamHTTPConfig      `json:"upstream_http"`
 	Logging           LoggingConfig           `json:"logging"`
 	Metrics           MetricsConfig           `json:"metrics"`
 	Tracing           TracingConfig           `json:"tracing"`
@@ -131,9 +132,13 @@ type BootstrapConfig struct {
 	ServiceAccountSecretFile string `json:"service_account_secret_file"`
 }
 
-type PDNSConfig struct {
+type DNSConfig struct {
+	HealthTimeout   time.Duration `json:"health_timeout"`
+	MutationTimeout time.Duration `json:"mutation_timeout"`
+}
+
+type UpstreamHTTPConfig struct {
 	Timeout             time.Duration `json:"timeout"`
-	ActionTimeout       time.Duration `json:"action_timeout"`
 	MaxIdleConns        int           `json:"max_idle_conns"`
 	MaxIdleConnsPerHost int           `json:"max_idle_conns_per_host"`
 }
@@ -223,7 +228,11 @@ func load(get lookupEnv, read readFile) (*Config, error) {
 			return nil, err
 		}
 	}
-	pdnsConfig, err := loadPDNS(get)
+	dnsConfig, err := loadDNS(get)
+	if err != nil {
+		return nil, err
+	}
+	upstreamHTTP, err := loadUpstreamHTTP(get)
 	if err != nil {
 		return nil, err
 	}
@@ -258,7 +267,8 @@ func load(get lookupEnv, read readFile) (*Config, error) {
 		Database:                      databaseConfig,
 		Session:                       sessionConfig,
 		Bootstrap:                     bootstrapConfig,
-		PDNS:                          pdnsConfig,
+		DNS:                           dnsConfig,
+		UpstreamHTTP:                  upstreamHTTP,
 		Logging:                       loggingConfig,
 		Metrics:                       metricsConfig,
 		Tracing:                       tracingConfig,
@@ -416,24 +426,32 @@ func loadBootstrap(get lookupEnv, read readFile, passwordMin, passwordMax int) (
 	return BootstrapConfig{AdminEmail: email, AdminDisplayName: displayName, EnvironmentName: environmentName, ServiceAccountName: accountName, ServiceAccountSecretFile: accountSecretFile}, password, nil
 }
 
-func loadPDNS(get lookupEnv) (PDNSConfig, error) {
-	timeout, err := duration(get, EnvPDNSTimeout, 10*time.Second, time.Second, 10*time.Minute)
+func loadDNS(get lookupEnv) (DNSConfig, error) {
+	health, err := duration(get, EnvDNSHealthTimeout, 10*time.Second, time.Second, 10*time.Minute)
 	if err != nil {
-		return PDNSConfig{}, err
+		return DNSConfig{}, err
 	}
-	actionTimeout, err := duration(get, EnvPDNSActionTimeout, 60*time.Second, time.Second, 30*time.Minute)
+	mutation, err := duration(get, EnvDNSMutationTimeout, 60*time.Second, time.Second, 30*time.Minute)
 	if err != nil {
-		return PDNSConfig{}, err
+		return DNSConfig{}, err
 	}
-	idle, err := integer(get, EnvPDNSMaxIdleConns, 100, 0, 10000)
+	return DNSConfig{HealthTimeout: health, MutationTimeout: mutation}, nil
+}
+
+func loadUpstreamHTTP(get lookupEnv) (UpstreamHTTPConfig, error) {
+	timeout, err := duration(get, EnvUpstreamHTTPTimeout, 10*time.Second, time.Second, 10*time.Minute)
 	if err != nil {
-		return PDNSConfig{}, err
+		return UpstreamHTTPConfig{}, err
 	}
-	idlePerHost, err := integer(get, EnvPDNSMaxIdleConnsPerHost, 10, 0, 1000)
+	idle, err := integer(get, EnvUpstreamHTTPMaxIdleConns, 100, 0, 10000)
 	if err != nil {
-		return PDNSConfig{}, err
+		return UpstreamHTTPConfig{}, err
 	}
-	return PDNSConfig{Timeout: timeout, ActionTimeout: actionTimeout, MaxIdleConns: int(idle), MaxIdleConnsPerHost: int(idlePerHost)}, nil
+	idlePerHost, err := integer(get, EnvUpstreamHTTPMaxIdleConnsPerHost, 10, 0, 1000)
+	if err != nil {
+		return UpstreamHTTPConfig{}, err
+	}
+	return UpstreamHTTPConfig{Timeout: timeout, MaxIdleConns: int(idle), MaxIdleConnsPerHost: int(idlePerHost)}, nil
 }
 
 func loadLogging(get lookupEnv) (LoggingConfig, error) {

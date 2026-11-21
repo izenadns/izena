@@ -8,12 +8,12 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/httpserver"
 	"github.com/izenadns/izena/internal/identity"
-	"github.com/izenadns/izena/internal/pdns"
 	"github.com/izenadns/izena/internal/server"
 )
 
@@ -56,7 +56,7 @@ func newSessionTestUsers(t *testing.T) *identity.UserService {
 	return users
 }
 
-func (f actionHandlerServerProvider) ClientForMutation(context.Context, authz.Principal, uuid.UUID, uuid.UUID) (pdns.ZoneMutator, error) {
+func (f actionHandlerServerProvider) ClientForMutation(context.Context, authz.Principal, uuid.UUID, uuid.UUID) (connector.ZoneMutator, error) {
 	return nil, f.err
 }
 
@@ -75,15 +75,15 @@ func (p actionHandlerServerProvider) Authorize(context.Context, authz.Principal,
 	return p.err
 }
 
-func (p actionHandlerServerProvider) GetDNSSEC(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (pdns.DNSSEC, error) {
-	return pdns.DNSSEC{}, p.err
+func (p actionHandlerServerProvider) GetDNSSEC(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (connector.DNSSEC, error) {
+	return connector.DNSSEC{}, p.err
 }
 
-func (p actionHandlerServerProvider) ClientForZoneMutation(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, _ string) (pdns.ZoneMutator, error) {
+func (p actionHandlerServerProvider) ClientForZoneMutation(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, _ string) (connector.ZoneMutator, error) {
 	return p.ClientForMutation(ctx, actor, environmentID, serverID)
 }
 
-func (p actionHandlerServerProvider) ClientForZoneAdministration(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, _ string) (pdns.ZoneMutator, error) {
+func (p actionHandlerServerProvider) ClientForZoneAdministration(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, _ string) (connector.ZoneMutator, error) {
 	return p.ClientForMutation(ctx, actor, environmentID, serverID)
 }
 
@@ -91,8 +91,8 @@ func (p actionHandlerServerProvider) GetZone(context.Context, authz.Principal, u
 	return server.Zone{}, p.err
 }
 
-func (p actionHandlerServerProvider) ListZones(context.Context, authz.Principal, uuid.UUID, uuid.UUID) ([]server.Zone, error) {
-	return nil, p.err
+func (p actionHandlerServerProvider) ListZones(context.Context, authz.Principal, uuid.UUID, uuid.UUID, connector.PageInput) (server.ZonePage, error) {
+	return server.ZonePage{}, p.err
 }
 
 func (p actionHandlerServerProvider) Lock(ctx context.Context, fn func(context.Context) error) error {
@@ -123,4 +123,12 @@ func handlerProblem(t *testing.T, err error) api.Problem {
 		t.Fatalf("invalid problem response: %+v", body)
 	}
 	return body
+}
+
+func (p actionHandlerServerProvider) GetZoneMetadata(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (server.Zone, error) {
+	return server.Zone{}, p.err
+}
+
+func (actionHandlerServerProvider) GetZoneSettings(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (connector.ZoneSettings, error) {
+	return connector.ZoneSettings{}, connector.ErrUnsupported
 }

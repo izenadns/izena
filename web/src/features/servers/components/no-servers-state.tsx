@@ -14,7 +14,7 @@ export function NoServersState({
   return (
     <OperationalEmptyState
       surface="canvas"
-      title="No PowerDNS Authoritative connection configured"
+      title="No DNS connections configured"
       blocked={
         !canManage
           ? 'Server creation is restricted to environment owners and administrators.'
@@ -23,8 +23,7 @@ export function NoServersState({
       steps={[
         {
           label: 'Configure server',
-          detail:
-            'Record the PowerDNS API endpoint, server id and write-only API key.',
+          detail: 'Choose a provider and enter its connection settings.',
         },
         {
           label: 'Create a zone',

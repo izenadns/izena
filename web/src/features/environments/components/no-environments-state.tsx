@@ -23,8 +23,7 @@ export function NoEnvironmentsState({
           ? [
               {
                 label: 'Create an environment',
-                detail:
-                  'Name an environment and configure its first PowerDNS server.',
+                detail: 'Name an environment and add its first DNS connection.',
               },
               {
                 label: 'Grant access',

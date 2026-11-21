@@ -1,11 +1,10 @@
-import { useQueries } from '@tanstack/react-query'
 import { useMemo } from 'react'
 
 import type { Server } from '@/features/servers/api'
 import { useServerInventory } from '@/features/servers/queries'
 import { isServerReadEligible } from '@/features/servers/status'
 import type { Zone } from '../api'
-import { zonesQueryOptions } from '../queries'
+import { combineZonePagination, useZonePages } from './use-zone-pages'
 
 export type ZoneEntry = {
   key: string
@@ -36,31 +35,20 @@ export function useEnvironmentZoneWorkspace(environmentId: string) {
       ),
     [servers],
   )
-  const zoneQueries = useQueries({
-    queries: serversForZoneReads.map((server) =>
-      zonesQueryOptions(environmentId, server.id),
-    ),
-  })
-  const entries = useMemo<ZoneEntry[]>(
-    () =>
-      zoneQueries.flatMap((query, index) => {
-        const server = serversForZoneReads[index]
-        if (!server || !query.data) return []
-        return query.data.map((zone) => ({
-          key: zoneEntryKey(server.id, zone.id),
-          server,
-          zone,
-        }))
-      }),
-    [serversForZoneReads, zoneQueries],
+  const pages = useZonePages(
+    environmentId,
+    serversForZoneReads.map((server) => server.id),
   )
-  const availableServers = useMemo(
-    () =>
-      serversForZoneReads.filter(
-        (_, index) =>
-          zoneQueries[index]?.data !== undefined && !zoneQueries[index]?.error,
-      ),
-    [serversForZoneReads, zoneQueries],
+  const zoneQueries = pages.map(({ first }) => first)
+  const entries: ZoneEntry[] = serversForZoneReads.flatMap((server, index) =>
+    (pages[index]?.items ?? []).map((zone) => ({
+      key: zoneEntryKey(server.id, zone.id),
+      server,
+      zone,
+    })),
+  )
+  const availableServers = serversForZoneReads.filter(
+    (_, index) => zoneQueries[index]?.isSuccess,
   )
   const zonesError = zoneQueries.find((query) => query.error)?.error ?? null
 
@@ -72,6 +60,12 @@ export function useEnvironmentZoneWorkspace(environmentId: string) {
     servers,
     availableServers,
     zoneQueries,
+    pagination: (serverId?: string) =>
+      combineZonePagination(
+        pages
+          .filter((page) => !serverId || page.id === serverId)
+          .map((page) => page.pagination),
+      ),
     entries,
     zonesPending:
       serversForZoneReads.length > 0 &&

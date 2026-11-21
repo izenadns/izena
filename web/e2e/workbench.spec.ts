@@ -1,15 +1,37 @@
-import { openZoneActions } from './helpers/zone-actions'
+import { mockServerProviders } from './helpers/server-providers'
+import {
+  serverCapabilities,
+  zoneCapabilities,
+} from './helpers/dns-capabilities'
 import { expect, test } from '@playwright/test'
 import { mockSystemCapabilities } from './helpers/application'
 import { readFile } from 'node:fs/promises'
 
 import { mockEnvironmentCatalog } from './helpers/environment-catalog'
+import { openZoneActions } from './helpers/zone-actions'
 
 const environmentId = '11111111-1111-4111-8111-111111111111'
 const serverId = '22222222-2222-4222-8222-222222222222'
 const zoneId = 'example.test.'
 const prefix = `/api/v1/environments/${environmentId}`
 const zonePath = `${prefix}/servers/${serverId}/zones/${zoneId}`
+const publishedKey = '257 3 13 published-key'
+const publishedRRset = { name: zoneId, type: 'DNSKEY', records: [publishedKey] }
+const signedDetails = {
+  enabled: true,
+  active: true,
+  keys: [
+    {
+      id: 1,
+      key_type: 'csk',
+      active: true,
+      published: true,
+      key_tag: 1,
+      dnskey: publishedKey,
+      ds: ['1 13 2 DIGEST'],
+    },
+  ],
+}
 const environment = {
   id: environmentId,
   name: 'Alpha',
@@ -20,10 +42,11 @@ const server = {
   id: serverId,
   environment_id: environmentId,
   name: 'Primary DNS',
-  base_url: 'https://dns.example.test',
-  server_id: 'localhost',
-  api_key_configured: true,
-  ca_bundle_configured: false,
+  provider: 'powerdns-authoritative',
+  provider_name: 'PowerDNS Authoritative',
+  settings: { base_url: 'https://dns.example.test', server_id: 'localhost' },
+  credential_configured: true,
+  configured_fields: ['base_url', 'server_id', 'api_key'],
   last_test_status: 'passed',
   last_tested_at: '2026-01-01T00:00:00Z',
   created_at: '2026-01-01T00:00:00Z',
@@ -34,7 +57,10 @@ const zone = {
   id: zoneId,
   name: zoneId,
   kind: 'primary',
+  capabilities: zoneCapabilities('primary'),
   serial: 12,
+  dnssec: false,
+  dnssec_details: { enabled: false, active: false, keys: [] },
   rrsets: [
     {
       name: 'www.example.test.',
@@ -97,6 +123,7 @@ test('workbench retains the action error when post-failure readback also fails',
 test.beforeEach(async ({ page }) => {
   await page.route('**/api/v1/**', (route) => route.abort('blockedbyclient'))
   await mockSystemCapabilities(page)
+  await mockServerProviders(page)
   await mockEnvironmentCatalog(page, [environment])
   await page.route('**/api/v1/session', (route) =>
     route.fulfill({
@@ -125,12 +152,241 @@ test.beforeEach(async ({ page }) => {
     route.fulfill({ json: { items: [], next_cursor: null } }),
   )
   await page.route(`**${prefix}/servers/${serverId}/zones`, (route) =>
-    route.fulfill({ json: [{ ...zone, rrsets: [] }] }),
+    route.fulfill({ json: { items: [{ ...zone, rrsets: [] }] } }),
   )
   await page.route(`**${zonePath}`, (route) => route.fulfill({ json: zone }))
-  await page.route(`**${zonePath}/dnssec`, (route) =>
-    route.fulfill({ json: { enabled: false, keys: [] } }),
+})
+
+test.afterEach(async ({ page }) => {
+  const signingReads = (await page.requests()).filter(
+    (request) =>
+      request.method() === 'GET' &&
+      /\/zones\/[^/]+\/dnssec$/.test(new URL(request.url()).pathname),
   )
+  expect(signingReads.map((request) => request.url())).toEqual([])
+})
+
+test('uses zone capabilities for actions, DNSSEC and record creation', async ({
+  page,
+}) => {
+  const inventoryZone = {
+    ...zone,
+    serial: undefined,
+    dnssec: undefined,
+    dnssec_details: undefined,
+  }
+  await page.route(`**${prefix}/servers/${serverId}/zones`, (route) =>
+    route.fulfill({ json: { items: [{ ...inventoryZone, rrsets: [] }] } }),
+  )
+  await page.route(`**${zonePath}`, (route) =>
+    route.fulfill({
+      json: {
+        ...inventoryZone,
+        capabilities: {
+          ...zone.capabilities,
+          view_soa: false,
+          edit_soa: false,
+          record_types: ['TXT'],
+          custom_record_types: false,
+          record_comments: false,
+          record_options: [],
+          actions: [],
+          dnssec: {
+            inspect: false,
+            key_metadata: false,
+            signing: 'unsupported',
+          },
+        },
+      },
+    }),
+  )
+  await page.goto(`/environments/${environmentId}/zones`)
+  await expect(page.getByText('Signing', { exact: true })).toHaveCount(0)
+  await expect(page.getByText('SOA parameters', { exact: true })).toHaveCount(0)
+  const actions = await openZoneActions(page)
+  await expect(actions.getByRole('button')).toHaveText([
+    'Refresh zone',
+    'Export BIND',
+  ])
+  await page.keyboard.press('Tab')
+  await expect(
+    actions.getByRole('button', { name: 'Refresh zone' }),
+  ).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(page.getByRole('button', { name: 'More actions' })).toBeFocused()
+  await expect(actions).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Secure zone' })).toHaveCount(0)
+  await page.getByRole('button', { name: '+ RRset' }).click()
+  const picker = page.getByRole('combobox', { name: 'Record type' })
+  await expect(page.getByRole('group', { name: 'Comments' })).toHaveCount(0)
+  await expect(page.getByRole('checkbox', { name: 'disabled' })).toHaveCount(0)
+  await expect(picker).toContainText('TXT')
+  await picker.click()
+  await expect(page.getByRole('option', { name: 'Other / raw' })).toHaveCount(0)
+  await expect(page.getByRole('option', { name: 'TXT Metadata' })).toBeVisible()
+  await page.goto(`/environments/${environmentId}/servers`)
+  await expect(
+    page.getByRole('cell', { name: zoneId, exact: true }),
+  ).toBeVisible()
+  await expect(
+    page.getByRole('columnheader', { name: 'SOA serial' }),
+  ).toHaveCount(0)
+})
+
+test('selects an offered zone kind and opens the created zone outside the inventory page', async ({
+  page,
+}) => {
+  let submitted: unknown
+  const created = {
+    ...zone,
+    id: 'new.example.test.',
+    name: 'new.example.test.',
+  }
+  const inventoryPath = `${prefix}/servers/${serverId}/zones`
+  const cursors: (string | null)[] = []
+  await page.route(`**${prefix}/servers/${serverId}/capabilities`, (route) =>
+    route.fulfill({
+      json: {
+        ...serverCapabilities,
+        zone_kinds: [
+          {
+            id: 'hosted',
+            label: 'Hosted',
+            fields: [
+              { key: 'regions', label: 'Regions', required: true },
+              {
+                key: 'serial_policy',
+                label: 'SOA serial policy',
+                description: 'Enter DATE or INCREASE.',
+                required: false,
+              },
+            ],
+          },
+        ],
+      },
+    }),
+  )
+  await page.route(
+    (url) => url.pathname === inventoryPath,
+    (route) => {
+      if (route.request().method() !== 'POST') {
+        const cursor = new URL(route.request().url()).searchParams.get('cursor')
+        cursors.push(cursor)
+        return route.fulfill({ json: { items: [zone], next_cursor: 'next' } })
+      }
+      submitted = route.request().postDataJSON()
+      return route.fulfill({ status: 201, json: created })
+    },
+  )
+  await page.route(`**${inventoryPath}/${created.id}`, (route) =>
+    route.fulfill({ json: created }),
+  )
+  await page.goto(`/environments/${environmentId}/zones`)
+  await page.getByRole('button', { name: '+ New zone' }).click()
+  const picker = page.getByRole('combobox', { name: 'Zone kind' })
+  await expect(picker).toContainText('Hosted')
+  await picker.click()
+  await expect(page.getByRole('option', { name: 'Native' })).toHaveCount(0)
+  await page.getByRole('option', { name: 'Hosted' }).click()
+  await page.getByLabel('Zone name').fill('new.example.test')
+  await page.getByLabel('Regions').fill('eu-west, us-east')
+  await page.getByLabel('SOA serial policy').fill('INCREASE')
+  await page.getByRole('button', { name: 'Create zone', exact: true }).click()
+  await expect
+    .poll(() => submitted)
+    .toEqual({
+      name: 'new.example.test',
+      kind: 'hosted',
+      settings: {
+        regions: ['eu-west', 'us-east'],
+        serial_policy: ['INCREASE'],
+      },
+    })
+  await expect(
+    page.getByRole('heading', { name: created.name, exact: true }),
+  ).toBeVisible()
+  expect(cursors.length).toBeGreaterThan(0)
+  expect(cursors.every((cursor) => cursor === null)).toBe(true)
+})
+
+test('configures connector settings from the zone header', async ({ page }) => {
+  let reads = 0
+  let patch: unknown
+  let role = 'owner'
+  await page.route(`**${zonePath}`, (route) =>
+    route.fulfill({
+      json: {
+        ...zone,
+        role,
+        capabilities: {
+          ...zone.capabilities,
+          settings: [
+            {
+              key: 'serial_policy',
+              label: 'SOA serial policy',
+              kind: 'enum',
+              read_only: false,
+              resettable: true,
+              options: [
+                { value: 'DATE', label: 'Date-based serial' },
+                { value: 'INCREASE', label: 'Increase by one' },
+              ],
+            },
+          ],
+        },
+      },
+    }),
+  )
+  await page.route(`**${zonePath}/settings`, (route) => {
+    if (route.request().method() === 'PATCH') {
+      patch = route.request().postDataJSON()
+      return route.fulfill({
+        json: { values: { serial_policy: { string: 'INCREASE' } } },
+      })
+    }
+    reads++
+    return route.fulfill({
+      json: { values: { serial_policy: { string: 'DATE' } } },
+    })
+  })
+
+  await page.goto(`/environments/${environmentId}/zones`)
+  const configure = page.getByRole('button', { name: 'Configure', exact: true })
+  await expect(configure).toBeVisible()
+  const headerActions = configure.locator('..').getByRole('button')
+  await expect(headerActions.nth(0)).toHaveAccessibleName('More actions')
+  await expect(headerActions.nth(1)).toHaveAccessibleName('Configure')
+  await expect(headerActions.nth(2)).toHaveAccessibleName('+ RRset')
+  expect(reads).toBe(0)
+  await expect(
+    page.getByRole('heading', { name: 'Zone settings' }),
+  ).toHaveCount(0)
+
+  await configure.click()
+  const sheet = page.getByRole('dialog', { name: `Configure ${zoneId}` })
+  const policy = sheet.getByRole('combobox', { name: 'SOA serial policy' })
+  await expect(policy).toContainText('Date-based serial')
+  await policy.click()
+  await page.getByRole('option', { name: 'Increase by one' }).click()
+  await sheet.getByRole('button', { name: 'Save settings' }).click()
+
+  await expect(sheet).toBeHidden()
+  expect(patch).toEqual({
+    set: { serial_policy: { string: 'INCREASE' } },
+    reset: [],
+  })
+
+  role = 'viewer'
+  await page.reload()
+  await expect(
+    page.getByRole('button', { name: 'View settings', exact: true }),
+  ).toBeVisible()
+  await expect(page.getByRole('button', { name: '+ RRset' })).toHaveCount(0)
+  const actions = await openZoneActions(page)
+  await expect(actions.getByRole('button')).toHaveText([
+    'Refresh zone',
+    'Export BIND',
+  ])
 })
 
 test('record category filters include named records from the complete taxonomy', async ({
@@ -212,7 +468,7 @@ test('selected-zone-only users enter DNS without environment administration link
   )
   const scopedZone = { ...zone, role: 'operator' }
   await page.route(`**${prefix}/servers/${serverId}/zones`, (route) =>
-    route.fulfill({ json: [{ ...scopedZone, rrsets: [] }] }),
+    route.fulfill({ json: { items: [{ ...scopedZone, rrsets: [] }] } }),
   )
   await page.route(`**${zonePath}`, (route) =>
     route.fulfill({ json: scopedZone }),
@@ -260,8 +516,7 @@ test('selected-zone-only users enter DNS without environment administration link
   ).toBeVisible()
   for (const name of [
     'Test connection',
-    'Edit',
-    'Replace credential',
+    'Configure',
     'Remove server',
     '+ Add server',
     'Check all',
@@ -317,7 +572,7 @@ test('uses effective zone permissions alongside a weaker environment role', asyn
   )
   const operatorZone = { ...zone, role: 'operator' }
   await page.route(`**${prefix}/servers/${serverId}/zones`, (route) =>
-    route.fulfill({ json: [{ ...operatorZone, rrsets: [] }] }),
+    route.fulfill({ json: { items: [{ ...operatorZone, rrsets: [] }] } }),
   )
   await page.route(`**${zonePath}`, (route) =>
     route.fulfill({ json: operatorZone }),
@@ -393,44 +648,39 @@ test('DNS and Servers share projected RRset and record totals including publishe
       },
     ],
   }
+  let signed = true
   const unsigned = {
     ...detail,
     id: 'unsigned.test.',
     name: 'unsigned.test.',
     kind: 'secondary',
+    capabilities: zoneCapabilities('secondary'),
     serial: 2,
     dnssec: false,
   }
-  const metadata = {
-    enabled: true,
-    keys: [
-      {
-        id: 1,
-        key_type: 'csk',
-        active: true,
-        published: true,
-        key_tag: 1,
-        dnskey: '257 3 13 published-key',
-        ds: ['1 13 2 DIGEST', '1 13 4 DIGEST'],
-      },
-    ],
-  }
   await page.route(`**${prefix}/servers/${serverId}/zones`, (route) =>
     route.fulfill({
-      json: [detail, unsigned].map((item) => ({ ...item, rrsets: [] })),
+      json: {
+        items: [{ ...detail, dnssec: signed }, unsigned].map((item) => ({
+          ...item,
+          rrsets: [],
+        })),
+      },
     }),
   )
-  await page.route(`**${zonePath}`, (route) => route.fulfill({ json: detail }))
+  await page.route(`**${zonePath}`, (route) =>
+    route.fulfill({
+      json: {
+        ...detail,
+        dnssec: signed,
+        dnssec_details: signed ? signedDetails : zone.dnssec_details,
+        published_rrsets: signed ? [publishedRRset] : [],
+      },
+    }),
+  )
   await page.route(
     `**${prefix}/servers/${serverId}/zones/unsigned.test.`,
     (route) => route.fulfill({ json: unsigned }),
-  )
-  await page.route(
-    `**${prefix}/servers/${serverId}/zones/*/dnssec`,
-    (route) => {
-      expect(route.request().url()).toContain(`${zoneId}/dnssec`)
-      return route.fulfill({ json: metadata })
-    },
   )
   await page.goto(`/environments/${environmentId}/servers`)
   const signedRow = page.getByRole('row').filter({ hasText: zoneId })
@@ -439,8 +689,8 @@ test('DNS and Servers share projected RRset and record totals including publishe
     .filter({ hasText: 'unsigned.test.' })
   await expect(signedRow.getByText('Signed', { exact: true })).toBeVisible()
   await expect(unsignedRow.getByText('Unsigned', { exact: true })).toBeVisible()
-  await expect(signedRow.getByRole('cell').nth(4)).toHaveText('4')
-  await expect(signedRow.getByRole('cell').nth(5)).toHaveText('5')
+  await expect(signedRow.getByRole('cell').nth(4)).toHaveText('3')
+  await expect(signedRow.getByRole('cell').nth(5)).toHaveText('3')
   await expect(unsignedRow.getByRole('cell').nth(4)).toHaveText('2')
   await expect(unsignedRow.getByRole('cell').nth(5)).toHaveText('2')
   const firstZone = page
@@ -469,21 +719,22 @@ test('DNS and Servers share projected RRset and record totals including publishe
   await page.route(`**${prefix}/servers/${serverId}/test`, (route) =>
     route.fulfill({ json: { status: 'passed', code: 'ok' } }),
   )
-  detail.dnssec = false
+  signed = false
   await page
     .getByRole('button', { name: 'Test connection', exact: true })
     .click()
   await expect(signedRow.getByRole('cell').nth(4)).toHaveText('2')
   await expect(signedRow.getByRole('cell').nth(5)).toHaveText('2')
-  detail.dnssec = true
+  signed = true
   await page.goto(`/environments/${environmentId}/zones`)
   await expect(
     page.getByText('RRsets', { exact: true }).locator('..'),
-  ).toHaveText('RRsets4')
-  await expect(page.getByText('Showing 1–4 of 4 entries')).toBeVisible()
-  await expect(page.getByText('257 3 13 published-key')).toBeVisible()
-  await expect(page.getByText('1 13 2 DIGEST')).toBeVisible()
-  await expect(page.getByText('1 13 4 DIGEST')).toBeVisible()
+  ).toHaveText('RRsets3')
+  await expect(page.getByText('Showing 1–3 of 3 entries')).toBeVisible()
+  await expect(page.getByText(publishedKey)).toBeVisible()
+  await expect(page.getByRole('table').getByText('1 13 2 DIGEST')).toHaveCount(
+    0,
+  )
   const index = page.getByRole('navigation', { name: 'DNS zones' })
   await expect(index.getByText('Signed', { exact: true })).toBeVisible()
   await expect(index.getByText('Unsigned', { exact: true })).toBeVisible()
@@ -506,7 +757,7 @@ test('DNS and Servers share projected RRset and record totals including publishe
   await expect(index.getByText('2 / 2 zones')).toBeVisible()
 })
 
-test('Servers only reads signed visible-page keys and does not present partial counts after metadata failure', async ({
+test('Servers reads each visible zone once and does not show partial counts', async ({
   page,
 }) => {
   const items = Array.from({ length: 22 }, (_, index) => ({
@@ -516,91 +767,85 @@ test('Servers only reads signed visible-page keys and does not present partial c
     dnssec: index !== 1,
     rrsets: [],
   }))
-  const keyReads = new Set<string>()
-  let releaseMetadata!: () => void
-  const metadataPending = new Promise<void>((resolve) => {
-    releaseMetadata = resolve
+  const detailReads: string[] = []
+  let releaseDetail!: () => void
+  const detailPending = new Promise<void>((resolve) => {
+    releaseDetail = resolve
   })
   await page.route(`**${prefix}/servers/${serverId}/zones`, (route) =>
-    route.fulfill({ json: items }),
+    route.fulfill({ json: { items: items } }),
   )
-  await page.route(`**${prefix}/servers/${serverId}/zones/*`, (route) => {
+  await page.route(`**${prefix}/servers/${serverId}/zones/*`, async (route) => {
     const item = items.find((entry) => route.request().url().endsWith(entry.id))
-    return item
-      ? route.fulfill({ json: { ...item, rrsets: zone.rrsets } })
-      : route.fallback()
+    if (!item) return route.fallback()
+    detailReads.push(item.id)
+    if (item.id === 'zone-00.test.') await detailPending
+    return route.fulfill({
+      json: {
+        ...item,
+        rrsets: zone.rrsets,
+        record_inventory_incomplete: item.dnssec,
+      },
+    })
   })
-  await page.route(
-    `**${prefix}/servers/${serverId}/zones/*/dnssec`,
-    async (route) => {
-      const id = new URL(route.request().url()).pathname.split('/').at(-2)!
-      keyReads.add(id)
-      if (id === 'zone-00.test.') await metadataPending
-      return route.fulfill({ status: 503, json: unavailable })
-    },
-  )
   await page.goto(`/environments/${environmentId}/servers`)
   const first = page.getByRole('row').filter({ hasText: 'zone-00.test.' })
   try {
     await expect(first.getByRole('cell').nth(4)).toHaveText('…')
     await expect(first.getByRole('cell').nth(5)).toHaveText('…')
-    await expect.poll(() => keyReads.size).toBe(19)
+    await expect
+      .poll(() => [...detailReads].sort())
+      .toEqual(items.slice(0, 20).map((item) => item.id))
     await expect(page.getByRole('row')).toHaveCount(21)
   } finally {
-    releaseMetadata()
+    releaseDetail()
   }
   await expect(first.getByRole('cell').nth(4)).toHaveText('—')
   await expect(first.getByRole('cell').nth(5)).toHaveText('—')
-  await expect.poll(() => keyReads.size).toBe(19)
-  expect(keyReads.has('zone-01.test.')).toBe(false)
-  expect(keyReads.has('zone-20.test.')).toBe(false)
-  expect(keyReads.has('zone-21.test.')).toBe(false)
   await page.getByRole('button', { name: 'Next', exact: true }).click()
   await expect(
     page.getByRole('cell', { name: 'zone-20.test.', exact: true }),
   ).toBeVisible()
-  await expect.poll(() => keyReads.size).toBe(21)
+  await expect
+    .poll(() => [...detailReads].sort())
+    .toEqual(items.map((item) => item.id))
   await expect(page.getByRole('row')).toHaveCount(3)
   await page.locator('#server-zone-search').fill('zone-01')
   const unsigned = page.getByRole('row').filter({ hasText: 'zone-01.test.' })
   await expect(unsigned.getByRole('cell').nth(4)).toHaveText('1')
   await expect(unsigned.getByRole('cell').nth(5)).toHaveText('1')
   await expect(page.getByRole('row')).toHaveCount(2)
-  expect(keyReads.has('zone-01.test.')).toBe(false)
 })
 
-for (const response of ['error', 'missing keys'] as const) {
-  test(`Servers clears cached projected counts when signed metadata returns ${response}`, async ({
+for (const response of [
+  'unavailable signing details',
+  'missing published data',
+] as const) {
+  const incompleteInventory = {
+    dnssec_details:
+      response === 'missing published data' ? { enabled: true } : undefined,
+    record_inventory_incomplete: true,
+  }
+  test(`Servers clears cached counts after readback with ${response}`, async ({
     page,
   }) => {
     let metadataUnavailable = false
     const signedZone = { ...zone, dnssec: true }
     await page.route(`**${prefix}/servers/${serverId}/zones`, (route) =>
-      route.fulfill({ json: [{ ...signedZone, rrsets: [] }] }),
+      route.fulfill({ json: { items: [{ ...signedZone, rrsets: [] }] } }),
     )
     await page.route(`**${zonePath}`, (route) =>
-      route.fulfill({ json: signedZone }),
-    )
-    await page.route(`**${zonePath}/dnssec`, (route) =>
-      metadataUnavailable
-        ? response === 'error'
-          ? route.fulfill({ status: 503, json: unavailable })
-          : route.fulfill({ json: { enabled: true } })
-        : route.fulfill({
-            json: {
-              enabled: true,
-              keys: [
-                {
-                  id: 1,
-                  key_type: 'csk',
-                  active: true,
-                  published: true,
-                  key_tag: 1,
-                  dnskey: '257 3 13 published-key',
-                },
-              ],
-            },
-          }),
+      route.fulfill({
+        json: {
+          ...signedZone,
+          ...(metadataUnavailable
+            ? incompleteInventory
+            : {
+                dnssec_details: signedDetails,
+                published_rrsets: [publishedRRset],
+              }),
+        },
+      }),
     )
     await page.route(`**${prefix}/servers/${serverId}/test`, (route) =>
       route.fulfill({ json: { status: 'passed', code: 'ok' } }),
@@ -617,33 +862,38 @@ for (const response of ['error', 'missing keys'] as const) {
     await expect(row.getByRole('cell').nth(5)).toHaveText('—')
   })
 
-  test(`DNS keeps signed counts unknown when metadata returns ${response}`, async ({
+  test(`DNS reports incomplete record inventory with ${response}`, async ({
     page,
   }) => {
     let metadataComplete = false
     await page.route(`**${prefix}/servers/${serverId}/zones`, (route) =>
-      route.fulfill({ json: [{ ...zone, dnssec: true, rrsets: [] }] }),
+      route.fulfill({
+        json: { items: [{ ...zone, dnssec: true, rrsets: [] }] },
+      }),
     )
     await page.route(`**${zonePath}`, (route) =>
-      route.fulfill({ json: { ...zone, dnssec: true } }),
-    )
-    await page.route(`**${zonePath}/dnssec`, (route) =>
-      metadataComplete
-        ? route.fulfill({ json: { enabled: true, keys: [] } })
-        : response === 'error'
-          ? route.fulfill({ status: 503, json: unavailable })
-          : route.fulfill({ json: { enabled: true } }),
+      route.fulfill({
+        json: {
+          ...zone,
+          dnssec: true,
+          ...(metadataComplete
+            ? { dnssec_details: { enabled: true, keys: [] } }
+            : incompleteInventory),
+        },
+      }),
     )
     await page.goto(`/environments/${environmentId}/zones`)
     await expect(
       page.getByText('RRsets', { exact: true }).locator('..'),
     ).toHaveText('RRsets—')
-    await expect(page.getByText('DNSSEC entries unavailable')).toBeVisible()
+    await expect(page.getByText('Record inventory incomplete')).toBeVisible()
     await expect(
       page.getByRole('cell', { name: '192.0.2.10', exact: true }),
     ).toBeVisible()
-    if (response === 'missing keys')
-      await expect(page.getByText('Signed', { exact: true })).toBeVisible()
+    if (response === 'missing published data')
+      await expect(
+        page.getByText('Signing status unknown', { exact: true }),
+      ).toBeVisible()
     metadataComplete = true
     const actions = await openZoneActions(page)
     await actions
@@ -652,7 +902,7 @@ for (const response of ['error', 'missing keys'] as const) {
     await expect(
       page.getByText('RRsets', { exact: true }).locator('..'),
     ).toHaveText('RRsets1')
-    await expect(page.getByText('DNSSEC entries unavailable')).toHaveCount(0)
+    await expect(page.getByText('Record inventory incomplete')).toHaveCount(0)
   })
 }
 
@@ -706,8 +956,8 @@ test('server editor retains its draft through a failed inventory poll and enviro
     return route.fulfill({ json: { ...server, name: 'Draft connection' } })
   })
   await page.goto(`/environments/${environmentId}/servers`)
-  await page.getByRole('button', { name: 'Edit', exact: true }).click()
-  const dialog = page.getByRole('dialog', { name: 'Edit connection' })
+  await page.getByRole('button', { name: 'Configure', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Configure connection' })
   const name = dialog.getByRole('textbox', { name: 'Friendly name' })
   await name.fill('Draft connection')
   inventoryFailed = true
@@ -739,7 +989,7 @@ test('server editor retains its draft through a failed inventory poll and enviro
   releaseInventory!()
   await expect(
     page.getByRole('heading', {
-      name: 'No PowerDNS Authoritative connection configured',
+      name: 'No DNS connections configured',
       includeHidden: true,
     }),
   ).toBeVisible()
@@ -815,7 +1065,7 @@ test('temporary error titles recover on retry and preserve navigation titles', a
   )
   await expect(
     page.getByRole('heading', {
-      name: 'No PowerDNS Authoritative connection configured',
+      name: 'No DNS connections configured',
     }),
   ).toBeVisible()
   await expect(page).toHaveTitle('Servers – Izena')
@@ -832,119 +1082,113 @@ test('temporary error titles recover on retry and preserve navigation titles', a
   await expect(page.locator('head title')).toHaveCount(1)
 })
 
-test('DNS uses requested signing metadata when the zone reports unsigned', async ({
+test('DNS keeps the reported inventory flag and uses live signing in the inspector', async ({
   page,
 }) => {
-  await page.route(`**${zonePath}`, (route) =>
-    route.fulfill({ json: { ...zone, dnssec: false } }),
+  await page.route(`**${prefix}/servers/${serverId}/zones`, (route) =>
+    route.fulfill({
+      json: { items: [{ ...zone, dnssec: false, rrsets: [] }] },
+    }),
   )
-  await page.route(`**${zonePath}/dnssec`, (route) =>
+  await page.route(`**${zonePath}`, (route) =>
     route.fulfill({
       json: {
-        enabled: true,
-        keys: [
+        ...zone,
+        dnssec_details: { ...signedDetails, enabled: false },
+        published_rrsets: [publishedRRset],
+        rrsets: [
+          ...zone.rrsets,
           {
-            id: 1,
-            key_type: 'csk',
-            active: true,
-            published: true,
-            key_tag: 1,
-            dnskey: '257 3 13 published-key',
-            ds: ['1 13 2 DIGEST'],
+            name: `delegated.${zoneId}`,
+            type: 'DS',
+            ttl: 300,
+            records: [{ content: '2 13 2 DELEGATION', disabled: false }],
+            comments: [],
           },
         ],
       },
     }),
   )
   await page.goto(`/environments/${environmentId}/zones`)
-  await expect(page.getByText('Signed', { exact: true })).toBeVisible()
-  await expect(page.getByText('257 3 13 published-key')).toBeVisible()
-  await expect(page.getByText('1 13 2 DIGEST')).toBeVisible()
+  await expect(
+    page.getByText('Signing still active', { exact: true }),
+  ).toBeVisible()
+  await expect(
+    page
+      .getByRole('navigation', { name: 'DNS zones' })
+      .getByText('Unsigned', { exact: true }),
+  ).toBeVisible()
+  await expect(page.getByText(publishedKey)).toBeVisible()
+  await expect(
+    page.getByText('2 13 2 DELEGATION', { exact: true }),
+  ).toBeVisible()
+  await expect(page.getByRole('table').getByText('1 13 2 DIGEST')).toHaveCount(
+    0,
+  )
   await expect(
     page.getByText('RRsets', { exact: true }).locator('..'),
   ).toHaveText('RRsets3')
   await expect(page.getByText('Showing 1–3 of 3 entries')).toBeVisible()
+  await page.getByRole('button', { name: 'View DNSSEC details' }).click()
+  const details = page.getByRole('dialog')
+  await expect(details.getByText('Parent delegation')).toBeVisible()
+  await expect(details.getByText('DIGEST', { exact: true })).toBeVisible()
 })
 
 test('DNS discards cached signing metadata after readback fails and recovers without a reload', async ({
   page,
 }) => {
-  let signed = true
-  let detailReportsSigning = true
   let metadataUnavailable = false
-  const keys = [
-    {
-      id: 1,
-      key_type: 'csk',
-      active: true,
-      published: true,
-      key_tag: 1,
-      dnskey: '257 3 13 published-key',
-      ds: ['1 13 2 DIGEST'],
-    },
-  ]
   // The detail read can become newer than the index's signing flag.
   await page.route(`**${prefix}/servers/${serverId}/zones`, (route) =>
-    route.fulfill({ json: [{ ...zone, dnssec: false, rrsets: [] }] }),
+    route.fulfill({
+      json: { items: [{ ...zone, dnssec: false, rrsets: [] }] },
+    }),
   )
   await page.route(`**${zonePath}`, (route) =>
     route.fulfill({
-      json: { ...zone, ...(detailReportsSigning ? { dnssec: signed } : {}) },
+      json: {
+        ...zone,
+        ...(metadataUnavailable
+          ? { dnssec_details: undefined, record_inventory_incomplete: true }
+          : {
+              dnssec: true,
+              dnssec_details: signedDetails,
+              published_rrsets: [publishedRRset],
+            }),
+      },
     }),
   )
   await page.route(`**${zonePath}/dnssec`, (route) => {
-    if (route.request().method() === 'PUT') {
-      signed = false
-      metadataUnavailable = true
-      return route.fulfill({ json: { enabled: false, keys: [] } })
-    }
-    return metadataUnavailable
-      ? route.fulfill({ status: 503, json: unavailable })
-      : route.fulfill({ json: { enabled: signed, keys: signed ? keys : [] } })
+    expect(route.request().method()).toBe('PUT')
+    expect(route.request().postDataJSON()).toEqual({ enabled: false })
+    metadataUnavailable = true
+    return route.fulfill({ json: zone.dnssec_details })
   })
   await page.goto(`/environments/${environmentId}/zones`)
-  await expect(page.getByText('257 3 13 published-key')).toBeVisible()
-  await page.getByRole('button', { name: 'Unsign zone', exact: true }).click()
+  await expect(page.getByText(publishedKey)).toBeVisible()
+  await page
+    .getByRole('button', { name: 'Disable DNSSEC', exact: true })
+    .click()
   await page
     .getByRole('dialog')
-    .getByRole('button', { name: 'Unsign zone', exact: true })
+    .getByRole('button', { name: 'Disable DNSSEC', exact: true })
     .click()
   await expect(page.getByText('DNSSEC state unavailable.')).toBeVisible()
-  await expect(page.getByText('257 3 13 published-key')).toHaveCount(0)
+  await expect(page.getByText(publishedKey)).toHaveCount(0)
+  await expect(page.getByText('Record inventory incomplete')).toBeVisible()
   await expect(
     page.getByText('RRsets', { exact: true }).locator('..'),
   ).toHaveText('RRsets—')
-  await expect(page.getByRole('button', { name: 'Unsign zone' })).toHaveCount(0)
-
-  signed = true
-  await (
-    await openZoneActions(page)
-  )
-    .getByRole('button', { name: 'Refresh zone', exact: true })
-    .click()
-  await expect(page.getByText('DNSSEC entries unavailable')).toBeVisible()
   await expect(
-    page.getByText('RRsets', { exact: true }).locator('..'),
-  ).toHaveText('RRsets—')
-  // A successful dedicated read outranks the old unsigned index when the
-  // current zone detail no longer reports its signing flag.
-  detailReportsSigning = false
-  await (
-    await openZoneActions(page)
-  )
-    .getByRole('button', { name: 'Refresh zone', exact: true })
-    .click()
-  const actions = await openZoneActions(page)
-  await expect(
-    actions.getByRole('button', { name: 'Refresh zone', exact: true }),
-  ).toBeEnabled()
-  await page.keyboard.press('Escape')
+    page.getByRole('button', { name: 'Disable DNSSEC' }),
+  ).toHaveCount(0)
   metadataUnavailable = false
   await page.getByRole('button', { name: 'Try again', exact: true }).click()
-  await expect(page.getByText('257 3 13 published-key')).toBeVisible()
+  await expect(page.getByText(publishedKey)).toBeVisible()
   await expect(
     page.getByText('RRsets', { exact: true }).locator('..'),
-  ).toHaveText('RRsets3')
+  ).toHaveText('RRsets2')
 })
 
 test('Servers and DNS share one connection section with recoverable check failures', async ({
@@ -1066,15 +1310,11 @@ test('long zone names do not overflow the mobile inspector action', async ({
     rrsets: [{ ...zone.rrsets[0], name: longZone }],
   }
   await page.route(`**${prefix}/servers/${serverId}/zones`, (route) =>
-    route.fulfill({ json: [{ ...detail, rrsets: [] }] }),
+    route.fulfill({ json: { items: [{ ...detail, rrsets: [] }] } }),
   )
   await page.route(
     `**${prefix}/servers/${serverId}/zones/${longZone}`,
     (route) => route.fulfill({ json: detail }),
-  )
-  await page.route(
-    `**${prefix}/servers/${serverId}/zones/${longZone}/dnssec`,
-    (route) => route.fulfill({ json: { enabled: false, keys: [] } }),
   )
   await page.goto(`/environments/${environmentId}/zones`)
   const action = page.getByRole('button', { name: 'Delete zone', exact: true })
@@ -1117,7 +1357,7 @@ test('workbench reads and exports selected-zone details, then refreshes after a 
   await page.getByRole('button', { name: 'Del', exact: true }).click()
   await page.getByRole('button', { name: 'Delete RRset', exact: true }).click()
   await expect(
-    page.getByText('PowerDNS reports no RRsets in this zone.'),
+    page.getByText('The provider reports no RRsets in this zone.'),
   ).toBeVisible()
 })
 
@@ -1139,7 +1379,7 @@ test('workbench shows pending detail without claiming the zone is empty', async 
       page.getByRole('button', { name: /example.test.*Primary DNS/ }),
     ).toBeVisible()
     await expect(
-      page.getByText('PowerDNS reports no RRsets in this zone.'),
+      page.getByText('The provider reports no RRsets in this zone.'),
     ).toHaveCount(0)
     await expect(
       page.getByRole('button', { name: 'More actions' }),
@@ -1172,10 +1412,12 @@ test('workbench reads only the selected zone and moves on after deleting it', as
   let otherReads = 0
   await page.route(`**${prefix}/servers/${serverId}/zones`, (route) =>
     route.fulfill({
-      json: (deleted ? [other] : [zone, other]).map((item) => ({
-        ...item,
-        rrsets: [],
-      })),
+      json: {
+        items: (deleted ? [other] : [zone, other]).map((item) => ({
+          ...item,
+          rrsets: [],
+        })),
+      },
     }),
   )
   await page.route(`**${zonePath}`, (route) => {
@@ -1191,10 +1433,6 @@ test('workbench reads only the selected zone and moves on after deleting it', as
       otherReads++
       return route.fulfill({ json: other })
     },
-  )
-  await page.route(
-    `**${prefix}/servers/${serverId}/zones/other.test./dnssec`,
-    (route) => route.fulfill({ json: { enabled: false, keys: [] } }),
   )
   await page.goto(`/environments/${environmentId}/zones`)
   await expect(
@@ -1230,7 +1468,7 @@ test('workbench keeps its index and offers retry when zone detail fails', async 
     page.getByRole('button', { name: /example.test.*Primary DNS/ }),
   ).toBeVisible()
   await expect(
-    page.getByText('PowerDNS reports no RRsets in this zone.'),
+    page.getByText('The provider reports no RRsets in this zone.'),
   ).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'More actions' })).toHaveCount(
     0,
@@ -1343,13 +1581,10 @@ test('a dirty RRset editor preserves its original zone across browser Back', asy
     ],
   }
   await page.route(`**${prefix}/servers/${serverId}/zones`, (route) =>
-    route.fulfill({ json: [zone, other] }),
+    route.fulfill({ json: { items: [zone, other] } }),
   )
   const otherPath = `${prefix}/servers/${serverId}/zones/other.test.`
   await page.route(`**${otherPath}`, (route) => route.fulfill({ json: other }))
-  await page.route(`**${otherPath}/dnssec`, (route) =>
-    route.fulfill({ json: { enabled: false, keys: [] } }),
-  )
   let savedPath: string | undefined
   let savedBody: { name: string; records: { content: string }[] } | undefined
   await page.route('**/rrsets', (route) => {
@@ -1394,7 +1629,7 @@ test('zone confirmation stays bound while history changes and a delete is pendin
 }) => {
   const other = { ...zone, id: 'other.test.', name: 'other.test.', rrsets: [] }
   await page.route(`**${prefix}/servers/${serverId}/zones`, (route) =>
-    route.fulfill({ json: [zone, other] }),
+    route.fulfill({ json: { items: [zone, other] } }),
   )
   const otherPath = `${prefix}/servers/${serverId}/zones/other.test.`
   let release!: () => void
@@ -1409,9 +1644,6 @@ test('zone confirmation stays bound while history changes and a delete is pendin
     await held
     return route.fulfill({ status: 204 })
   })
-  await page.route(`**${otherPath}/dnssec`, (route) =>
-    route.fulfill({ json: { enabled: false, keys: [] } }),
-  )
   try {
     await page.goto(
       `/environments/${environmentId}/zones?server=${serverId}&zone=${zoneId}`,
@@ -1440,6 +1672,11 @@ test('zone confirmation stays bound while history changes and a delete is pendin
 test('explicit unavailable zone never falls back to another zone', async ({
   page,
 }) => {
+  await page.route(
+    `**${prefix}/servers/${serverId}/zones/missing.test.`,
+    (route) =>
+      route.fulfill({ status: 404, json: { ...unavailable, status: 404 } }),
+  )
   await page.goto(
     `/environments/${environmentId}/zones?server=${serverId}&zone=missing.test.`,
   )
@@ -1456,15 +1693,124 @@ test('explicit unavailable zone never falls back to another zone', async ({
   ).toBeVisible()
 })
 
-test('refresh reads DNSSEC and audit with the complete server and zone identity', async ({
+test('opens a zone outside the first page and retries continuation without dropping loaded zones', async ({
+  page,
+}) => {
+  const inventoryPath = `${prefix}/servers/${serverId}/zones`
+  const cursor = 'next/+?='
+  const nextZone = {
+    ...zone,
+    id: 'outside/zone?1',
+    name: 'outside.test.',
+    rrsets: [],
+    capabilities: { ...zone.capabilities, delete_zone: false },
+  }
+  const cursors: (string | null)[] = []
+  await page.route(
+    (url) => url.pathname === inventoryPath,
+    (route) => {
+      const received = new URL(route.request().url()).searchParams.get('cursor')
+      cursors.push(received)
+      if (received === null)
+        return route.fulfill({ json: { items: [zone], next_cursor: cursor } })
+      expect(received).toBe(cursor)
+      return cursors.length === 2
+        ? route.fulfill({ json: unavailable, status: 503 })
+        : route.fulfill({ json: { items: [nextZone] } })
+    },
+  )
+  await page.route(
+    `**${inventoryPath}/${encodeURIComponent(nextZone.id)}`,
+    (route) => route.fulfill({ json: nextZone }),
+  )
+  await page.goto(
+    `/environments/${environmentId}/zones?server=${serverId}&zone=${encodeURIComponent(nextZone.id)}`,
+  )
+  await expect(
+    page.getByRole('heading', { name: nextZone.name, exact: true }),
+  ).toBeVisible()
+  await expect(
+    page.getByRole('button', { name: 'Delete zone', exact: true }),
+  ).toHaveCount(0)
+  const index = page.getByRole('navigation', { name: 'DNS zones' })
+  await expect(
+    index.getByRole('button', { name: /example.test.*Primary DNS/ }),
+  ).toBeVisible()
+  expect(cursors).toEqual([null])
+  await index.getByRole('button', { name: 'Load more zones' }).click()
+  await expect(index.getByRole('alert')).toHaveText(
+    'More zones could not be loaded.',
+  )
+  await expect(
+    index.getByRole('button', { name: /example.test.*Primary DNS/ }),
+  ).toBeVisible()
+  await index.getByRole('button', { name: 'Retry loading more zones' }).click()
+  await expect(
+    index.getByRole('button', { name: /outside.test.*Primary DNS/ }),
+  ).toBeVisible()
+  await expect(
+    index.getByRole('button', { name: 'Load more zones' }),
+  ).toHaveCount(0)
+  expect(cursors).toEqual([null, cursor, cursor])
+})
+
+test('shows the loaded zone count and keeps continuation available with a local filter on Servers', async ({
+  page,
+}) => {
+  const inventoryPath = `${prefix}/servers/${serverId}/zones`
+  const nextZone = {
+    ...zone,
+    id: 'later.test.',
+    name: 'later.test.',
+    rrsets: [],
+  }
+  const cursors: (string | null)[] = []
+  await page.route(
+    (url) => url.pathname === inventoryPath,
+    (route) => {
+      const cursor = new URL(route.request().url()).searchParams.get('cursor')
+      cursors.push(cursor)
+      return route.fulfill({
+        json:
+          cursor === 'next'
+            ? { items: [nextZone] }
+            : { items: [zone], next_cursor: 'next' },
+      })
+    },
+  )
+  await page.route(`**${inventoryPath}/${nextZone.id}`, (route) =>
+    route.fulfill({ json: nextZone }),
+  )
+  await page.goto(`/environments/${environmentId}/servers?server=${serverId}`)
+  await expect(page.getByText('Zones loaded', { exact: true })).toBeVisible()
+  await page.locator('#server-zone-search').fill('later')
+  await expect(
+    page.getByText('No loaded zones match the current filters.'),
+  ).toBeVisible()
+  expect(cursors).toEqual([null])
+  await page.getByRole('button', { name: 'Load more zones' }).click()
+  await expect(
+    page.getByRole('cell', { name: nextZone.name, exact: true }),
+  ).toBeVisible()
+  await expect(page.getByText('Zones loaded', { exact: true })).toHaveCount(0)
+  expect(cursors).toEqual([null, 'next'])
+})
+
+test('refresh reads zone details and audit with the complete server and zone identity', async ({
   page,
 }) => {
   let signed = false
-  let dnssecReads = 0
+  let detailReads = 0
   const auditIdentities: { server: string | null; zone: string | null }[] = []
-  await page.route(`**${zonePath}/dnssec`, (route) => {
-    dnssecReads++
-    return route.fulfill({ json: { enabled: signed, keys: [] } })
+  await page.route(`**${zonePath}`, (route) => {
+    detailReads++
+    return route.fulfill({
+      json: {
+        ...zone,
+        dnssec: signed,
+        dnssec_details: signed ? signedDetails : zone.dnssec_details,
+      },
+    })
   })
   await page.route(`**${prefix}/audit-events?*`, (route) => {
     const url = new URL(route.request().url())
@@ -1484,7 +1830,7 @@ test('refresh reads DNSSEC and audit with the complete server and zone identity'
     exact: true,
   })
   await expect(refresh).toBeEnabled()
-  const readsBeforeRefresh = dnssecReads
+  const readsBeforeRefresh = detailReads
   const matchingAudits = () =>
     auditIdentities.filter(
       (identity) => identity.server === serverId && identity.zone === zoneId,
@@ -1493,9 +1839,9 @@ test('refresh reads DNSSEC and audit with the complete server and zone identity'
   signed = true
   await refresh.click()
   await expect(
-    page.getByRole('button', { name: 'Unsign zone', exact: true }),
+    page.getByRole('button', { name: 'Disable DNSSEC', exact: true }),
   ).toBeVisible()
-  await expect.poll(() => dnssecReads).toBeGreaterThan(readsBeforeRefresh)
+  await expect.poll(() => detailReads).toBe(readsBeforeRefresh + 1)
   await expect.poll(matchingAudits).toBeGreaterThan(auditsBeforeRefresh)
 })
 
@@ -1513,17 +1859,14 @@ test('an empty selected server retains access to zones on other connections', as
     }),
   )
   await page.route(`**${prefix}/servers/${serverId}/zones`, (route) =>
-    route.fulfill({ json: [] }),
+    route.fulfill({ json: { items: [] } }),
   )
   const otherPath = `${prefix}/servers/${otherServer.id}/zones`
   await page.route(`**${otherPath}`, (route) =>
-    route.fulfill({ json: [{ ...zone, rrsets: [] }] }),
+    route.fulfill({ json: { items: [{ ...zone, rrsets: [] }] } }),
   )
   await page.route(`**${otherPath}/${zoneId}`, (route) =>
     route.fulfill({ json: zone }),
-  )
-  await page.route(`**${otherPath}/${zoneId}/dnssec`, (route) =>
-    route.fulfill({ json: { enabled: false, keys: [] } }),
   )
   await page.goto(`/environments/${environmentId}/zones?server=${serverId}`)
   await expect(

@@ -22,12 +22,12 @@ type healthMonitorSettings struct {
 	PersistenceTimeout time.Duration
 }
 
-var ErrInvalidHealthMonitor = errors.New("invalid PowerDNS server health monitor")
+var ErrInvalidHealthMonitor = errors.New("invalid DNS server health monitor")
 
 // ServerLister is the internal persistence boundary used by the diagnostics
 // monitor. Environment-scoped HTTP listing remains owned by Store.List.
 type ServerLister interface {
-	ListPDNSServerHealthBatch(context.Context, uuid.UUID, int) ([]db.PDNSServerRecord, error)
+	ListServerHealthBatch(context.Context, uuid.UUID, int) ([]db.ServerRecord, error)
 }
 
 // HealthMonitor periodically probes every configured server and persists only
@@ -45,11 +45,10 @@ type HealthMonitor struct {
 	done   chan struct{}
 }
 
-func NewHealthMonitor(service *Service, lister ServerLister, interval time.Duration) (*HealthMonitor, error) {
+func NewHealthMonitor(service *Service, lister ServerLister, interval, probeTimeout time.Duration) (*HealthMonitor, error) {
 	if service == nil || lister == nil || interval <= 0 {
 		return nil, ErrInvalidHealthMonitor
 	}
-	probeTimeout := service.clientTimeout
 	if probeTimeout <= 0 {
 		probeTimeout = 10 * time.Second
 	}
@@ -124,10 +123,10 @@ func (m *HealthMonitor) run(ctx context.Context, done chan struct{}) {
 func (m *HealthMonitor) checkOnce(ctx context.Context) bool {
 	sweepContext, cancel := context.WithTimeout(ctx, m.options.SweepTimeout)
 	defer cancel()
-	servers, err := m.lister.ListPDNSServerHealthBatch(sweepContext, m.cursor, healthBatchSize)
+	servers, err := m.lister.ListServerHealthBatch(sweepContext, m.cursor, healthBatchSize)
 	if err != nil {
 		if ctx.Err() == nil {
-			slog.Default().Warn("PowerDNS health check listing failed")
+			slog.Default().Warn("DNS connection health check listing failed")
 		}
 		return false
 	}

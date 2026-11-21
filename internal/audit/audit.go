@@ -77,6 +77,9 @@ const (
 	ActionZoneCreate                  Action = "zone.create"
 	ActionZoneUpdate                  Action = "zone.update"
 	ActionZoneDelete                  Action = "zone.delete"
+	ActionRecordCreate                Action = "record.create"
+	ActionRecordUpdate                Action = "record.update"
+	ActionRecordDelete                Action = "record.delete"
 	ActionRRsetReplace                Action = "rrset.replace"
 	ActionRRsetDelete                 Action = "rrset.delete"
 	ActionDNSSECUpdate                Action = "dnssec.update"
@@ -94,14 +97,14 @@ var detailFields = []string{
 	"user_id", "user_email", "display_name", "user_name",
 	"actor_id", "actor_name", "actor_email", "service_account_name", "service_account_id", "token_id",
 	"group_id", "group_name",
-	"server_id", "server_name", "server_slug", "server_base_url",
-	"resource_name", "zone_name", "zone_kind", "zone_id", "rrset_name", "rrset_type",
+	"server_id", "server_name", "server_provider",
+	"resource_name", "zone_name", "zone_kind", "zone_id", "rrset_name", "rrset_type", "record_id", "record_name", "record_type",
 	"enabled", "status", "outcome", "error_code", "error_detail", "upstream_status", "test_code",
 }
 
 // boundedDetails selects the display fields explicitly populated by audit
 // producers. Producers must never supply credentials or whole request/response
-// objects. PowerDNS rejection details come from its documented error field.
+// objects. Connectors supply sanitized upstream rejection details.
 func boundedDetails(input map[string]string) Details {
 	result := make(Details)
 	for _, key := range detailFields {
@@ -182,6 +185,7 @@ type Completion struct {
 	EnvironmentID *uuid.UUID
 	ServerID      *uuid.UUID
 	ZoneID        string
+	ResourceID    string
 	Details       map[string]string
 }
 
@@ -237,7 +241,7 @@ type Store interface {
 	CreateAuditEvent(context.Context, db.AuditEventRecord) (db.AuditEventRecord, error)
 	FinalizeAuditEvent(context.Context, uuid.UUID, db.AuditEventFinalization) (db.AuditEventRecord, error)
 	EnvironmentByID(context.Context, uuid.UUID) (db.EnvironmentRecord, error)
-	PDNSServerByID(context.Context, uuid.UUID) (db.PDNSServerRecord, error)
+	ServerByID(context.Context, uuid.UUID) (db.ServerRecord, error)
 	UserByID(context.Context, uuid.UUID) (db.UserRecord, error)
 	GlobalServiceAccountByID(context.Context, uuid.UUID) (db.ServiceAccountRecord, error)
 	GroupByID(context.Context, uuid.UUID) (db.GroupRecord, error)
@@ -346,15 +350,14 @@ func snapshotInput(ctx context.Context, resolver Store, input Input) (Input, err
 		}
 	}
 	if input.ServerID != nil {
-		server, err := resolver.PDNSServerByID(ctx, *input.ServerID)
+		server, err := resolver.ServerByID(ctx, *input.ServerID)
 		switch {
-		case err != nil && !errors.Is(err, db.ErrPDNSServerNotFound):
+		case err != nil && !errors.Is(err, db.ErrServerNotFound):
 			return input, errors.Join(ErrAuditUnavailable, err)
 		case err == nil && (input.EnvironmentID == nil || server.EnvironmentID == *input.EnvironmentID):
 			details["server_id"] = server.ID.String()
 			details["server_name"] = server.Name
-			details["server_slug"] = server.ServerID
-			details["server_base_url"] = server.BaseURL
+			details["server_provider"] = server.ProviderID
 			if validResource && resourceKind == "server" && resourceID == *input.ServerID {
 				details["resource_name"] = server.Name
 			}
@@ -410,7 +413,8 @@ func (w *Writer) Finalize(ctx context.Context, handle Handle, status Status, err
 	if handle.ID == uuid.Nil || handle.RequestID == "" || (status != StatusSucceeded && status != StatusFailed) {
 		return ErrInvalidEvent
 	}
-	if completion.EnvironmentID != nil && *completion.EnvironmentID == uuid.Nil || completion.ServerID != nil && *completion.ServerID == uuid.Nil || !boundedAuditText(completion.ZoneID, 255) {
+	if completion.EnvironmentID != nil && *completion.EnvironmentID == uuid.Nil || completion.ServerID != nil && *completion.ServerID == uuid.Nil ||
+		!boundedAuditText(completion.ZoneID, 255) || !boundedAuditText(completion.ResourceID, 255) {
 		return ErrInvalidEvent
 	}
 	var code *string
@@ -420,6 +424,7 @@ func (w *Writer) Finalize(ctx context.Context, handle Handle, status Status, err
 	if _, err := w.store.FinalizeAuditEvent(ctx, handle.ID, db.AuditEventFinalization{
 		Status: string(status), Details: Details(completion.Details).json(), ErrorCode: code, CompletedAt: w.now(),
 		EnvironmentID: completion.EnvironmentID, ServerID: completion.ServerID, ZoneID: optionalText(completion.ZoneID),
+		ResourceID: optionalText(completion.ResourceID),
 	}); err != nil {
 		return errors.Join(ErrAuditFinalization, err)
 	}
@@ -525,6 +530,9 @@ func knownAction(action Action) bool {
 		ActionZoneCreate,
 		ActionZoneUpdate,
 		ActionZoneDelete,
+		ActionRecordCreate,
+		ActionRecordUpdate,
+		ActionRecordDelete,
 		ActionRRsetReplace,
 		ActionRRsetDelete,
 		ActionDNSSECUpdate,

@@ -24,8 +24,8 @@ type environment
     define operator: [user, service_account, group#member] or admin
     define viewer: [user, service_account, group#member] or operator
 
-# A zone is a live PowerDNS object. Its identifier is a bounded digest of the
-# environment id, server id and opaque PowerDNS zone id; the original values are
+# A zone is a live DNS provider object. Its identifier is a bounded digest of the
+# environment id, server id and opaque provider zone id; the original values are
 # carried in the relationship condition context by the application adapter.
 type zone
   relations

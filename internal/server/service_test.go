@@ -4,22 +4,24 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"reflect"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
 	"testing"
 	"time"
 
+	"net/url"
+
 	"github.com/google/uuid"
+	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/pdns"
 	"github.com/izenadns/izena/internal/secrets"
 )
 
 type serverTestStore struct {
-	records        map[uuid.UUID]db.PDNSServerRecord
+	records        map[uuid.UUID]db.ServerRecord
 	created        int
 	deleted        int
 	updated        int
@@ -28,7 +30,7 @@ type serverTestStore struct {
 	createErr      error
 	deleteErr      error
 	updateErr      error
-	updateHook     func(db.PDNSServerRecord)
+	updateHook     func(db.ServerRecord)
 	diagnosticsErr error
 	byIDErr        error
 	listCalls      int
@@ -38,49 +40,49 @@ func (s *serverTestStore) EnvironmentByID(_ context.Context, id uuid.UUID) (db.E
 	return db.EnvironmentRecord{ID: id}, nil
 }
 
-func (s *serverTestStore) CreatePDNSServer(_ context.Context, record db.PDNSServerRecord) (db.PDNSServerRecord, error) {
+func (s *serverTestStore) CreateServer(_ context.Context, record db.ServerRecord) (db.ServerRecord, error) {
 	s.created++
 	if s.createErr != nil {
-		return db.PDNSServerRecord{}, s.createErr
+		return db.ServerRecord{}, s.createErr
 	}
 	if s.records == nil {
-		s.records = make(map[uuid.UUID]db.PDNSServerRecord)
+		s.records = make(map[uuid.UUID]db.ServerRecord)
 	}
 	if _, ok := s.records[record.ID]; ok {
-		return db.PDNSServerRecord{}, db.ErrPDNSServerConflict
+		return db.ServerRecord{}, db.ErrServerConflict
 	}
 	s.records[record.ID] = record
 	return record, nil
 }
 
-func (s *serverTestStore) PDNSServerByID(_ context.Context, id uuid.UUID) (db.PDNSServerRecord, error) {
+func (s *serverTestStore) ServerByID(_ context.Context, id uuid.UUID) (db.ServerRecord, error) {
 	if s.byIDErr != nil {
-		return db.PDNSServerRecord{}, s.byIDErr
+		return db.ServerRecord{}, s.byIDErr
 	}
 	record, ok := s.records[id]
 	if !ok {
-		return db.PDNSServerRecord{}, db.ErrPDNSServerNotFound
+		return db.ServerRecord{}, db.ErrServerNotFound
 	}
 	return record, nil
 }
 
-func (s *serverTestStore) PDNSServerRegistrations(_ context.Context, environmentID, id uuid.UUID) ([]db.PDNSServerRegistration, error) {
+func (s *serverTestStore) ServerRegistrations(_ context.Context, environmentID, id uuid.UUID) ([]db.ServerRegistration, error) {
 	record, ok := s.records[id]
 	if !ok || record.EnvironmentID != environmentID {
 		return nil, nil
 	}
-	var registrations []db.PDNSServerRegistration
+	var registrations []db.ServerRegistration
 	for _, alias := range s.records {
-		if alias.BaseURL == record.BaseURL && alias.ServerID == record.ServerID {
-			registrations = append(registrations, db.PDNSServerRegistration{ID: alias.ID, EnvironmentID: alias.EnvironmentID})
+		if alias.ProviderID == record.ProviderID && alias.TargetKey == record.TargetKey {
+			registrations = append(registrations, db.ServerRegistration{ID: alias.ID, EnvironmentID: alias.EnvironmentID})
 		}
 	}
 	return registrations, nil
 }
 
-func (s *serverTestStore) ListPDNSServersByEnvironment(_ context.Context, environmentID uuid.UUID, allowedIDs []uuid.UUID, limit, offset int) ([]db.PDNSServerRecord, int64, error) {
+func (s *serverTestStore) ListServersByEnvironment(_ context.Context, environmentID uuid.UUID, allowedIDs []uuid.UUID, limit, offset int) ([]db.ServerRecord, int64, error) {
 	s.listCalls++
-	result := make([]db.PDNSServerRecord, 0)
+	result := make([]db.ServerRecord, 0)
 	for _, record := range s.records {
 		if record.EnvironmentID == environmentID && (allowedIDs == nil || slices.Contains(allowedIDs, record.ID)) {
 			result = append(result, record)
@@ -88,7 +90,7 @@ func (s *serverTestStore) ListPDNSServersByEnvironment(_ context.Context, enviro
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].ID.String() < result[j].ID.String() })
 	if offset >= len(result) {
-		return []db.PDNSServerRecord{}, int64(len(result)), nil
+		return []db.ServerRecord{}, int64(len(result)), nil
 	}
 	end := offset + limit
 	if end > len(result) {
@@ -97,33 +99,36 @@ func (s *serverTestStore) ListPDNSServersByEnvironment(_ context.Context, enviro
 	return result[offset:end], int64(len(result)), nil
 }
 
-func (s *serverTestStore) DeletePDNSServer(_ context.Context, environmentID, id uuid.UUID) error {
+func (s *serverTestStore) DeleteServer(_ context.Context, environmentID, id uuid.UUID) error {
 	s.deleted++
 	if s.deleteErr != nil {
 		return s.deleteErr
 	}
 	record, ok := s.records[id]
 	if !ok || record.EnvironmentID != environmentID {
-		return db.ErrPDNSServerNotFound
+		return db.ErrServerNotFound
 	}
 	delete(s.records, id)
 	return nil
 }
 
-func (s *serverTestStore) UpdatePDNSServer(_ context.Context, record db.PDNSServerRecord, expectedUpdatedAt, expectedConfigurationUpdatedAt time.Time) (db.PDNSServerRecord, error) {
+func (s *serverTestStore) UpdateServer(_ context.Context, record db.ServerRecord, expectedUpdatedAt, expectedConfigurationUpdatedAt time.Time, nameSet bool) (db.ServerRecord, error) {
 	s.updated++
 	if s.updateErr != nil {
-		return db.PDNSServerRecord{}, s.updateErr
+		return db.ServerRecord{}, s.updateErr
 	}
 	if s.updateHook != nil {
 		s.updateHook(record)
 	}
 	current, ok := s.records[record.ID]
 	if !ok {
-		return db.PDNSServerRecord{}, db.ErrPDNSServerNotFound
+		return db.ServerRecord{}, db.ErrServerNotFound
 	}
-	if !current.UpdatedAt.Equal(expectedUpdatedAt) || !current.ConfigurationUpdatedAt.Equal(expectedConfigurationUpdatedAt) {
-		return db.PDNSServerRecord{}, db.ErrPDNSServerChanged
+	if nameSet && !current.UpdatedAt.Equal(expectedUpdatedAt) || !current.ConfigurationUpdatedAt.Equal(expectedConfigurationUpdatedAt) {
+		return db.ServerRecord{}, db.ErrServerChanged
+	}
+	if !nameSet {
+		record.Name = current.Name
 	}
 	record.DiscoveredDaemonType = nil
 	record.DiscoveredVersion = nil
@@ -134,52 +139,38 @@ func (s *serverTestStore) UpdatePDNSServer(_ context.Context, record db.PDNSServ
 	return record, nil
 }
 
-func (s *serverTestStore) UpdatePDNSServerMetadata(_ context.Context, record db.PDNSServerRecord, changes db.PDNSServerMetadataChanges) (db.PDNSServerRecord, error) {
+func (s *serverTestStore) UpdateServerName(_ context.Context, record db.ServerRecord) (db.ServerRecord, error) {
 	s.metadata++
 	if s.updateErr != nil {
-		return db.PDNSServerRecord{}, s.updateErr
+		return db.ServerRecord{}, s.updateErr
 	}
 	if s.updateHook != nil {
 		s.updateHook(record)
 	}
 	current, ok := s.records[record.ID]
 	if !ok {
-		return db.PDNSServerRecord{}, db.ErrPDNSServerNotFound
+		return db.ServerRecord{}, db.ErrServerNotFound
 	}
-	connectionChanged := changes.CABundleSet && !reflect.DeepEqual(current.CABundlePEM, record.CABundlePEM)
-	if changes.NameSet {
-		current.Name = record.Name
-	}
-	if changes.CABundleSet {
-		current.CABundlePEM = record.CABundlePEM
-	}
+	current.Name = record.Name
 	current.UpdatedAt = record.UpdatedAt
-	if connectionChanged {
-		current.ConfigurationUpdatedAt = record.UpdatedAt
-		current.DiscoveredDaemonType = nil
-		current.DiscoveredVersion = nil
-		current.LastTestStatus = nil
-		current.LastTestCode = nil
-		current.LastTestedAt = nil
-	}
 	s.records[record.ID] = current
 	return current, nil
 }
 
-func (s *serverTestStore) UpdatePDNSServerDiagnostics(_ context.Context, record db.PDNSServerRecord, expected db.PDNSServerDiagnosticsRevision) (db.PDNSServerRecord, error) {
+func (s *serverTestStore) UpdateServerDiagnostics(_ context.Context, record db.ServerRecord, expected db.ServerDiagnosticsRevision) (db.ServerRecord, error) {
 	s.diagnostics++
 	if s.diagnosticsErr != nil {
-		return db.PDNSServerRecord{}, s.diagnosticsErr
+		return db.ServerRecord{}, s.diagnosticsErr
 	}
 	current, ok := s.records[record.ID]
 	if !ok {
-		return db.PDNSServerRecord{}, db.ErrPDNSServerChanged
+		return db.ServerRecord{}, db.ErrServerChanged
 	}
 	if !current.ConfigurationUpdatedAt.Equal(expected.ConfigurationUpdatedAt) {
-		return db.PDNSServerRecord{}, db.ErrPDNSServerChanged
+		return db.ServerRecord{}, db.ErrServerChanged
 	}
 	if expected.MatchLastTestedAt && ((current.LastTestedAt == nil) != (expected.LastTestedAt == nil) || current.LastTestedAt != nil && !current.LastTestedAt.Equal(*expected.LastTestedAt)) {
-		return db.PDNSServerRecord{}, db.ErrPDNSServerChanged
+		return db.ServerRecord{}, db.ErrServerChanged
 	}
 	current.DiscoveredDaemonType = record.DiscoveredDaemonType
 	current.DiscoveredVersion = record.DiscoveredVersion
@@ -217,7 +208,7 @@ func TestScopedZoneDiscoveryRejectsInactiveActors(t *testing.T) {
 	if _, err := service.Get(t.Context(), actor, environmentID, serverID); !errors.Is(err, authz.ErrForbidden) {
 		t.Fatalf("server ancestor read for disabled actor = %v, want forbidden", err)
 	}
-	if _, err := service.ListZones(t.Context(), actor, environmentID, serverID); !errors.Is(err, authz.ErrForbidden) {
+	if _, err := testZoneItems(service, t.Context(), actor, environmentID, serverID); !errors.Is(err, authz.ErrForbidden) {
 		t.Fatalf("server-zone discovery for disabled actor = %v, want forbidden", err)
 	}
 	if _, err := service.GetZone(t.Context(), actor, environmentID, serverID, "selected.example."); !errors.Is(err, authz.ErrForbidden) {
@@ -295,11 +286,9 @@ func TestEnvironmentOwnerReadsIgnoreScopedDiscoveryFailure(t *testing.T) {
 	relationships := &serverTestFailingScopedRelationships{
 		serverTestRelationships: serverTestRelationships{roles: map[string]authz.Relation{environmentID.String(): authz.RelationOwner}},
 	}
-	client := &serverTestZoneClient{zones: []pdns.Zone{{ID: "selected.example."}, {ID: "sibling.example."}}}
-	service := newServerTestService(t, &serverTestStore{}, serverTestAuthorizer{}, relationships, serverTestClientFactory{client: client})
-	created, err := service.Create(t.Context(), actor, environmentID, CreateInput{
-		Name: "primary", BaseURL: "https://dns.example.test", ServerID: "localhost", APIKey: "test-key",
-	})
+	client := &serverTestZoneClient{zones: []connector.Zone{{ID: "selected.example."}, {ID: "sibling.example."}}}
+	service := newServerTestService(t, &serverTestStore{}, serverTestAuthorizer{}, relationships, testProviderForClient(client))
+	created, err := service.Create(t.Context(), actor, environmentID, powerDNSCreate("primary", "https://dns.example.test", "localhost", "test-key"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -311,7 +300,7 @@ func TestEnvironmentOwnerReadsIgnoreScopedDiscoveryFailure(t *testing.T) {
 	if err != nil || value.ID != created.ID || value.Role != authz.RelationOwner {
 		t.Errorf("Get() = %+v, %v; want the owned server", value, err)
 	}
-	zones, err := service.ListZones(t.Context(), actor, environmentID, created.ID)
+	zones, err := testZoneItems(service, t.Context(), actor, environmentID, created.ID)
 	if err != nil || len(zones) != len(client.zones) {
 		t.Errorf("ListZones() = %+v, %v; want all owned zones", zones, err)
 	}
@@ -327,12 +316,12 @@ func TestEnvironmentOwnerReadsIgnoreScopedDiscoveryFailure(t *testing.T) {
 
 func TestServerListFiltersScopedAncestorsBeforePagination(t *testing.T) {
 	environmentID := uuid.New()
-	store := &serverTestStore{records: make(map[uuid.UUID]db.PDNSServerRecord)}
+	store := &serverTestStore{records: make(map[uuid.UUID]db.ServerRecord)}
 	ids := make([]uuid.UUID, 1105)
 	for index := range ids {
 		id := uuid.MustParse(fmt.Sprintf("00000000-0000-0000-0000-%012d", index+1))
 		ids[index] = id
-		store.records[id] = db.PDNSServerRecord{ID: id, EnvironmentID: environmentID, Name: "server"}
+		store.records[id] = db.ServerRecord{ID: id, EnvironmentID: environmentID, Name: "server"}
 	}
 	relationships := &serverTestScopedRelationships{grants: []authz.ScopedRole{
 		{EnvironmentID: environmentID.String(), ServerID: ids[1003].String(), ZoneID: "selected.example.", Relation: authz.RelationOperator},
@@ -373,7 +362,7 @@ func TestServerHierarchyReadsPreserveScopeAndOperationBoundaries(t *testing.T) {
 	} {
 		for _, actor := range actors {
 			t.Run(test.name+"/"+string(actor.Kind)+"/"+actor.CredentialID, func(t *testing.T) {
-				store := &serverTestStore{records: map[uuid.UUID]db.PDNSServerRecord{
+				store := &serverTestStore{records: map[uuid.UUID]db.ServerRecord{
 					selectedID: {ID: selectedID, EnvironmentID: environmentID, Name: "Selected"},
 					siblingID:  {ID: siblingID, EnvironmentID: environmentID, Name: "Sibling"},
 				}}
@@ -436,7 +425,7 @@ func TestServerHierarchyReadsFailClosedOnAuthorizationDependencyFailure(t *testi
 	if _, err := service.Get(t.Context(), authz.User("reader"), environmentID, serverID); !errors.Is(err, authz.ErrAuthorizationStore) {
 		t.Fatalf("Get() = %v; want dependency failure", err)
 	}
-	if zones, err := service.ListZones(t.Context(), authz.User("reader"), environmentID, serverID); !errors.Is(err, authz.ErrAuthorizationStore) || zones != nil {
+	if zones, err := testZoneItems(service, t.Context(), authz.User("reader"), environmentID, serverID); !errors.Is(err, authz.ErrAuthorizationStore) || zones != nil {
 		t.Fatalf("ListZones() = %+v, %v; want dependency failure without data", zones, err)
 	}
 	if _, err := service.GetZone(t.Context(), authz.User("reader"), environmentID, serverID, "selected.example."); !errors.Is(err, authz.ErrAuthorizationStore) {
@@ -444,17 +433,17 @@ func TestServerHierarchyReadsFailClosedOnAuthorizationDependencyFailure(t *testi
 	}
 }
 
-func newServerTestService(t *testing.T, store Store, auth authorizer, relationships serverRelationships, factories ...ClientFactory) *Service {
+func newServerTestService(t *testing.T, store Store, auth authorizer, relationships serverRelationships, providers ...connector.Provider) *Service {
 	t.Helper()
 	key, err := secrets.NewMasterKey(make([]byte, secrets.MasterKeySize))
 	if err != nil {
 		t.Fatalf("NewMasterKey() error = %v", err)
 	}
-	clientFactory := ClientFactory(serverTestClientFactory{client: &serverTestClient{profile: pdns.Profile{DaemonType: "Authoritative", Version: "5.0.0"}}})
-	if len(factories) > 0 && factories[0] != nil {
-		clientFactory = factories[0]
+	provider := testProviderForClient(&serverTestClient{profile: connector.Profile{DaemonType: "Authoritative", Version: "5.0.0"}})
+	if len(providers) > 0 && providers[0] != nil {
+		provider = providers[0]
 	}
-	service, err := NewService(store, auth, relationships, serverTestLocker{}, key, clientFactory, Options{})
+	service, err := NewService(store, auth, relationships, serverTestLocker{}, key, registryWithTestProvider(t, provider))
 	if err != nil {
 		t.Fatalf("NewService() error = %v", err)
 	}
@@ -462,48 +451,53 @@ func newServerTestService(t *testing.T, store Store, auth authorizer, relationsh
 }
 
 type serverTestClient struct {
-	profile pdns.Profile
+	profile connector.Profile
 	err     error
 	calls   int
 }
 
 type serverTestZoneClient struct {
 	serverTestClient
-	zones     []pdns.Zone
-	zoneReads int
+	zones          []connector.Zone
+	zoneReads      int
+	existenceReads int
 }
 
-func (c *serverTestZoneClient) ListZones(context.Context) ([]pdns.Zone, error) {
+func (c *serverTestZoneClient) ListZonesPage(_ context.Context, input connector.PageInput) (connector.Page[connector.ZoneMetadata], error) {
 	c.zoneReads++
+
 	if c.err != nil {
-		return nil, c.err
+		return connector.Page[connector.ZoneMetadata]{}, c.err
 	}
-	return c.zones, nil
+	page := connector.Page[connector.ZoneMetadata]{}
+	for _, zone := range c.zones {
+		page.Items = append(page.Items, testZoneMetadata(zone))
+	}
+	return page, nil
 }
 
-func (c *serverTestZoneClient) GetZone(context.Context, string) (pdns.Zone, error) {
-	return pdns.Zone{}, nil
+func (c *serverTestZoneClient) GetZone(context.Context, string) (connector.Zone, error) {
+	return connector.Zone{}, nil
 }
 
-func (c *serverTestZoneClient) GetRRset(context.Context, string, string, string) (pdns.RRset, error) {
-	return pdns.RRset{}, nil
+func (c *serverTestZoneClient) GetRRset(context.Context, string, string, string) (connector.RRset, error) {
+	return connector.RRset{}, nil
 }
 
-func (c *serverTestClient) Probe(context.Context) (pdns.Profile, error) {
+func (*serverTestClient) Capabilities(context.Context) (connector.ServerCapabilities, error) {
+	return connector.ServerCapabilities{Provider: "fixture"}, nil
+}
+
+func (c *serverTestClient) Probe(context.Context) (connector.Profile, error) {
 	c.calls++
 	return c.profile, c.err
-}
-
-type serverTestClientFactory struct {
-	client Client
 }
 
 func TestClientForMutationAuthorizesBeforeLoadingCredential(t *testing.T) {
 	store := &serverTestStore{}
 	relationships := &serverTestRelationships{}
-	client := &serverTestZoneClient{serverTestClient: serverTestClient{profile: pdns.Profile{DaemonType: "Authoritative", Version: "5.0.0"}}}
-	factory := serverTestClientFactory{client: client}
-	service := newServerTestService(t, store, serverTestAuthorizer{hiddenErr: authz.ErrNotFound}, relationships, factory)
+	client := &serverTestZoneClient{serverTestClient: serverTestClient{profile: connector.Profile{DaemonType: "Authoritative", Version: "5.0.0"}}}
+	service := newServerTestService(t, store, serverTestAuthorizer{hiddenErr: authz.ErrNotFound}, relationships, testProviderForClient(client))
 	_, err := service.ClientForMutation(context.Background(), authz.User("user"), uuid.New(), uuid.New())
 	if !errors.Is(err, authz.ErrNotFound) {
 		t.Fatalf("ClientForMutation() error = %v, want authorization failure", err)
@@ -514,34 +508,30 @@ func TestClientForMutationAuthorizesBeforeLoadingCredential(t *testing.T) {
 }
 
 func TestZoneTargetValidationReadsOnlyRequestedServers(t *testing.T) {
-	store := &serverTestStore{records: make(map[uuid.UUID]db.PDNSServerRecord)}
+	store := &serverTestStore{records: make(map[uuid.UUID]db.ServerRecord)}
 	client := &serverTestZoneClient{
-		serverTestClient: serverTestClient{profile: pdns.Profile{DaemonType: "Authoritative", Version: "5.0.0"}},
-		zones:            []pdns.Zone{{ID: "opaque/zone?one"}, {ID: "second.example."}},
+		serverTestClient: serverTestClient{profile: connector.Profile{DaemonType: "Authoritative", Version: "5.0.0"}},
+		zones:            []connector.Zone{{ID: "opaque/zone?one"}, {ID: "second.example."}},
 	}
-	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{}, serverTestClientFactory{client: client})
+	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{}, testProviderForClient(client))
 	environmentID := uuid.New()
-	created, err := service.Create(t.Context(), authz.User(uuid.NewString()), environmentID, CreateInput{
-		Name: "primary", BaseURL: "https://dns.example.test", ServerID: "localhost", APIKey: "secret",
-	})
+	created, err := service.Create(t.Context(), authz.User(uuid.NewString()), environmentID, powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.Create(t.Context(), authz.User(uuid.NewString()), environmentID, CreateInput{
-		Name: "unrelated", BaseURL: "https://unrelated.example.test", ServerID: "localhost", APIKey: "secret",
-	}); err != nil {
+	if _, err := service.Create(t.Context(), authz.User(uuid.NewString()), environmentID, powerDNSCreate("unrelated", "https://unrelated.example.test", "localhost", "secret")); err != nil {
 		t.Fatal(err)
 	}
-	service.clients = ClientFactoryFunc(func(config pdns.Config) (Client, error) {
+	service.registry = registryWithTestProvider(t, testProvider(func(config connector.ConnectionConfig) (connector.Client, error) {
 		if config.ConnectionID != created.ID.String() {
 			t.Fatal("validation contacted an unrelated PowerDNS server")
 		}
 		return client, nil
-	})
+	}))
 	targets := []authz.ZoneTarget{{ServerID: created.ID.String(), ZoneID: "opaque/zone?one"}, {ServerID: created.ID.String(), ZoneID: "second.example."}}
 	exists, err := service.ZoneTargetsExist(t.Context(), environmentID, targets)
-	if err != nil || !exists || client.zoneReads != 1 {
-		t.Fatalf("requested zones = %t, %v, reads=%d", exists, err, client.zoneReads)
+	if err != nil || !exists || client.zoneReads != 0 || client.existenceReads != 2 {
+		t.Fatalf("requested zones = %t, %v, inventory reads=%d, existence reads=%d", exists, err, client.zoneReads, client.existenceReads)
 	}
 	targets[0].ZoneID = "missing.example."
 	if exists, err := service.ZoneTargetsExist(t.Context(), environmentID, targets); err != nil || exists {
@@ -554,22 +544,22 @@ func TestZoneTargetValidationReadsOnlyRequestedServers(t *testing.T) {
 	status := "failed"
 	failed.LastTestStatus = &status
 	store.records[created.ID] = failed
-	reads := client.zoneReads
+	reads := client.existenceReads
 	targets[0].ZoneID = "opaque/zone?one"
 	if exists, err := service.ZoneTargetsExist(t.Context(), environmentID, targets); err != nil || !exists {
 		t.Fatalf("recovered server with failed diagnostics = %t, %v", exists, err)
 	}
-	if client.zoneReads != reads+1 {
+	if client.existenceReads != reads+2 {
 		t.Fatal("failed diagnostics prevented current zone verification")
 	}
-	client.err = &pdns.Error{Kind: pdns.ErrAuthentication}
-	if exists, err := service.ZoneTargetsExist(t.Context(), environmentID, targets); !errors.Is(err, pdns.ErrAuthentication) || exists {
+	client.err = &connector.Error{Kind: connector.ErrAuthentication}
+	if exists, err := service.ZoneTargetsExist(t.Context(), environmentID, targets); !errors.Is(err, connector.ErrAuthentication) || exists {
 		t.Fatalf("live authentication failure = %t, %v", exists, err)
 	}
 }
 
 func TestListZonesUsesOneScopeForVisibilityAndRoles(t *testing.T) {
-	store := &serverTestStore{records: make(map[uuid.UUID]db.PDNSServerRecord)}
+	store := &serverTestStore{records: make(map[uuid.UUID]db.ServerRecord)}
 	environmentID := uuid.New()
 	zoneID := "live.example."
 	relationships := &serverTestScopedRelationships{grants: []authz.ScopedRole{{
@@ -578,27 +568,23 @@ func TestListZonesUsesOneScopeForVisibilityAndRoles(t *testing.T) {
 		ZoneID:        zoneID,
 	}}}
 	client := &serverTestZoneClient{
-		serverTestClient: serverTestClient{profile: pdns.Profile{DaemonType: "Authoritative", Version: "5.0.0"}},
-		zones: []pdns.Zone{
+		serverTestClient: serverTestClient{profile: connector.Profile{DaemonType: "Authoritative", Version: "5.0.0"}},
+		zones: []connector.Zone{
 			{ID: zoneID, Name: zoneID, Kind: "native"},
 			{ID: "hidden.example.", Name: "hidden.example.", Kind: "native"},
 		},
 	}
-	service := newServerTestService(t, store, serverTestAuthorizer{}, relationships, serverTestClientFactory{client: client})
-	created, err := service.Create(context.Background(), authz.User("user-1"), environmentID, CreateInput{
-		Name: "primary", BaseURL: "https://dns.example.test", ServerID: "localhost", APIKey: "secret",
-	})
+	service := newServerTestService(t, store, serverTestAuthorizer{}, relationships, testProviderForClient(client))
+	created, err := service.Create(context.Background(), authz.User("user-1"), environmentID, powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
 	relationships.grants[0].ServerID = created.ID.String()
-	other, err := service.Create(context.Background(), authz.User("user-1"), environmentID, CreateInput{
-		Name: "other", BaseURL: "https://other.example.test", ServerID: "localhost", APIKey: "secret",
-	})
+	other, err := service.Create(context.Background(), authz.User("user-1"), environmentID, powerDNSCreate("other", "https://other.example.test", "localhost", "secret"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if zones, err := service.ListZones(context.Background(), authz.User("user-1"), environmentID, other.ID); !errors.Is(err, authz.ErrNotFound) || len(zones) != 0 {
+	if zones, err := testZoneItems(service, context.Background(), authz.User("user-1"), environmentID, other.ID); !errors.Is(err, authz.ErrNotFound) || len(zones) != 0 {
 		t.Fatalf("same zone ID on another connection was visible: %+v, %v", zones, err)
 	}
 	for _, test := range []struct {
@@ -619,7 +605,7 @@ func TestListZonesUsesOneScopeForVisibilityAndRoles(t *testing.T) {
 				relationships.grants = append(relationships.grants, authz.ScopedRole{EnvironmentID: environmentID.String(), ServerID: created.ID.String(), Relation: test.server})
 			}
 			relationships.roleReads, relationships.scopeReads, client.zoneReads = 0, 0, 0
-			values, err := service.ListZones(t.Context(), authz.User("user-1"), environmentID, created.ID)
+			values, err := testZoneItems(service, t.Context(), authz.User("user-1"), environmentID, created.ID)
 			if err != nil || len(values) != len(test.wantRoles) {
 				t.Fatalf("ListZones() = %+v, %v; want %d authorized zones", values, err, len(test.wantRoles))
 			}
@@ -641,17 +627,17 @@ func TestListZonesUsesOneScopeForVisibilityAndRoles(t *testing.T) {
 
 func TestZoneReadsVerifyServerParentBeforeLoadingCredentials(t *testing.T) {
 	environmentID, serverID := uuid.New(), uuid.New()
-	store := &serverTestStore{records: map[uuid.UUID]db.PDNSServerRecord{
+	store := &serverTestStore{records: map[uuid.UUID]db.ServerRecord{
 		serverID: {ID: serverID, EnvironmentID: uuid.New()},
 	}}
 	for _, role := range []authz.Relation{authz.RelationViewer, authz.RelationOwner} {
 		relationships := &serverTestRelationships{roles: map[string]authz.Relation{environmentID.String(): role}}
-		service := newServerTestService(t, store, serverTestAuthorizer{}, relationships, ClientFactoryFunc(func(pdns.Config) (Client, error) {
+		service := newServerTestService(t, store, serverTestAuthorizer{}, relationships, testProvider(func(connector.ConnectionConfig) (connector.Client, error) {
 			t.Fatal("constructed a PowerDNS client for a server in another environment")
 			return nil, nil
 		}))
 		actor := authz.User("reader")
-		zones, err := service.ListZones(t.Context(), actor, environmentID, serverID)
+		zones, err := testZoneItems(service, t.Context(), actor, environmentID, serverID)
 		if !errors.Is(err, ErrServerNotFound) || zones != nil {
 			t.Fatalf("ListZones(%s) = %+v, %v; want server not found", role, zones, err)
 		}
@@ -664,8 +650,10 @@ func TestZoneReadsVerifyServerParentBeforeLoadingCredentials(t *testing.T) {
 	}
 }
 
-func (f serverTestClientFactory) New(pdns.Config) (Client, error) {
-	return f.client, nil
+func testProviderForClient(client connector.Client) connector.Provider {
+	return testProvider(func(connector.ConnectionConfig) (connector.Client, error) {
+		return client, nil
+	})
 }
 
 func TestCreateEncryptsCredentialAndReturnsSanitizedServer(t *testing.T) {
@@ -675,13 +663,11 @@ func TestCreateEncryptsCredentialAndReturnsSanitizedServer(t *testing.T) {
 	service := newServerTestService(t, store, serverTestAuthorizer{calls: &calls}, relationships)
 	environmentID := uuid.New()
 	actor := authz.User(uuid.NewString())
-	created, err := service.Create(context.Background(), actor, environmentID, CreateInput{
-		Name: "primary", BaseURL: "https://dns.example.test/edge/", ServerID: "localhost", APIKey: "secret-api-key",
-	})
+	created, err := service.Create(context.Background(), actor, environmentID, powerDNSCreate("primary", "https://dns.example.test/edge/", "localhost", "secret-api-key"))
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
-	if created.APIKeyConfigured != true || created.BaseURL != "https://dns.example.test/edge" {
+	if created.CredentialConfigured != true || created.Settings["base_url"] != "https://dns.example.test/edge" {
 		t.Fatalf("created server = %+v", created)
 	}
 	if len(store.records) != 1 {
@@ -692,11 +678,11 @@ func TestCreateEncryptsCredentialAndReturnsSanitizedServer(t *testing.T) {
 		t.Fatalf("create authorization = %+v", calls)
 	}
 	for _, record := range store.records {
-		if string(record.APIKeyCiphertext) == "secret-api-key" {
+		if string(record.EncryptedSecrets["api_key"].Ciphertext) == "secret-api-key" {
 			t.Fatal("API key was stored in plaintext")
 		}
 		key, _ := secrets.NewMasterKey(make([]byte, secrets.MasterKeySize))
-		plaintext, err := key.Decrypt(secrets.Envelope{Version: secrets.CurrentEnvelopeVersion, Nonce: record.APIKeyNonce, Ciphertext: record.APIKeyCiphertext}, serverAAD(record.ID))
+		plaintext, err := key.Decrypt(secrets.Envelope{Version: secrets.CurrentEnvelopeVersion, Nonce: record.EncryptedSecrets["api_key"].Nonce, Ciphertext: record.EncryptedSecrets["api_key"].Ciphertext}, secrets.ConnectionFieldAAD(record.ID.String(), "powerdns-authoritative", "api_key"))
 		if err != nil || string(plaintext) != "secret-api-key" {
 			t.Fatalf("stored credential did not decrypt: %v", err)
 		}
@@ -707,9 +693,7 @@ func TestCreateReturnsPersistenceFailure(t *testing.T) {
 	store := &serverTestStore{createErr: errors.New("database unavailable")}
 	relationships := &serverTestRelationships{}
 	service := newServerTestService(t, store, serverTestAuthorizer{}, relationships)
-	_, err := service.Create(context.Background(), authz.User(uuid.NewString()), uuid.New(), CreateInput{
-		Name: "primary", BaseURL: "https://dns.example.test", ServerID: "localhost", APIKey: "secret",
-	})
+	_, err := service.Create(context.Background(), authz.User(uuid.NewString()), uuid.New(), powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
 	if err == nil || !strings.Contains(err.Error(), "database unavailable") {
 		t.Fatalf("Create() error = %v, want persistence failure", err)
 	}
@@ -726,7 +710,7 @@ func TestCreateStoresInitialDiagnostics(t *testing.T) {
 		code   string
 	}{
 		{name: "reachable", status: "passed", code: "ok"},
-		{name: "unreachable", err: pdns.ErrUnavailable, status: "failed", code: "unavailable"},
+		{name: "unreachable", err: connector.ErrUnavailable, status: "failed", code: "unavailable"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			store := &serverTestStore{
@@ -734,11 +718,9 @@ func TestCreateStoresInitialDiagnostics(t *testing.T) {
 				byIDErr:        errors.New("database read unavailable"),
 			}
 			relationships := &serverTestRelationships{}
-			probe := &serverTestClient{profile: pdns.Profile{DaemonType: "Authoritative", Version: "5.0.0"}, err: test.err}
-			service := newServerTestService(t, store, serverTestAuthorizer{}, relationships, serverTestClientFactory{client: probe})
-			created, err := service.Create(t.Context(), authz.User(uuid.NewString()), uuid.New(), CreateInput{
-				Name: "primary", BaseURL: "https://dns.example.test", ServerID: "localhost", APIKey: "secret",
-			})
+			probe := &serverTestClient{profile: connector.Profile{DaemonType: "Authoritative", Version: "5.0.0"}, err: test.err}
+			service := newServerTestService(t, store, serverTestAuthorizer{}, relationships, testProviderForClient(probe))
+			created, err := service.Create(t.Context(), authz.User(uuid.NewString()), uuid.New(), powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
 			if err != nil || created.ID == uuid.Nil {
 				t.Fatalf("Create() = %+v, %v; want server with initial diagnostics", created, err)
 			}
@@ -763,9 +745,7 @@ func TestCreateStoresInitialDiagnostics(t *testing.T) {
 func TestCreateRejectsInvalidServerBeforePersistence(t *testing.T) {
 	store := &serverTestStore{}
 	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{})
-	_, err := service.Create(context.Background(), authz.User(uuid.NewString()), uuid.New(), CreateInput{
-		Name: "primary", BaseURL: "https://user:credential@dns.example.test", ServerID: "localhost", APIKey: "api-key-value", // #nosec G101 -- intentionally tests rejecting URL userinfo
-	})
+	_, err := service.Create(context.Background(), authz.User(uuid.NewString()), uuid.New(), powerDNSCreate("primary", "https://user:credential@dns.example.test", "localhost", "api-key-value"))
 	if !errors.Is(err, ErrServerInput) {
 		t.Fatalf("Create() error = %v, want ErrServerInput", err)
 	}
@@ -778,13 +758,13 @@ func TestListAndGetAuthorizeBeforeReturningServer(t *testing.T) {
 	environmentID := uuid.New()
 	serverID := uuid.New()
 	now := time.Now().UTC()
-	store := &serverTestStore{records: map[uuid.UUID]db.PDNSServerRecord{
-		serverID: {ID: serverID, EnvironmentID: environmentID, Name: "primary", BaseURL: "https://dns.example.test", ServerID: "localhost", APIKeyNonce: []byte("nonce"), APIKeyCiphertext: []byte("cipher"), CreatedAt: now, UpdatedAt: now, ConfigurationUpdatedAt: now},
+	store := &serverTestStore{records: map[uuid.UUID]db.ServerRecord{
+		serverID: {ID: serverID, EnvironmentID: environmentID, Name: "primary", ProviderID: "powerdns-authoritative", TargetKey: "fixture", Settings: map[string]string{"base_url": "https://dns.example.test", "server_id": "localhost"}, EncryptedSecrets: map[string]db.ServerSecret{"api_key": {Version: 1, Nonce: []byte("nonce"), Ciphertext: []byte("cipher")}}, CreatedAt: now, UpdatedAt: now, ConfigurationUpdatedAt: now},
 	}}
 	relationships := &serverTestRelationships{roles: map[string]authz.Relation{environmentID.String(): authz.RelationViewer}}
 	service := newServerTestService(t, store, serverTestAuthorizer{}, relationships)
 	page, err := service.List(context.Background(), authz.User(uuid.NewString()), environmentID, 0, 0)
-	if err != nil || len(page.Items) != 1 || !page.Items[0].APIKeyConfigured {
+	if err != nil || len(page.Items) != 1 || !page.Items[0].CredentialConfigured {
 		t.Fatalf("List() = %+v, %v", page, err)
 	}
 	if page.Items[0].Role != authz.RelationViewer {
@@ -804,36 +784,36 @@ func TestUpdateMetadataPreservesCredentialAndReplacementChangesIt(t *testing.T) 
 	store := &serverTestStore{}
 	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{})
 	environmentID := uuid.New()
-	created, err := service.Create(context.Background(), authz.User(uuid.NewString()), environmentID, CreateInput{
-		Name: "primary", BaseURL: "https://dns.example.test", ServerID: "localhost", APIKey: "old-secret",
-	})
+	created, err := service.Create(context.Background(), authz.User(uuid.NewString()), environmentID, powerDNSCreate("primary", "https://dns.example.test", "localhost", "old-secret"))
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
 	original := store.records[created.ID]
-	original.APIKeyCiphertext = []byte("unreadable-envelope")
+	credential := original.EncryptedSecrets["api_key"]
+	credential.Ciphertext = []byte("unreadable-envelope")
+	original.EncryptedSecrets["api_key"] = credential
 	store.records[created.ID] = original
 	name := "renamed"
 	updated, err := service.Update(context.Background(), authz.User(uuid.NewString()), environmentID, created.ID, UpdateInput{Name: &name})
 	if err != nil {
 		t.Fatalf("Update(metadata) error = %v", err)
 	}
-	if updated.Name != name || string(store.records[created.ID].APIKeyCiphertext) != string(original.APIKeyCiphertext) || string(store.records[created.ID].APIKeyNonce) != string(original.APIKeyNonce) {
+	if updated.Name != name || string(store.records[created.ID].EncryptedSecrets["api_key"].Ciphertext) != string(original.EncryptedSecrets["api_key"].Ciphertext) || string(store.records[created.ID].EncryptedSecrets["api_key"].Nonce) != string(original.EncryptedSecrets["api_key"].Nonce) {
 		t.Fatal("metadata update changed the stored credential")
 	}
 	if store.metadata != 1 || store.updated != 0 {
 		t.Fatalf("metadata updates = %d, full updates = %d", store.metadata, store.updated)
 	}
 	newSecret := "new-secret"
-	if _, err := service.Update(context.Background(), authz.User(uuid.NewString()), environmentID, created.ID, UpdateInput{APIKey: &newSecret}); err != nil {
+	if _, err := service.Update(context.Background(), authz.User(uuid.NewString()), environmentID, created.ID, powerDNSSecretPatch(newSecret)); err != nil {
 		t.Fatalf("Update(credential) error = %v", err)
 	}
 	replaced := store.records[created.ID]
 	key, _ := secrets.NewMasterKey(make([]byte, secrets.MasterKeySize))
-	if plaintext, err := key.Decrypt(secrets.Envelope{Version: secrets.CurrentEnvelopeVersion, Nonce: replaced.APIKeyNonce, Ciphertext: replaced.APIKeyCiphertext}, serverAAD(created.ID)); err != nil || string(plaintext) != newSecret {
+	if plaintext, err := key.Decrypt(secrets.Envelope{Version: secrets.CurrentEnvelopeVersion, Nonce: replaced.EncryptedSecrets["api_key"].Nonce, Ciphertext: replaced.EncryptedSecrets["api_key"].Ciphertext}, secrets.ConnectionFieldAAD(created.ID.String(), "powerdns-authoritative", "api_key")); err != nil || string(plaintext) != newSecret {
 		t.Fatalf("new credential did not decrypt: %v", err)
 	}
-	if string(replaced.APIKeyCiphertext) == string(original.APIKeyCiphertext) {
+	if string(replaced.EncryptedSecrets["api_key"].Ciphertext) == string(original.EncryptedSecrets["api_key"].Ciphertext) {
 		t.Fatal("old credential ciphertext remained after replacement")
 	}
 }
@@ -842,22 +822,22 @@ func TestUpdateCanReplaceCredentialWithoutDecryptingOldEnvelope(t *testing.T) {
 	store := &serverTestStore{}
 	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{})
 	environmentID := uuid.New()
-	created, err := service.Create(context.Background(), authz.User(uuid.NewString()), environmentID, CreateInput{
-		Name: "primary", BaseURL: "https://dns.example.test", ServerID: "localhost", APIKey: "old-secret",
-	})
+	created, err := service.Create(context.Background(), authz.User(uuid.NewString()), environmentID, powerDNSCreate("primary", "https://dns.example.test", "localhost", "old-secret"))
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
 	corrupted := store.records[created.ID]
-	corrupted.APIKeyCiphertext = []byte("corrupted-envelope")
+	credential := corrupted.EncryptedSecrets["api_key"]
+	credential.Ciphertext = []byte("corrupted-envelope")
+	corrupted.EncryptedSecrets["api_key"] = credential
 	store.records[created.ID] = corrupted
 	replacement := "new-secret"
-	if _, err := service.Update(context.Background(), authz.User(uuid.NewString()), environmentID, created.ID, UpdateInput{APIKey: &replacement}); err != nil {
+	if _, err := service.Update(context.Background(), authz.User(uuid.NewString()), environmentID, created.ID, powerDNSSecretPatch(replacement)); err != nil {
 		t.Fatalf("Update(api_key) error = %v", err)
 	}
 	key, _ := secrets.NewMasterKey(make([]byte, secrets.MasterKeySize))
 	replaced := store.records[created.ID]
-	plaintext, err := key.Decrypt(secrets.Envelope{Version: secrets.CurrentEnvelopeVersion, Nonce: replaced.APIKeyNonce, Ciphertext: replaced.APIKeyCiphertext}, serverAAD(created.ID))
+	plaintext, err := key.Decrypt(secrets.Envelope{Version: secrets.CurrentEnvelopeVersion, Nonce: replaced.EncryptedSecrets["api_key"].Nonce, Ciphertext: replaced.EncryptedSecrets["api_key"].Ciphertext}, secrets.ConnectionFieldAAD(created.ID.String(), "powerdns-authoritative", "api_key"))
 	if err != nil || string(plaintext) != replacement {
 		t.Fatalf("replacement credential decrypt = %q, %v", plaintext, err)
 	}
@@ -867,21 +847,19 @@ func TestUpdateConnectionMaterialClearsDiagnostics(t *testing.T) {
 	store := &serverTestStore{}
 	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{})
 	environmentID := uuid.New()
-	created, err := service.Create(context.Background(), authz.User(uuid.NewString()), environmentID, CreateInput{
-		Name: "primary", BaseURL: "https://dns.example.test", ServerID: "localhost", APIKey: "secret",
-	})
+	created, err := service.Create(context.Background(), authz.User(uuid.NewString()), environmentID, powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
 	if err != nil || created.LastTestStatus == nil {
 		t.Fatalf("Create() = %+v, %v; want initial diagnostics", created, err)
 	}
 	existing := store.records[created.ID]
-	existing.CABundlePEM = stringPointer("configured private CA")
+	existing.Settings["ca_bundle_pem"] = "configured private CA"
 	store.records[created.ID] = existing
-	updated, err := service.Update(t.Context(), authz.User(uuid.NewString()), environmentID, created.ID, UpdateInput{CABundlePEM: stringPointer("")})
+	updated, err := service.Update(t.Context(), authz.User(uuid.NewString()), environmentID, created.ID, powerDNSSettingPatch("ca_bundle_pem", ""))
 	if err != nil {
 		t.Fatalf("Update() error = %v", err)
 	}
-	if updated.LastTestStatus != nil || updated.DiscoveredVersion != nil || store.metadata != 1 {
-		t.Fatalf("updated diagnostics = status %v, version %v; metadata updates = %d, want cleared once", updated.LastTestStatus, updated.DiscoveredVersion, store.metadata)
+	if updated.LastTestStatus != nil || updated.DiscoveredVersion != nil || store.updated != 1 {
+		t.Fatalf("updated diagnostics = status %v, version %v; metadata updates = %d, want cleared once", updated.LastTestStatus, updated.DiscoveredVersion, store.updated)
 	}
 }
 
@@ -891,16 +869,14 @@ func TestUpdateUnchangedConnectionMetadataPreservesDiagnostics(t *testing.T) {
 			store := &serverTestStore{}
 			service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{})
 			actor, environmentID := authz.User(uuid.NewString()), uuid.New()
-			created, err := service.Create(t.Context(), actor, environmentID, CreateInput{
-				Name: "primary", BaseURL: "https://dns.example.test", ServerID: "localhost", APIKey: "secret",
-			})
+			created, err := service.Create(t.Context(), actor, environmentID, powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
 			if err != nil {
 				t.Fatal(err)
 			}
 			original := store.records[created.ID]
 			input := UpdateInput{Name: stringPointer("renamed")}
 			if kind == "empty CA" {
-				input = UpdateInput{CABundlePEM: stringPointer("")}
+				input = powerDNSSettingPatch("ca_bundle_pem", "")
 			}
 			updated, err := service.Update(t.Context(), actor, environmentID, created.ID, input)
 			if err != nil {
@@ -923,14 +899,12 @@ func TestUpdateRejectsStaleConfigurationSnapshot(t *testing.T) {
 	store := &serverTestStore{}
 	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{})
 	environmentID := uuid.New()
-	created, err := service.Create(context.Background(), authz.User(uuid.NewString()), environmentID, CreateInput{
-		Name: "primary", BaseURL: "https://dns.example.test", ServerID: "localhost", APIKey: "secret",
-	})
+	created, err := service.Create(context.Background(), authz.User(uuid.NewString()), environmentID, powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
 	const concurrentName = "concurrent-name"
-	store.updateHook = func(record db.PDNSServerRecord) {
+	store.updateHook = func(record db.ServerRecord) {
 		current := store.records[record.ID]
 		current.Name = concurrentName
 		current.UpdatedAt = current.UpdatedAt.Add(time.Second)
@@ -938,7 +912,7 @@ func TestUpdateRejectsStaleConfigurationSnapshot(t *testing.T) {
 		store.records[record.ID] = current
 	}
 	replacement := "replacement-secret"
-	if _, err := service.Update(context.Background(), authz.User(uuid.NewString()), environmentID, created.ID, UpdateInput{APIKey: &replacement}); !errors.Is(err, ErrServerChanged) {
+	if _, err := service.Update(context.Background(), authz.User(uuid.NewString()), environmentID, created.ID, powerDNSSecretPatch(replacement)); !errors.Is(err, ErrServerChanged) {
 		t.Fatalf("Update() error = %v, want ErrServerChanged", err)
 	}
 	if got := store.records[created.ID].Name; got != concurrentName {
@@ -950,24 +924,24 @@ func TestUpdatePreservesConcurrentNameDuringConnectionChange(t *testing.T) {
 	store := &serverTestStore{}
 	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{})
 	environmentID := uuid.New()
-	created, err := service.Create(context.Background(), authz.User(uuid.NewString()), environmentID, CreateInput{
-		Name: "primary", BaseURL: "https://dns.example.test", ServerID: "localhost", APIKey: "secret",
-	})
+	created, err := service.Create(context.Background(), authz.User(uuid.NewString()), environmentID, powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
+	existing := store.records[created.ID]
+	existing.Settings["ca_bundle_pem"] = "configured private CA"
 	const concurrentName = "concurrent-name"
-	store.updateHook = func(record db.PDNSServerRecord) {
+	store.updateHook = func(record db.ServerRecord) {
 		current := store.records[record.ID]
 		current.Name = concurrentName
 		current.UpdatedAt = current.UpdatedAt.Add(time.Second)
 		store.records[record.ID] = current
 	}
-	updated, err := service.Update(t.Context(), authz.User(uuid.NewString()), environmentID, created.ID, UpdateInput{CABundlePEM: stringPointer("")})
+	updated, err := service.Update(t.Context(), authz.User(uuid.NewString()), environmentID, created.ID, powerDNSSettingPatch("ca_bundle_pem", ""))
 	if err != nil {
 		t.Fatalf("Update() error = %v, want last-commit metadata update", err)
 	}
-	if updated.Name != concurrentName || updated.ServerID != created.ServerID {
+	if updated.Name != concurrentName || updated.Settings["server_id"] != created.Settings["server_id"] {
 		t.Fatalf("updated server = %+v, want concurrent name and original server identifier", updated)
 	}
 	if got := store.records[created.ID].Name; got != concurrentName {
@@ -979,23 +953,21 @@ func TestPersistTestResultRejectsStaleConfiguration(t *testing.T) {
 	store := &serverTestStore{}
 	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{})
 	environmentID := uuid.New()
-	created, err := service.Create(context.Background(), authz.User(uuid.NewString()), environmentID, CreateInput{
-		Name: "primary", BaseURL: "https://dns.example.test", ServerID: "localhost", APIKey: "secret",
-	})
+	created, err := service.Create(context.Background(), authz.User(uuid.NewString()), environmentID, powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
 	snapshot := store.records[created.ID]
 	key := "example-replacement-key"
-	if _, err := service.Update(context.Background(), authz.User(uuid.NewString()), environmentID, created.ID, UpdateInput{APIKey: &key}); err != nil {
+	if _, err := service.Update(context.Background(), authz.User(uuid.NewString()), environmentID, created.ID, powerDNSSecretPatch(key)); err != nil {
 		t.Fatalf("Update() error = %v", err)
 	}
 	result, err := service.persistTestResultAt(context.Background(), snapshot, TestResult{Status: "passed", Code: stringPointer("ok"), Version: stringPointer("5.0.0")}, true)
 	if err != nil || result.Code == nil || *result.Code != "configuration_changed" {
 		t.Fatalf("persistTestResultAt() = %+v, %v; want configuration_changed", result, err)
 	}
-	if got := store.records[created.ID].BaseURL; got != created.BaseURL {
-		t.Fatalf("server base URL = %q, want %q", got, created.BaseURL)
+	if got := store.records[created.ID].Settings["base_url"]; got != created.Settings["base_url"] {
+		t.Fatalf("server base URL = %q, want %q", got, created.Settings["base_url"])
 	}
 }
 
@@ -1003,9 +975,7 @@ func TestPersistTestResultAllowsConcurrentDiagnostics(t *testing.T) {
 	store := &serverTestStore{}
 	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{})
 	environmentID := uuid.New()
-	created, err := service.Create(context.Background(), authz.User(uuid.NewString()), environmentID, CreateInput{
-		Name: "primary", BaseURL: "https://dns.example.test", ServerID: "localhost", APIKey: "secret",
-	})
+	created, err := service.Create(context.Background(), authz.User(uuid.NewString()), environmentID, powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
@@ -1020,10 +990,10 @@ func TestPersistTestResultAllowsConcurrentDiagnostics(t *testing.T) {
 
 func TestTestPersistsPassedAndFailedDiagnostics(t *testing.T) {
 	store := &serverTestStore{}
-	probe := &serverTestClient{profile: pdns.Profile{DaemonType: "Authoritative", Version: "5.0.0"}}
-	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{}, serverTestClientFactory{client: probe})
+	probe := &serverTestClient{profile: connector.Profile{DaemonType: "Authoritative", Version: "5.0.0"}}
+	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{}, testProviderForClient(probe))
 	environmentID := uuid.New()
-	created, err := service.Create(context.Background(), authz.User(uuid.NewString()), environmentID, CreateInput{Name: "primary", BaseURL: "https://dns.example.test", ServerID: "localhost", APIKey: "secret"})
+	created, err := service.Create(context.Background(), authz.User(uuid.NewString()), environmentID, powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
@@ -1031,9 +1001,9 @@ func TestTestPersistsPassedAndFailedDiagnostics(t *testing.T) {
 	if err != nil || result.Status != "passed" || probe.calls != 2 || store.diagnostics != 1 {
 		t.Fatalf("Test(passed) = %+v, %v; calls=%d diagnostics=%d", result, err, probe.calls, store.diagnostics)
 	}
-	probe.err = pdns.ErrAuthentication
+	probe.err = connector.ErrAuthentication
 	result, err = service.Test(context.Background(), authz.User(uuid.NewString()), environmentID, created.ID)
-	if err != nil || result.Status != "failed" || result.Code == nil || *result.Code != "authentication_failed" || result.Detail == nil || *result.Detail != "PowerDNS connection test failed" {
+	if err != nil || result.Status != "failed" || result.Code == nil || *result.Code != "authentication_failed" || result.Detail == nil || *result.Detail != "DNS connection test failed" {
 		t.Fatalf("Test(failed) = %+v, %v", result, err)
 	}
 }
@@ -1041,10 +1011,10 @@ func TestTestPersistsPassedAndFailedDiagnostics(t *testing.T) {
 func TestDeleteRemovesOnlyLocalServer(t *testing.T) {
 	store := &serverTestStore{}
 	relationships := &serverTestRelationships{}
-	probe := &serverTestClient{profile: pdns.Profile{DaemonType: "Authoritative", Version: "5.0.0"}}
-	service := newServerTestService(t, store, serverTestAuthorizer{}, relationships, serverTestClientFactory{client: probe})
+	probe := &serverTestClient{profile: connector.Profile{DaemonType: "Authoritative", Version: "5.0.0"}}
+	service := newServerTestService(t, store, serverTestAuthorizer{}, relationships, testProviderForClient(probe))
 	environmentID := uuid.New()
-	created, err := service.Create(context.Background(), authz.User(uuid.NewString()), environmentID, CreateInput{Name: "primary", BaseURL: "https://dns.example.test", ServerID: "localhost", APIKey: "secret"})
+	created, err := service.Create(context.Background(), authz.User(uuid.NewString()), environmentID, powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
@@ -1068,7 +1038,7 @@ func TestDetachRetriesGrantCleanupAfterLocalDeletion(t *testing.T) {
 	actor := authz.User(uuid.NewString())
 	failure := errors.New("dependency unavailable")
 	store := &serverTestStore{
-		records:   map[uuid.UUID]db.PDNSServerRecord{serverID: {ID: serverID, EnvironmentID: environmentID}},
+		records:   map[uuid.UUID]db.ServerRecord{serverID: {ID: serverID, EnvironmentID: environmentID}},
 		deleteErr: failure,
 	}
 	relationships := &serverTestRelationships{}
@@ -1103,8 +1073,8 @@ func TestDetachRetriesGrantCleanupAfterLocalDeletion(t *testing.T) {
 func TestServerWritesAuthorizeWithinMutationLock(t *testing.T) {
 	store := &serverTestStore{}
 	authorizer := &serverTestAuthorizer{}
-	probe := &serverTestClient{profile: pdns.Profile{DaemonType: "Authoritative", Version: "5.0.0"}}
-	service := newServerTestService(t, store, authorizer, &serverTestRelationships{}, serverTestClientFactory{client: probe})
+	probe := &serverTestClient{profile: connector.Profile{DaemonType: "Authoritative", Version: "5.0.0"}}
+	service := newServerTestService(t, store, authorizer, &serverTestRelationships{}, testProviderForClient(probe))
 	service.locker = serverTestLocker{before: func() {
 		if probe.calls != 1 {
 			t.Fatalf("registration probe calls before acquiring lock = %d", probe.calls)
@@ -1114,19 +1084,19 @@ func TestServerWritesAuthorizeWithinMutationLock(t *testing.T) {
 	}}
 	environmentID, serverID := uuid.New(), uuid.New()
 	actor := authz.User(uuid.NewString())
-	input := CreateInput{Name: "primary", BaseURL: "https://dns.example.test", ServerID: "localhost", APIKey: "secret"}
+	input := powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret")
 	if _, err := service.Create(t.Context(), actor, environmentID, input); !errors.Is(err, authz.ErrForbidden) || store.created != 0 {
 		t.Fatalf("registration after access changed = %v, writes = %d", err, store.created)
 	}
-	store.records = map[uuid.UUID]db.PDNSServerRecord{serverID: {ID: serverID, EnvironmentID: environmentID}}
+	store.records = map[uuid.UUID]db.ServerRecord{serverID: {ID: serverID, EnvironmentID: environmentID}}
 	authorizer.hiddenErr = nil
-	if _, err := service.Update(t.Context(), actor, environmentID, serverID, UpdateInput{APIKey: &input.APIKey}); !errors.Is(err, authz.ErrNotFound) || store.updated != 0 {
+	if _, err := service.Update(t.Context(), actor, environmentID, serverID, powerDNSSecretPatch(input.Connection.Secrets["api_key"])); !errors.Is(err, authz.ErrNotFound) || store.updated != 0 {
 		t.Fatalf("credential update after access changed = %v, writes = %d", err, store.updated)
 	}
 }
 
 func TestDeleteHidesUnauthorizedServerExistence(t *testing.T) {
-	store := &serverTestStore{records: map[uuid.UUID]db.PDNSServerRecord{uuid.New(): {}}}
+	store := &serverTestStore{records: map[uuid.UUID]db.ServerRecord{uuid.New(): {}}}
 	service := newServerTestService(t, store, serverTestAuthorizer{hiddenErr: authz.ErrNotFound}, &serverTestRelationships{})
 	err := service.Delete(context.Background(), authz.User(uuid.NewString()), uuid.New(), uuid.New())
 	if !errors.Is(err, authz.ErrNotFound) {
@@ -1145,24 +1115,30 @@ func (r *serverTestRelationships) ListPrincipalScopedGrants(context.Context, aut
 func (a serverTestAuthorizer) AuthorizeZone(context.Context, authz.Principal, authz.Permission, string, authz.ZoneTarget) error {
 	return a.hiddenErr
 }
-func (c *serverTestClient) ListZones(context.Context) ([]pdns.Zone, error)   { return nil, c.err }
-func (*serverTestClient) GetZone(context.Context, string) (pdns.Zone, error) { return pdns.Zone{}, nil }
-func (*serverTestClient) GetRRset(context.Context, string, string, string) (pdns.RRset, error) {
-	return pdns.RRset{}, nil
+func (c *serverTestClient) ListZonesPage(context.Context, connector.PageInput) (connector.Page[connector.ZoneMetadata], error) {
+	return connector.Page[connector.ZoneMetadata]{}, c.err
 }
-func (*serverTestClient) GetDNSSEC(context.Context, string) (pdns.DNSSEC, error) {
-	return pdns.DNSSEC{}, nil
+func (*serverTestClient) GetZone(context.Context, string) (connector.Zone, error) {
+	return connector.Zone{}, nil
 }
-func (*serverTestClient) GetZoneMetadata(context.Context, string) (pdns.ZoneMetadata, error) {
-	return pdns.ZoneMetadata{}, nil
+func (*serverTestClient) GetRRset(context.Context, string, string, string) (connector.RRset, error) {
+	return connector.RRset{}, nil
 }
-func (*serverTestClient) CreateZone(context.Context, pdns.ZoneCreateInput) (pdns.Zone, error) {
-	return pdns.Zone{}, nil
+func (*serverTestClient) GetDNSSEC(context.Context, string) (connector.DNSSEC, error) {
+	return connector.DNSSEC{}, nil
 }
-func (*serverTestClient) UpdateZone(context.Context, string, pdns.ZoneUpdateInput) error { return nil }
-func (*serverTestClient) DeleteZone(context.Context, string) error                       { return nil }
-func (*serverTestClient) SetDNSSEC(context.Context, string, bool) error                  { return nil }
-func (*serverTestClient) ReplaceRRset(context.Context, string, pdns.RRsetReplaceInput) error {
+func (*serverTestClient) GetZoneMetadata(context.Context, string) (connector.ZoneMetadata, error) {
+	return connector.ZoneMetadata{}, nil
+}
+func (*serverTestClient) CreateZone(context.Context, connector.ZoneCreateInput) (connector.Zone, error) {
+	return connector.Zone{}, nil
+}
+func (*serverTestClient) UpdateZone(context.Context, string, connector.ZoneUpdateInput) (connector.ZoneUpdateResult, error) {
+	return connector.ZoneUpdateResult{}, nil
+}
+func (*serverTestClient) DeleteZone(context.Context, string) error      { return nil }
+func (*serverTestClient) SetDNSSEC(context.Context, string, bool) error { return nil }
+func (*serverTestClient) ReplaceRRset(context.Context, string, connector.RRsetReplaceInput) error {
 	return nil
 }
 func (*serverTestClient) DeleteRRset(context.Context, string, string, string) error { return nil }
@@ -1172,4 +1148,101 @@ func (*serverTestClient) AxfrZone(context.Context, string) error                
 
 func (a serverTestAuthorizer) AuthorizeZoneRead(context.Context, authz.Principal, string, authz.ZoneTarget) (authz.Relation, error) {
 	return authz.RelationViewer, errors.Join(a.activeErr, a.zoneReadErr)
+}
+
+type serverTestProvider struct {
+	connect func(connector.ConnectionConfig) (connector.Client, error)
+}
+
+func (serverTestProvider) Describe() connector.Description {
+	return connector.Description{ID: "powerdns-authoritative", Name: "PowerDNS Authoritative", ConnectionFields: []connector.ConnectionField{
+		{Key: "base_url", URL: true, Required: true},
+		{Key: "server_id", Default: "localhost", Required: true},
+		{Key: "api_key", Secret: true, Required: true, Editable: true},
+		{Key: "ca_bundle_pem", WriteOnly: true, Editable: true, Multiline: true, ClearLabel: "Clear"},
+	}}
+}
+
+func (serverTestProvider) PrepareSettings(_ context.Context, settings map[string]string) (connector.PreparedSettings, error) {
+	endpoint, err := url.Parse(strings.TrimSpace(settings["base_url"]))
+	if err != nil || endpoint.Host == "" || endpoint.User != nil {
+		return connector.PreparedSettings{}, connector.ErrInvalidServerURL
+	}
+	canonical := maps.Clone(settings)
+	canonical["base_url"] = strings.TrimRight(endpoint.String(), "/")
+	canonical["server_id"] = strings.TrimSpace(canonical["server_id"])
+	return connector.PreparedSettings{Settings: canonical, TargetKey: canonical["base_url"] + "\n" + canonical["server_id"]}, nil
+}
+
+func (p serverTestProvider) Connect(config connector.ConnectionConfig) (connector.Client, error) {
+	return p.connect(config)
+}
+
+func testProvider(connect func(connector.ConnectionConfig) (connector.Client, error)) connector.Provider {
+	return serverTestProvider{connect: connect}
+}
+
+func registryWithTestProvider(t *testing.T, provider connector.Provider) *Registry {
+	t.Helper()
+	registry, err := NewRegistry(provider)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return registry
+}
+
+func powerDNSCreate(name, endpoint, upstreamID, secret string) CreateInput {
+	return CreateInput{Name: name, Connection: ProviderConfiguration{
+		Provider: "powerdns-authoritative", Settings: map[string]string{"base_url": endpoint, "server_id": upstreamID},
+		Secrets: map[string]string{"api_key": secret},
+	}}
+}
+
+func powerDNSSettingPatch(field, value string) UpdateInput {
+	return UpdateInput{Connection: &ProviderConfiguration{Provider: "powerdns-authoritative", Settings: map[string]string{field: value}}}
+}
+
+func powerDNSSecretPatch(value string) UpdateInput {
+	return UpdateInput{Connection: &ProviderConfiguration{Provider: "powerdns-authoritative", Secrets: map[string]string{"api_key": value}}}
+}
+
+func (*serverTestClient) CheckZoneExists(context.Context, string) error { return nil }
+
+func (c *serverTestZoneClient) CheckZoneExists(_ context.Context, id string) error {
+	c.existenceReads++
+
+	if c.err != nil {
+		return c.err
+	}
+	for _, zone := range c.zones {
+		if zone.ID == id {
+			return nil
+		}
+	}
+	return connector.ErrNotFound
+}
+
+func (c *serverTestZoneClient) GetZoneMetadata(_ context.Context, id string) (connector.ZoneMetadata, error) {
+	c.zoneReads++
+	if c.err != nil {
+		return connector.ZoneMetadata{}, c.err
+	}
+	for _, zone := range c.zones {
+		if zone.ID == id {
+			return testZoneMetadata(zone), nil
+		}
+	}
+	return connector.ZoneMetadata{}, connector.ErrNotFound
+}
+
+func testZoneMetadata(zone connector.Zone) connector.ZoneMetadata {
+	return connector.ZoneMetadata{
+		ID: zone.ID, Name: zone.Name, Kind: zone.Kind, Serial: zone.Serial,
+		DNSSEC: zone.DNSSEC, DNSSECUnavailable: zone.DNSSECUnavailable,
+	}
+}
+
+func testZoneItems(s *Service, ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID) ([]Zone, error) {
+	page, err := s.ListZones(ctx, actor, environmentID, serverID, connector.PageInput{})
+	return page.Items, err
 }

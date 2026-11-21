@@ -83,16 +83,10 @@ type IzenaLoginState struct {
 	FlowGeneration         int64              `json:"flow_generation"`
 }
 
-type IzenaPdnsServer struct {
+type IzenaServer struct {
 	ID                     pgtype.UUID        `json:"id"`
 	EnvironmentID          pgtype.UUID        `json:"environment_id"`
 	Name                   string             `json:"name"`
-	BaseUrl                string             `json:"base_url"`
-	ServerID               string             `json:"server_id"`
-	ApiKeyVersion          int16              `json:"api_key_version"`
-	ApiKeyNonce            []byte             `json:"api_key_nonce"`
-	ApiKeyCiphertext       []byte             `json:"api_key_ciphertext"`
-	CaBundlePem            pgtype.Text        `json:"ca_bundle_pem"`
 	DiscoveredDaemonType   pgtype.Text        `json:"discovered_daemon_type"`
 	DiscoveredVersion      pgtype.Text        `json:"discovered_version"`
 	LastTestStatus         pgtype.Text        `json:"last_test_status"`
@@ -101,6 +95,10 @@ type IzenaPdnsServer struct {
 	CreatedAt              pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
 	ConfigurationUpdatedAt pgtype.Timestamptz `json:"configuration_updated_at"`
+	ProviderID             string             `json:"provider_id"`
+	TargetKey              string             `json:"target_key"`
+	Settings               []byte             `json:"settings"`
+	EncryptedSecrets       []byte             `json:"encrypted_secrets"`
 }
 
 type IzenaServiceAccount struct {

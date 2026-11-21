@@ -1,5 +1,6 @@
-import { openZoneActions } from './helpers/zone-actions'
 import { expect, test, type Page } from '@playwright/test'
+import { zoneCapabilities } from './helpers/dns-capabilities'
+import { openZoneActions } from './helpers/zone-actions'
 
 const environmentId = '11111111-1111-4111-8111-111111111111'
 const serverId = '22222222-2222-4222-8222-222222222222'
@@ -84,7 +85,14 @@ async function telemetryFixture(page: Page, zoneCount: number, total = 1) {
               id: serverId,
               environment_id: environmentId,
               name: 'Primary',
-              base_url: 'https://dns.example.test',
+              provider: 'powerdns-authoritative',
+              provider_name: 'PowerDNS Authoritative',
+              settings: {
+                base_url: 'https://dns.example.test',
+                server_id: 'localhost',
+              },
+              credential_configured: true,
+              configured_fields: ['base_url', 'server_id', 'api_key'],
               last_test_status: 'passed',
             },
           ],
@@ -94,18 +102,27 @@ async function telemetryFixture(page: Page, zoneCount: number, total = 1) {
         },
       })
     if (/\/servers\/[^/]+\/zones$/.test(url.pathname))
-      return route.fulfill({ json: zones })
+      return route.fulfill({ json: { items: zones } })
     if (url.pathname.endsWith('/dnssec'))
       return route.fulfill({ json: { enabled: false, keys: [] } })
     if (/\/zones\/[^/]+$/.test(url.pathname))
-      return route.fulfill({ json: zones[0] })
+      return route.fulfill({
+        json: { ...zones[0], capabilities: zoneCapabilities('native') },
+      })
     if (/\/servers\/[^/]+$/.test(url.pathname))
       return route.fulfill({
         json: {
           role: 'owner',
           id: serverId,
           name: 'Primary',
-          base_url: 'https://dns.example.test',
+          provider: 'powerdns-authoritative',
+          provider_name: 'PowerDNS Authoritative',
+          settings: {
+            base_url: 'https://dns.example.test',
+            server_id: 'localhost',
+          },
+          credential_configured: true,
+          configured_fields: ['base_url', 'server_id', 'api_key'],
           environment_id: environmentId,
           last_test_status: 'passed',
         },
@@ -166,14 +183,7 @@ for (const zones of [10, 100, 1000]) {
     await expect(
       actions.getByRole('button', { name: 'Refresh zone', exact: true }),
     ).toBeEnabled()
-    expect(requests.filter((path) => path.endsWith('/dnssec'))).toHaveLength(1)
-    expect(
-      new Set(requests.filter((path) => path.endsWith('/dnssec'))),
-    ).toEqual(
-      new Set([
-        `/api/v1/environments/${environmentId}/servers/${serverId}/zones/zone-0.test./dnssec`,
-      ]),
-    )
+    expect(requests.filter((path) => path.endsWith('/dnssec'))).toHaveLength(0)
     expect(requests.length).toBeLessThanOrEqual(8)
   })
 }
@@ -289,7 +299,14 @@ test('overview caps live server reads and does not report a sample as a complete
             role: 'owner',
             id: `22222222-2222-4222-8222-${String(index).padStart(12, '0')}`,
             name: `Server ${index}`,
-            base_url: 'https://dns.example.test',
+            provider: 'powerdns-authoritative',
+            provider_name: 'PowerDNS Authoritative',
+            settings: {
+              base_url: 'https://dns.example.test',
+              server_id: 'localhost',
+            },
+            credential_configured: true,
+            configured_fields: ['base_url', 'server_id', 'api_key'],
             last_test_status: 'passed',
           })).slice(offset, offset + limit),
           total: 1000,
@@ -340,17 +357,46 @@ test('unknown signing metadata remains unknown rather than unsigned or zero cove
     `**/api/v1/environments/${environmentId}/servers/${serverId}/zones`,
     (route) =>
       route.fulfill({
-        json: [
-          {
-            role: 'owner',
-            id: 'zone-0.test.',
-            name: 'zone-0.test.',
-            kind: 'native',
-            rrsets: [],
-            dnssec: null,
-          },
-        ],
+        json: {
+          items: [
+            {
+              role: 'owner',
+              id: 'zone-0.test.',
+              name: 'zone-0.test.',
+              kind: 'native',
+              rrsets: [],
+              dnssec: null,
+            },
+          ],
+        },
       }),
+  )
+  await page.route(
+    `**/api/v1/environments/${environmentId}/servers/${serverId}/zones/zone-0.test.`,
+    (route) =>
+      route.fulfill({
+        json: {
+          role: 'owner',
+          id: 'zone-0.test.',
+          name: 'zone-0.test.',
+          kind: 'native',
+          rrsets: [],
+          dnssec: null,
+          capabilities: {
+            ...zoneCapabilities('native'),
+            dnssec: {
+              inspect: false,
+              key_metadata: false,
+              signing: 'unsupported',
+            },
+          },
+        },
+      }),
+  )
+  await page.route(
+    `**/api/v1/environments/${environmentId}/servers/${serverId}/zones/zone-0.test./dnssec`,
+    (route) =>
+      route.fulfill({ status: 422, json: { code: 'dnssec_unsupported' } }),
   )
   await page.goto(`/environments/${environmentId}`)
   await expect(
@@ -384,10 +430,11 @@ test('explicit connection recheck restores failed workbench visibility without w
     id: serverId,
     environment_id: environmentId,
     name: 'Primary DNS',
-    base_url: 'https://dns.example.test',
-    server_id: 'localhost',
-    api_key_configured: true,
-    ca_bundle_configured: false,
+    provider: 'powerdns-authoritative',
+    provider_name: 'PowerDNS Authoritative',
+    settings: { base_url: 'https://dns.example.test', server_id: 'localhost' },
+    credential_configured: true,
+    configured_fields: ['base_url', 'server_id', 'api_key'],
     discovered_version: '5.0.0',
     discovered_daemon_type: 'authoritative',
     last_test_status: recovered ? 'passed' : 'failed',
@@ -425,7 +472,7 @@ test('explicit connection recheck restores failed workbench visibility without w
   )
   await page.goto(`/environments/${environmentId}/zones`)
   await expect(
-    page.getByRole('heading', { name: 'No PowerDNS server is available' }),
+    page.getByRole('heading', { name: 'No DNS server is available' }),
   ).toBeVisible()
   expect(
     requests.filter((path) => /\/servers\/[^/]+\/zones$/.test(path)),

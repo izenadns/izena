@@ -37,8 +37,8 @@ export function compareRRsetOwners(
 }
 
 export function compareRRsetsInCanonicalOrder(
-  left: RRset,
-  right: RRset,
+  left: Pick<RRset, 'name' | 'type'>,
+  right: Pick<RRset, 'name' | 'type'>,
   zoneName: string,
 ): number {
   return (

@@ -36,5 +36,5 @@ delete from izena.environments where id = $1;
 
 -- name: EnvironmentHasServers :one
 select exists (
-    select 1 from izena.pdns_servers where environment_id = $1
+    select 1 from izena.servers where environment_id = $1
 );

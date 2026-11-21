@@ -58,10 +58,14 @@ test.beforeEach(async ({ page }) => {
           id,
           environment_id: environmentId,
           name: index ? 'Second DNS' : 'First DNS',
-          base_url: 'https://dns.example.test',
-          server_id: 'localhost',
-          api_key_configured: true,
-          ca_bundle_configured: false,
+          provider: 'powerdns-authoritative',
+          provider_name: 'PowerDNS Authoritative',
+          settings: {
+            base_url: 'https://dns.example.test',
+            server_id: 'localhost',
+          },
+          credential_configured: true,
+          configured_fields: ['base_url', 'server_id', 'api_key'],
           last_test_status: 'passed',
           created_at: '2026-01-01T00:00:00Z',
           updated_at: '2026-01-01T00:00:00Z',
@@ -75,16 +79,18 @@ test.beforeEach(async ({ page }) => {
   for (const server of [firstServer, secondServer]) {
     await page.route(`**${prefix}/servers/${server}/zones`, (route) =>
       route.fulfill({
-        json: [
-          {
-            role: 'viewer',
-            id: zoneId,
-            name: 'same.example.',
-            kind: 'native',
-            serial: 1,
-            rrsets: [],
-          },
-        ],
+        json: {
+          items: [
+            {
+              role: 'viewer',
+              id: zoneId,
+              name: 'same.example.',
+              kind: 'native',
+              serial: 1,
+              rrsets: [],
+            },
+          ],
+        },
       }),
     )
   }
@@ -107,6 +113,61 @@ test.beforeEach(async ({ page }) => {
     }),
   )
   await page.route(`**${prefix}/grants`, (route) => route.fulfill({ json: [] }))
+})
+
+test('loads additional zone choices without clearing the selected grant targets', async ({
+  page,
+}) => {
+  const inventoryPath = `${prefix}/servers/${firstServer}/zones`
+  const requests: (string | null)[] = []
+  await page.route(
+    (url) => url.pathname === inventoryPath,
+    (route) => {
+      const cursor = new URL(route.request().url()).searchParams.get('cursor')
+      requests.push(cursor)
+      if (cursor === 'more') {
+        return route.fulfill({
+          json: {
+            items: [
+              {
+                id: 'next.test.',
+                name: 'next.test.',
+                kind: 'native',
+                rrsets: [],
+              },
+            ],
+          },
+        })
+      }
+      return route.fulfill({
+        json: {
+          items: [
+            { id: zoneId, name: 'first.test.', kind: 'native', rrsets: [] },
+          ],
+          next_cursor: 'more',
+        },
+      })
+    },
+  )
+
+  const sheet = await openGrant(page)
+  await selectZoneScope(page)
+  const choose = sheet.getByRole('button', { name: /^Choose zones/ })
+  await sheet.getByRole('checkbox', { name: 'first.test.' }).check()
+  await choose.click()
+  expect(requests).toEqual([null])
+  await sheet.getByRole('button', { name: 'Load more zones' }).click()
+  await expect(
+    sheet.getByRole('button', { name: 'Load more zones' }),
+  ).toHaveCount(0)
+  await choose.click()
+  await expect(
+    sheet.getByRole('checkbox', { name: 'first.test.' }),
+  ).toBeChecked()
+  await expect(
+    sheet.getByRole('checkbox', { name: 'next.test.' }),
+  ).toBeVisible()
+  expect(requests).toEqual([null, 'more'])
 })
 
 test('opens the role guide from the grants table and returns keyboard focus', async ({
@@ -485,16 +546,18 @@ for (const viewport of [
       const longName = `${'long'.repeat(60)}.example.`
       await page.route(`**${prefix}/servers/${firstServer}/zones`, (route) =>
         route.fulfill({
-          json: [
-            {
-              role: 'owner',
-              id: zoneId,
-              name: longName,
-              kind: 'native',
-              serial: 1,
-              rrsets: [],
-            },
-          ],
+          json: {
+            items: [
+              {
+                role: 'owner',
+                id: zoneId,
+                name: longName,
+                kind: 'native',
+                serial: 1,
+                rrsets: [],
+              },
+            ],
+          },
         }),
       )
       const sheet = await openGrant(page)

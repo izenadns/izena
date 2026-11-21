@@ -17,7 +17,8 @@ set status = sqlc.arg(status),
     completed_at = sqlc.arg(completed_at),
     environment_id = coalesce(audit_events.environment_id, sqlc.narg(environment_id)::uuid),
     server_id = coalesce(audit_events.server_id, sqlc.narg(server_id)::uuid),
-    zone_id = coalesce(audit_events.zone_id, sqlc.narg(zone_id)::text)
+    zone_id = coalesce(audit_events.zone_id, sqlc.narg(zone_id)::text),
+    resource_id = coalesce(audit_events.resource_id, sqlc.narg(resource_id)::text)
 where id = sqlc.arg(id)
   and audit_events.status = 'started'
 returning id, environment_id, actor_kind, actor_id, action, resource_type, resource_id,

@@ -13,12 +13,13 @@ import type { AnchorHTMLAttributes, ReactNode } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 
 import { useEnvironmentAudit } from '@/features/audit/queries'
-import { useDNSSEC, useUpdateDNSSEC } from '@/features/dnssec/queries'
+import { useUpdateDNSSEC } from '@/features/dnssec/queries'
 import { useEnvironmentZoneWorkspace } from '../hooks/use-environment-zone-workspace'
 import {
+  useDeleteRecord,
   useDeleteRRset,
   useDeleteZone,
-  useNotifyZone,
+  useZoneAction,
   useZone,
 } from '../queries'
 import { DnsWorkbenchPage } from './dns-workbench-page'
@@ -49,17 +50,19 @@ vi.mock('@/features/environments/queries', () => ({
 vi.mock('@/features/audit/queries', () => ({
   useEnvironmentAudit: vi.fn(),
 }))
-vi.mock('@/features/dnssec/queries', () => ({
-  useDNSSEC: vi.fn(),
+vi.mock('@/features/dnssec/queries', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/features/dnssec/queries')>()),
   useUpdateDNSSEC: vi.fn(),
 }))
 vi.mock('../hooks/use-environment-zone-workspace', () => ({
   useEnvironmentZoneWorkspace: vi.fn(),
 }))
-vi.mock('../queries', () => ({
+vi.mock('../queries', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../queries')>()),
+  useDeleteRecord: vi.fn(),
   useDeleteRRset: vi.fn(),
   useDeleteZone: vi.fn(),
-  useNotifyZone: vi.fn(),
+  useZoneAction: vi.fn(),
   useZone: vi.fn(),
   invalidateZones: vi.fn(),
 }))
@@ -87,6 +90,7 @@ const environmentId = '11111111-1111-4111-8111-111111111111'
 const server = {
   id: '22222222-2222-4222-8222-222222222222',
   name: 'Primary PowerDNS',
+  settings: {},
   role: 'owner',
   last_test_status: 'passed',
 }
@@ -105,9 +109,9 @@ beforeEach(() => {
     data: { items: [] },
     ...queryState(),
   } as never)
-  vi.mocked(useNotifyZone).mockReturnValue(queryState() as never)
-  vi.mocked(useDNSSEC).mockReturnValue(queryState() as never)
+  vi.mocked(useZoneAction).mockReturnValue(queryState() as never)
   vi.mocked(useUpdateDNSSEC).mockReturnValue(queryState() as never)
+  vi.mocked(useDeleteRecord).mockReturnValue(queryState() as never)
   vi.mocked(useDeleteRRset).mockReturnValue(queryState() as never)
   vi.mocked(useDeleteZone).mockReturnValue(queryState() as never)
   vi.mocked(useZone).mockReturnValue(queryState() as never)
@@ -117,6 +121,12 @@ beforeEach(() => {
     servers: [server],
     availableServers: [server],
     zoneQueries: [],
+    pagination: () => ({
+      hasMore: false,
+      pending: false,
+      error: false,
+      loadMore: vi.fn(),
+    }),
     entries: [],
     zonesPending: false,
     zonesError: null,
@@ -163,6 +173,12 @@ describe('DnsWorkbenchPage', () => {
       servers: [],
       availableServers: [],
       zoneQueries: [],
+      pagination: () => ({
+        hasMore: false,
+        pending: false,
+        error: false,
+        loadMore: vi.fn(),
+      }),
       entries: [],
       zonesPending: false,
       zonesError: null,
@@ -188,7 +204,28 @@ describe('DnsWorkbenchPage', () => {
       id: 'example.test.',
       name: 'example.test.',
       kind: 'native',
+      capabilities: {
+        update_zone_kinds: [],
+        record_types: ['A'],
+        custom_record_types: false,
+        managed_record_types: ['DNSKEY', 'DS'],
+        record_model: 'rrsets',
+        ttl: { automatic: false, minimum: 0, maximum: 2147483647 },
+        write_rrsets: true,
+        view_soa: true,
+        edit_soa: false,
+        record_comments: false,
+        dnssec: { inspect: true, key_metadata: true, signing: 'unknown' },
+        actions: [],
+      },
       role: 'owner',
+      published_rrsets: [
+        {
+          name: 'example.test.',
+          type: 'DNSKEY',
+          records: ['257 3 13 live-key'],
+        },
+      ],
       rrsets: [
         {
           name: 'child.example.test.',
@@ -212,6 +249,12 @@ describe('DnsWorkbenchPage', () => {
       servers: [server],
       availableServers: [server],
       zoneQueries: [],
+      pagination: () => ({
+        hasMore: false,
+        pending: false,
+        error: false,
+        loadMore: vi.fn(),
+      }),
       entries: [{ key: `${server.id}:${zone.id}`, server, zone }],
       zonesPending: false,
       zonesError: null,
@@ -223,33 +266,6 @@ describe('DnsWorkbenchPage', () => {
       data: zone,
       isSuccess: true,
     } as never)
-    vi.mocked(useDNSSEC).mockReturnValue({
-      ...queryState(),
-      isSuccess: true,
-      data: {
-        enabled: true,
-        keys: [
-          {
-            id: 1,
-            key_type: 'csk',
-            active: true,
-            published: true,
-            key_tag: 1,
-            dnskey: '257 3 13 live-key',
-            ds: ['1 13 2 LIVE'],
-          },
-          {
-            id: 2,
-            key_type: 'csk',
-            active: false,
-            published: false,
-            key_tag: 2,
-            dnskey: '257 3 13 retired-key',
-            ds: ['2 13 2 RETIRED'],
-          },
-        ],
-      },
-    } as never)
     render(
       <DnsWorkbenchPage
         search={dnsSearchDefaults}
@@ -260,13 +276,10 @@ describe('DnsWorkbenchPage', () => {
     )
     expect(
       screen.getByText('RRsets', { exact: true }).parentElement,
-    ).toHaveTextContent('4')
-    expect(screen.getByText('Showing 1–4 of 4 entries')).toBeVisible()
+    ).toHaveTextContent('3')
+    expect(screen.getByText('Showing 1–3 of 3 entries')).toBeVisible()
     expect(screen.getByText('257 3 13 live-key')).toBeVisible()
-    expect(screen.getByText('1 13 2 LIVE')).toBeVisible()
     expect(screen.getByText('3 13 2 CHILD')).toBeVisible()
     expect(screen.getByText('257 3 13 child-key')).toBeVisible()
-    expect(screen.queryByText('257 3 13 retired-key')).not.toBeInTheDocument()
-    expect(screen.queryByText('2 13 2 RETIRED')).not.toBeInTheDocument()
   })
 })

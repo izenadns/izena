@@ -1,0 +1,1 @@
+This file keeps the Go embed directory present before connector artifacts are staged.

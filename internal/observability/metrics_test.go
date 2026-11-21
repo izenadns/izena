@@ -17,7 +17,7 @@ func TestMetricsExposeDocumentedFamilies(t *testing.T) {
 	metrics := NewMetrics(buildinfo.Info{Version: "test", Commit: "commit"})
 	metrics.SetDBPoolStats(func() DBPoolStats { return DBPoolStats{Acquired: 2, Idle: 3} })
 	metrics.ObserveHTTP("/api/v1/environments/{environmentId}/zones/{zoneId}", http.MethodGet, http.StatusOK, 10*time.Millisecond)
-	metrics.ObservePDNS("GET zones", "2xx", 20*time.Millisecond)
+	metrics.ObserveDNSProvider("powerdns-authoritative", "GET zones", "2xx", 20*time.Millisecond)
 	metrics.ObserveAuthz("environment.view", "allow", time.Millisecond)
 
 	recorder := httptest.NewRecorder()
@@ -26,7 +26,7 @@ func TestMetricsExposeDocumentedFamilies(t *testing.T) {
 		t.Fatalf("metrics status = %d, want 200", recorder.Code)
 	}
 	body := recorder.Body.String()
-	for _, name := range []string{"izena_build_info", "izena_http_requests_total", "izena_pdns_requests_total", "izena_authz_checks_total", "izena_db_pool_acquired_conns", "izena_db_pool_idle_conns"} {
+	for _, name := range []string{"izena_build_info", "izena_http_requests_total", "izena_dns_provider_requests_total", "izena_authz_checks_total", "izena_db_pool_acquired_conns", "izena_db_pool_idle_conns"} {
 		if !strings.Contains(body, name) {
 			t.Errorf("metrics missing %s", name)
 		}

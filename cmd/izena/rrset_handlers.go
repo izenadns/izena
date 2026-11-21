@@ -20,7 +20,8 @@ func (h apiHandler) ReplaceRRset(ctx context.Context, request api.ReplaceRRsetRe
 	}
 	value, err := h.zones.ReplaceRRset(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, dns.RRsetReplaceInput{
 		Name: request.Body.Name, Type: request.Body.Type, TTL: request.Body.Ttl,
-		Records: mapRRsetRecords(request.Body.Records), Comments: mapRRsetComments(request.Body.Comments),
+		AutomaticTTL: request.Body.AutomaticTtl != nil && *request.Body.AutomaticTtl,
+		Records:      mapRRsetRecords(request.Body.Records), Comments: mapRRsetComments(request.Body.Comments),
 	})
 	if err != nil {
 		return nil, replaceRRsetError(err)
@@ -39,10 +40,10 @@ func (h apiHandler) DeleteRRset(ctx context.Context, request api.DeleteRRsetRequ
 	return api.DeleteRRset204Response{}, nil
 }
 
-func mapRRsetRecords(values []api.RRsetRecord) []dns.Record {
+func mapRRsetRecords(values []api.RRsetRecordInput) []dns.Record {
 	result := make([]dns.Record, 0, len(values))
 	for _, value := range values {
-		result = append(result, dns.Record{Content: value.Content, Disabled: value.Disabled})
+		result = append(result, dns.Record{Content: value.Content, Options: recordOptionsInput(value.Options)})
 	}
 	return result
 }
@@ -58,13 +59,13 @@ func mapRRsetComments(values []api.RRsetComment) []dns.Comment {
 func rrsetResponse(value dns.RRset) api.RRset {
 	records := make([]api.RRsetRecord, 0, len(value.Records))
 	for _, record := range value.Records {
-		records = append(records, api.RRsetRecord{Content: record.Content, Disabled: record.Disabled})
+		records = append(records, api.RRsetRecord{Content: record.Content, Disabled: record.Disabled, Options: recordOptionsResponse(record.Options)})
 	}
 	comments := make([]api.RRsetComment, 0, len(value.Comments))
 	for _, comment := range value.Comments {
 		comments = append(comments, api.RRsetComment{Content: comment.Content, Account: comment.Account, ModifiedAt: comment.ModifiedAt})
 	}
-	return api.RRset{Name: value.Name, Type: value.Type, Ttl: value.TTL, Records: records, Comments: comments}
+	return api.RRset{Name: value.Name, Type: value.Type, Ttl: value.TTL, AutomaticTtl: &value.AutomaticTTL, Records: records, Comments: comments}
 }
 
 func replaceRRsetError(err error) error {
@@ -74,16 +75,16 @@ func replaceRRsetError(err error) error {
 	case errors.Is(err, authz.ErrForbidden):
 		return problemError(403, "forbidden", "You are not allowed to replace RRsets")
 	case errors.Is(err, dns.ErrZoneTimeout):
-		return problemError(504, "rrset_upstream_timeout", "The PowerDNS server timed out")
+		return problemError(504, "rrset_upstream_timeout", "The DNS provider timed out")
 	case errors.Is(err, dns.ErrZoneMutationUncertain):
-		return problemError(502, "rrset_upstream_failed", "The PowerDNS server could not confirm the RRset replacement")
+		return problemError(502, "rrset_upstream_failed", "The DNS provider could not confirm the RRset replacement")
 	case errors.Is(err, dns.ErrServerNotFound), errors.Is(err, authz.ErrNotFound), errors.Is(err, dns.ErrZoneNotFound):
 		return problemError(404, "rrset_not_found", "The zone or RRset was not found")
 	case errors.Is(err, dns.ErrZoneUnsupported), errors.Is(err, dns.ErrZoneValidation):
-		detail := powerDNSRejectionDetail(err, "The RRset was rejected by PowerDNS.")
+		detail := providerRejectionDetail(err, "The RRset was rejected by the DNS provider.")
 		return problemError(422, "invalid_rrset", detail)
 	case errors.Is(err, dns.ErrZoneAuthentication), errors.Is(err, dns.ErrZoneMalformed), errors.Is(err, dns.ErrZoneUnavailable):
-		return problemError(502, "rrset_upstream_failed", "The PowerDNS server could not replace the RRset")
+		return problemError(502, "rrset_upstream_failed", "The DNS provider could not replace the RRset")
 	default:
 		return problemError(503, "rrset_service_unavailable", "RRset service is temporarily unavailable")
 	}
@@ -96,16 +97,16 @@ func deleteRRsetError(err error) error {
 	case errors.Is(err, authz.ErrForbidden):
 		return problemError(403, "forbidden", "You are not allowed to delete RRsets")
 	case errors.Is(err, dns.ErrZoneTimeout):
-		return problemError(504, "rrset_upstream_timeout", "The PowerDNS server timed out")
+		return problemError(504, "rrset_upstream_timeout", "The DNS provider timed out")
 	case errors.Is(err, dns.ErrZoneMutationUncertain):
-		return problemError(502, "rrset_upstream_failed", "The PowerDNS server could not confirm the RRset deletion")
+		return problemError(502, "rrset_upstream_failed", "The DNS provider could not confirm the RRset deletion")
 	case errors.Is(err, dns.ErrServerNotFound), errors.Is(err, authz.ErrNotFound), errors.Is(err, dns.ErrZoneNotFound):
 		return problemError(404, "rrset_not_found", "The zone or RRset was not found")
 	case errors.Is(err, dns.ErrZoneUnsupported), errors.Is(err, dns.ErrZoneValidation):
-		detail := powerDNSRejectionDetail(err, "The RRset deletion was rejected by PowerDNS.")
+		detail := providerRejectionDetail(err, "The RRset deletion was rejected by the DNS provider.")
 		return problemError(422, "invalid_rrset", detail)
 	case errors.Is(err, dns.ErrZoneAuthentication), errors.Is(err, dns.ErrZoneMalformed), errors.Is(err, dns.ErrZoneUnavailable):
-		return problemError(502, "rrset_upstream_failed", "The PowerDNS server could not delete the RRset")
+		return problemError(502, "rrset_upstream_failed", "The DNS provider could not delete the RRset")
 	default:
 		return problemError(503, "rrset_service_unavailable", "RRset service is temporarily unavailable")
 	}

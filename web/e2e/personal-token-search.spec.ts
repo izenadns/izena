@@ -4,6 +4,7 @@ import { expect, test, type Page } from '@playwright/test'
 async function mockTokenScopeNames(
   page: Page,
   scope: 'environment' | 'server' | 'zone',
+  distinctZones = false,
 ) {
   const userId = randomUUID(),
     environmentId = randomUUID(),
@@ -25,12 +26,22 @@ async function mockTokenScopeNames(
       {
         environment_id: environmentId,
         server_id: scope === 'environment' ? undefined : serverId,
-        zone_id: scope === 'zone' ? zoneId : undefined,
+        zone_id:
+          scope === 'zone'
+            ? distinctZones
+              ? `${zoneId}-${index + 1}`
+              : zoneId
+            : undefined,
         role: 'viewer',
       },
     ],
   }))
-  const state = { waiting: false, tokenReads: 0, unavailable: false }
+  const state = {
+    waiting: false,
+    tokenReads: 0,
+    unavailable: false,
+    zoneReads: [] as string[],
+  }
   let release = () => {}
   const gate = new Promise<void>((resolve) => {
     release = resolve
@@ -54,16 +65,21 @@ async function mockTokenScopeNames(
       state.tokenReads++
       return route.fulfill({ json: tokens })
     }
+    const zonePath = `/api/v1/environments/${environmentId}/servers/${serverId}/zones/`
+    const zoneTarget =
+      path.startsWith(zonePath) && path.endsWith('/metadata')
+        ? decodeURIComponent(path.slice(zonePath.length, -'/metadata'.length))
+        : undefined
     const dimension =
       path === '/api/v1/environments'
         ? 'environment'
         : path === `/api/v1/environments/${environmentId}/servers/${serverId}`
           ? 'server'
-          : path ===
-              `/api/v1/environments/${environmentId}/servers/${serverId}/zones`
+          : zoneTarget
             ? 'zone'
             : undefined
     if (!dimension) return route.abort('blockedbyclient')
+    if (zoneTarget) state.zoneReads.push(zoneTarget)
     if (dimension === scope) {
       state.waiting = true
       await gate
@@ -96,24 +112,26 @@ async function mockTokenScopeNames(
           environment_id: environmentId,
           name: names.server,
           role: 'viewer',
-          base_url: 'https://dns.example.test',
-          server_id: 'localhost',
-          api_key_configured: true,
-          ca_bundle_configured: false,
+          provider: 'powerdns-authoritative',
+          provider_name: 'PowerDNS Authoritative',
+          settings: {
+            base_url: 'https://dns.example.test',
+            server_id: 'localhost',
+          },
+          credential_configured: true,
+          configured_fields: ['base_url', 'server_id', 'api_key'],
           last_test_status: 'passed',
         },
       })
     return route.fulfill({
-      json: [
-        {
-          id: zoneId,
-          name: names.zone,
-          kind: 'native',
-          role: 'viewer',
-          rrsets: [],
-          dnssec: false,
-        },
-      ],
+      json: {
+        id: zoneTarget,
+        name: names.zone,
+        kind: 'native',
+        role: 'viewer',
+        rrsets: [],
+        dnssec: false,
+      },
     })
   })
   return { state, release, tokens, name: names[scope] }
@@ -181,6 +199,23 @@ test('unfiltered personal tokens do not wait for permission names', async ({
     await expect
       .poll(() => new URL(page.url()).searchParams.get('page'))
       .toBe('2')
+  } finally {
+    fixture.release()
+  }
+})
+
+test('reads zone metadata for only the visible unfiltered token page', async ({
+  page,
+}) => {
+  const fixture = await mockTokenScopeNames(page, 'zone', true)
+  await page.goto('/tokens?page=2&pageSize=10')
+  try {
+    await expect(
+      page.getByText('Showing 11–13 of 13', { exact: true }),
+    ).toBeVisible()
+    await expect
+      .poll(() => fixture.state.zoneReads.toSorted())
+      .toEqual(['opaque-zone-id-11', 'opaque-zone-id-12', 'opaque-zone-id-13'])
   } finally {
     fixture.release()
   }

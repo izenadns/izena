@@ -1,10 +1,8 @@
 import { useId, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { useDismissibleMenu } from '@/hooks/use-dismissible-menu'
-
-type DNSAction = 'notify'
-
-const zoneActionItems = [{ id: 'notify', label: 'Notify servers' }] as const
+import type { DNSAction } from '@/lib/api/openapi.gen'
+import { zoneActionItems } from '../zone-actions'
 
 export function ZoneActionsMenu({
   actions,

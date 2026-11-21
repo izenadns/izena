@@ -35,11 +35,21 @@ import { useEnvironmentAudit } from '@/features/audit/queries'
 import type { DNSSEC } from '@/features/dnssec/api'
 import { DNSSECKeyDetails } from '@/features/dnssec/components/dnssec-key-details'
 import { useEnvironmentCatalog } from '@/features/environments/queries'
+import { isServerReadEligible } from '@/features/servers/status'
 import { DnsEmptyState } from '@/features/zones/components/dns-empty-state'
+import { availableZoneKinds } from '../zone-kinds'
 import { ZoneIndex } from '@/features/zones/components/zone-index'
+import {
+  ZoneConfigurationSheet,
+  type ZoneConfigurationTarget,
+} from '@/features/zones/components/zone-configuration-sheet'
 import { ZoneInspector } from '@/features/zones/components/zone-inspector'
 import type { DnsSearch } from '@/features/zones/search'
-import { parseRecord } from '@/features/zones/record-schemas'
+import {
+  creatableRecordTypes,
+  parseRecord,
+  supportsRecordCreation,
+} from '@/features/zones/record-schemas'
 import { isApiError } from '@/lib/api/errors'
 import { formatDateTime } from '@/lib/format/date'
 import {
@@ -76,7 +86,7 @@ import {
   type ZoneEntry,
 } from '../hooks/use-environment-zone-workspace'
 import { useZoneRRsets } from '../hooks/use-zone-rrsets'
-import { invalidateZones } from '../queries'
+import { invalidateZones, zoneReadUnavailable } from '../queries'
 import {
   isLegacyRRType,
   isManagedRRType,
@@ -85,7 +95,7 @@ import {
 } from '../record-types'
 import { compareRRsetOwners, compareRRTypes } from '../rrset-order'
 import { rrsetOwnerDisplay } from '../rrset-owner-display'
-import { type ProjectedRRset } from '../rrset-projection'
+import { countRecordValues, type ProjectedRRset } from '../rrset-projection'
 
 type ListedRRset = ProjectedRRset
 
@@ -123,9 +133,21 @@ type DnsWorkbenchProps = {
 
 export function DnsWorkbenchPage(props: DnsWorkbenchProps) {
   const operations = useDnsWorkbenchOperations(props)
+  const [configuration, setConfiguration] =
+    useState<ZoneConfigurationTarget | null>(null)
   return (
     <>
-      <DnsWorkbenchContent {...props} operations={operations} />
+      <DnsWorkbenchContent
+        {...props}
+        operations={operations}
+        onConfigure={setConfiguration}
+      />
+      {configuration ? (
+        <ZoneConfigurationSheet
+          {...configuration}
+          onClose={() => setConfiguration(null)}
+        />
+      ) : null}
       {operations.overlays}
     </>
   )
@@ -137,7 +159,11 @@ function DnsWorkbenchContent({
   environmentId,
   onSelectionChange,
   operations,
-}: DnsWorkbenchProps & { operations: DnsWorkbenchOperations }) {
+  onConfigure,
+}: DnsWorkbenchProps & {
+  operations: DnsWorkbenchOperations
+  onConfigure: (target: ZoneConfigurationTarget) => void
+}) {
   const selectedServerId = view.server
   const selectedZoneKey =
     view.server && view.zone ? `${view.server}:${view.zone}` : undefined
@@ -153,7 +179,6 @@ function DnsWorkbenchContent({
   const rrSearch = view.q
   const rrTypeFilter = view.type
   const rrCategoryFilter = view.category
-  const rrStateFilter = view.state
   const rrsetPagination = tablePagination(view)
   const { pageIndex: rrsetPageIndex, pageSize: rrsetPageSize } = rrsetPagination
   const rrsetSorting = normalizeRRsetSorting(tableSorting(view.sort))
@@ -173,7 +198,7 @@ function DnsWorkbenchContent({
       return true
     })
   }, [kindFilter, serverFilter, workspace.entries, zoneSearch])
-  const selected = useMemo(() => {
+  const listedSelection = useMemo(() => {
     const bySearch = selectedZoneKey
       ? workspace.entries.find((entry) => entry.key === selectedZoneKey)
       : undefined
@@ -189,25 +214,58 @@ function DnsWorkbenchContent({
   )
   const canCreateZone = creationServers.length > 0
 
+  const detailServer =
+    listedSelection?.server ??
+    (selectedZoneKey
+      ? workspace.servers.find(
+          (server) =>
+            server.id === selectedServerId &&
+            isServerReadEligible(server.last_test_status),
+        )
+      : undefined)
+  const detailTarget =
+    listedSelection?.zone ?? (view.zone ? { id: view.zone } : undefined)
   const {
     zoneQuery,
-    dnssecQuery,
     rrsets: listedRRsets,
     projectionReady,
-  } = useZoneRRsets(environmentId, selected?.server.id ?? '', selected?.zone, {
-    inspectDNSSEC: true,
-  })
+  } = useZoneRRsets(environmentId, detailServer?.id ?? '', detailTarget)
+  const zoneReadError = isApiError(zoneQuery.error)
+    ? zoneQuery.error
+    : undefined
+  const zoneUnavailable = zoneReadUnavailable(zoneReadError)
+  const selected =
+    listedSelection ??
+    (detailServer && selectedZoneKey && zoneQuery.data && !zoneUnavailable
+      ? { key: selectedZoneKey, server: detailServer, zone: zoneQuery.data }
+      : undefined)
   const selectedRole = zoneQuery.data?.role ?? selected?.zone.role
   const canOperate =
     zoneQuery.isSuccess &&
     (selectedRole === 'owner' ||
       selectedRole === 'admin' ||
       selectedRole === 'operator')
+  const individual = zoneQuery.data?.capabilities?.record_model === 'records'
+  const recordLabel = individual ? 'records' : 'RRsets'
+  const canWriteRecords =
+    canOperate &&
+    (individual
+      ? zoneQuery.data?.capabilities?.write_records === true
+      : zoneQuery.data?.capabilities?.write_rrsets === true)
+  const managedRecordTypes = zoneQuery.data?.capabilities?.managed_record_types
   const canManage =
     zoneQuery.isSuccess &&
     (selectedRole === 'owner' || selectedRole === 'admin')
 
-  const { dnssecMutation, actionMutation, deleteRRsetMutation } = operations
+  const {
+    dnssecMutation,
+    actionMutation,
+    deleteRRsetMutation,
+    deleteRecordMutation,
+  } = operations
+  const deletingRecord = individual
+    ? deleteRecordMutation.isPending
+    : deleteRRsetMutation.isPending
   const auditQuery = useEnvironmentAudit(
     environmentRole ? environmentId : '',
     selected
@@ -215,6 +273,10 @@ function DnsWorkbenchContent({
       : { limit: 5 },
   )
 
+  const hasServingState = listedRRsets.some((rrset) =>
+    rrset.records.some((record) => record.disabled !== undefined),
+  )
+  const rrStateFilter = hasServingState ? view.state : 'all'
   const filteredRRsets = listedRRsets.filter((rrset) => {
     const type = rrset.type.toUpperCase()
     if (rrTypeFilter !== 'all' && type !== rrTypeFilter) return false
@@ -330,7 +392,7 @@ function DnsWorkbenchContent({
           cell: ({ row }) => {
             const rrset = row.original
 
-            return rrset.ttl ?? '—'
+            return rrset.automatic_ttl ? 'Auto' : (rrset.ttl ?? '—')
           },
           meta: {
             head: {
@@ -343,9 +405,10 @@ function DnsWorkbenchContent({
           id: 'content',
           header: 'Content',
           spanColumns: ({ row }) =>
-            canOperate &&
-            !('syntheticDnssec' in row.original) &&
-            !isManagedRRType(row.original.type)
+            canWriteRecords &&
+            !('published' in row.original) &&
+            supportsRecordCreation(row.original.type) &&
+            !isManagedRRType(row.original.type, managedRecordTypes)
               ? 1
               : 2,
           cell: ({ row }) => {
@@ -378,9 +441,10 @@ function DnsWorkbenchContent({
               zone: zoneQuery.data!,
             }
             if (
-              !canOperate ||
-              'syntheticDnssec' in rrset ||
-              isManagedRRType(rrset.type)
+              !canWriteRecords ||
+              'published' in rrset ||
+              !supportsRecordCreation(rrset.type) ||
+              isManagedRRType(rrset.type, managedRecordTypes)
             )
               return null
 
@@ -398,13 +462,18 @@ function DnsWorkbenchContent({
                   type="button"
                   size="compact"
                   variant="outline"
-                  disabled={deleteRRsetMutation.isPending}
+                  disabled={deletingRecord}
                   onClick={() =>
-                    confirmRRset({
-                      ...target,
-                      kind: 'rrset-delete',
-                      rrset,
-                    })
+                    confirmRRset(
+                      rrset.recordId
+                        ? {
+                            ...target,
+                            kind: 'record-delete',
+                            record: rrset,
+                            recordId: rrset.recordId,
+                          }
+                        : { ...target, kind: 'rrset-delete', rrset },
+                    )
                   }
                 >
                   Del
@@ -420,19 +489,23 @@ function DnsWorkbenchContent({
       ]),
     [
       zoneQuery.data,
-      canOperate,
+      canWriteRecords,
+      managedRecordTypes,
       environmentId,
       selectedServer,
       editRRset,
       confirmRRset,
-      deleteRRsetMutation.isPending,
+      deletingRecord,
     ],
   )
   const rrsetTable = useTable({
     features: rrsetTableFeatures,
     data: filteredRRsets,
     columns: rrsetColumns,
-    getRowId: (rrset) => `${rrset.name}\u0000${rrset.type}`,
+    getRowId: (rrset) =>
+      'recordId' in rrset && rrset.recordId
+        ? `record:${rrset.recordId}`
+        : `${rrset.name}\u0000${rrset.type}`,
     state: {
       sorting: rrsetSorting,
       pagination: rrsetPagination,
@@ -483,10 +556,19 @@ function DnsWorkbenchContent({
   const selectZone = (entry: ZoneEntry) => {
     onSelectionChange(entry.server.id, entry.zone.id)
   }
+  const pagination = workspace.pagination(
+    serverFilter === 'all' ? undefined : serverFilter,
+  )
   const zoneIndex = (
     <ZoneIndex
       entries={filteredEntries}
       total={workspace.entries.length}
+      incomplete={workspace.zonesPartial || workspace.pagination().hasMore}
+      pagination={pagination}
+      kinds={availableZoneKinds(
+        workspace.entries.map(({ zone }) => zone),
+        kindFilter,
+      )}
       servers={workspace.servers}
       zoneSearch={zoneSearch}
       setZoneSearch={(value) => onSearchChange({ zoneQ: value })}
@@ -522,7 +604,7 @@ function DnsWorkbenchContent({
       />
     )
   }
-  if (!selected && selectedZoneKey && !workspace.zonesPending) {
+  if (selectedZoneKey && !detailServer) {
     return (
       <section className="page-surface">
         <WorkbenchLayout>
@@ -550,8 +632,55 @@ function DnsWorkbenchContent({
         onNewZone={openNewZone}
       />
     )
+  if (
+    detailServer &&
+    detailTarget &&
+    (zoneQuery.isPending ||
+      (zoneQuery.isError && (!zoneQuery.data || zoneUnavailable)))
+  ) {
+    return (
+      <section className="page-surface">
+        <WorkbenchLayout>
+          {zoneIndex}
+          <WorkbenchMain layout="span-inspector">
+            {zoneQuery.isPending ? (
+              <LoadingState title="Reading zone details…" />
+            ) : (
+              <ErrorState
+                title={
+                  zoneUnavailable
+                    ? 'Zone is not available'
+                    : 'Zone details could not be read'
+                }
+                description={
+                  zoneReadError?.message ??
+                  'The selected zone could not be read.'
+                }
+                retry={() => void zoneQuery.refetch()}
+              />
+            )}
+          </WorkbenchMain>
+        </WorkbenchLayout>
+      </section>
+    )
+  }
   if (!selected && workspace.zonesPending)
     return <LoadingState title="Reading zones…" />
+  if (!selected && pagination.hasMore) {
+    return (
+      <section className="page-surface">
+        <WorkbenchLayout>
+          {zoneIndex}
+          <WorkbenchMain layout="span-inspector">
+            <OperationalEmptyState
+              title="No zones loaded"
+              description="Load more zones from the index."
+            />
+          </WorkbenchMain>
+        </WorkbenchLayout>
+      </section>
+    )
+  }
   if (!selected && selectedServerId && workspace.entries.length > 0) {
     const readable = workspace.availableServers.some(
       (server) => server.id === selectedServerId,
@@ -604,32 +733,6 @@ function DnsWorkbenchContent({
   }
 
   if (!selected) return null
-  // Inventory entries may omit RRsets. Never interpret those summaries as a
-  // complete zone, even when a previous detail read remains in the cache.
-  if (zoneQuery.isPending || (zoneQuery.isError && !zoneQuery.data)) {
-    return (
-      <section className="page-surface">
-        <WorkbenchLayout>
-          {zoneIndex}
-          <WorkbenchMain layout="span-inspector">
-            {zoneQuery.isPending ? (
-              <LoadingState title="Reading zone details…" />
-            ) : (
-              <ErrorState
-                title="Zone details could not be read"
-                description={
-                  isApiError(zoneQuery.error)
-                    ? zoneQuery.error.message
-                    : 'The selected PowerDNS zone could not be read.'
-                }
-                retry={() => void zoneQuery.refetch()}
-              />
-            )}
-          </WorkbenchMain>
-        </WorkbenchLayout>
-      </section>
-    )
-  }
   const zone = zoneQuery.data
   const server = selected.server
   if (!zone || !server) return null
@@ -639,9 +742,17 @@ function DnsWorkbenchContent({
   const presentCategories = [
     ...new Set(listedRRsets.map((rrset) => rrCategory(rrset.type))),
   ].sort()
-  const soa = zone.rrsets.find((rrset) => rrset.type.toUpperCase() === 'SOA')
+  const soa = listedRRsets.find(
+    (rrset) =>
+      rrset.type.toUpperCase() === 'SOA' &&
+      rrset.name.toLowerCase() === zone.name.toLowerCase(),
+  )
   const soaValues = parseRecord('SOA', soa?.records[0]?.content ?? '')
   const target = { environmentId, server, zone }
+  const capabilities = zone.capabilities
+  const settings = capabilities?.settings ?? []
+  const canConfigure = canManage && settings.some((field) => !field.read_only)
+  const canCreateRRset = creatableRecordTypes(capabilities).length > 0
 
   return (
     <section className="page-surface workbench-viewport">
@@ -655,14 +766,8 @@ function DnsWorkbenchContent({
               <>
                 <ZoneActionsMenu
                   key={`${server.id}:${zone.id}`}
-                  actions={
-                    zone.kind === 'primary' && canOperate ? ['notify'] : []
-                  }
-                  refreshing={
-                    zoneQuery.isFetching ||
-                    dnssecQuery.isFetching ||
-                    auditQuery.isFetching
-                  }
+                  actions={canOperate ? (capabilities?.actions ?? []) : []}
+                  refreshing={zoneQuery.isFetching || auditQuery.isFetching}
                   canExport={zoneQuery.isSuccess}
                   actionPending={actionMutation.isPending}
                   onRefresh={() => {
@@ -674,33 +779,52 @@ function DnsWorkbenchContent({
                     )
                   }}
                   onExport={() => setBindPreview(zone)}
-                  onZoneAction={() =>
-                    operations.confirm({ ...target, kind: 'notify' })
+                  onZoneAction={(action) =>
+                    operations.confirm({ ...target, kind: 'action', action })
                   }
                 />
-                {canOperate ? (
+                {zoneQuery.isSuccess && settings.length > 0 ? (
+                  <Button
+                    variant="secondary"
+                    onClick={() =>
+                      onConfigure({
+                        environmentId,
+                        serverId: server.id,
+                        zoneId: zone.id,
+                        zoneName: zone.name,
+                        fields: settings,
+                        canManage: canConfigure,
+                      })
+                    }
+                  >
+                    {canConfigure ? 'Configure' : 'View settings'}
+                  </Button>
+                ) : null}
+                {canWriteRecords && canCreateRRset ? (
                   <Button onClick={() => operations.edit(target, 'new')}>
-                    + RRset
+                    {individual ? '+ Record' : '+ RRset'}
                   </Button>
                 ) : null}
               </>
             }
             summary={
               <MetricStrip>
+                {zone.serial != null ? (
+                  <MetricCell
+                    label="Serial"
+                    value={zone.serial}
+                    compact
+                    technical
+                  />
+                ) : null}
                 <MetricCell
-                  label="Serial"
-                  value={zone.serial ?? '—'}
-                  compact
-                  technical
-                />
-                <MetricCell
-                  label="RRsets"
+                  label={individual ? 'Records' : 'RRsets'}
                   value={
                     projectionReady
-                      ? listedRRsets.length
-                      : dnssecQuery.isPending
-                        ? '…'
-                        : '—'
+                      ? individual
+                        ? countRecordValues(listedRRsets)
+                        : listedRRsets.length
+                      : '—'
                   }
                   compact
                   technical
@@ -726,9 +850,9 @@ function DnsWorkbenchContent({
                         Some server zones could not be read
                       </AlertTitle>
                       <AlertDescription>
-                        The workbench is showing zones returned by reachable
-                        PowerDNS connections. Other connections could not be
-                        read, so this list may be incomplete.
+                        The workbench is showing zones returned by reachable DNS
+                        connections. Other connections could not be read, so
+                        this list may be incomplete.
                         <div className="mt-3">
                           <Button
                             size="compact"
@@ -751,7 +875,7 @@ function DnsWorkbenchContent({
                       <AlertDescription>
                         Close any confirmation and refresh the zone before
                         taking another action. These records may no longer match
-                        PowerDNS.
+                        the upstream zone.
                       </AlertDescription>
                     </Alert>
                   </div>
@@ -798,32 +922,34 @@ function DnsWorkbenchContent({
                   onSearchChange({ category: value, page: 1 })
                 },
               },
-              {
-                id: 'dns-rr-state',
-                label: 'State',
-                type: 'select',
-                value: rrStateFilter,
-                options: [
-                  { value: 'all', label: 'Any state' },
-                  { value: 'enabled', label: 'Enabled' },
-                  { value: 'disabled', label: 'Disabled' },
-                  { value: 'mixed', label: 'Mixed' },
-                ],
-                onValueChange: (value) => {
-                  onSearchChange({
-                    state: value as DnsSearch['state'],
-                    page: 1,
-                  })
-                },
-              },
+              ...(hasServingState
+                ? [
+                    {
+                      id: 'dns-rr-state',
+                      label: 'State',
+                      type: 'select' as const,
+                      value: rrStateFilter,
+                      options: [
+                        { value: 'all', label: 'Any state' },
+                        { value: 'enabled', label: 'Enabled' },
+                        { value: 'disabled', label: 'Disabled' },
+                        { value: 'mixed', label: 'Mixed' },
+                      ],
+                      onValueChange: (value: string) => {
+                        onSearchChange({
+                          state: value as DnsSearch['state'],
+                          page: 1,
+                        })
+                      },
+                    },
+                  ]
+                : []),
             ]}
             pagination={{
               summary: !projectionReady
-                ? dnssecQuery.isPending
-                  ? 'Reading DNSSEC entries…'
-                  : 'DNSSEC entries unavailable'
+                ? 'Record inventory incomplete'
                 : filteredRRsets.length === 0
-                  ? 'No RRsets'
+                  ? `No ${recordLabel}`
                   : `Showing ${currentRRsetPageIndex * rrsetPageSize + 1}–${Math.min((currentRRsetPageIndex + 1) * rrsetPageSize, filteredRRsets.length)} of ${filteredRRsets.length} entries`,
               pageSize: rrsetPageSize,
               pageSizeId: 'dns-rrset-page-size',
@@ -839,7 +965,7 @@ function DnsWorkbenchContent({
               onClearFilters: clearRRsetFilters,
               canPrevious: rrsetTable.getCanPreviousPage(),
               canNext: rrsetTable.getCanNextPage(),
-              pending: zoneQuery.isFetching || dnssecQuery.isFetching,
+              pending: zoneQuery.isFetching,
               onPrevious: () => rrsetTable.previousPage(),
               onNext: () => rrsetTable.nextPage(),
             }}
@@ -852,8 +978,8 @@ function DnsWorkbenchContent({
             {!filteredRRsets.length ? (
               <div className="text-text-muted px-5 py-8 text-[13px]">
                 {listedRRsets.length
-                  ? 'No RRsets match the current filters.'
-                  : 'PowerDNS reports no RRsets in this zone.'}
+                  ? `No ${recordLabel} match the current filters.`
+                  : `The provider reports no ${recordLabel} in this zone.`}
               </div>
             ) : null}
           </DataPageShell>
@@ -866,24 +992,29 @@ function DnsWorkbenchContent({
             canDelete={
               environmentRole === 'owner' &&
               selectedRole === 'owner' &&
-              zoneQuery.isSuccess
+              zoneQuery.isSuccess &&
+              capabilities?.delete_zone === true
             }
             showAudit={Boolean(environmentRole)}
-            dnssecQuery={dnssecQuery}
+            onRetryDNSSEC={() => void zoneQuery.refetch()}
             dnssecMutation={dnssecMutation}
             onToggleDNSSEC={(enabled) =>
               operations.confirm({ ...target, kind: 'dnssec', enabled })
             }
             onViewDNSSEC={() => {
-              if (dnssecQuery.data)
+              if (zone.dnssec_details)
                 setDNSSECDetails({
                   zoneName: zone.name,
-                  dnssec: dnssecQuery.data,
+                  dnssec: zone.dnssec_details,
                 })
             }}
             soa={soa}
             soaValues={soaValues}
-            onEditSOA={() => operations.edit(target, soa ?? 'soa-new')}
+            onEditSOA={
+              soa && 'published' in soa
+                ? undefined
+                : () => operations.edit(target, soa ?? 'soa-new')
+            }
             auditItems={auditQuery.data?.items ?? []}
             auditLoading={auditQuery.isPending}
             auditError={auditQuery.isError}
@@ -963,7 +1094,9 @@ function DnsWorkbenchContent({
 
 function rrsetState(
   rrset: Pick<RRset, 'records'>,
-): 'enabled' | 'disabled' | 'mixed' {
+): 'enabled' | 'disabled' | 'mixed' | undefined {
+  if (rrset.records.some((record) => record.disabled === undefined))
+    return undefined
   const disabled = rrset.records.filter((record) => record.disabled).length
   return disabled === 0
     ? 'enabled'

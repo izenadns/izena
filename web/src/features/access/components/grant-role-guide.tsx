@@ -25,7 +25,7 @@ const grantRoles: Array<{ role: Role; grants: string; scope: string }> = [
   },
   {
     role: 'operator',
-    grants: 'Read and write RRsets on existing zones.',
+    grants: 'Read and write DNS records on existing zones.',
     scope: 'All zones or selected zones',
   },
   {

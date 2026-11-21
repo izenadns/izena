@@ -40,12 +40,11 @@ func (h apiHandler) CreateServer(ctx context.Context, request api.CreateServerRe
 	if !ok {
 		return nil, problemError(401, "authentication_required", "Authentication required")
 	}
-	if request.Body == nil || request.Body.ApiKey == nil {
-		return nil, problemError(400, "invalid_server", "The server request is invalid")
+	if request.Body == nil {
+		return nil, createServerError(server.ErrServerInput)
 	}
 	value, err := h.servers.Create(ctx, principal, uuid.UUID(request.EnvironmentId), server.CreateInput{
-		Name: request.Body.Name, BaseURL: request.Body.BaseUrl, ServerID: request.Body.ServerId,
-		APIKey: *request.Body.ApiKey, CABundlePEM: optionalServerString(request.Body.CaBundlePem),
+		Name: request.Body.Name, Connection: providerConfiguration(request.Body.Connection),
 	})
 	if err != nil {
 		return nil, createServerError(err)
@@ -71,12 +70,14 @@ func (h apiHandler) UpdateServer(ctx context.Context, request api.UpdateServerRe
 		return nil, problemError(401, "authentication_required", "Authentication required")
 	}
 	if request.Body == nil {
-		return nil, problemError(400, "invalid_server", "The server request is invalid")
+		return nil, updateServerError(server.ErrServerInput)
 	}
-	value, err := h.servers.Update(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), server.UpdateInput{
-		Name:   request.Body.Name,
-		APIKey: request.Body.ApiKey, CABundlePEM: request.Body.CaBundlePem,
-	})
+	input := server.UpdateInput{Name: request.Body.Name}
+	if request.Body.Connection != nil {
+		configuration := providerConfiguration(*request.Body.Connection)
+		input.Connection = &configuration
+	}
+	value, err := h.servers.Update(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), input)
 	if err != nil {
 		return nil, updateServerError(err)
 	}
@@ -109,19 +110,12 @@ func (h apiHandler) DeleteServer(ctx context.Context, request api.DeleteServerRe
 	return api.DeleteServer204Response{}, nil
 }
 
-func optionalServerString(value *string) string {
-	if value == nil {
-		return ""
-	}
-	return *value
-}
-
 func serverResponse(value server.Server) api.Server {
-	caConfigured := value.CABundleConfigured
 	result := api.Server{
 		Id: openapi_types.UUID(value.ID), EnvironmentId: openapi_types.UUID(value.EnvironmentID), Name: value.Name,
-		BaseUrl: value.BaseURL, ServerId: value.ServerID, ApiKeyConfigured: value.APIKeyConfigured,
-		CaBundleConfigured: &caConfigured, DiscoveredDaemonType: value.DiscoveredDaemonType, DiscoveredVersion: value.DiscoveredVersion,
+		Provider: value.Provider, ProviderName: value.ProviderName, ConfiguredFields: value.ConfiguredFields,
+		Settings: value.Settings, CredentialConfigured: value.CredentialConfigured,
+		DiscoveredDaemonType: value.DiscoveredDaemonType, DiscoveredVersion: value.DiscoveredVersion,
 		LastTestStatus: serverTestStatus(value.LastTestStatus), LastTestCode: value.LastTestCode, LastTestedAt: value.LastTestedAt,
 		CreatedAt: value.CreatedAt, UpdatedAt: value.UpdatedAt,
 	}
@@ -143,7 +137,7 @@ func serverTestStatus(value *string) *api.ServerLastTestStatus {
 func listServersError(err error) error {
 	switch {
 	case errors.Is(err, server.ErrServerInput):
-		return problemError(400, "invalid_server", "The server request is invalid")
+		return problemError(400, "invalid_server", "The DNS connection request is invalid")
 	case errors.Is(err, authz.ErrForbidden):
 		return problemError(403, "forbidden", "You are not allowed to view these servers")
 	case errors.Is(err, db.ErrEnvironmentNotFound), errors.Is(err, authz.ErrNotFound):
@@ -156,7 +150,7 @@ func listServersError(err error) error {
 func createServerError(err error) error {
 	switch {
 	case errors.Is(err, server.ErrServerInput):
-		return problemError(400, "invalid_server", "The server request is invalid")
+		return problemError(400, "invalid_server", "The DNS connection request is invalid")
 
 	case errors.Is(err, server.ErrServerConflict):
 		return problemError(409, "server_exists", "A server with that name already exists")
@@ -172,7 +166,7 @@ func createServerError(err error) error {
 func getServerError(err error) error {
 	switch {
 	case errors.Is(err, server.ErrServerInput):
-		return problemError(400, "invalid_server", "The server request is invalid")
+		return problemError(400, "invalid_server", "The DNS connection request is invalid")
 	case errors.Is(err, server.ErrServerNotFound), errors.Is(err, authz.ErrNotFound):
 		return problemError(404, "server_not_found", "Server not found")
 	case errors.Is(err, authz.ErrForbidden):
@@ -185,7 +179,7 @@ func getServerError(err error) error {
 func updateServerError(err error) error {
 	switch {
 	case errors.Is(err, server.ErrServerInput):
-		return problemError(400, "invalid_server", "The server request is invalid")
+		return problemError(400, "invalid_server", "The DNS connection request is invalid")
 	case errors.Is(err, server.ErrServerNotFound), errors.Is(err, authz.ErrNotFound):
 		return problemError(404, "server_not_found", "Server not found")
 	case errors.Is(err, server.ErrServerConflict):
@@ -203,7 +197,7 @@ func updateServerError(err error) error {
 func testServerError(err error) error {
 	switch {
 	case errors.Is(err, server.ErrServerInput):
-		return problemError(400, "invalid_server", "The server request is invalid")
+		return problemError(400, "invalid_server", "The DNS connection request is invalid")
 	case errors.Is(err, server.ErrServerNotFound), errors.Is(err, authz.ErrNotFound):
 		return problemError(404, "server_not_found", "Server not found")
 	case errors.Is(err, authz.ErrForbidden):
@@ -216,7 +210,7 @@ func testServerError(err error) error {
 func deleteServerError(err error) error {
 	switch {
 	case errors.Is(err, server.ErrServerInput):
-		return problemError(400, "invalid_server", "The server request is invalid")
+		return problemError(400, "invalid_server", "The DNS connection request is invalid")
 	case errors.Is(err, server.ErrServerNotFound), errors.Is(err, authz.ErrNotFound):
 		return problemError(404, "server_not_found", "Server not found")
 	case errors.Is(err, authz.ErrForbidden):

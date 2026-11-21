@@ -1,4 +1,4 @@
-/** Convert the editor's zone-relative owner input to PowerDNS's absolute name. */
+/** Convert the editor's zone-relative owner input to an absolute DNS name. */
 export function ownerNameForZone(value: string, zoneName: string): string {
   const name = value.trim()
   if (!name) return ''

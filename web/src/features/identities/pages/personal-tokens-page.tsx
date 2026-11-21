@@ -25,7 +25,7 @@ import {
 } from '@/features/identities/queries'
 import type { TokenSearch } from '@/features/identities/token-search'
 import { serverQueryOptions } from '@/features/servers/queries'
-import { zonesQueryOptions } from '@/features/zones/queries'
+import { zoneMetadataQueryOptions } from '@/features/zones/queries'
 import { tablePagination } from '@/lib/routing/table-search'
 import { useQueries, useQuery } from '@tanstack/react-query'
 import {
@@ -100,30 +100,44 @@ export function PersonalTokensPage({
   const environments = useQuery(environmentCatalogQueryOptions())
   const tokens = usePersonalTokens(userId)
   const search = view.q
+  const searchTerm = search.trim().toLowerCase()
   const stateFilter = view.state
   const pagination = tablePagination(view)
   const { pageIndex, pageSize } = pagination
-  const grantsForNameReads = useMemo(
+  const tokensByState = useMemo(
     () =>
-      (tokens.data ?? [])
-        .flatMap((token) => token.grants)
-        .filter((grant) =>
-          environments.data?.items.some(
-            (environment) => environment.id === grant.environment_id,
-          ),
-        ),
-    [tokens.data, environments.data],
+      (tokens.data ?? []).filter(
+        (token) => stateFilter === 'all' || token.status === stateFilter,
+      ),
+    [stateFilter, tokens.data],
   )
-  const tokenZoneServerRefs = useMemo(
+  const grantsForNameReads = useMemo(() => {
+    const namePage = Math.min(
+      pageIndex,
+      Math.max(0, Math.ceil(tokensByState.length / pageSize) - 1),
+    )
+    const candidates = searchTerm
+      ? tokensByState
+      : tokensByState.slice(namePage * pageSize, (namePage + 1) * pageSize)
+    return candidates
+      .flatMap((token) => token.grants)
+      .filter((grant) =>
+        environments.data?.items.some(
+          (environment) => environment.id === grant.environment_id,
+        ),
+      )
+  }, [environments.data, pageIndex, pageSize, searchTerm, tokensByState])
+  const tokenZoneRefs = useMemo(
     () => [
       ...new Map(
         grantsForNameReads
           .filter((grant) => grant.server_id && grant.zone_id)
           .map((grant) => [
-            `${grant.environment_id}:${grant.server_id}`,
+            `${grant.environment_id}:${grant.server_id}:${grant.zone_id}`,
             {
               environmentId: grant.environment_id,
               serverId: grant.server_id!,
+              zoneId: grant.zone_id!,
             },
           ]),
       ).values(),
@@ -131,8 +145,8 @@ export function PersonalTokensPage({
     [grantsForNameReads],
   )
   const tokenZoneQueries = useQueries({
-    queries: tokenZoneServerRefs.map(({ environmentId, serverId }) =>
-      zonesQueryOptions(environmentId, serverId),
+    queries: tokenZoneRefs.map(({ environmentId, serverId, zoneId }) =>
+      zoneMetadataQueryOptions(environmentId, serverId, zoneId),
     ),
     combine: (results) => ({
       data: results.map((query) => query.data),
@@ -176,25 +190,23 @@ export function PersonalTokensPage({
   const zoneNames = useMemo(
     () =>
       new Map(
-        tokenZoneServerRefs.flatMap(({ environmentId, serverId }, index) =>
-          (tokenZoneQueries.data[index] ?? []).map(
-            (zone) =>
-              [`${environmentId}:${serverId}:${zone.id}`, zone.name] as const,
-          ),
-        ),
+        tokenZoneRefs.flatMap(({ environmentId, serverId, zoneId }, index) => {
+          const zone = tokenZoneQueries.data[index]
+          return zone
+            ? [[`${environmentId}:${serverId}:${zoneId}`, zone.name] as const]
+            : []
+        }),
       ),
-    [tokenZoneServerRefs, tokenZoneQueries.data],
+    [tokenZoneRefs, tokenZoneQueries.data],
   )
-  const searchTerm = search.trim().toLowerCase()
   const searchPending =
     Boolean(searchTerm) &&
     ((environments.isPending &&
-      tokens.data?.some((token) => token.grants.length > 0)) ||
+      tokensByState.some((token) => token.grants.length > 0)) ||
       tokenServerQueries.isPending ||
       tokenZoneQueries.isPending)
   const resultsPending = tokens.isPending || (tokens.isSuccess && searchPending)
-  const filteredTokens = (tokens.data ?? []).filter((token) => {
-    if (stateFilter !== 'all' && token.status !== stateFilter) return false
+  const filteredTokens = tokensByState.filter((token) => {
     if (!searchTerm) return true
     return `${token.name} ${personalTokenGrantSummary(token, environments.data?.items ?? [], serverNames, zoneNames)} ${token.status}`
       .toLowerCase()

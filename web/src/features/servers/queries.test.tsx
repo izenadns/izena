@@ -54,18 +54,20 @@ for (const operation of ['update', 'probe', 'bulk'] as const) {
           if (url.includes('/sibling/zones')) {
             siblingSignal = options?.signal
             await siblingRead
-            return Response.json([])
+            return Response.json({ items: [] })
           }
           if (url.endsWith('/zones')) {
             zonesReads++
             if (zonesReads === 1) {
               oldSignal = options?.signal
               await oldRead
-              return Response.json([
-                { id: 'old.example.', name: 'old.example.' },
-              ])
+              return Response.json({
+                items: [{ id: 'old.example.', name: 'old.example.' }],
+              })
             }
-            return Response.json([{ id: 'new.example.', name: 'new.example.' }])
+            return Response.json({
+              items: [{ id: 'new.example.', name: 'new.example.' }],
+            })
           }
           if (url.includes('/servers?')) {
             if (mutationResponded) {
@@ -117,7 +119,10 @@ for (const operation of ['update', 'probe', 'bulk'] as const) {
                   environmentId: 'environment',
                   serverId: 'target',
                   data: {
-                    api_key: 'request-only-placeholder',
+                    connection: {
+                      provider: 'powerdns-authoritative',
+                      secrets: { api_key: 'request-only-placeholder' },
+                    },
                   },
                 })
               : operation === 'probe'
@@ -140,7 +145,9 @@ for (const operation of ['update', 'probe', 'bulk'] as const) {
           await settled
         })
         await waitFor(() =>
-          expect(result.current.zones.data?.[0]?.name).toBe('new.example.'),
+          expect(result.current.zones.data?.items[0]?.name).toBe(
+            'new.example.',
+          ),
         )
         expect(oldSignal?.aborted).toBe(true)
         expect(zonesReads).toBe(2)
@@ -190,9 +197,14 @@ it.each(['create', 'update'] as const)(
         serverId: 'server-id',
         data: {
           name: 'Primary',
-          base_url: 'https://dns.example.test',
-          server_id: 'localhost',
-          api_key: 'request-only-placeholder',
+          connection: {
+            provider: 'powerdns-authoritative',
+            settings: {
+              base_url: 'https://dns.example.test',
+              server_id: 'localhost',
+            },
+            secrets: { api_key: 'request-only-placeholder' },
+          },
         },
       })
     })
@@ -371,9 +383,14 @@ for (const operation of ['create', 'update', 'probe'] as const) {
                   serverId: 'target',
                   data: {
                     name: 'Target',
-                    base_url: 'https://dns.example.test',
-                    server_id: 'localhost',
-                    api_key: 'request-only-placeholder',
+                    connection: {
+                      provider: 'powerdns-authoritative',
+                      settings: {
+                        base_url: 'https://dns.example.test',
+                        server_id: 'localhost',
+                      },
+                      secrets: { api_key: 'request-only-placeholder' },
+                    },
                   },
                 })
           if (status === 200) await mutation

@@ -1,3 +1,4 @@
+import { zoneCapabilities } from './helpers/dns-capabilities'
 import { expect, test, type Page } from '@playwright/test'
 
 const environmentId = '11111111-1111-4111-8111-111111111111'
@@ -25,10 +26,11 @@ async function layoutFixture(
     id: serverId,
     environment_id: environmentId,
     name: 'Primary',
-    base_url: 'https://dns.example.test',
-    server_id: 'localhost',
-    api_key_configured: true,
-    ca_bundle_configured: false,
+    provider: 'powerdns-authoritative',
+    provider_name: 'PowerDNS Authoritative',
+    settings: { base_url: 'https://dns.example.test', server_id: 'localhost' },
+    credential_configured: true,
+    configured_fields: ['base_url', 'server_id', 'api_key'],
     last_test_status: 'passed',
     last_tested_at: '2026-01-01T00:00:00Z',
     created_at: '2026-01-01T00:00:00Z',
@@ -46,6 +48,7 @@ async function layoutFixture(
     id: index ? `zone-${String(index).padStart(2, '0')}.test.` : zoneId,
     name: index ? `zone-${String(index).padStart(2, '0')}.test.` : zoneId,
     kind: 'native',
+    capabilities: zoneCapabilities('native'),
     dnssec: false,
     serial: 1,
     rrsets: [],
@@ -102,7 +105,7 @@ async function layoutFixture(
     if (path === `${prefix}/servers/${serverId}`)
       return route.fulfill({ json: server })
     if (path === `${prefix}/servers/${serverId}/zones`)
-      return route.fulfill({ json: zones })
+      return route.fulfill({ json: { items: zones } })
     if (path.endsWith('/dnssec'))
       return route.fulfill({ json: { enabled: false, keys: [] } })
     if (path.includes('/audit-events'))

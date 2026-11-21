@@ -14,12 +14,14 @@ import (
 
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/google/uuid"
+	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/audit"
 	"github.com/izenadns/izena/internal/auth/session"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
+	"github.com/izenadns/izena/internal/dns"
 	"github.com/izenadns/izena/internal/environment"
 	"github.com/izenadns/izena/internal/serviceaccount"
 	openapi_types "github.com/oapi-codegen/runtime/types"
@@ -63,8 +65,8 @@ func (s *auditHTTPStore) BeginWithAdvisoryLock(context.Context, int64) (*db.Tran
 func (s *auditHTTPStore) EnvironmentByID(_ context.Context, id uuid.UUID) (db.EnvironmentRecord, error) {
 	return db.EnvironmentRecord{ID: id}, nil
 }
-func (s *auditHTTPStore) PDNSServerByID(context.Context, uuid.UUID) (db.PDNSServerRecord, error) {
-	return db.PDNSServerRecord{}, db.ErrPDNSServerNotFound
+func (s *auditHTTPStore) ServerByID(context.Context, uuid.UUID) (db.ServerRecord, error) {
+	return db.ServerRecord{}, db.ErrServerNotFound
 }
 func (s *auditHTTPStore) UserByID(context.Context, uuid.UUID) (db.UserRecord, error) {
 	return db.UserRecord{}, db.ErrUserNotFound
@@ -296,6 +298,87 @@ func TestAuditRecordsRejectedDNSWritesWithPathContext(t *testing.T) {
 	}
 }
 
+type auditRRsetProvider struct {
+	actionHandlerServerProvider
+	mutator connector.ZoneMutator
+}
+
+func (p auditRRsetProvider) ClientForZoneMutation(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (connector.ZoneMutator, error) {
+	return p.mutator, nil
+}
+
+type auditRRsetRejection struct {
+	connector.ZoneMutator
+	err error
+}
+
+func (m auditRRsetRejection) ReplaceRRset(context.Context, string, connector.RRsetReplaceInput) error {
+	return m.err
+}
+
+func TestAuditKeepsPublicRRsetRejectionDetail(t *testing.T) {
+	for _, test := range []struct {
+		name, content, wantDetail string
+		wantStatus                int
+		connectorErr              error
+	}{
+		{
+			name: "invalid A record", content: "not-an-address",
+			wantDetail: "The RRset request is invalid", wantStatus: http.StatusBadRequest,
+		},
+		{
+			name: "connector rejects record", content: "192.0.2.1",
+			wantDetail: "An A record conflicts with a CNAME at this name.", wantStatus: http.StatusUnprocessableEntity,
+			connectorErr: &connector.Error{
+				Kind: connector.ErrValidation, StatusCode: 422,
+				Detail: "An A record conflicts with a CNAME at this name.",
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			environmentID, serverID := uuid.New(), uuid.New()
+			store := &auditReferenceStore{auditHTTPStore: &auditHTTPStore{}, environmentID: environmentID, serverID: serverID, serverPresent: true}
+			checker, err := authz.NewRequestAuthorizer(auditHTTPChecker{allowed: true}, auditHTTPChecker{}, unavailableTestCredential, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			audits, err := audit.NewService(store, checker)
+			if err != nil {
+				t.Fatal(err)
+			}
+			provider := auditRRsetProvider{mutator: auditRRsetRejection{err: test.connectorErr}}
+			zones, err := dns.NewService(provider, dns.Options{Authorizer: provider, Audit: audits.Writer(), Locker: provider, ZoneGrantCleaner: provider})
+			if err != nil {
+				t.Fatal(err)
+			}
+			handler := newHTTPServer(&config.Config{}, t.Context(), httpDependencies{
+				Zones: zones, Audits: audits, Bearer: securityTestBearer{principal: authz.User(uuid.NewString())},
+			}).Handler
+			path := "/api/v1/environments/" + environmentID.String() + "/servers/" + serverID.String() + "/zones/example.test./rrsets"
+			body := `{"name":"www.example.test.","type":"A","ttl":300,"records":[{"content":"` + test.content + `"}],"comments":[]}`
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPut, path, strings.NewReader(body))
+			request.Header.Set("Content-Type", "application/json")
+			request.Header.Set("Authorization", "Bearer fixture")
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, request)
+			if response.Code != test.wantStatus || len(store.events) != 1 {
+				t.Fatalf("HTTP %d, events %d, want HTTP %d and one event", response.Code, len(store.events), test.wantStatus)
+			}
+			var problem api.Problem
+			if err := json.Unmarshal(response.Body.Bytes(), &problem); err != nil {
+				t.Fatal(err)
+			}
+			var details map[string]string
+			if err := json.Unmarshal(store.events[0].Details, &details); err != nil {
+				t.Fatal(err)
+			}
+			if problem.Detail != test.wantDetail || details["error_detail"] != problem.Detail {
+				t.Fatalf("API detail %q, audit detail %q, want %q in both", problem.Detail, details["error_detail"], test.wantDetail)
+			}
+		})
+	}
+}
+
 func TestAuditMutationMiddlewareDoesNotDuplicateOwnedPowerDNSEvent(t *testing.T) {
 	store := &auditHTTPStore{}
 	writer, err := audit.NewWriter(store)
@@ -353,11 +436,11 @@ func (s *auditReferenceStore) EnvironmentByID(context.Context, uuid.UUID) (db.En
 	return db.EnvironmentRecord{ID: s.environmentID}, nil
 }
 
-func (s *auditReferenceStore) PDNSServerByID(context.Context, uuid.UUID) (db.PDNSServerRecord, error) {
+func (s *auditReferenceStore) ServerByID(context.Context, uuid.UUID) (db.ServerRecord, error) {
 	if !s.serverPresent {
-		return db.PDNSServerRecord{}, db.ErrPDNSServerNotFound
+		return db.ServerRecord{}, db.ErrServerNotFound
 	}
-	return db.PDNSServerRecord{ID: s.serverID, EnvironmentID: s.environmentID}, nil
+	return db.ServerRecord{ID: s.serverID, EnvironmentID: s.environmentID}, nil
 }
 
 func TestRecordAuditFailurePreservesDeletedServerID(t *testing.T) {
@@ -385,9 +468,9 @@ func TestRecordAuditFailurePreservesDeletedServerID(t *testing.T) {
 
 func TestAuditFinalizationDetailsCarriesCreatedResourceID(t *testing.T) {
 	serverID := uuid.New()
-	response := api.CreateServer201JSONResponse{Id: openapi_types.UUID(serverID), Name: "Primary DNS", ServerId: "primary", BaseUrl: "https://dns.example.test"}
+	response := api.CreateServer201JSONResponse{Id: openapi_types.UUID(serverID), Name: "Primary DNS", Provider: "powerdns-authoritative"}
 	details := auditCompletion(audit.ActionServerCreate, response, authz.Principal{}).Details
-	if details["server_id"] != serverID.String() || details["server_name"] != "Primary DNS" || details["server_slug"] != "primary" || details["server_base_url"] != "https://dns.example.test" {
+	if details["server_id"] != serverID.String() || details["server_name"] != "Primary DNS" || details["server_provider"] != "powerdns-authoritative" {
 		t.Fatalf("details = %#v; want created server id", details)
 	}
 }
@@ -465,7 +548,7 @@ func TestAuditPageExposesCreationScopeSnapshots(t *testing.T) {
 		result        any
 	}{
 		{audit.ActionEnvironmentCreate, "environment", nil, api.CreateEnvironment201JSONResponse{Id: environmentID, Name: "Production"}},
-		{audit.ActionServerCreate, "server", &environmentID, api.CreateServer201JSONResponse{Id: serverID, Name: "Primary DNS", ServerId: "primary", BaseUrl: "https://dns.example.test"}},
+		{audit.ActionServerCreate, "server", &environmentID, api.CreateServer201JSONResponse{Id: serverID, Name: "Primary DNS", Provider: "powerdns-authoritative"}},
 	} {
 		handle, err := writer.Start(t.Context(), audit.Input{Actor: authz.Principal{Kind: authz.PrincipalSystem}, Action: test.action, ResourceType: test.resourceType, EnvironmentID: test.environmentID, RequestID: uuid.NewString()})
 		if err != nil {
@@ -514,7 +597,7 @@ func TestAuditPageExposesFirstClassHumanIdentitySnapshots(t *testing.T) {
 }
 
 func TestStrictAuditOutcomeMarksFailedServerProbe(t *testing.T) {
-	code := "powerdns_unavailable"
+	code := "dns_provider_unavailable"
 	result := api.TestServer200JSONResponse{
 		Status: api.ServerTestResultStatusFailed,
 		Code:   &code,
@@ -539,7 +622,7 @@ func TestStrictAuditStandaloneFinalizesFailedServerProbe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	code := "powerdns_unavailable"
+	code := "dns_provider_unavailable"
 	result := api.TestServer200JSONResponse{
 		Status: api.ServerTestResultStatusFailed,
 		Code:   &code,
@@ -560,7 +643,7 @@ func TestStrictAuditStandaloneFinalizesFailedServerProbe(t *testing.T) {
 }
 
 func TestAuditFinalizationDetailsCarriesServerTestDiagnostic(t *testing.T) {
-	code := "powerdns_unavailable"
+	code := "dns_provider_unavailable"
 	result := api.TestServer200JSONResponse{
 		Status: api.ServerTestResultStatusFailed,
 		Code:   &code,

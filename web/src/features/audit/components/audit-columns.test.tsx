@@ -28,7 +28,7 @@ const event: AuditEvent = {
   resource_type: 'zone',
   resource_id: 'example.test.',
   status: 'failed',
-  error_code: 'powerdns_validation',
+  error_code: 'dns_provider_validation',
   created_at: '2026-01-01T00:00:00Z',
   details: { review_note: 'Historical context' },
 }
@@ -38,7 +38,9 @@ describe('shared audit event presentation', () => {
     const { container } = render(<AuditEventRow event={event} />)
     expect(screen.getByText('Avery')).toBeVisible()
     expect(screen.getByText('avery@example.test')).toBeVisible()
-    expect(screen.getByText('PowerDNS rejected the request')).toBeVisible()
+    expect(
+      screen.getByText('The DNS provider rejected the request'),
+    ).toBeVisible()
     expect(container.querySelector('details')).not.toHaveAttribute('open')
     expect(screen.getByText('Historical context')).not.toBeVisible()
     expect(screen.getByText('actor-id')).not.toBeVisible()

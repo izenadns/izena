@@ -85,7 +85,7 @@ func (q *Queries) DeleteEnvironment(ctx context.Context, id pgtype.UUID) (int64,
 
 const environmentHasServers = `-- name: EnvironmentHasServers :one
 select exists (
-    select 1 from izena.pdns_servers where environment_id = $1
+    select 1 from izena.servers where environment_id = $1
 )
 `
 

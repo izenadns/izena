@@ -10,7 +10,7 @@ import (
 
 type healthJob struct {
 	index  int
-	server db.PDNSServerRecord
+	server db.ServerRecord
 }
 type healthResult struct {
 	index     int
@@ -20,7 +20,7 @@ type healthResult struct {
 // Results are drained while issuing work and after cancellation. There are
 // only concurrency workers and a concurrency-sized result channel, not one
 // goroutine or queued task per configured server.
-func (m *HealthMonitor) probeChunk(ctx, sweepContext context.Context, servers []db.PDNSServerRecord) int {
+func (m *HealthMonitor) probeChunk(ctx, sweepContext context.Context, servers []db.ServerRecord) int {
 	workers := min(m.options.Concurrency, len(servers))
 	jobs, results := make(chan healthJob), make(chan healthResult, workers)
 	var group sync.WaitGroup
@@ -56,18 +56,16 @@ issuing:
 	return min(next, firstUnfinished)
 }
 
-func (m *HealthMonitor) probeOne(ctx, sweepContext context.Context, record db.PDNSServerRecord) bool {
+func (m *HealthMonitor) probeOne(ctx, sweepContext context.Context, record db.ServerRecord) bool {
 	if sweepContext.Err() != nil {
 		return false
 	}
-	apiKey, err := m.service.decryptAPIKey(record)
+	credentials, err := m.service.decryptConnectionSecrets(record)
 	var result TestResult
 	if err != nil {
 		result = TestResult{Status: "failed", Code: stringPointer("invalid_server")}
 	} else {
-		probeContext, cancel := context.WithTimeout(sweepContext, m.options.ProbeTimeout)
-		result = m.service.probeRecord(probeContext, record, apiKey)
-		cancel()
+		result = m.service.probeRecord(sweepContext, record, credentials, m.options.ProbeTimeout)
 	}
 	// A sweep deadline did not give this probe its full chance. Do not mark a
 	// healthy server failed just because admission/probing was interrupted.
@@ -77,7 +75,7 @@ func (m *HealthMonitor) probeOne(ctx, sweepContext context.Context, record db.PD
 	persistContext, cancel := context.WithTimeout(ctx, m.options.PersistenceTimeout)
 	defer cancel()
 	if _, err := m.service.persistTestResultAt(persistContext, record, result, false); err != nil && ctx.Err() == nil {
-		slog.Default().Warn("PowerDNS health check persistence failed", "server_id", record.ID)
+		slog.Default().Warn("DNS connection health check persistence failed", "server_id", record.ID)
 	}
 	return true
 }

@@ -69,10 +69,14 @@ test.describe('PowerDNS server administration', () => {
         environment_id: environmentId,
         name: `DNS ${index + 1}`,
         role: index < 3 ? 'owner' : 'viewer',
-        base_url: 'https://dns.example.test',
-        server_id: 'localhost',
-        api_key_configured: true,
-        ca_bundle_configured: false,
+        provider: 'powerdns-authoritative',
+        provider_name: 'PowerDNS Authoritative',
+        settings: {
+          base_url: 'https://dns.example.test',
+          server_id: 'localhost',
+        },
+        credential_configured: true,
+        configured_fields: ['base_url', 'server_id', 'api_key'],
         last_test_status: 'passed',
       }))
       const activeServer = servers[middleProbeFails ? 1 : 0]!
@@ -137,7 +141,7 @@ test.describe('PowerDNS server administration', () => {
       )
       await page.route(
         `**/api/v1/environments/${environmentId}/servers/*/zones`,
-        (route) => route.fulfill({ json: zones }),
+        (route) => route.fulfill({ json: { items: zones } }),
       )
       await page.route(
         `**/api/v1/environments/${environmentId}/servers/*/zones/*`,
@@ -237,7 +241,7 @@ test.describe('PowerDNS server administration', () => {
       page.getByRole('button', { name: 'Remove server', exact: true }),
     ).toHaveCount(0)
     await expect(
-      page.getByRole('button', { name: 'Edit', exact: true }),
+      page.getByRole('button', { name: 'Configure', exact: true }),
     ).toHaveCount(0)
     expect(new URL(page.url()).searchParams.get('server')).toBe(missingId)
 
@@ -262,10 +266,14 @@ test.describe('PowerDNS server administration', () => {
         id,
         environment_id: environmentId,
         name: index ? 'Other DNS' : 'Primary DNS',
-        base_url: 'https://dns.example.test',
-        server_id: 'localhost',
-        api_key_configured: true,
-        ca_bundle_configured: false,
+        provider: 'powerdns-authoritative',
+        provider_name: 'PowerDNS Authoritative',
+        settings: {
+          base_url: 'https://dns.example.test',
+          server_id: 'localhost',
+        },
+        credential_configured: true,
+        configured_fields: ['base_url', 'server_id', 'api_key'],
         last_test_status: 'failed',
         last_test_code: 'unavailable',
         created_at: '2026-01-01T00:00:00Z',
@@ -368,10 +376,14 @@ test.describe('PowerDNS server administration', () => {
       id: serverId,
       environment_id: environmentId,
       name: 'Primary DNS',
-      base_url: 'https://dns.example.test',
-      server_id: 'localhost',
-      api_key_configured: true,
-      ca_bundle_configured: false,
+      provider: 'powerdns-authoritative',
+      provider_name: 'PowerDNS Authoritative',
+      settings: {
+        base_url: 'https://dns.example.test',
+        server_id: 'localhost',
+      },
+      credential_configured: true,
+      configured_fields: ['base_url', 'server_id', 'api_key'],
       discovered_daemon_type: null,
       discovered_version: null,
       last_test_status: null,
@@ -401,7 +413,17 @@ test.describe('PowerDNS server administration', () => {
             },
           })
         const body = route.request().postDataJSON() as Record<string, unknown>
-        expect(body.api_key).toBe('server-secret')
+        expect(body).toEqual({
+          name: 'Primary DNS',
+          connection: {
+            provider: 'powerdns-authoritative',
+            settings: {
+              base_url: 'https://dns.example.test',
+              server_id: 'localhost',
+            },
+            secrets: { api_key: 'server-secret' },
+          },
+        })
         serverExists = true
         return route.fulfill({ status: 201, json: server })
       },
@@ -439,6 +461,13 @@ test.describe('PowerDNS server administration', () => {
 
     await page.goto(`/environments/${environmentId}/servers`)
     await page.getByRole('button', { name: 'Configure server' }).click()
+    const setup = page.getByRole('dialog', { name: 'Add connection' })
+    await expect(
+      setup.getByRole('textbox', { name: 'API base URL' }),
+    ).toHaveCount(0)
+    await expect(setup.locator('input[type="password"]')).toHaveCount(0)
+    await setup.getByRole('combobox', { name: 'Provider' }).click()
+    await page.getByRole('option', { name: 'PowerDNS Authoritative' }).click()
     await page
       .getByRole('textbox', { name: 'Friendly name' })
       .fill('Primary DNS')
@@ -465,10 +494,23 @@ test.describe('PowerDNS server administration', () => {
       .getByRole('button', { name: 'Close' })
       .click()
     await expect(page.getByText('Connection passed')).toHaveCount(0)
-    await page.getByRole('button', { name: 'Edit' }).click()
+    await expect(
+      page.getByRole('heading', { name: 'Credential', exact: true }),
+    ).toHaveCount(0)
+    await expect(
+      page.getByRole('button', { name: 'Replace credential', exact: true }),
+    ).toHaveCount(0)
+    await page.getByRole('button', { name: 'Configure', exact: true }).click()
     await page.getByLabel('Replace API key (optional)').fill('rotated-secret')
     await page.getByRole('button', { name: 'Save connection' }).click()
-    await expect.poll(() => rotationBody).toEqual({ api_key: 'rotated-secret' })
+    await expect
+      .poll(() => rotationBody)
+      .toEqual({
+        connection: {
+          provider: 'powerdns-authoritative',
+          secrets: { api_key: 'rotated-secret' },
+        },
+      })
     await expect(page.locator('input[type="password"]')).toHaveCount(0)
     await page.getByRole('button', { name: 'Remove server' }).click()
     await expect(page.getByText(/zones are untouched/i)).toBeVisible()
@@ -539,10 +581,14 @@ test.describe('PowerDNS server administration', () => {
       id: `77777777-7777-4777-8777-${String(index).padStart(12, '0')}`,
       environment_id: environmentId,
       name: `Server ${String(index).padStart(3, '0')}`,
-      base_url: 'https://dns.example.test',
-      server_id: 'localhost',
-      api_key_configured: true,
-      ca_bundle_configured: false,
+      provider: 'powerdns-authoritative',
+      provider_name: 'PowerDNS Authoritative',
+      settings: {
+        base_url: 'https://dns.example.test',
+        server_id: 'localhost',
+      },
+      credential_configured: true,
+      configured_fields: ['base_url', 'server_id', 'api_key'],
       last_test_status: 'failed',
       last_test_code: 'unavailable',
       created_at: '2026-01-01T00:00:00Z',
@@ -618,10 +664,14 @@ test.describe('PowerDNS server administration', () => {
       id: serverId,
       environment_id: environmentId,
       name: 'Primary DNS',
-      base_url: 'https://dns.example.test',
-      server_id: 'localhost',
-      api_key_configured: true,
-      ca_bundle_configured: false,
+      provider: 'powerdns-authoritative',
+      provider_name: 'PowerDNS Authoritative',
+      settings: {
+        base_url: 'https://dns.example.test',
+        server_id: 'localhost',
+      },
+      credential_configured: true,
+      configured_fields: ['base_url', 'server_id', 'api_key'],
       discovered_daemon_type: 'authoritative',
       discovered_version: '4.9.0',
       last_test_status: 'passed',
@@ -666,7 +716,7 @@ test.describe('PowerDNS server administration', () => {
     await expect(
       page.getByRole('heading', { name: 'Primary DNS' }),
     ).toBeVisible()
-    await page.getByRole('button', { name: 'Edit' }).click()
+    await page.getByRole('button', { name: 'Configure', exact: true }).click()
     await page
       .getByRole('textbox', { name: 'Friendly name' })
       .fill('Renamed DNS')
@@ -691,8 +741,8 @@ test.describe('PowerDNS server administration', () => {
     ).toBeVisible()
     await expect(page.getByText('4.9.0').first()).toBeVisible()
 
-    await page.getByRole('button', { name: 'Edit' }).click()
-    const editor = page.getByRole('dialog', { name: 'Edit connection' })
+    await page.getByRole('button', { name: 'Configure', exact: true }).click()
+    const editor = page.getByRole('dialog', { name: 'Configure connection' })
     await expect(editor.getByLabel('API base URL')).toHaveCount(0)
     await expect(editor.getByLabel('Server id')).toHaveCount(0)
     await editor
@@ -702,7 +752,12 @@ test.describe('PowerDNS server administration', () => {
 
     await expect
       .poll(() => updateBody)
-      .toEqual({ api_key: 'example-replacement-key' })
+      .toEqual({
+        connection: {
+          provider: 'powerdns-authoritative',
+          secrets: { api_key: 'example-replacement-key' },
+        },
+      })
   })
 
   test('clears a configured CA bundle when switching back to system trust', async ({
@@ -724,10 +779,14 @@ test.describe('PowerDNS server administration', () => {
       id: serverId,
       environment_id: environmentId,
       name: 'Private CA DNS',
-      base_url: 'https://dns.example.test',
-      server_id: 'localhost',
-      api_key_configured: true,
-      ca_bundle_configured: true,
+      provider: 'powerdns-authoritative',
+      provider_name: 'PowerDNS Authoritative',
+      settings: {
+        base_url: 'https://dns.example.test',
+        server_id: 'localhost',
+      },
+      credential_configured: true,
+      configured_fields: ['base_url', 'server_id', 'api_key', 'ca_bundle_pem'],
       discovered_daemon_type: null,
       discovered_version: null,
       last_test_status: null,
@@ -760,7 +819,9 @@ test.describe('PowerDNS server administration', () => {
           server = {
             ...server,
             ...updateBody,
-            ca_bundle_configured: false,
+            configured_fields: server.configured_fields.filter(
+              (field) => field !== 'ca_bundle_pem',
+            ),
             updated_at: '2026-01-02T00:00:00Z',
           }
         }
@@ -773,13 +834,20 @@ test.describe('PowerDNS server administration', () => {
     await expect(
       page.getByRole('heading', { name: 'Private CA DNS' }),
     ).toBeVisible()
-    await page.getByRole('button', { name: 'Edit' }).click()
+    await page.getByRole('button', { name: 'Configure', exact: true }).click()
     await page.getByRole('checkbox', { name: /Use system trust/ }).check()
     await page.getByRole('button', { name: 'Save connection' }).click()
 
     try {
-      await expect.poll(() => updateBody).toEqual({ ca_bundle_pem: '' })
-      const sheet = page.getByRole('dialog', { name: 'Edit connection' })
+      await expect
+        .poll(() => updateBody)
+        .toEqual({
+          connection: {
+            provider: 'powerdns-authoritative',
+            settings: { ca_bundle_pem: '' },
+          },
+        })
+      const sheet = page.getByRole('dialog', { name: 'Configure connection' })
       await expect(
         sheet.getByRole('checkbox', { name: /Use system trust/ }),
       ).toBeDisabled()
@@ -813,10 +881,14 @@ test.describe('PowerDNS server administration', () => {
             id: serverId,
             environment_id: environmentId,
             name: 'Primary DNS',
-            base_url: 'https://dns.example.test',
-            server_id: 'localhost',
-            api_key_configured: true,
-            ca_bundle_configured: false,
+            provider: 'powerdns-authoritative',
+            provider_name: 'PowerDNS Authoritative',
+            settings: {
+              base_url: 'https://dns.example.test',
+              server_id: 'localhost',
+            },
+            credential_configured: true,
+            configured_fields: ['base_url', 'server_id', 'api_key'],
             discovered_daemon_type: null,
             discovered_version: null,
             last_test_status: null,
@@ -837,7 +909,9 @@ test.describe('PowerDNS server administration', () => {
     await expect(
       page.getByRole('button', { name: 'Test connection' }),
     ).toHaveCount(0)
-    await expect(page.getByRole('button', { name: 'Edit' })).toHaveCount(0)
+    await expect(
+      page.getByRole('button', { name: 'Configure', exact: true }),
+    ).toHaveCount(0)
     await expect(
       page.getByRole('button', { name: 'Remove server' }),
     ).toHaveCount(0)
@@ -893,10 +967,14 @@ test.describe('PowerDNS server administration', () => {
             id: serverId,
             environment_id: environmentId,
             name: 'Primary DNS',
-            base_url: 'https://dns.example.test',
-            server_id: 'localhost',
-            api_key_configured: true,
-            ca_bundle_configured: false,
+            provider: 'powerdns-authoritative',
+            provider_name: 'PowerDNS Authoritative',
+            settings: {
+              base_url: 'https://dns.example.test',
+              server_id: 'localhost',
+            },
+            credential_configured: true,
+            configured_fields: ['base_url', 'server_id', 'api_key'],
             discovered_daemon_type: null,
             discovered_version: null,
             last_test_status: null,
@@ -961,10 +1039,11 @@ test('replaces a pending zone catalog after rotating an API key', async ({
     id: serverId,
     environment_id: environmentId,
     name: 'Primary DNS',
-    base_url: openingURL,
-    server_id: 'localhost',
-    api_key_configured: true,
-    ca_bundle_configured: false,
+    provider: 'powerdns-authoritative',
+    provider_name: 'PowerDNS Authoritative',
+    settings: { base_url: openingURL, server_id: 'localhost' },
+    credential_configured: true,
+    configured_fields: ['base_url', 'server_id', 'api_key'],
     last_test_status: 'passed',
     last_test_code: 'ok',
     created_at: '2026-01-01T00:00:00Z',
@@ -1009,11 +1088,11 @@ test('replaces a pending zone catalog after rotating an API key', async ({
       oldStarted.resolve()
       await oldRelease.promise
       try {
-        await route.fulfill({ json: [oldZone] })
+        await route.fulfill({ json: { items: [oldZone] } })
       } finally {
         oldFinished.resolve()
       }
-    } else await route.fulfill({ json: [newZone] })
+    } else await route.fulfill({ json: { items: [newZone] } })
   })
   await page.route(`**${prefix}/${serverId}/zones/${newZone.id}`, (route) =>
     route.fulfill({ json: newZone }),
@@ -1022,7 +1101,8 @@ test('replaces a pending zone catalog after rotating an API key', async ({
     if (route.request().method() === 'GET')
       return route.fulfill({ json: server })
     const body = route.request().postDataJSON()
-    keyWasSupplied = typeof body.api_key === 'string' && body.api_key.length > 0
+    const credential = body.connection?.secrets?.api_key
+    keyWasSupplied = typeof credential === 'string' && credential.length > 0
     server = {
       ...server,
       updated_at: '2026-01-01T00:00:01Z',
@@ -1034,8 +1114,8 @@ test('replaces a pending zone catalog after rotating an API key', async ({
     await page.goto(`/environments/${environmentId}/servers`)
     await oldStarted.promise
     expect(zonesReads).toBe(1)
-    await page.getByRole('button', { name: 'Edit', exact: true }).click()
-    const sheet = page.getByRole('dialog', { name: 'Edit connection' })
+    await page.getByRole('button', { name: 'Configure', exact: true }).click()
+    const sheet = page.getByRole('dialog', { name: 'Configure connection' })
     await expect(sheet).toBeVisible()
     await sheet
       .getByLabel('Replace API key (optional)', { exact: true })

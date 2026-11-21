@@ -1,24 +1,52 @@
 import * as generated from '@/lib/api/openapi.gen'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { queryKeys } from '@/lib/query/query-keys'
+import { isApiError } from '@/lib/api/errors'
+
+export function zoneReadUnavailable(error: unknown): boolean {
+  return (
+    isApiError(error) &&
+    (error.kind === 'forbidden' ||
+      error.kind === 'unauthenticated' ||
+      error.kind === 'not-found')
+  )
+}
 
 type ZoneQueryConfig = {
+  cursor?: string
   enabled?: boolean
+  generation?: number
 }
 
 export const zonesQueryOptions = (
   environmentId: string,
   serverId: string,
   config: ZoneQueryConfig = {},
-) =>
-  generated.getListZonesQueryOptions(environmentId, serverId, {
-    query: {
-      queryKey: queryKeys.zones.all(environmentId, serverId),
-      enabled: Boolean(environmentId && serverId) && (config.enabled ?? true),
-      staleTime: 10_000,
+) => {
+  const key = queryKeys.zones.all(environmentId, serverId)
+  return generated.getListZonesQueryOptions(
+    environmentId,
+    serverId,
+    config.cursor ? { cursor: config.cursor } : undefined,
+    {
+      query: {
+        queryKey: config.cursor
+          ? [...key, { cursor: config.cursor, generation: config.generation }]
+          : key,
+        enabled: Boolean(environmentId && serverId) && (config.enabled ?? true),
+        staleTime: config.cursor ? Infinity : 10_000,
+        retry: config.cursor
+          ? false
+          : (failureCount, error) =>
+              !zoneReadUnavailable(error) && failureCount < 1,
+        refetchOnWindowFocus: false,
+        refetchOnReconnect: false,
+        ...(config.cursor ? { meta: { zoneContinuation: true } } : {}),
+      },
     },
-  })
+  )
+}
 
 export const zoneQueryOptions = (
   environmentId: string,
@@ -33,13 +61,21 @@ export const zoneQueryOptions = (
     },
   })
 
-export function useZones(
+export const zoneMetadataQueryOptions = (
   environmentId: string,
   serverId: string,
-  config: ZoneQueryConfig = {},
-) {
-  return useQuery(zonesQueryOptions(environmentId, serverId, config))
-}
+  zoneId: string,
+) =>
+  generated.getGetZoneMetadataQueryOptions(environmentId, serverId, zoneId, {
+    query: {
+      queryKey: [
+        ...queryKeys.zones.detail(environmentId, serverId, zoneId),
+        'metadata',
+      ],
+      enabled: Boolean(environmentId && serverId && zoneId),
+      staleTime: 10_000,
+    },
+  })
 
 export function useZone(
   environmentId: string,
@@ -128,12 +164,57 @@ export function useDeleteRRset() {
   })
 }
 
-export function useNotifyZone() {
+export function useDeleteRecord() {
   const queryClient = useQueryClient()
-  return generated.useNotifyZone({
+  return generated.useDeleteRecord({
     mutation: {
       onSettled: (_result, _error, { environmentId, serverId, zoneId }) =>
         invalidateZones(queryClient, environmentId, serverId, zoneId),
     },
+  })
+}
+
+export function useUpdateRecord() {
+  const queryClient = useQueryClient()
+  return generated.useUpdateRecord({
+    mutation: {
+      onSettled: (_result, _error, { environmentId, serverId, zoneId }) =>
+        invalidateZones(queryClient, environmentId, serverId, zoneId),
+    },
+  })
+}
+
+export function useCreateRecord() {
+  const queryClient = useQueryClient()
+  return generated.useCreateRecord({
+    mutation: {
+      onSettled: (_result, _error, { environmentId, serverId, zoneId }) =>
+        invalidateZones(queryClient, environmentId, serverId, zoneId),
+    },
+  })
+}
+
+const zoneActionRequests = {
+  rectify: generated.rectifyZone,
+  notify: generated.notifyZone,
+  axfr: generated.axfrZone,
+} satisfies Record<generated.DNSAction, typeof generated.notifyZone>
+
+export function useZoneAction() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: ({
+      environmentId,
+      serverId,
+      zoneId,
+      action,
+    }: {
+      environmentId: string
+      serverId: string
+      zoneId: string
+      action: generated.DNSAction
+    }) => zoneActionRequests[action](environmentId, serverId, zoneId),
+    onSettled: (_result, _error, { environmentId, serverId, zoneId }) =>
+      invalidateZones(queryClient, environmentId, serverId, zoneId),
   })
 }

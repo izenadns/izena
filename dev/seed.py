@@ -288,10 +288,14 @@ class Demo:
             server = existing.get(name)
             if server is None:
                 server = self.client.api(path, "POST", {
-                    "name": name, "base_url": url, "server_id": "localhost",
-                    "api_key": self.config["pdns_api_key"],
+                    "name": name,
+                    "connection": {
+                        "provider": "powerdns-authoritative",
+                        "settings": {"base_url": url, "server_id": "localhost"},
+                        "secrets": {"api_key": self.config["pdns_api_key"]},
+                    },
                 })
-            if server["base_url"].rstrip("/") != url.rstrip("/"):
+            if server["settings"]["base_url"].rstrip("/") != url.rstrip("/"):
                 raise RuntimeError(f"Existing demo connection points elsewhere: {name}")
             self.servers[name] = server
             check = self.client.api(path + "/" + server["id"] + "/test", "POST")
@@ -316,7 +320,9 @@ class Demo:
         if name not in self.zones[server]:
             self.zones[server][name] = self.client.api(
                 self.server_path(server) + "/zones", "POST",
-                {"name": name, "kind": kind, "nameservers": nameservers},
+                {"name": name, "kind": kind, "settings": {
+                    "transfer_primaries" if kind == "secondary" else "nameservers": nameservers
+                }},
             )
         zone = self.zones[server][name]
         if zone["kind"] != kind:
@@ -334,7 +340,8 @@ class Demo:
         }]
         rrset = self.client.api(self.zone_path(server, zone) + "/rrsets", "PUT", {
             "name": name, "type": kind, "ttl": ttl, "comments": comments,
-            "records": [{"content": value, "disabled": disabled} for value in values],
+            "records": [{"content": value, **({"options": {"disabled": {"boolean": True}}} if disabled else {})}
+                        for value in values],
         })
         zone["rrsets"].append(rrset)
         self.added_rrsets += 1
@@ -346,7 +353,7 @@ class Demo:
             fields[:2] = [nameserver, "hostmaster.northstar.example."]
             self.client.api(self.zone_path(server, zone) + "/rrsets", "PUT", {
                 "name": zone["name"], "type": "SOA", "ttl": rrset["ttl"],
-                "records": [{"content": " ".join(fields), "disabled": False}],
+                "records": [{"content": " ".join(fields)}],
                 "comments": [],
             })
 
@@ -504,7 +511,7 @@ class Demo:
         path = self.zone_path(server, self.zones[server][zone])
         for value in values:
             body = {"name": owner + "." + zone, "type": "TXT", "ttl": 60,
-                    "records": [{"content": value, "disabled": False}], "comments": []}
+                    "records": [{"content": value}], "comments": []}
             self.client.api(path + "/rrsets", "PUT", body, token=token)
 
     def credentials(self):

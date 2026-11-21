@@ -2,7 +2,7 @@ openapi: 3.1.0
 info:
   title: Izena API
   version: 0.0.0
-  description: Public API for administering Izena and its PowerDNS servers.
+  description: Public API for administering Izena and its authoritative DNS connections.
 servers:
   - url: /api/v1
 security:
@@ -1491,7 +1491,7 @@ paths:
             default: 0
       responses:
         '200':
-          description: A bounded page of authorized PowerDNS servers attached to the environment. Selected-zone access includes its containing server without granting access to sibling zones. Filtering precedes pagination and totals.
+          description: A bounded page of authorized DNS connections attached to the environment. Selected-zone access includes its containing server without granting access to sibling zones. Filtering precedes pagination and totals.
           content:
             application/json:
               schema:
@@ -1552,7 +1552,7 @@ paths:
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
     patch:
       operationId: updateServer
-      description: Updates the name or credentials of an existing connection. Add a new connection to change its API endpoint or PowerDNS server identifier.
+      description: Updates the name or editable settings of an existing connection. Its provider and upstream target are immutable.
       tags: [servers]
       security:
         - browserSession: []
@@ -1585,12 +1585,58 @@ paths:
           dexSession: []
         - serviceAccountBearer: []
       responses:
-        '204': { description: The server connection and its selected-zone grants were removed. PowerDNS state is unchanged. }
+        '204': { description: The server connection and its selected-zone grants were removed. DNS provider state is unchanged. }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /server-providers:
+    get:
+      operationId: listServerProviders
+      tags: [servers]
+      description: List the DNS connection providers installed in Izena and their public configuration fields.
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '200':
+          description: Installed provider descriptions. No connection settings or credentials are returned.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/ServerProvider' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /environments/{environment_id}/servers/{server_id}/capabilities:
+    parameters:
+      - $ref: '#/components/parameters/EnvironmentId'
+      - $ref: '#/components/parameters/ServerId'
+    get:
+      operationId: getServerCapabilities
+      tags: [servers]
+      description: Discover DNS functions implemented for a reachable connection. Requires whole-server visibility. Individual operations also depend on the upstream backend configuration and Izena permissions.
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '200':
+          description: The connector's capabilities for the connection.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServerCapabilities'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
   /environments/{environment_id}/servers/{server_id}/test:
     parameters:
       - $ref: '#/components/parameters/EnvironmentId'
@@ -1625,15 +1671,22 @@ paths:
         - browserSession: []
           dexSession: []
         - serviceAccountBearer: []
+      parameters:
+        - name: limit
+          in: query
+          description: Requested number of zones. A connector that supplies a single complete inventory may return more.
+          schema: { type: integer, minimum: 1, maximum: 50, default: 25 }
+        - name: cursor
+          in: query
+          description: Opaque continuation from the previous page for this connection. Use the same limit.
+          schema: { type: string, minLength: 1, maxLength: 4096 }
       responses:
         '200':
-          description: Current authorized zones from PowerDNS, with effective roles. A server scope includes all its zones; selected-zone scopes include only those exact zones.
+          description: One page of current authorized zones with effective roles. Selected-zone scopes include only those exact zones.
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/Zone'
+                $ref: '#/components/schemas/ZonePage'
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -1657,7 +1710,7 @@ paths:
               $ref: '#/components/schemas/ZoneCreateRequest'
       responses:
         '201':
-          description: The zone created in PowerDNS.
+          description: The zone created at the DNS provider.
           content:
             application/json:
               schema:
@@ -1684,7 +1737,7 @@ paths:
         - serviceAccountBearer: []
       responses:
         '200':
-          description: Current zone state and RRsets from PowerDNS.
+          description: Current zone state and DNS records from the provider.
           content:
             application/json:
               schema:
@@ -1700,11 +1753,8 @@ paths:
     patch:
       operationId: updateZone
       description: >-
-        Update zone kind. Kind-only transitions from native or primary to
-        secondary are unsupported because this operation cannot configure
-        transfer primaries. They return 422 secondary_conversion_unsupported
-        without an upstream mutation. Keeping the kind of an existing secondary
-        is a read-only no-op; its transfer configuration is left untouched.
+        Update the zone kind using the choices advertised for the zone.
+        The provider validates each transition against current upstream state.
         If an accepted update cannot be read back, return 502 (504 on timeout)
         rather than reporting that the update was rejected. Read the current
         zone state before deciding whether to retry.
@@ -1730,6 +1780,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
         '422': { $ref: '#/components/responses/UnprocessableEntity' }
         '502': { $ref: '#/components/responses/BadGateway' }
         '504': { $ref: '#/components/responses/GatewayTimeout' }
@@ -1737,7 +1788,7 @@ paths:
     delete:
       operationId: deleteZone
       description: >-
-        Remove the selected-zone grants before deleting the zone. If PowerDNS
+        Remove the selected-zone grants before deleting the zone. If the DNS provider
         returns an error, the grants stay removed.
       tags: [zones]
       security:
@@ -1745,7 +1796,35 @@ paths:
           dexSession: []
         - serviceAccountBearer: []
       responses:
-        '204': { description: The zone was deleted from PowerDNS. }
+        '204': { description: The zone was deleted from the DNS provider. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/metadata:
+    parameters:
+      - $ref: '#/components/parameters/EnvironmentId'
+      - $ref: '#/components/parameters/ServerId'
+      - $ref: '#/components/parameters/ZoneId'
+    get:
+      operationId: getZoneMetadata
+      tags: [zones]
+      description: Read a zone's current identity and signing configuration without fetching its records.
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '200':
+          description: Current authorized zone metadata from the DNS provider.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ZoneSummary'
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -1774,7 +1853,7 @@ paths:
               $ref: '#/components/schemas/RRsetReplaceRequest'
       responses:
         '200':
-          description: The replaced RRset read back from PowerDNS.
+          description: The replaced RRset read back from the DNS provider.
           content:
             application/json:
               schema:
@@ -1798,11 +1877,157 @@ paths:
         - $ref: '#/components/parameters/RRsetName'
         - $ref: '#/components/parameters/RRsetType'
       responses:
-        '204': { description: The RRset was deleted from PowerDNS. }
+        '204': { description: The RRset was deleted from the DNS provider. }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/records:
+    parameters:
+      - $ref: '#/components/parameters/EnvironmentId'
+      - $ref: '#/components/parameters/ServerId'
+      - $ref: '#/components/parameters/ZoneId'
+    post:
+      operationId: createRecord
+      tags: [records]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DNSRecordInput'
+      responses:
+        '201':
+          description: The individual record created by the DNS provider.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DNSRecord'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/records/{record_id}:
+    parameters:
+      - $ref: '#/components/parameters/EnvironmentId'
+      - $ref: '#/components/parameters/ServerId'
+      - $ref: '#/components/parameters/ZoneId'
+      - $ref: '#/components/parameters/RecordId'
+    put:
+      operationId: updateRecord
+      tags: [records]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DNSRecordInput'
+      responses:
+        '200':
+          description: The individual record updated by the DNS provider.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DNSRecord'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    delete:
+      operationId: deleteRecord
+      tags: [records]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '204': { description: The individual record was deleted from the DNS provider. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/settings:
+    parameters:
+      - $ref: '#/components/parameters/EnvironmentId'
+      - $ref: '#/components/parameters/ServerId'
+      - $ref: '#/components/parameters/ZoneId'
+    get:
+      operationId: getZoneSettings
+      summary: Read connector-provided zone settings.
+      tags: [zones]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      responses:
+        '200':
+          description: Current zone settings.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ZoneSettings'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    patch:
+      operationId: patchZoneSettings
+      summary: Patch connector-provided zone settings.
+      tags: [zones]
+      security:
+        - browserSession: []
+          dexSession: []
+        - serviceAccountBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ZoneSettingsPatch'
+      responses:
+        '200':
+          description: The resulting zone settings.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ZoneSettings'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
         '422': { $ref: '#/components/responses/UnprocessableEntity' }
         '502': { $ref: '#/components/responses/BadGateway' }
         '504': { $ref: '#/components/responses/GatewayTimeout' }
@@ -1875,7 +2100,7 @@ paths:
           dexSession: []
         - serviceAccountBearer: []
       responses:
-        '200': { description: PowerDNS accepted and completed the rectify request synchronously; Izena does not track later DNS convergence., content: { application/json: { schema: { $ref: '#/components/schemas/ActionResult' } } } }
+        '200': { description: The DNS provider accepted and completed the rectify request synchronously; Izena does not track later DNS convergence., content: { application/json: { schema: { $ref: '#/components/schemas/ActionResult' } } } }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -1898,7 +2123,7 @@ paths:
           dexSession: []
         - serviceAccountBearer: []
       responses:
-        '200': { description: PowerDNS accepted the notify request synchronously; NOTIFY delivery and later convergence are not tracked by Izena., content: { application/json: { schema: { $ref: '#/components/schemas/ActionResult' } } } }
+        '200': { description: The DNS provider accepted the notify request synchronously; NOTIFY delivery and later convergence are not tracked by Izena., content: { application/json: { schema: { $ref: '#/components/schemas/ActionResult' } } } }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -1921,7 +2146,7 @@ paths:
           dexSession: []
         - serviceAccountBearer: []
       responses:
-        '200': { description: PowerDNS accepted the AXFR request synchronously. Izena does not track transfer completion., content: { application/json: { schema: { $ref: '#/components/schemas/ActionResult' } } } }
+        '200': { description: The DNS provider accepted the AXFR request synchronously. Izena does not track transfer completion., content: { application/json: { schema: { $ref: '#/components/schemas/ActionResult' } } } }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -2192,6 +2417,11 @@ components:
       in: path
       required: true
       schema: { type: string, minLength: 1, maxLength: 255 }
+    RecordId:
+      name: record_id
+      in: path
+      required: true
+      schema: { type: string, minLength: 1, maxLength: 255 }
     RRsetName:
       name: name
       in: query
@@ -2317,13 +2547,13 @@ components:
       description: The requested state conflicts with existing state.
       content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
     UnprocessableEntity:
-      description: PowerDNS rejected the requested operation or does not support it. Problem detail includes the upstream rejection reason when available.
+      description: The DNS provider rejected the requested operation or does not support it. Problem detail includes the upstream rejection reason when available.
       content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
     BadGateway:
-      description: PowerDNS authentication failed or the upstream returned an error.
+      description: DNS provider authentication failed or the upstream returned an error.
       content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
     GatewayTimeout:
-      description: The PowerDNS operation exceeded its deadline.
+      description: The DNS provider operation exceeded its deadline.
       content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
     ServiceUnavailable:
       description: A required project-owned dependency is unavailable.
@@ -2711,7 +2941,7 @@ components:
     ZoneGrantTarget:
       type: object
       additionalProperties: false
-      description: One exact PowerDNS connection and opaque zone identifier within the environment.
+      description: One exact DNS provider connection and opaque zone identifier within the environment.
       required: [server_id, zone_id]
       properties:
         server_id: { type: string, format: uuid }
@@ -2795,7 +3025,7 @@ components:
         environment_id: { type: string, format: uuid }
         role: { type: string, enum: [owner, admin, operator, viewer] }
         server_id: { type: string, format: uuid, description: Select one server; omit it for an environment-wide grant. }
-        zone_id: { type: string, minLength: 1, maxLength: 255, description: Exact PowerDNS zone within server_id. Omit for every zone on that server. Selected-zone owner grants are not supported. }
+        zone_id: { type: string, minLength: 1, maxLength: 255, description: Exact DNS provider zone within server_id. Omit for every zone on that server. Selected-zone owner grants are not supported. }
     PersonalToken:
       type: object
       additionalProperties: false
@@ -2859,23 +3089,26 @@ components:
     Server:
       type: object
       additionalProperties: false
-      required: [id, environment_id, name, base_url, server_id, api_key_configured, created_at, updated_at]
+      required: [id, environment_id, name, provider, provider_name, settings, configured_fields, credential_configured, created_at, updated_at]
       properties:
         id: { type: string, format: uuid }
         environment_id: { type: string, format: uuid }
         name: { type: string, minLength: 1, maxLength: 200 }
-        base_url:
-          type: string
-          format: uri
-          maxLength: 2048
-          description: PowerDNS origin with an optional reverse proxy prefix. Do not include /api/v1; Izena appends the API path.
-        server_id: { type: string, minLength: 1, maxLength: 255 }
         role:
           type: string
           enum: [owner, admin, operator, viewer]
           description: Effective whole-server role on read/list responses. Absent when visible only through selected-zone access.
-        api_key_configured: { type: boolean }
-        ca_bundle_configured: { type: boolean }
+        provider: { type: string }
+        provider_name: { type: string }
+        configured_fields:
+          type: array
+          description: Provider field keys currently set, including write-only fields. Values are never included here.
+          items: { type: string }
+        settings:
+          type: object
+          description: Non-secret settings whose provider fields allow reading.
+          additionalProperties: { type: string }
+        credential_configured: { type: boolean }
         discovered_daemon_type: { type: [string, 'null'], maxLength: 100 }
         discovered_version: { type: [string, 'null'], maxLength: 100 }
         last_test_status:
@@ -2908,44 +3141,65 @@ components:
           type: integer
           format: int32
           minimum: 0
+    ServerProvider:
+      type: object
+      additionalProperties: false
+      required: [id, name, fields]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        fields:
+          type: array
+          items: { $ref: '#/components/schemas/ServerProviderField' }
+    ServerProviderField:
+      type: object
+      additionalProperties: false
+      required: [key, label, input, required, secret, write_only, editable]
+      properties:
+        key: { type: string, pattern: '^[a-z][a-z0-9_]*$' }
+        label: { type: string }
+        input: { type: string, enum: [text, url, password, textarea] }
+        required: { type: boolean }
+        secret: { type: boolean }
+        write_only: { type: boolean }
+        editable: { type: boolean }
+        default_value: { type: string }
+        placeholder: { type: string }
+        description: { type: string }
+        max_length: { type: integer, minimum: 1 }
+        clear_label: { type: string }
+        clear_description: { type: string }
+    ServerConnectionConfiguration:
+      type: object
+      additionalProperties: false
+      required: [provider]
+      properties:
+        provider:
+          type: string
+          minLength: 1
+          maxLength: 100
+          description: An installed provider ID. The provider of an existing connection is immutable.
+        settings:
+          type: object
+          additionalProperties: { type: string, maxLength: 65536 }
+        secrets:
+          type: object
+          writeOnly: true
+          additionalProperties: { type: string, maxLength: 65536 }
     ServerCreateRequest:
       type: object
       additionalProperties: false
-      required: [name, base_url, server_id, api_key]
+      required: [name, connection]
       properties:
         name: { type: string, minLength: 1, maxLength: 200 }
-        base_url:
-          type: string
-          format: uri
-          maxLength: 2048
-          description: PowerDNS origin with an optional reverse proxy prefix. Do not include /api/v1; Izena appends the API path.
-        server_id: { type: string, minLength: 1, maxLength: 255 }
-        api_key:
-          type: string
-          minLength: 1
-          maxLength: 4096
-          writeOnly: true
-          format: password
-        ca_bundle_pem:
-          type: string
-          maxLength: 65536
-          writeOnly: true
+        connection: { $ref: '#/components/schemas/ServerConnectionConfiguration' }
     ServerPatch:
       type: object
       additionalProperties: false
       minProperties: 1
       properties:
         name: { type: string, minLength: 1, maxLength: 200 }
-        api_key:
-          type: string
-          minLength: 1
-          maxLength: 4096
-          writeOnly: true
-          format: password
-        ca_bundle_pem:
-          type: string
-          maxLength: 65536
-          writeOnly: true
+        connection: { $ref: '#/components/schemas/ServerConnectionConfiguration' }
     ServerTestResult:
       type: object
       additionalProperties: false
@@ -2956,40 +3210,336 @@ components:
         detail: { type: [string, 'null'], maxLength: 1000 }
         daemon_type: { type: [string, 'null'], maxLength: 100 }
         version: { type: [string, 'null'], maxLength: 100 }
+    DNSAction:
+      type: string
+      enum: [rectify, notify, axfr]
+    DNSSECCapabilities:
+      type: object
+      additionalProperties: false
+      required: [inspect, signing, key_metadata]
+      properties:
+        inspect: { type: boolean }
+        key_metadata: { type: boolean, description: Public key metadata is available. }
+        signing:
+          type: string
+          enum: [supported, unsupported, unknown]
+          description: Signing capability reported by the connector. Unknown means the upstream API has not established whether signing can be changed for this target.
+    ServerCapabilities:
+      type: object
+      additionalProperties: false
+      required: [provider, zone_kinds, record_types, custom_record_types, dnssec, actions]
+      properties:
+        provider: { type: string }
+        record_model:
+          type: string
+          enum: [rrsets, records]
+          description: Whether the provider addresses records by owner and type or by individual ID.
+        zone_kinds:
+          type: array
+          description: Zone kinds and creation fields offered by the connector.
+          items: { $ref: '#/components/schemas/ZoneKindOption' }
+        record_types:
+          type: array
+          description: Named types offered by the connector for general DNS record creation.
+          items: { type: string }
+        custom_record_types: { type: boolean }
+        dnssec: { $ref: '#/components/schemas/DNSSECCapabilities' }
+        actions:
+          type: array
+          description: Actions implemented by the connector. Applicability is reported on the individual zone.
+          items: { $ref: '#/components/schemas/DNSAction' }
+    ZoneKindOption:
+      type: object
+      additionalProperties: false
+      required: [id, label, fields]
+      properties:
+        id: { type: string, minLength: 1, maxLength: 100 }
+        label: { type: string }
+        fields:
+          type: array
+          items: { $ref: '#/components/schemas/ZoneCreationField' }
+    ZoneCreationField:
+      type: object
+      additionalProperties: false
+      required: [key, label, required]
+      properties:
+        key: { type: string, pattern: '^[a-z][a-z0-9_]*$' }
+        label: { type: string }
+        description: { type: string }
+        placeholder: { type: string }
+        required: { type: boolean }
+    ZoneCapabilities:
+      type: object
+      additionalProperties: false
+      required: [record_model, update_zone_kinds, delete_zone, record_types, custom_record_types, managed_record_types, write_rrsets, edit_soa, record_comments, view_soa, dnssec, actions]
+      properties:
+        record_model:
+          type: string
+          enum: [rrsets, records]
+          description: How the connector addresses records in this zone, including read-only zones.
+        update_zone_kinds:
+          type: array
+          description: Zone kinds available for a kind-only update of this zone.
+          items: { type: string }
+        delete_zone:
+          type: boolean
+          description: The connector supports deleting this particular zone.
+        record_types:
+          type: array
+          description: Named types offered by the connector for general DNS record creation.
+          items: { type: string }
+        custom_record_types: { type: boolean }
+        managed_record_types:
+          type: array
+          description: Types reserved from the general DNS record editor.
+          items: { type: string }
+        write_rrsets: { type: boolean }
+        write_records: { type: boolean }
+        ttl: { $ref: '#/components/schemas/TTLCapabilities' }
+        settings:
+          type: array
+          items: { $ref: '#/components/schemas/ZoneSettingField' }
+        record_options:
+          type: array
+          items: { $ref: '#/components/schemas/RecordOption' }
+        view_soa:
+          type: boolean
+          description: The connector provides the apex SOA in the zone detail's record inventory, including published records.
+        edit_soa: { type: boolean }
+        record_comments: { type: boolean }
+        max_record_comments:
+          type: integer
+          minimum: 1
+          description: Provider limit per individual record or RRset, when lower than the API limit.
+        dnssec: { $ref: '#/components/schemas/DNSSECCapabilities' }
+        actions:
+          type: array
+          items: { $ref: '#/components/schemas/DNSAction' }
+    TTLCapabilities:
+      type: object
+      additionalProperties: false
+      required: [automatic]
+      properties:
+        minimum: { type: integer, format: int64, minimum: 0 }
+        maximum: { type: integer, format: int64, minimum: 0 }
+        automatic: { type: boolean }
+    ZoneSettingField:
+      type: object
+      additionalProperties: false
+      required: [key, label, kind, read_only, resettable]
+      properties:
+        key: { type: string, pattern: '^[a-z][a-z0-9_]*$' }
+        label: { type: string }
+        description: { type: string }
+        kind: { type: string, enum: [string, boolean, integer, string_list, enum] }
+        read_only: { type: boolean }
+        resettable: { type: boolean }
+        options:
+          type: array
+          items: { $ref: '#/components/schemas/RecordOptionChoice' }
+    ZonePage:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/Zone' }
+        next_cursor:
+          type: string
+          description: Continuation for the next page, omitted at the end of the inventory.
+    ZoneSummary:
+      type: object
+      additionalProperties: false
+      required: [id, name, kind, role]
+      properties:
+        id: { type: string, minLength: 1, maxLength: 255, description: Opaque DNS provider zone identifier. }
+        name: { type: string, minLength: 1, maxLength: 255 }
+        kind: { type: string, minLength: 1, maxLength: 100 }
+        role: { type: string, enum: [owner, admin, operator, viewer] }
+        serial: { type: [integer, 'null'], format: int64, minimum: 0 }
+        dnssec: { type: [boolean, 'null'], description: The provider's signing configuration. }
+        dnssec_unavailable: { type: boolean, description: The connector could read the zone but could not read its signing configuration. }
     Zone:
       type: object
       additionalProperties: false
       required: [id, name, kind, rrsets]
       properties:
-        id: { type: string, minLength: 1, maxLength: 255, description: Opaque PowerDNS zone identifier. }
+        id: { type: string, minLength: 1, maxLength: 255, description: Opaque DNS provider zone identifier. }
         name: { type: string, minLength: 1, maxLength: 255 }
-        kind: { type: string, enum: [native, primary, secondary] }
+        kind: { type: string, minLength: 1, maxLength: 100 }
         role:
           type: string
           enum: [owner, admin, operator, viewer]
           description: Effective role on read/list responses, combining current environment, server and selected-zone grants within credential scope.
         serial: { type: [integer, 'null'], format: int64, minimum: 0 }
-        dnssec: { type: [boolean, 'null'], description: 'Current PowerDNS zone signing configuration when reported. Missing or null means unknown, not unsigned. This is not proof of active keys or valid signatures; use the DNSSEC operation for key diagnostics.' }
+        dnssec:
+          type: [boolean, 'null']
+          description: The provider's signing configuration. Zone inventories include it for zones that support DNSSEC inspection. The DNSSEC operation reports live signing and key details.
+        dnssec_unavailable:
+          type: boolean
+          description: The connector could read the zone but could not read its signing configuration.
+        capabilities: { $ref: '#/components/schemas/ZoneCapabilities', description: Connector capabilities included when reading an individual zone. }
         rrsets:
           type: array
           items: { $ref: '#/components/schemas/RRset' }
+        records:
+          type: array
+          description: Individual records when the provider uses record IDs. Present on zone detail, including when empty.
+          items: { $ref: '#/components/schemas/DNSRecord' }
+        dnssec_details: { $ref: '#/components/schemas/DNSSEC', description: Public status and key details read with the zone. }
+        published_rrsets:
+          type: array
+          description: Read-only published values supplied by the connector alongside stored records.
+          items: { $ref: '#/components/schemas/PublishedRRset' }
+        record_inventory_incomplete:
+          type: boolean
+          description: Some expected records could not be read.
+    PublishedRRset:
+      type: object
+      additionalProperties: false
+      required: [name, type, records]
+      properties:
+        name: { type: string }
+        type: { type: string }
+        ttl: { type: integer, format: int64, minimum: 0 }
+        records:
+          type: array
+          items: { type: string }
     ZoneCreateRequest:
       type: object
       additionalProperties: false
       required: [name, kind]
       properties:
         name: { type: string, minLength: 1, maxLength: 255 }
-        kind: { type: string, enum: [native, primary, secondary] }
-        nameservers:
+        kind: { type: string, minLength: 1, maxLength: 100 }
+        settings:
+          type: object
+          maxProperties: 32
+          description: Creation values keyed by the fields advertised for the selected zone kind.
+          additionalProperties:
+            type: array
+            maxItems: 32
+            items: { type: string, minLength: 1, maxLength: 255 }
+    ZoneSettings:
+      type: object
+      additionalProperties: false
+      required: [values]
+      properties:
+        values:
+          type: object
+          description: Live settings keyed by the advertised field. Unset values are omitted.
+          additionalProperties: { $ref: '#/components/schemas/RecordOptionValue' }
+    ZoneSettingsPatch:
+      type: object
+      additionalProperties: false
+      properties:
+        set:
+          type: object
+          maxProperties: 32
+          additionalProperties: { $ref: '#/components/schemas/RecordOptionValue' }
+        reset:
           type: array
           maxItems: 32
-          items: { type: string, minLength: 1, maxLength: 255 }
+          uniqueItems: true
+          items: { type: string }
     ZonePatch:
       type: object
       additionalProperties: false
       required: [kind]
       properties:
-        kind: { type: string, enum: [native, primary, secondary] }
+        kind: { type: string, minLength: 1, maxLength: 100 }
+    RecordOption:
+      type: object
+      additionalProperties: false
+      required: [key, label, kind, read_only]
+      properties:
+        key: { type: string }
+        label: { type: string }
+        description: { type: string }
+        kind:
+          type: string
+          enum: [string, boolean, integer, string_list, enum]
+        read_only: { type: boolean }
+        create: { $ref: '#/components/schemas/RecordOptionCreation' }
+        requires_automatic_ttl:
+          type: boolean
+          description: The boolean setting value that requires a provider-managed TTL.
+        options:
+          type: array
+          items:
+            $ref: '#/components/schemas/RecordOptionChoice'
+    RecordOptionCreation:
+      type: object
+      additionalProperties: false
+      required: [default]
+      properties:
+        types:
+          type: array
+          items: { type: string }
+        exclude_types:
+          type: array
+          items: { type: string }
+        default: { $ref: '#/components/schemas/RecordOptionValue' }
+    RecordOptionChoice:
+      type: object
+      additionalProperties: false
+      required: [value, label]
+      properties:
+        value: { type: string }
+        label: { type: string }
+    RecordOptionValue:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      maxProperties: 1
+      properties:
+        string: { type: string }
+        boolean: { type: boolean }
+        integer: { type: integer, format: int64 }
+        string_list:
+          type: array
+          items: { type: string }
+    DNSRecord:
+      type: object
+      additionalProperties: false
+      required: [id, name, type, ttl, content, comments]
+      properties:
+        id: { type: string, minLength: 1, maxLength: 255, description: Opaque provider record identifier within the zone. }
+        name: { type: string, minLength: 1, maxLength: 255 }
+        type: { type: string, minLength: 1, maxLength: 64 }
+        ttl: { type: integer, format: int64, minimum: 0, maximum: 2147483647 }
+        automatic_ttl:
+          type: boolean
+          description: Use the provider's automatic TTL. Set ttl to zero when enabled.
+        content: { type: string, minLength: 1, maxLength: 65535 }
+        disabled: { type: boolean, description: Omitted when the connector cannot report serving state. }
+        comments:
+          type: array
+          maxItems: 10000
+          items: { $ref: '#/components/schemas/RRsetComment' }
+        options:
+          type: object
+          additionalProperties: { $ref: '#/components/schemas/RecordOptionValue' }
+    DNSRecordInput:
+      type: object
+      additionalProperties: false
+      required: [name, type, ttl, content, comments]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 255 }
+        type: { type: string, minLength: 1, maxLength: 64 }
+        ttl: { type: integer, format: int64, minimum: 0, maximum: 2147483647 }
+        automatic_ttl:
+          type: boolean
+          description: Use the provider's automatic TTL. Set ttl to zero when enabled.
+        content: { type: string, minLength: 1, maxLength: 65535 }
+        comments:
+          type: array
+          maxItems: 10000
+          items: { $ref: '#/components/schemas/RRsetComment' }
+        options:
+          type: object
+          additionalProperties: { $ref: '#/components/schemas/RecordOptionValue' }
     RRset:
       type: object
       additionalProperties: false
@@ -2998,6 +3548,9 @@ components:
         name: { type: string, minLength: 1, maxLength: 255 }
         type: { type: string, minLength: 1, maxLength: 64 }
         ttl: { type: integer, format: int64, minimum: 0, maximum: 2147483647 }
+        automatic_ttl:
+          type: boolean
+          description: Uses provider-managed TTL. Send zero seconds when enabling this mode.
         records:
           type: array
           maxItems: 10000
@@ -3014,11 +3567,14 @@ components:
         name: { type: string, minLength: 1, maxLength: 255 }
         type: { type: string, minLength: 1, maxLength: 64 }
         ttl: { type: integer, format: int64, minimum: 0, maximum: 2147483647 }
+        automatic_ttl:
+          type: boolean
+          description: Uses provider-managed TTL. Send zero seconds when enabling this mode.
         records:
           type: array
           minItems: 1
           maxItems: 10000
-          items: { $ref: '#/components/schemas/RRsetRecord' }
+          items: { $ref: '#/components/schemas/RRsetRecordInput' }
         comments:
           type: array
           maxItems: 10000
@@ -3026,10 +3582,22 @@ components:
     RRsetRecord:
       type: object
       additionalProperties: false
-      required: [content, disabled]
+      required: [content]
       properties:
         content: { type: string, minLength: 1, maxLength: 65535 }
-        disabled: { type: boolean }
+        disabled: { type: boolean, description: Omitted when the connector cannot report serving state. }
+        options:
+          type: object
+          additionalProperties: { $ref: '#/components/schemas/RecordOptionValue' }
+    RRsetRecordInput:
+      type: object
+      additionalProperties: false
+      required: [content]
+      properties:
+        content: { type: string, minLength: 1, maxLength: 65535 }
+        options:
+          type: object
+          additionalProperties: { $ref: '#/components/schemas/RecordOptionValue' }
     RRsetComment:
       type: object
       additionalProperties: false
@@ -3041,14 +3609,16 @@ components:
     DNSSEC:
       type: object
       additionalProperties: false
-      required: [enabled]
+      required: [enabled, keys_complete]
       properties:
-        enabled: { type: boolean }
-        active: { type: boolean }
+        enabled: { type: boolean, description: Whether signing is configured. }
+        active: { type: boolean, description: Whether the zone is serving signatures. Omitted when unknown. }
+        delegated: { type: boolean, description: Whether the delegation DS is present. Omitted when unknown. }
+        keys_complete: { type: boolean, description: The connector returned the complete public key inventory. }
         keys:
           type: array
           description: >-
-            Public DNSSEC key metadata reported by PowerDNS. Private key
+            Public DNSSEC key metadata reported by the DNS provider. Private key
             material is never returned by this API.
           items:
             $ref: '#/components/schemas/DNSSECKey'
@@ -3087,7 +3657,7 @@ components:
         ds:
           type: array
           maxItems: 8
-          description: DS records generated by PowerDNS for this key.
+          description: DS records generated by the DNS provider for this key.
           items:
             type: string
             maxLength: 2048
@@ -3164,7 +3734,6 @@ components:
         resource_id: { type: [string, 'null'], maxLength: 255 }
         server_id: { type: [string, 'null'], format: uuid }
         server_name: { type: [string, 'null'], maxLength: 200 }
-        server_slug: { type: [string, 'null'], maxLength: 255 }
         service_account_id: { type: [string, 'null'], format: uuid }
         service_account_name: { type: [string, 'null'], maxLength: 200 }
         user_name: { type: [string, 'null'], maxLength: 200 }

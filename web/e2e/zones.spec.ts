@@ -1,4 +1,4 @@
-import { openZoneActions } from './helpers/zone-actions'
+import { zoneCapabilities } from './helpers/dns-capabilities'
 import { expect, test } from '@playwright/test'
 import {
   environmentId,
@@ -7,6 +7,7 @@ import {
   session,
 } from './helpers/application'
 import { mockEnvironmentCatalog } from './helpers/environment-catalog'
+import { openZoneActions } from './helpers/zone-actions'
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off' })
 test.beforeEach(async ({ page }) => mockApplicationReads(page))
@@ -29,6 +30,7 @@ test.describe('PowerDNS zone administration', () => {
       id: zoneId,
       name: 'example.test.',
       kind: 'native',
+      capabilities: zoneCapabilities('native'),
       serial: 12,
       rrsets: [
         {
@@ -58,10 +60,14 @@ test.describe('PowerDNS zone administration', () => {
             id: serverId,
             environment_id: environmentId,
             name: 'Primary DNS',
-            base_url: 'https://dns.example.test',
-            server_id: 'localhost',
-            api_key_configured: true,
-            ca_bundle_configured: false,
+            provider: 'powerdns-authoritative',
+            provider_name: 'PowerDNS Authoritative',
+            settings: {
+              base_url: 'https://dns.example.test',
+              server_id: 'localhost',
+            },
+            credential_configured: true,
+            configured_fields: ['base_url', 'server_id', 'api_key'],
             last_test_status: 'passed',
             last_test_code: 'ok',
             last_tested_at: '2026-01-01T00:00:00Z',
@@ -72,7 +78,7 @@ test.describe('PowerDNS zone administration', () => {
     )
     await page.route(
       `**/api/v1/environments/${environmentId}/servers/${serverId}/zones`,
-      (route) => route.fulfill({ json: [zone] }),
+      (route) => route.fulfill({ json: { items: [zone] } }),
     )
     await page.route(
       `**/api/v1/environments/${environmentId}/servers/${serverId}/zones/${encodeURIComponent(zoneId)}`,
@@ -87,9 +93,7 @@ test.describe('PowerDNS zone administration', () => {
           const body = route.request().postDataJSON() as {
             records: { content: string }[]
           }
-          expect(body.records).toEqual([
-            { content: '192.0.2.10', disabled: false },
-          ])
+          expect(body.records).toEqual([{ content: '192.0.2.10' }])
           const replaced = {
             ...zone.rrsets[0]!,
             records: [{ content: '192.0.2.10', disabled: false }],
@@ -119,7 +123,7 @@ test.describe('PowerDNS zone administration', () => {
     await page.getByRole('button', { name: 'Delete RRset' }).last().click()
     await expect.poll(() => rrsetDeleted).toBe(true)
     await expect(
-      page.getByText('PowerDNS reports no RRsets in this zone.'),
+      page.getByText('The provider reports no RRsets in this zone.'),
     ).toBeVisible()
   })
 
@@ -134,13 +138,14 @@ test.describe('PowerDNS zone administration', () => {
       role: 'owner',
     }
     let submitted: {
-      records: { content: string; disabled: boolean }[]
+      records: { content: string; options?: unknown }[]
     } | null = null
     const zone = {
       role: 'owner',
       id: zoneId,
       name: zoneId,
       kind: 'native',
+      capabilities: zoneCapabilities('native'),
       serial: 12,
       rrsets: [
         {
@@ -149,7 +154,11 @@ test.describe('PowerDNS zone administration', () => {
           ttl: 300,
           records: [
             { content: '192.0.2.10', disabled: false },
-            { content: '192.0.2.11', disabled: true },
+            {
+              content: '192.0.2.11',
+              disabled: true,
+              options: { disabled: { boolean: true } },
+            },
           ],
           comments: [],
         },
@@ -168,10 +177,14 @@ test.describe('PowerDNS zone administration', () => {
             id: serverId,
             environment_id: environmentId,
             name: 'Primary DNS',
-            base_url: 'https://dns.example.test',
-            server_id: 'localhost',
-            api_key_configured: true,
-            ca_bundle_configured: false,
+            provider: 'powerdns-authoritative',
+            provider_name: 'PowerDNS Authoritative',
+            settings: {
+              base_url: 'https://dns.example.test',
+              server_id: 'localhost',
+            },
+            credential_configured: true,
+            configured_fields: ['base_url', 'server_id', 'api_key'],
             last_test_status: 'passed',
             last_test_code: 'ok',
             last_tested_at: '2026-01-01T00:00:00Z',
@@ -182,7 +195,7 @@ test.describe('PowerDNS zone administration', () => {
     )
     await page.route(
       `**/api/v1/environments/${environmentId}/servers/${serverId}/zones`,
-      (route) => route.fulfill({ json: [zone] }),
+      (route) => route.fulfill({ json: { items: [zone] } }),
     )
     await page.route(
       `**/api/v1/environments/${environmentId}/servers/${serverId}/zones/${encodeURIComponent(zoneId)}`,
@@ -200,15 +213,15 @@ test.describe('PowerDNS zone administration', () => {
       `/environments/${environmentId}/zones?server=${encodeURIComponent(serverId)}&zone=${encodeURIComponent(zoneId)}`,
     )
     await page.getByRole('button', { name: 'Edit', exact: true }).click()
-    await expect(page.locator('input[type="checkbox"]').nth(1)).toBeChecked()
+    await expect(page.getByRole('checkbox', { name: 'Disabled' })).toBeChecked()
     const replaceButton = page.getByRole('button', { name: 'Replace RRset' })
     await replaceButton.click()
 
     await expect
       .poll(() => submitted?.records)
       .toEqual([
-        { content: '192.0.2.10', disabled: false },
-        { content: '192.0.2.11', disabled: true },
+        { content: '192.0.2.10' },
+        { content: '192.0.2.11', options: { disabled: { boolean: true } } },
       ])
   })
 
@@ -229,6 +242,7 @@ test.describe('PowerDNS zone administration', () => {
       id: zoneId,
       name: zoneId,
       kind: 'native' as const,
+      capabilities: zoneCapabilities('native'),
       serial: 12,
       rrsets: [
         {
@@ -262,10 +276,14 @@ test.describe('PowerDNS zone administration', () => {
                 id: serverId,
                 environment_id: environmentId,
                 name: 'Primary DNS',
-                base_url: 'https://dns.example.test',
-                server_id: 'localhost',
-                api_key_configured: true,
-                ca_bundle_configured: false,
+                provider: 'powerdns-authoritative',
+                provider_name: 'PowerDNS Authoritative',
+                settings: {
+                  base_url: 'https://dns.example.test',
+                  server_id: 'localhost',
+                },
+                credential_configured: true,
+                configured_fields: ['base_url', 'server_id', 'api_key'],
                 last_test_status: 'passed',
                 last_test_code: 'ok',
                 last_tested_at: '2026-01-01T00:00:00Z',
@@ -288,10 +306,14 @@ test.describe('PowerDNS zone administration', () => {
             id: serverId,
             environment_id: environmentId,
             name: 'Primary DNS',
-            base_url: 'https://dns.example.test',
-            server_id: 'localhost',
-            api_key_configured: true,
-            ca_bundle_configured: false,
+            provider: 'powerdns-authoritative',
+            provider_name: 'PowerDNS Authoritative',
+            settings: {
+              base_url: 'https://dns.example.test',
+              server_id: 'localhost',
+            },
+            credential_configured: true,
+            configured_fields: ['base_url', 'server_id', 'api_key'],
             last_test_status: 'passed',
             last_test_code: 'ok',
             last_tested_at: '2026-01-01T00:00:00Z',
@@ -302,7 +324,8 @@ test.describe('PowerDNS zone administration', () => {
     )
     await page.route(
       `**/api/v1/environments/${environmentId}/servers/${serverId}/zones`,
-      (route) => route.fulfill({ json: zoneExists ? [currentZone] : [] }),
+      (route) =>
+        route.fulfill({ json: { items: zoneExists ? [currentZone] : [] } }),
     )
     await page.route(
       `**/api/v1/environments/${environmentId}/servers/${serverId}/zones/${encodeURIComponent(zoneId)}`,

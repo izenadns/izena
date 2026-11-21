@@ -92,9 +92,9 @@ func TestUserLifecycleUsesPostgreSQLAndOpenFGA(t *testing.T) {
 		}
 		serverID := uuid.New()
 		target := authz.ZoneTarget{ServerID: serverID.String(), ZoneID: "selected.example."}
-		if _, err := projectPool.CreatePDNSServer(ctx, db.PDNSServerRecord{
-			ID: serverID, EnvironmentID: environmentID, Name: "Primary", BaseURL: "https://dns.example.test", ServerID: "localhost",
-			APIKeyNonce: []byte{1}, APIKeyCiphertext: []byte{1}, CreatedAt: now, UpdatedAt: now, ConfigurationUpdatedAt: now,
+		if _, err := projectPool.CreateServer(ctx, db.ServerRecord{
+			ID: serverID, EnvironmentID: environmentID, Name: "Primary", ProviderID: "powerdns-authoritative", TargetKey: "fixture", Settings: map[string]string{"base_url": "https://dns.example.test", "server_id": "localhost"},
+			EncryptedSecrets: map[string]db.ServerSecret{"api_key": {Version: 1, Nonce: []byte{1}, Ciphertext: []byte{1}}}, CreatedAt: now, UpdatedAt: now, ConfigurationUpdatedAt: now,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -103,7 +103,7 @@ func TestUserLifecycleUsesPostgreSQLAndOpenFGA(t *testing.T) {
 		}
 		t.Cleanup(func() {
 			_ = authorization.DeleteEnvironmentGrant(ctx, firstPrincipal, authz.RelationAdmin, environmentID.String(), []authz.ZoneTarget{target})
-			_ = projectPool.DeletePDNSServer(ctx, environmentID, serverID)
+			_ = projectPool.DeleteServer(ctx, environmentID, serverID)
 			_ = projectPool.DeleteEnvironment(ctx, environmentID)
 		})
 		authorizer, err := authz.NewRequestAuthorizer(authorization, directory, projectPool.ActiveAPIToken, nil)
@@ -147,7 +147,7 @@ func TestUserLifecycleUsesPostgreSQLAndOpenFGA(t *testing.T) {
 		if value, err := environments.Get(ctx, credential, environmentID); err != nil || value.Role != "" {
 			t.Fatalf("credential ancestor = %+v, %v; want visible without environment role", value, err)
 		}
-		if err := projectPool.DeletePDNSServer(ctx, environmentID, serverID); err != nil {
+		if err := projectPool.DeleteServer(ctx, environmentID, serverID); err != nil {
 			t.Fatal(err)
 		}
 		choices, err = environments.List(ctx, credential, "", 100, 0)

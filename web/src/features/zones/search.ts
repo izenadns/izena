@@ -9,7 +9,7 @@ import {
 export type DnsSearch = PaginationSearch & {
   zoneQ: string
   serverFilter: string
-  kind: 'all' | 'native' | 'primary' | 'secondary'
+  kind: string
   q: string
   type: string
   category: string
@@ -34,11 +34,7 @@ export function parseDnsSearch(search: Record<string, unknown>): DnsSearch {
     ...parsePaginationSearch(search),
     zoneQ: searchText(search.zoneQ),
     serverFilter: searchText(search.serverFilter) || 'all',
-    kind: searchChoice(
-      search.kind,
-      ['all', 'native', 'primary', 'secondary'] as const,
-      'all',
-    ),
+    kind: searchText(search.kind) || 'all',
     q: searchText(search.q),
     type: searchText(search.type) || 'all',
     category: searchText(search.category) || 'all',

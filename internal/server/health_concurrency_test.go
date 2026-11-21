@@ -10,47 +10,47 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/pdns"
 )
 
 type healthClient struct {
 	serverTestClient
-	probe func(context.Context) (pdns.Profile, error)
+	probe func(context.Context) (connector.Profile, error)
 }
 
-func healthProbeFunc(probe func(context.Context) (pdns.Profile, error)) Client {
+func healthProbeFunc(probe func(context.Context) (connector.Profile, error)) connector.Client {
 	return &healthClient{probe: probe}
 }
-func (f *healthClient) Probe(ctx context.Context) (pdns.Profile, error) { return f.probe(ctx) }
+func (f *healthClient) Probe(ctx context.Context) (connector.Profile, error) { return f.probe(ctx) }
 
 type concurrentHealthStore struct {
 	*serverTestStore
 	mu sync.Mutex
 }
 
-func (s *concurrentHealthStore) PDNSServerByID(ctx context.Context, id uuid.UUID) (db.PDNSServerRecord, error) {
+func (s *concurrentHealthStore) ServerByID(ctx context.Context, id uuid.UUID) (db.ServerRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.serverTestStore.PDNSServerByID(ctx, id)
+	return s.serverTestStore.ServerByID(ctx, id)
 }
-func (s *concurrentHealthStore) UpdatePDNSServerDiagnostics(ctx context.Context, record db.PDNSServerRecord, expected db.PDNSServerDiagnosticsRevision) (db.PDNSServerRecord, error) {
+func (s *concurrentHealthStore) UpdateServerDiagnostics(ctx context.Context, record db.ServerRecord, expected db.ServerDiagnosticsRevision) (db.ServerRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := ctx.Err(); err != nil {
-		return db.PDNSServerRecord{}, err
+		return db.ServerRecord{}, err
 	}
-	return s.serverTestStore.UpdatePDNSServerDiagnostics(ctx, record, expected)
+	return s.serverTestStore.UpdateServerDiagnostics(ctx, record, expected)
 }
 
-func newHealthFixture(t *testing.T, count int) (*Service, *concurrentHealthStore, []db.PDNSServerRecord) {
+func newHealthFixture(t *testing.T, count int) (*Service, *concurrentHealthStore, []db.ServerRecord) {
 	t.Helper()
 	store := &concurrentHealthStore{serverTestStore: &serverTestStore{}}
 	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{})
-	records := make([]db.PDNSServerRecord, 0, count)
+	records := make([]db.ServerRecord, 0, count)
 	for index := range count {
-		created, err := service.Create(context.Background(), authz.User("user"), uuid.New(), CreateInput{Name: uuid.NewString(), BaseURL: "https://dns.example.test", ServerID: "localhost", APIKey: "request-only-value"})
+		created, err := service.Create(context.Background(), authz.User("user"), uuid.New(), powerDNSCreate(uuid.NewString(), "https://dns.example.test", "localhost", "request-only-value"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -62,11 +62,10 @@ func newHealthFixture(t *testing.T, count int) (*Service, *concurrentHealthStore
 	}
 	// Re-encrypt for the stable test UUIDs: credential AAD includes connection ID.
 	for index := range records {
-		envelope, err := service.masterKey.Encrypt([]byte("request-only-value"), serverAAD(records[index].ID))
+		err := service.encryptConnectionSecrets(&records[index], map[string]string{"api_key": "request-only-value"})
 		if err != nil {
 			t.Fatal(err)
 		}
-		records[index].APIKeyVersion, records[index].APIKeyNonce, records[index].APIKeyCiphertext = int16(envelope.Version), envelope.Nonce, envelope.Ciphertext
 		store.records[records[index].ID] = records[index]
 	}
 	return service, store, records
@@ -77,12 +76,12 @@ func TestSlowHealthProbesDoNotStarveLaterHealthyServers(t *testing.T) {
 	release, recovered := make(chan struct{}), make(chan struct{})
 	var releaseOnce sync.Once
 	var active, maximum atomic.Int32
-	service.clients = ClientFactoryFunc(func(config pdns.Config) (Client, error) {
+	service.registry = registryWithTestProvider(t, testProvider(func(config connector.ConnectionConfig) (connector.Client, error) {
 		id, err := uuid.Parse(config.ConnectionID)
 		if err != nil {
 			return nil, err
 		}
-		return healthProbeFunc(func(ctx context.Context) (pdns.Profile, error) {
+		return healthProbeFunc(func(ctx context.Context) (connector.Profile, error) {
 			count := active.Add(1)
 			defer active.Add(-1)
 			for old := maximum.Load(); old < count && !maximum.CompareAndSwap(old, count); old = maximum.Load() {
@@ -91,16 +90,16 @@ func TestSlowHealthProbesDoNotStarveLaterHealthyServers(t *testing.T) {
 				select {
 				case <-release:
 				case <-ctx.Done():
-					return pdns.Profile{}, ctx.Err()
+					return connector.Profile{}, ctx.Err()
 				}
 			}
 			if id[15] == 40 {
 				close(recovered)
 			}
-			return pdns.Profile{DaemonType: "Authoritative", Version: "5.0.0"}, nil
+			return connector.Profile{DaemonType: "Authoritative", Version: "5.0.0"}, nil
 		}), nil
-	})
-	monitor, err := NewHealthMonitor(service, healthServerLister{records: records}, time.Minute)
+	}))
+	monitor, err := NewHealthMonitor(service, healthServerLister{records: records}, time.Minute, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,13 +121,13 @@ func TestSlowHealthProbesDoNotStarveLaterHealthyServers(t *testing.T) {
 
 func TestProbeTimeoutPersistsDiagnosticsWithAnIndependentBudget(t *testing.T) {
 	service, store, records := newHealthFixture(t, 1)
-	service.clients = ClientFactoryFunc(func(pdns.Config) (Client, error) {
-		return healthProbeFunc(func(ctx context.Context) (pdns.Profile, error) {
+	service.registry = registryWithTestProvider(t, testProvider(func(connector.ConnectionConfig) (connector.Client, error) {
+		return healthProbeFunc(func(ctx context.Context) (connector.Profile, error) {
 			<-ctx.Done()
-			return pdns.Profile{}, &pdns.Error{Kind: pdns.ErrTimeout}
+			return connector.Profile{}, &connector.Error{Kind: connector.ErrTimeout}
 		}), nil
-	})
-	monitor, err := NewHealthMonitor(service, healthServerLister{records: records}, time.Minute)
+	}))
+	monitor, err := NewHealthMonitor(service, healthServerLister{records: records}, time.Minute, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,16 +144,16 @@ func TestProbeTimeoutPersistsDiagnosticsWithAnIndependentBudget(t *testing.T) {
 
 func TestInterruptedSweepResumesWithoutPublishingSpuriousFailures(t *testing.T) {
 	service, store, records := newHealthFixture(t, 3)
-	service.clients = ClientFactoryFunc(func(config pdns.Config) (Client, error) {
-		return healthProbeFunc(func(ctx context.Context) (pdns.Profile, error) {
+	service.registry = registryWithTestProvider(t, testProvider(func(config connector.ConnectionConfig) (connector.Client, error) {
+		return healthProbeFunc(func(ctx context.Context) (connector.Profile, error) {
 			if config.ConnectionID == records[0].ID.String() {
-				return pdns.Profile{DaemonType: "Authoritative", Version: "5.0.0"}, nil
+				return connector.Profile{DaemonType: "Authoritative", Version: "5.0.0"}, nil
 			}
 			<-ctx.Done()
-			return pdns.Profile{}, &pdns.Error{Kind: pdns.ErrTimeout}
+			return connector.Profile{}, &connector.Error{Kind: connector.ErrTimeout}
 		}), nil
-	})
-	monitor, err := NewHealthMonitor(service, healthServerLister{records: records}, time.Minute)
+	}))
+	monitor, err := NewHealthMonitor(service, healthServerLister{records: records}, time.Minute, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,10 +169,10 @@ func TestInterruptedSweepResumesWithoutPublishingSpuriousFailures(t *testing.T) 
 		}
 	}
 	var checked []string
-	service.clients = ClientFactoryFunc(func(config pdns.Config) (Client, error) {
+	service.registry = registryWithTestProvider(t, testProvider(func(config connector.ConnectionConfig) (connector.Client, error) {
 		checked = append(checked, config.ConnectionID)
 		return &periodicClient{}, nil
-	})
+	}))
 	monitor.options.SweepTimeout = time.Second
 	if monitor.checkOnce(context.Background()) {
 		t.Fatal("completed resumed sweep still reports unfinished work")
@@ -187,14 +186,14 @@ func TestHealthMonitorCloseCancelsAllWorkersWithoutPublishingFailures(t *testing
 	service, store, records := newHealthFixture(t, 12)
 	before := store.diagnostics
 	entered := make(chan struct{}, 8)
-	service.clients = ClientFactoryFunc(func(pdns.Config) (Client, error) {
-		return healthProbeFunc(func(ctx context.Context) (pdns.Profile, error) {
+	service.registry = registryWithTestProvider(t, testProvider(func(connector.ConnectionConfig) (connector.Client, error) {
+		return healthProbeFunc(func(ctx context.Context) (connector.Profile, error) {
 			entered <- struct{}{}
 			<-ctx.Done()
-			return pdns.Profile{}, &pdns.Error{Kind: pdns.ErrTimeout}
+			return connector.Profile{}, &connector.Error{Kind: connector.ErrTimeout}
 		}), nil
-	})
-	monitor, err := NewHealthMonitor(service, healthServerLister{records: records}, time.Minute)
+	}))
+	monitor, err := NewHealthMonitor(service, healthServerLister{records: records}, time.Minute, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,7 +225,7 @@ func TestHealthMonitorCloseCancelsAllWorkersWithoutPublishingFailures(t *testing
 func TestStaleBackgroundProbeDoesNotUndoANewerSuccessfulRecheck(t *testing.T) {
 	store := &serverTestStore{}
 	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{})
-	created, err := service.Create(context.Background(), authz.User("user"), uuid.New(), CreateInput{Name: "primary", BaseURL: "https://dns.example.test", ServerID: "localhost", APIKey: "request-only-value"})
+	created, err := service.Create(context.Background(), authz.User("user"), uuid.New(), powerDNSCreate("primary", "https://dns.example.test", "localhost", "request-only-value"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,12 +234,12 @@ func TestStaleBackgroundProbeDoesNotUndoANewerSuccessfulRecheck(t *testing.T) {
 	checkedAt := old.LastTestedAt.Add(time.Minute)
 	current.LastTestStatus, current.LastTestCode, current.LastTestedAt, current.UpdatedAt = stringPointer("passed"), stringPointer("ok"), &checkedAt, checkedAt
 	store.records[created.ID] = current
-	service.clients = ClientFactoryFunc(func(pdns.Config) (Client, error) {
-		return healthProbeFunc(func(context.Context) (pdns.Profile, error) {
-			return pdns.Profile{}, &pdns.Error{Kind: pdns.ErrTimeout}
+	service.registry = registryWithTestProvider(t, testProvider(func(connector.ConnectionConfig) (connector.Client, error) {
+		return healthProbeFunc(func(context.Context) (connector.Profile, error) {
+			return connector.Profile{}, &connector.Error{Kind: connector.ErrTimeout}
 		}), nil
-	})
-	monitor, err := NewHealthMonitor(service, healthServerLister{records: []db.PDNSServerRecord{old}}, time.Minute)
+	}))
+	monitor, err := NewHealthMonitor(service, healthServerLister{records: []db.ServerRecord{old}}, time.Minute, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -253,13 +252,13 @@ func TestStaleBackgroundProbeDoesNotUndoANewerSuccessfulRecheck(t *testing.T) {
 
 func TestHealthCursorHandlesDeletedServersAndWrapsWithoutMutatingTheInventory(t *testing.T) {
 	service, _, records := newHealthFixture(t, 3)
-	inventory := []db.PDNSServerRecord{records[2], records[1]}
+	inventory := []db.ServerRecord{records[2], records[1]}
 	var checked []string
-	service.clients = ClientFactoryFunc(func(config pdns.Config) (Client, error) {
+	service.registry = registryWithTestProvider(t, testProvider(func(config connector.ConnectionConfig) (connector.Client, error) {
 		checked = append(checked, config.ConnectionID)
 		return &periodicClient{}, nil
-	})
-	monitor, err := NewHealthMonitor(service, healthServerLister{records: inventory}, time.Minute)
+	}))
+	monitor, err := NewHealthMonitor(service, healthServerLister{records: inventory}, time.Minute, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -284,12 +283,12 @@ func TestHealthCursorHandlesDeletedServersAndWrapsWithoutMutatingTheInventory(t 
 
 func TestHealthMonitorPreservesConfiguredRequestTimeout(t *testing.T) {
 	service, _, records := newHealthFixture(t, 1)
-	service.clientTimeout = 2 * time.Minute
-	monitor, err := NewHealthMonitor(service, healthServerLister{records: records}, time.Minute)
+	const probeTimeout = 2 * time.Minute
+	monitor, err := NewHealthMonitor(service, healthServerLister{records: records}, time.Minute, probeTimeout)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if monitor.options.ProbeTimeout != service.clientTimeout || monitor.options.SweepTimeout <= service.clientTimeout+monitor.options.PersistenceTimeout {
+	if monitor.options.ProbeTimeout != probeTimeout || monitor.options.SweepTimeout <= probeTimeout+monitor.options.PersistenceTimeout {
 		t.Fatal("background monitoring shortened the configured connection deadline")
 	}
 }
@@ -297,11 +296,11 @@ func TestHealthMonitorPreservesConfiguredRequestTimeout(t *testing.T) {
 func TestHealthMonitorBoundsOneInventoryBatchAndContinuesToTheNext(t *testing.T) {
 	service, _, records := newHealthFixture(t, 130)
 	checked := []string{}
-	service.clients = ClientFactoryFunc(func(config pdns.Config) (Client, error) {
+	service.registry = registryWithTestProvider(t, testProvider(func(config connector.ConnectionConfig) (connector.Client, error) {
 		checked = append(checked, config.ConnectionID)
 		return &periodicClient{}, nil
-	})
-	monitor, err := NewHealthMonitor(service, healthServerLister{records: records}, time.Minute)
+	}))
+	monitor, err := NewHealthMonitor(service, healthServerLister{records: records}, time.Minute, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

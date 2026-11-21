@@ -59,6 +59,7 @@ func TestAuditEventsFinalizeAndPreserveHistoricalData(t *testing.T) {
 	}
 	transactionEvent, err := p.FinalizeAuditEvent(rollbackContext, rollbackEventID, db.AuditEventFinalization{
 		Status: "succeeded", Details: json.RawMessage(`{"outcome":"rolled_back"}`), CompletedAt: rollbackCreatedAt.Add(time.Second), EnvironmentID: &rollbackEnvironmentID,
+		ResourceID: new(rollbackEnvironmentID.String()),
 	})
 	if err != nil {
 		t.Fatalf("FinalizeAuditEvent(transaction) error = %v", err)
@@ -72,6 +73,9 @@ func TestAuditEventsFinalizeAndPreserveHistoricalData(t *testing.T) {
 	}
 	if transactionEvent.EnvironmentID == nil || *transactionEvent.EnvironmentID != rollbackEnvironmentID {
 		t.Fatalf("transaction environment = %v, want completed scope", transactionEvent.EnvironmentID)
+	}
+	if transactionEvent.ResourceID == nil || *transactionEvent.ResourceID != rollbackEnvironmentID.String() {
+		t.Fatal("audit finalization lost the new resource identifier")
 	}
 	if err := rollbackTx.Rollback(ctx); err != nil {
 		t.Fatalf("Rollback() error = %v", err)
@@ -167,7 +171,7 @@ func TestAuditEventsFinalizeAndPreserveHistoricalData(t *testing.T) {
 	t.Run("source deletion preserves the complete historical event", func(t *testing.T) {
 		environmentID, serverID, actorID := uuid.New(), uuid.New(), uuid.New()
 		t.Cleanup(func() {
-			_ = p.DeletePDNSServer(ctx, environmentID, serverID)
+			_ = p.DeleteServer(ctx, environmentID, serverID)
 			_ = p.DeleteEnvironment(ctx, environmentID)
 			_ = p.DeleteUser(ctx, actorID)
 		})
@@ -175,13 +179,13 @@ func TestAuditEventsFinalizeAndPreserveHistoricalData(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CreateEnvironment(history) error = %v", err)
 		}
-		server, err := p.CreatePDNSServer(ctx, db.PDNSServerRecord{
-			ID: serverID, EnvironmentID: environmentID, Name: "Historical server", BaseURL: "https://dns.example.test", ServerID: "localhost",
-			APIKeyVersion: 1, APIKeyNonce: []byte("nonce"), APIKeyCiphertext: []byte("opaque-test-ciphertext"),
-			CreatedAt: createdAt, UpdatedAt: createdAt, ConfigurationUpdatedAt: createdAt,
+		server, err := p.CreateServer(ctx, db.ServerRecord{
+			ID: serverID, EnvironmentID: environmentID, Name: "Historical server", ProviderID: "powerdns-authoritative", TargetKey: "fixture", Settings: map[string]string{"base_url": "https://dns.example.test", "server_id": "localhost"},
+			EncryptedSecrets: map[string]db.ServerSecret{"api_key": {Version: 1, Nonce: []byte("nonce"), Ciphertext: []byte("opaque-test-ciphertext")}},
+			CreatedAt:        createdAt, UpdatedAt: createdAt, ConfigurationUpdatedAt: createdAt,
 		})
 		if err != nil {
-			t.Fatalf("CreatePDNSServer(history) error = %v", err)
+			t.Fatalf("CreateServer(history) error = %v", err)
 		}
 		actor, err := p.CreateUser(ctx, db.UserRecord{
 			ID: actorID, Email: actorID.String() + "@example.test", NormalizedEmail: actorID.String() + "@example.test",
@@ -217,8 +221,8 @@ func TestAuditEventsFinalizeAndPreserveHistoricalData(t *testing.T) {
 		if historical.EnvironmentID == nil || *historical.EnvironmentID != environmentID || historical.ServerID == nil || *historical.ServerID != serverID || historical.ZoneID == nil || *historical.ZoneID != zoneID {
 			t.Fatalf("completion changed known historical scope: %#v", historical)
 		}
-		if err := p.DeletePDNSServer(ctx, environmentID, serverID); err != nil {
-			t.Fatalf("DeletePDNSServer(history) error = %v", err)
+		if err := p.DeleteServer(ctx, environmentID, serverID); err != nil {
+			t.Fatalf("DeleteServer(history) error = %v", err)
 		}
 		if err := p.DeleteEnvironment(ctx, environmentID); err != nil {
 			t.Fatalf("DeleteEnvironment(history) error = %v", err)

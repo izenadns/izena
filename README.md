@@ -8,14 +8,13 @@ connections, access grants, and audit history. DNS data stays on the connected
 provider; Izena does not store a second copy of desired DNS state.
 
 The binary includes the browser client, Dex for sign-in, and OpenFGA for
-authorization. Connect PowerDNS Authoritative servers; credentials are encrypted
-and write-only after save.
+authorization. Bundled Wasm connectors adapt each DNS provider. The UI and API
+only offer what that connector reports for a connection.
 
 ## Features
 
 - Environments that hold DNS connections and bound access
-- PowerDNS Authoritative connections; credentials are encrypted and write-only
-  after save
+- Bundled DNS connectors; credentials are encrypted and write-only after save
 - Local users, plus optional OIDC and LDAP sign-in through Dex
 - Local groups for shared grants
 - Role grants, service accounts, and personal API tokens
@@ -139,6 +138,25 @@ make dev
 ```
 
 In a second terminal, `make dev-seed` loads demo data into the running session.
+
+### DNS connectors
+
+A connector is a versioned Wasm module built against
+[`izena-connector-interface`](https://github.com/izenadns/izena-connector-interface)
+(Go package `connector`, Wasm package `abi`). Izena loads the released `.wasm`
+files, compiles them with wazero at startup, and proxies origin-bound HTTP for
+the provider. The connector owns field layouts, credentials, and capability
+flags. Izena owns authz, storage, and audit.
+
+To add a provider, clone
+[`izena-connector-template`](https://github.com/izenadns/izena-connector-template),
+change the module path, rename `cmd/`, implement the provider under `internal/`,
+then run `make test` and `make build` in that repo.
+
+To ship it with Izena, append a row to [`connectors.tsv`](connectors.tsv):
+`owner/repo`, SemVer tag, SHA-256 of the `.wasm` release asset. Run
+`make prepare-connectors` so the file is downloaded, checksummed, and staged
+under `internal/connector/assets/build` before `go build` or `go test`.
 
 ## License
 

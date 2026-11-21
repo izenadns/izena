@@ -40,6 +40,26 @@ export const serverQueryOptions = (environmentId: string, serverId: string) =>
     },
   })
 
+export function useServerProviders() {
+  return useQuery(
+    generated.getListServerProvidersQueryOptions({
+      query: { staleTime: 60_000 },
+    }),
+  )
+}
+
+export function useServerCapabilities(environmentId: string, serverId: string) {
+  return useQuery(
+    generated.getGetServerCapabilitiesQueryOptions(environmentId, serverId, {
+      query: {
+        queryKey: queryKeys.servers.capabilities(environmentId, serverId),
+        enabled: Boolean(environmentId && serverId),
+        staleTime: 15_000,
+      },
+    }),
+  )
+}
+
 /** Complete sidebar catalog, refreshed with the persisted connection diagnostics. */
 export function useServerInventory(environmentId: string) {
   return useQuery({
@@ -92,7 +112,10 @@ async function refreshServerSubtree(
 ): Promise<void> {
   const queryKey = queryKeys.servers.detail(environmentId, serverId)
   await queryClient.cancelQueries({ queryKey })
-  await queryClient.invalidateQueries({ queryKey })
+  await queryClient.invalidateQueries({
+    queryKey,
+    predicate: (query) => query.meta?.zoneContinuation !== true,
+  })
 }
 
 export function useCreateServer() {

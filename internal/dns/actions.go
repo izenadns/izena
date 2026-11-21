@@ -2,14 +2,15 @@ package dns
 
 import (
 	"context"
+	"slices"
 
 	"github.com/google/uuid"
+	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/audit"
 	"github.com/izenadns/izena/internal/authz"
-	"github.com/izenadns/izena/internal/pdns"
 )
 
-// ActionResult describes completion of a synchronous PowerDNS action. A
+// ActionResult describes completion of a synchronous DNS provider action. A
 // completed result means the server accepted and returned from the documented
 // endpoint; it does not claim future DNS convergence.
 type ActionResult struct {
@@ -17,31 +18,25 @@ type ActionResult struct {
 }
 
 func (s *Service) RectifyZone(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (ActionResult, error) {
-	return s.runZoneAction(ctx, actor, environmentID, serverID, zoneID, audit.ActionZoneRectify, "completed", func(actionCtx context.Context, mutator pdns.ZoneMutator) error {
+	return s.runZoneAction(ctx, actor, environmentID, serverID, zoneID, audit.ActionZoneRectify, "completed", func(actionCtx context.Context, mutator connector.ZoneMutator) error {
 		return mutator.RectifyZone(actionCtx, zoneID)
-	}, func(kind string) bool {
-		return kind != "secondary"
-	})
+	}, connector.ActionRectify)
 }
 
 func (s *Service) NotifyZone(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (ActionResult, error) {
-	return s.runZoneAction(ctx, actor, environmentID, serverID, zoneID, audit.ActionZoneNotify, "completed", func(actionCtx context.Context, mutator pdns.ZoneMutator) error {
+	return s.runZoneAction(ctx, actor, environmentID, serverID, zoneID, audit.ActionZoneNotify, "completed", func(actionCtx context.Context, mutator connector.ZoneMutator) error {
 		return mutator.NotifyZone(actionCtx, zoneID)
-	}, func(kind string) bool {
-		return kind == "primary"
-	})
+	}, connector.ActionNotify)
 }
 
 func (s *Service) AxfrZone(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (ActionResult, error) {
-	return s.runZoneAction(ctx, actor, environmentID, serverID, zoneID, audit.ActionZoneAXFR, "accepted", func(actionCtx context.Context, mutator pdns.ZoneMutator) error {
+	return s.runZoneAction(ctx, actor, environmentID, serverID, zoneID, audit.ActionZoneAXFR, "accepted", func(actionCtx context.Context, mutator connector.ZoneMutator) error {
 		return mutator.AxfrZone(actionCtx, zoneID)
-	}, func(kind string) bool {
-		return kind == "secondary"
-	})
+	}, connector.ActionAXFR)
 }
 
-func (s *Service) runZoneAction(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string, auditAction audit.Action, successStatus string, action func(context.Context, pdns.ZoneMutator) error, applicable func(string) bool) (ActionResult, error) {
-	if environmentID == uuid.Nil || serverID == uuid.Nil || !validZoneID(zoneID) {
+func (s *Service) runZoneAction(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string, auditAction audit.Action, successStatus string, action func(context.Context, connector.ZoneMutator) error, required connector.ZoneAction) (ActionResult, error) {
+	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidZoneID(zoneID) {
 		return ActionResult{}, ErrZoneInput
 	}
 	return runMutation(ctx, s, func(ctx context.Context) (ActionResult, error) {
@@ -61,9 +56,10 @@ func (s *Service) runZoneAction(ctx context.Context, actor authz.Principal, envi
 			return ActionResult{}, mapped
 		}
 		details := map[string]string{"zone_name": metadata.Name, "zone_kind": metadata.Kind}
-		if !applicable(metadata.Kind) {
-			s.finishAudit(ctx, auditHandle, ErrZoneUnsupported, audit.Completion{Details: details})
-			return ActionResult{}, ErrZoneUnsupported
+		if !slices.Contains(metadata.Actions, required) {
+			err := unavailableZoneMutation(metadata)
+			s.finishAudit(ctx, auditHandle, err, audit.Completion{Details: details})
+			return ActionResult{}, err
 		}
 		if err := action(ctx, mutator); err != nil {
 			mapped := mapMutationError(err)

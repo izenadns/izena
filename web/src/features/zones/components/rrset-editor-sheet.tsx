@@ -1,7 +1,8 @@
+import { ConnectorSettingInput } from '@/components/forms/connector-setting-input'
+import { useStore } from '@tanstack/react-form'
 import { FormSelect } from '@/components/forms/form-select'
 import { MutationErrorAlert } from '@/components/feedback/mutation-error-alert'
 import { useRef, useState } from 'react'
-import { useStore } from '@tanstack/react-form'
 import { useQueryClient } from '@tanstack/react-query'
 
 import { useAppForm } from '@/components/forms/use-app-form'
@@ -25,13 +26,21 @@ import {
 } from '@/components/ui/dialog'
 import { isApiError } from '@/lib/api/errors'
 import { RecordTypeLabel } from './record-type-label'
-import type { RRset } from '../api'
-import { useReplaceRRset, zoneQueryOptions } from '../queries'
+import type { RecordRow, Zone } from '../api'
+import {
+  useCreateRecord,
+  useReplaceRRset,
+  useUpdateRecord,
+  zoneQueryOptions,
+} from '../queries'
 import { commentDraft, commentPayload } from '../rrset-comments'
 import { rrsetOwnerDisplay } from '../rrset-owner-display'
 import { ownerNameError, ownerNameForZone } from '../rrset-owner-name'
-import { schemaFor } from '../record-schemas'
+import { creatableRecordTypes, schemaFor } from '../record-schemas'
 import {
+  recordOptions,
+  requiresAutomaticTTL,
+  updateRecordOption,
   recordContent,
   recordDraft,
   recordDraftError,
@@ -42,13 +51,22 @@ import {
   type RecordDraft,
 } from '../rrset-draft'
 import {
-  creatableRRTypes,
   isManagedRRType,
   recordCategoryLabels,
   rrCategory,
   rrTypeIdentity,
   rrTypeDescription,
 } from '../record-types'
+
+function allowsRecordType(
+  capabilities: Zone['capabilities'],
+  type: string,
+  individual: boolean,
+) {
+  if (individual ? !capabilities?.write_records : !capabilities?.write_rrsets)
+    return false
+  return creatableRecordTypes(capabilities).includes(type)
+}
 
 export function RRsetEditorSheet({
   environmentId,
@@ -57,8 +75,10 @@ export function RRsetEditorSheet({
   zoneName,
   serverName,
   rrset,
+  individual = false,
   fixedType,
   fixedName,
+  capabilities,
   onClose,
 }: {
   environmentId: string
@@ -66,32 +86,46 @@ export function RRsetEditorSheet({
   zoneId: string
   zoneName: string
   serverName?: string
-  rrset?: RRset
+  rrset?: RecordRow
+  individual?: boolean
   fixedType?: string
   fixedName?: string
+  capabilities: Zone['capabilities']
   onClose: () => void
 }) {
   const queryClient = useQueryClient()
   const replace = useReplaceRRset()
+  const createRecord = useCreateRecord()
+  const updateRecord = useUpdateRecord()
   const editing = Boolean(rrset)
+  const recordId = rrset?.recordId
+  const mutation = individual
+    ? recordId
+      ? updateRecord
+      : createRecord
+    : replace
+  const noun = individual ? 'record' : 'RRset'
+  const ttlPolicy = capabilities?.ttl
+  const automaticTTL = ttlPolicy?.automatic === true
   const normalizedFixedType = fixedType?.trim().toUpperCase()
   const creatingSOA = normalizedFixedType === 'SOA' && !editing
   const editingSOA = editing && rrset?.type.trim().toUpperCase() === 'SOA'
   const lockedType = editing || Boolean(fixedType)
   const lockedName = editing || Boolean(fixedName)
-  const apiError = isApiError(replace.error) ? replace.error : undefined
+  const apiError = isApiError(mutation.error) ? mutation.error : undefined
+  const recordTypes = creatableRecordTypes(capabilities)
   const [defaults] = useState(() => {
-    const type = rrset?.type?.toUpperCase() ?? normalizedFixedType ?? 'A'
+    const type =
+      rrset?.type?.toUpperCase() ?? normalizedFixedType ?? recordTypes[0] ?? ''
     const ownerDisplay = rrset
       ? rrsetOwnerDisplay(rrset.name, zoneName).name
       : undefined
     return {
       name: ownerDisplay === '@' ? '@' : (rrset?.name ?? fixedName ?? ''),
       type,
-      customType: '',
-      ttl: String(rrset?.ttl ?? 3600),
+      ttl: rrset?.automatic_ttl ? 'Auto' : String(rrset?.ttl ?? 3600),
       records: rrset?.records.map((record) =>
-        recordDraft(type, record.content, record.disabled),
+        recordDraft(type, record.content, record.options),
       ) ?? [recordDraft(type)],
       comments: rrset?.comments.map(commentDraft) ?? [],
     }
@@ -101,7 +135,14 @@ export function RRsetEditorSheet({
     defaultValues: defaults,
     validators: {
       onSubmit: ({ value }) =>
-        validateRRsetDraft(value, zoneName, editingSOA, creatingSOA),
+        validateRRsetDraft(
+          value,
+          zoneName,
+          editingSOA || creatingSOA,
+          capabilities?.managed_record_types,
+          individual,
+          capabilities,
+        ),
       onSubmitAsync: async ({ value }) => {
         if (editing) return undefined
         try {
@@ -109,11 +150,21 @@ export function RRsetEditorSheet({
             ...zoneQueryOptions(environmentId, serverId, zoneId),
             staleTime: 0,
           })
-          const name = ownerNameForZone(value.name, zoneName).toLowerCase()
-          const type = rrTypeIdentity(
-            value.type === 'OTHER' ? value.customType : value.type,
-          )
           if (
+            creatingSOA
+              ? !zone.capabilities?.edit_soa
+              : !allowsRecordType(zone.capabilities, value.type, individual)
+          )
+            return 'The current zone does not offer this record type.'
+          const name = ownerNameForZone(value.name, zoneName).toLowerCase()
+          const type = rrTypeIdentity(value.type)
+          if (
+            !creatingSOA &&
+            isManagedRRType(type, zone.capabilities?.managed_record_types)
+          )
+            return 'This record type is managed by the DNS provider.'
+          if (
+            !individual &&
             zone.rrsets.some(
               (existing) =>
                 ownerNameForZone(existing.name, zone.name).toLowerCase() ===
@@ -137,36 +188,50 @@ export function RRsetEditorSheet({
       )
     },
     onSubmit: async ({ value }) => {
-      const type = (value.type === 'OTHER' ? value.customType : value.type)
-        .trim()
-        .toUpperCase()
-      const records = recordPayload(type, value.records)
+      const type = value.type.trim().toUpperCase()
+      const records = recordPayload(type, value.records, capabilities)
       try {
-        await replace.mutateAsync({
-          environmentId: environmentId,
-          serverId: serverId,
-          zoneId: zoneId,
-          data: {
-            name: ownerNameForZone(value.name, zoneName),
-            type,
-            ttl: Number(value.ttl),
-            records,
-            comments: commentPayload(value.comments),
-          },
-        })
-        replace.reset()
+        const identity = { environmentId, serverId, zoneId }
+        const automatic =
+          requiresAutomaticTTL(capabilities, type, value.records) ||
+          (automaticTTL && value.ttl.toLowerCase() === 'auto')
+        const fields = {
+          name: ownerNameForZone(value.name, zoneName),
+          type,
+          ttl: automatic ? 0 : Number(value.ttl),
+          comments: commentPayload(value.comments),
+          ...(automatic ? { automatic_ttl: true } : {}),
+        }
+        if (individual) {
+          const [record] = records
+          if (!record || records.length !== 1) return
+          const data = {
+            ...fields,
+            ...record,
+          }
+          if (recordId)
+            await updateRecord.mutateAsync({ ...identity, recordId, data })
+          else await createRecord.mutateAsync({ ...identity, data })
+        } else {
+          await replace.mutateAsync({
+            ...identity,
+            data: { ...fields, records },
+          })
+        }
+        mutation.reset()
         onClose()
       } catch {
         // Keep the complete draft editable after a rejected or unavailable write.
       }
     },
   })
-
-  const customType = useStore(form.store, (state) => state.values.customType)
+  const forceAutomaticTTL = useStore(form.store, ({ values }) =>
+    requiresAutomaticTTL(capabilities, values.type, values.records),
+  )
 
   const close = () => {
-    if (replace.isPending || form.state.isSubmitting) return
-    replace.reset()
+    if (mutation.isPending || form.state.isSubmitting) return
+    mutation.reset()
     onClose()
   }
 
@@ -183,18 +248,18 @@ export function RRsetEditorSheet({
             {creatingSOA
               ? 'Create SOA RRset'
               : editing
-                ? 'Edit RRset'
-                : 'New RRset'}
+                ? `Edit ${noun}`
+                : `New ${noun}`}
             {' — '}
             {zoneName}
             {serverName ? ` (${serverName})` : ''}
           </DialogTitle>
         </DialogHeader>
         <MutationErrorAlert
-          failed={replace.isError}
-          error={replace.error}
-          title="RRset request rejected"
-          fallback="The RRset request could not be completed. Refresh the zone before retrying."
+          failed={mutation.isError}
+          error={mutation.error}
+          title={`${individual ? 'Record' : 'RRset'} request rejected`}
+          fallback={`The ${noun} request could not be completed. Refresh the zone before retrying.`}
         />
         <form
           ref={formElement}
@@ -216,7 +281,7 @@ export function RRsetEditorSheet({
               <MutationErrorAlert
                 failed={Boolean(error)}
                 error={undefined}
-                title="RRset could not be created"
+                title={`${individual ? 'Record' : 'RRset'} could not be created`}
                 fallback={error ?? ''}
               />
             )}
@@ -304,9 +369,7 @@ export function RRsetEditorSheet({
                                     onValueChange={(value) => {
                                       field.handleChange(value)
                                       form.setFieldValue('records', [
-                                        recordDraft(
-                                          value === 'OTHER' ? '' : value,
-                                        ),
+                                        recordDraft(value),
                                       ])
                                     }}
                                   >
@@ -320,7 +383,7 @@ export function RRsetEditorSheet({
                                       </span>
                                     </SelectTrigger>
                                     <SelectContent>
-                                      {creatableRRTypes.map((type) => (
+                                      {recordTypes.map((type) => (
                                         <SelectItem key={type} value={type}>
                                           <RecordTypeLabel
                                             type={type}
@@ -335,21 +398,8 @@ export function RRsetEditorSheet({
                                           </span>
                                         </SelectItem>
                                       ))}
-                                      <SelectItem value="OTHER">
-                                        Other / raw
-                                      </SelectItem>
                                     </SelectContent>
                                   </FormSelect>
-                                  {field.state.value === 'OTHER' ? (
-                                    <form.AppField name="customType">
-                                      {(customField) => (
-                                        <customField.TextField
-                                          label="Custom record type"
-                                          placeholder="TYPE#### or vendor type"
-                                        />
-                                      )}
-                                    </form.AppField>
-                                  ) : null}
                                   {field.state.meta.errors[0] ? (
                                     <p className="field-error" role="alert">
                                       {field.state.meta.errors[0]}
@@ -361,28 +411,41 @@ export function RRsetEditorSheet({
                           </form.AppField>
                         </div>
                         <div className="col-span-2 sm:col-span-1">
-                          <form.AppField
-                            name="ttl"
-                            validators={{
-                              onChange: ({ value }) =>
-                                !/^\d+$/.test(value) ||
-                                Number(value) > 2147483647
-                                  ? 'Enter a non-negative integer TTL.'
-                                  : undefined,
-                            }}
-                          >
-                            {(field) => (
-                              <field.TextField
-                                label="TTL"
-                                type="number"
+                          {forceAutomaticTTL ? (
+                            <label className="text-text-muted grid gap-1 text-[11px]">
+                              TTL
+                              <Input
+                                readOnly
+                                value="Auto"
                                 variant="technical"
-                                min={0}
-                                max={2147483647}
-                                inputMode="numeric"
-                                error={apiError?.fieldErrors.ttl}
                               />
-                            )}
-                          </form.AppField>
+                            </label>
+                          ) : (
+                            <form.AppField
+                              name="ttl"
+                              validators={{
+                                onChange: ({ value }) =>
+                                  ttlError(value, ttlPolicy),
+                              }}
+                            >
+                              {(field) => (
+                                <field.TextField
+                                  label="TTL"
+                                  type={automaticTTL ? 'text' : 'number'}
+                                  variant="technical"
+                                  placeholder={
+                                    automaticTTL ? 'Auto or seconds' : undefined
+                                  }
+                                  min={ttlPolicy?.minimum ?? 0}
+                                  max={ttlPolicy?.maximum ?? 2147483647}
+                                  inputMode={
+                                    automaticTTL ? undefined : 'numeric'
+                                  }
+                                  error={apiError?.fieldErrors.ttl}
+                                />
+                              )}
+                            </form.AppField>
+                          )}
                         </div>
                       </div>
                       <form.Subscribe selector={(state) => state.values.type}>
@@ -390,7 +453,7 @@ export function RRsetEditorSheet({
                           schemaNote(type) ? (
                             <div className="border-border bg-warning/10 text-text-muted border-b px-5 py-3 text-[11px] leading-relaxed">
                               <span className="text-warning mr-2 font-semibold uppercase">
-                                PowerDNS-specific
+                                Provider-specific
                               </span>
                               {schemaNote(type)}
                             </div>
@@ -402,7 +465,9 @@ export function RRsetEditorSheet({
                           <form.AppField name="records">
                             {(field) => (
                               <RecordRows
-                                type={type === 'OTHER' ? customType : type}
+                                type={type}
+                                single={individual}
+                                capabilities={capabilities}
                                 value={field.state.value}
                                 error={field.state.meta.errors[0]}
                                 onChange={field.handleChange}
@@ -412,23 +477,28 @@ export function RRsetEditorSheet({
                           </form.AppField>
                         )}
                       </form.Subscribe>
-                      {!editingSOA && !creatingSOA ? (
+                      {!editingSOA &&
+                      !creatingSOA &&
+                      capabilities?.record_comments ? (
                         <form.AppField name="comments" mode="array">
                           {(array) => (
                             <fieldset>
                               <legend className="sr-only">Comments</legend>
                               <div className="border-border flex items-center justify-between border-b px-5 py-2">
                                 <span className="label">Comments</span>
-                                <Button
-                                  type="button"
-                                  size="compact"
-                                  variant="outline"
-                                  onClick={() =>
-                                    array.pushValue(commentDraft())
-                                  }
-                                >
-                                  + comment
-                                </Button>
+                                {array.state.value.length <
+                                (capabilities.max_record_comments ?? 10_000) ? (
+                                  <Button
+                                    type="button"
+                                    size="compact"
+                                    variant="outline"
+                                    onClick={() =>
+                                      array.pushValue(commentDraft())
+                                    }
+                                  >
+                                    + comment
+                                  </Button>
+                                ) : null}
                               </div>
                               {array.state.value.map((comment, index) => (
                                 <form.AppField
@@ -486,10 +556,8 @@ export function RRsetEditorSheet({
                         <RRsetPreview
                           zoneName={zoneName}
                           name={values.name}
-                          type={
-                            values.type === 'OTHER' ? customType : values.type
-                          }
-                          ttl={values.ttl}
+                          type={values.type}
+                          ttl={forceAutomaticTTL ? 'Auto' : values.ttl}
                           records={values.records}
                         />
                       )}
@@ -505,21 +573,23 @@ export function RRsetEditorSheet({
                         type="button"
                         variant="secondary"
                         onClick={close}
-                        disabled={pending || replace.isPending}
+                        disabled={pending || mutation.isPending}
                       >
                         Cancel
                       </Button>
                       <Button
                         type="submit"
-                        disabled={pending || replace.isPending}
+                        disabled={pending || mutation.isPending}
                       >
                         {pending
                           ? 'Saving…'
                           : creatingSOA
                             ? 'Create SOA RRset'
                             : editing
-                              ? 'Replace RRset'
-                              : 'Create RRset'}
+                              ? individual
+                                ? 'Save record'
+                                : 'Replace RRset'
+                              : `Create ${noun}`}
                       </Button>
                     </>
                   )}
@@ -535,12 +605,16 @@ export function RRsetEditorSheet({
 
 function RecordRows({
   type,
+  single,
+  capabilities,
   value,
   error: fieldError,
   onChange,
   onBlur,
 }: {
   type: string
+  single: boolean
+  capabilities: Zone['capabilities']
   value: RecordDraft[]
   error: string | undefined
   onChange: (value: RecordDraft[]) => void
@@ -556,10 +630,14 @@ function RecordRows({
       aria-describedby={arrayError ? 'rrset-records-error' : undefined}
       tabIndex={arrayError ? -1 : undefined}
     >
-      <legend className="sr-only">Records in this RRset</legend>
+      <legend className="sr-only">
+        {single ? 'Record value' : 'Records in this RRset'}
+      </legend>
       <div className="border-border bg-surface flex items-center justify-between border-b px-5 py-2">
-        <span className="label">Records in this RRset — {value.length}</span>
-        {!schema.single ? (
+        <span className="label">
+          {single ? 'Record value' : `Records in this RRset — ${value.length}`}
+        </span>
+        {!single && !schema.single ? (
           <Button
             type="button"
             size="compact"
@@ -579,7 +657,7 @@ function RecordRows({
             schema.fields.some((field) => field.quoted || field.rest))
         const prettyDraft =
           record.mode === 'raw'
-            ? recordDraft(type, parsed.content ?? '', record.disabled)
+            ? recordDraft(type, parsed.content ?? '', record.options)
             : undefined
         const rowError = fieldError ? recordDraftError(type, record) : undefined
         return (
@@ -616,7 +694,11 @@ function RecordRows({
                         if (!prettyDraft || prettyDraft.mode !== 'structured')
                           return
                         const records = value.slice()
-                        records[index] = { ...prettyDraft, key: record.key }
+                        records[index] = {
+                          ...prettyDraft,
+                          key: record.key,
+                          creating: record.creating,
+                        }
                         onChange(records)
                       }}
                     >
@@ -624,24 +706,25 @@ function RecordRows({
                     </Button>
                   )
                 ) : null}
-                {type.trim().toUpperCase() !== 'SOA' ? (
-                  <label className="text-text-muted flex items-center gap-1.5 text-[10.5px]">
-                    <input
-                      type="checkbox"
-                      className="accent-error size-3"
-                      checked={record.disabled}
-                      onChange={(event) => {
+                {recordOptions(capabilities, type, record).map(
+                  ({ field, value: option }) => (
+                    <ConnectorSettingInput
+                      key={field.key}
+                      field={field}
+                      value={option}
+                      onBlur={onBlur}
+                      onChange={(nextValue) => {
                         const next = value.slice()
-                        next[index] = {
-                          ...record,
-                          disabled: event.target.checked,
-                        }
+                        next[index] = updateRecordOption(
+                          record,
+                          field.key,
+                          nextValue,
+                        )
                         onChange(next)
                       }}
                     />
-                    disabled
-                  </label>
-                ) : null}
+                  ),
+                )}
                 {value.length > 1 ? (
                   <button
                     type="button"
@@ -790,7 +873,7 @@ function RRsetPreview({
   return (
     <aside className="bg-surface">
       <div className="border-border border-b px-4 py-2.5">
-        <span className="label">PowerDNS content preview</span>
+        <span className="label">Record content preview</span>
       </div>
       <div className="inspector-section-heading">
         {records.map((record, index) => {
@@ -808,15 +891,7 @@ function RRsetPreview({
               )}
             >
               {`${owner} ${ttl || '—'} IN ${displayType} `}
-              <span
-                className={
-                  record.disabled && !ownerError && !recordError
-                    ? 'record-value-disabled'
-                    : undefined
-                }
-              >
-                {content}
-              </span>
+              {content}
             </pre>
           )
         })}
@@ -835,31 +910,49 @@ function validateRRsetDraft(
   value: {
     name: string
     type: string
-    customType: string
     ttl: string
     records: RecordDraft[]
   },
   zoneName: string,
-  editingSOA: boolean,
-  creatingSOA: boolean,
+  soaEditor: boolean,
+  managedTypes: readonly string[] | undefined,
+  single: boolean,
+  capabilities: Zone['capabilities'],
 ) {
-  const type = (value.type === 'OTHER' ? value.customType : value.type)
-    .trim()
-    .toUpperCase()
+  const type = value.type.trim().toUpperCase()
   const typeError = !type
     ? 'Choose a record type.'
-    : isManagedRRType(type) && !(type === 'SOA' && (editingSOA || creatingSOA))
-      ? 'This record type is managed by PowerDNS.'
+    : isManagedRRType(type, managedTypes) && !(type === 'SOA' && soaEditor)
+      ? 'This record type is managed by the DNS provider.'
       : undefined
   const fields = {
     name: ownerNameError(value.name, zoneName),
-    type: value.type === 'OTHER' ? undefined : typeError,
-    customType: value.type === 'OTHER' ? typeError : undefined,
-    ttl:
-      !/^\d+$/.test(value.ttl) || Number(value.ttl) > 2147483647
-        ? 'Enter a non-negative integer TTL.'
-        : undefined,
-    records: validateRecordDrafts(type, value.records),
+    type: typeError,
+    ttl: requiresAutomaticTTL(capabilities, type, value.records)
+      ? undefined
+      : ttlError(value.ttl, capabilities?.ttl),
+    records:
+      single && value.records.length !== 1
+        ? 'Enter one record value.'
+        : validateRecordDrafts(type, value.records),
   }
   return Object.values(fields).some(Boolean) ? { fields } : undefined
+}
+
+function ttlError(
+  value: string,
+  ttl: NonNullable<Zone['capabilities']>['ttl'],
+) {
+  if (ttl?.automatic && value.toLowerCase() === 'auto') return undefined
+  const minimum = ttl?.minimum ?? 0
+  const maximum = ttl?.maximum ?? 2147483647
+  if (
+    /^\d+$/.test(value) &&
+    Number(value) >= minimum &&
+    Number(value) <= maximum
+  )
+    return undefined
+  return ttl?.automatic
+    ? `Enter Auto or a TTL between ${minimum} and ${maximum} seconds.`
+    : `Enter a TTL between ${minimum} and ${maximum} seconds.`
 }

@@ -1,0 +1,336 @@
+package connector
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/izenadns/izena-connector-interface/connector"
+	"github.com/izenadns/izena/internal/connectortest"
+	"github.com/izenadns/izena/internal/locking"
+	"github.com/izenadns/izena/internal/requestcontext"
+)
+
+func TestReactorUsesBoundHostTransport(t *testing.T) {
+	key := randomFixtureKey(t)
+	var requests atomic.Int32
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.Header.Get("Authorization") != "Bearer "+key {
+			t.Error("host did not supply the expected authentication")
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		switch r.Method + " " + r.URL.Path {
+		case "GET /dns/probe":
+			_, _ = fmt.Fprint(w, `{"Value":{"Version":"1.0"}}`)
+		case "GET /dns/capabilities":
+			_, _ = fmt.Fprint(w, `{"Value":{"Provider":"fixture","RecordModel":"records"}}`)
+		case "GET /dns/get_zone":
+			_, _ = fmt.Fprint(w, `{"Value":{"ID":"zone","Name":"example.test.","Capabilities":{"WriteRecords":true}}}`)
+		case "GET /dns/get_zone_settings":
+			_, _ = fmt.Fprint(w, `{"Value":{"Values":{"mode":{"String":"default"}}}}`)
+		case "PATCH /dns/patch_zone_settings":
+			var body connector.ZoneSettingsPatch
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Set["mode"].String == nil || *body.Set["mode"].String != "custom" {
+				t.Error("zone settings patch sent an unexpected input")
+			}
+			_, _ = fmt.Fprint(w, `{}`)
+		case "POST /dns/create_record":
+			var body connector.IndividualRecordInput
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Options["pinned"].Boolean == nil || *body.Options["pinned"].Boolean {
+				t.Error("record creation lost the explicit false option")
+			}
+			_, _ = fmt.Fprint(w, `{"Value":{"ID":"record","Options":{"pinned":{"Boolean":false}}}}`)
+		default:
+			t.Errorf("unexpected host request %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: upstream.Certificate().Raw})
+	provider := startedFixture(t)
+	settings := map[string]string{"endpoint": upstream.URL + "/dns", "ca": string(ca)}
+	prepared, err := provider.PrepareSettings(t.Context(), settings)
+	if err != nil || prepared.TargetKey != settings["endpoint"] {
+		t.Fatalf("PrepareSettings() = %+v, %v", prepared, err)
+	}
+	if _, err := provider.PrepareSettings(t.Context(), map[string]string{
+		"endpoint": upstream.URL, "ca": "invalid certificate",
+	}); !errors.Is(err, connector.ErrInvalidServerTLS) {
+		t.Fatal("host accepted an invalid private CA bundle")
+	}
+
+	client, err := provider.Connect(connector.ConnectionConfig{
+		Settings: prepared.Settings,
+		Secrets:  map[string]string{"token": key},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if requests.Load() != 0 || provider.Describe().ID != "fixture" {
+		t.Fatal("description or connection construction contacted the upstream")
+	}
+	profile, err := client.Probe(t.Context())
+	if err != nil || profile.Version != "1.0" {
+		t.Fatalf("Probe() = %+v, %v", profile, err)
+	}
+	capabilities, err := client.Capabilities(t.Context())
+	if err != nil || capabilities.Provider != provider.Describe().ID || capabilities.RecordModel != connector.RecordModelIndividual {
+		t.Fatalf("Capabilities() = %+v, %v", capabilities, err)
+	}
+	const zoneID = "zone"
+	zone, err := client.GetZone(t.Context(), zoneID)
+	if err != nil || zone.ID != zoneID || zone.Capabilities == nil || !zone.Capabilities.WriteRecords {
+		t.Fatalf("GetZone() = %+v, %v", zone, err)
+	}
+	zoneSettings := client.(connector.ZoneSettingsOperations)
+	values, err := zoneSettings.GetZoneSettings(t.Context(), zoneID)
+	if err != nil || values.Values["mode"].String == nil || *values.Values["mode"].String != "default" {
+		t.Fatalf("GetZoneSettings() = %+v, %v", values, err)
+	}
+	mode := "custom"
+	if err := zoneSettings.PatchZoneSettings(t.Context(), zoneID, connector.ZoneSettingsPatch{
+		Set: map[string]connector.SettingValue{"mode": {String: &mode}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pinned := false
+	recordClient := client.(connector.IndividualRecordOperations)
+	record, err := recordClient.CreateRecord(t.Context(), zoneID, connector.IndividualRecordInput{
+		Options: map[string]connector.SettingValue{"pinned": {Boolean: &pinned}},
+	})
+	if value := record.Options["pinned"].Boolean; err != nil || record.ID != "record" || value == nil || *value {
+		t.Fatalf("CreateRecord() = %+v, %v", record, err)
+	}
+	if requests.Load() != 6 {
+		t.Fatalf("host sent %d HTTP requests, want 6", requests.Load())
+	}
+}
+
+func TestReactorReservesCapacityDuringHealthChecks(t *testing.T) {
+	entered := make(chan struct{}, maxInstances)
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entered <- struct{}{}
+		<-r.Context().Done()
+	}))
+	t.Cleanup(slow.Close)
+	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/get_zone":
+			_, _ = fmt.Fprint(w, `{"Value":{"ID":"example.test.","Name":"example.test."}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(healthy.Close)
+
+	provider := startedFixture(t)
+	connect := func(baseURL string) connector.Client {
+		t.Helper()
+		client, err := provider.Connect(connector.ConnectionConfig{Settings: map[string]string{"endpoint": baseURL}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return client
+	}
+	background := connect(slow.URL)
+	foreground := connect(healthy.URL)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	var probes sync.WaitGroup
+	t.Cleanup(func() {
+		cancel()
+		probes.Wait()
+	})
+	for range maxInstances {
+		probes.Go(func() { _, _ = background.Probe(requestcontext.WithBackgroundProbe(ctx, 5*time.Second)) })
+	}
+	for range maxBackgroundInstances {
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			t.Fatal("health checks did not reach the upstream")
+		}
+	}
+
+	readContext, endRead := context.WithTimeout(t.Context(), time.Second)
+	defer endRead()
+	if zone, err := foreground.GetZone(readContext, "example.test."); err != nil || zone.ID != "example.test." {
+		t.Fatalf("foreground GetZone() = %q, %v", zone.ID, err)
+	}
+	select {
+	case <-entered:
+		t.Fatal("a health probe used capacity reserved for foreground operations")
+	default:
+	}
+}
+
+func TestReactorReservesCapacityForTheMutationLockHolder(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/get_zone_metadata/example.test." {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"Value":{"ID":"example.test."}}`)
+	}))
+	t.Cleanup(upstream.Close)
+	provider := startedFixture(t)
+	client, err := provider.Connect(connector.ConnectionConfig{Settings: map[string]string{"endpoint": upstream.URL}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range cap(provider.runtime.slots) {
+		provider.runtime.slots <- struct{}{}
+	}
+	// The lock holder also needs read operations, for example during deletion.
+	ctx, cancel := context.WithTimeout(locking.WithMutationLock(t.Context()), 2*time.Second)
+	defer cancel()
+	zone, err := client.GetZoneMetadata(ctx, "example.test.")
+	if err != nil || zone.ID != "example.test." {
+		t.Fatalf("GetZoneMetadata() under the mutation lock = %q, %v", zone.ID, err)
+	}
+}
+
+func TestBackgroundProbeGetsFullTimeoutAfterAdmission(t *testing.T) {
+	provider := startedFixture(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, `{"Value":{"Version":"1.0"}}`)
+	}))
+	t.Cleanup(upstream.Close)
+	client, err := provider.Connect(connector.ConnectionConfig{Settings: map[string]string{"endpoint": upstream.URL}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prober, ok := client.(*wasmClient)
+	if !ok {
+		t.Fatal("embedded connector did not supply a Wasm client")
+	}
+
+	// Hold every shared slot to exercise waiting after background admission.
+	for range cap(provider.runtime.slots) {
+		provider.runtime.slots <- struct{}{}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	t.Cleanup(cancel)
+	const probeTimeout = 3 * time.Second
+	done := make(chan error, 1)
+	go func() {
+		_, err := prober.ProbeBackground(ctx, probeTimeout)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("probe completed before admission: %v", err)
+	case <-time.After(probeTimeout + time.Millisecond):
+	}
+	<-provider.runtime.slots
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("probe failed after admission: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("probe did not complete after admission")
+	}
+}
+
+func TestReactorRejectsRedirectAndDoesNotDiscloseCredentials(t *testing.T) {
+	key := randomFixtureKey(t) + `"-quoted`
+	var redirected atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		redirected.Add(1)
+	}))
+	defer target.Close()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", target.URL)
+		w.WriteHeader(http.StatusFound)
+		_, _ = fmt.Fprintf(w, `{"error":%q}`, key)
+	}))
+	defer upstream.Close()
+	client, err := startedFixture(t).Connect(connector.ConnectionConfig{
+		Settings: map[string]string{"endpoint": upstream.URL},
+		Secrets:  map[string]string{"token": key},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.Probe(t.Context())
+	if !errors.Is(err, connector.ErrRedirect) || connector.ErrorDetail(err) != "" || redirected.Load() != 0 {
+		t.Fatal("redirect was followed or its diagnostic exposed the credential")
+	}
+}
+
+func startedFixture(t *testing.T) *Provider {
+	t.Helper()
+	provider := NewProvider(connectortest.Wasm(t), HTTPOptions{Timeout: 30 * time.Second})
+	if err := provider.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := provider.Close(context.WithoutCancel(t.Context())); err != nil {
+			t.Error(err)
+		}
+	})
+	return provider
+}
+
+func randomFixtureKey(t *testing.T) string {
+	t.Helper()
+	var key [16]byte
+	if _, err := rand.Read(key[:]); err != nil {
+		t.Fatal(err)
+	}
+	return hex.EncodeToString(key[:])
+}
+
+func TestReactorCancellationStopsHostHTTP(t *testing.T) {
+	provider := startedFixture(t)
+	entered := make(chan struct{})
+	stopped := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		close(entered)
+		<-r.Context().Done()
+		close(stopped)
+	}))
+	defer upstream.Close()
+	client, err := provider.Connect(connector.ConnectionConfig{Settings: map[string]string{"endpoint": upstream.URL}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := client.Probe(ctx)
+		done <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("host HTTP request did not reach the fixture")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Probe() = %v, want cancellation", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancellation did not return from the guest")
+	}
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancellation did not stop the host HTTP request")
+	}
+}

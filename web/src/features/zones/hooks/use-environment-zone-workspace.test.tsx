@@ -13,8 +13,14 @@ const server = {
   id: '22222222-2222-4222-8222-222222222222',
   environment_id: environmentId,
   name: 'Unavailable PowerDNS',
-  base_url: 'https://dns.example.test/api/v1',
-  server_id: 'localhost',
+  provider: 'powerdns-authoritative',
+  provider_name: 'PowerDNS Authoritative',
+  settings: {
+    base_url: 'https://dns.example.test/api/v1',
+    server_id: 'localhost',
+  },
+  configured_fields: ['base_url', 'server_id', 'api_key'],
+  credential_configured: true,
   last_test_status: 'failed' as const,
   last_test_code: 'timeout',
 }
@@ -94,7 +100,9 @@ describe('useEnvironmentZoneWorkspace', () => {
         /^\/api\/v1\/environments\/[^/]+\/servers\/[^/]+\/zones$/.test(path)
       ) {
         zoneReads.push(path.split('/')[6]!)
-        return Promise.resolve(Response.json([zone], { status: 200 }))
+        return Promise.resolve(
+          Response.json({ items: [zone] }, { status: 200 }),
+        )
       }
       throw new Error(`unexpected GET ${path}`)
     }) as never)
@@ -134,7 +142,9 @@ describe('useEnvironmentZoneWorkspace', () => {
           Response.json({ items: [parent], total: 1 }, { status: 200 }),
         )
       if (/^\/api\/v1\/environments\/[^/]+\/servers\/[^/]+\/zones$/.test(path))
-        return Promise.resolve(Response.json([zone], { status: 200 }))
+        return Promise.resolve(
+          Response.json({ items: [zone] }, { status: 200 }),
+        )
       throw new Error(`unexpected GET ${path}`)
     }) as never)
     const client = new QueryClient({

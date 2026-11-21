@@ -36,5 +36,19 @@ func (l *PostgresLocker) Lock(ctx context.Context, fn func(context.Context) erro
 	if fn == nil {
 		return ErrInvalidLock
 	}
-	return l.locker.WithAdvisoryLock(ctx, MembershipMutationLockKey, fn)
+	return l.locker.WithAdvisoryLock(ctx, MembershipMutationLockKey, func(ctx context.Context) error {
+		return fn(WithMutationLock(ctx))
+	})
+}
+
+type mutationLockKey struct{}
+
+// WithMutationLock marks the context passed to the lock holder's callback.
+func WithMutationLock(ctx context.Context) context.Context {
+	return context.WithValue(ctx, mutationLockKey{}, true)
+}
+
+func MutationLockHeld(ctx context.Context) bool {
+	held, _ := ctx.Value(mutationLockKey{}).(bool)
+	return held
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 
+	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/access"
 	"github.com/izenadns/izena/internal/app"
 	"github.com/izenadns/izena/internal/audit"
@@ -13,6 +14,7 @@ import (
 	"github.com/izenadns/izena/internal/auth/session"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/config"
+	connectorhost "github.com/izenadns/izena/internal/connector"
 	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/db/migrations"
 	"github.com/izenadns/izena/internal/dns"
@@ -21,7 +23,6 @@ import (
 	"github.com/izenadns/izena/internal/identity"
 	"github.com/izenadns/izena/internal/locking"
 	"github.com/izenadns/izena/internal/observability"
-	"github.com/izenadns/izena/internal/pdns"
 	"github.com/izenadns/izena/internal/server"
 	"github.com/izenadns/izena/internal/serviceaccount"
 )
@@ -80,12 +81,33 @@ func newDependencies(cfg *config.Config, ctx context.Context, metrics *observabi
 		providerConnectors = append(providerConnectors, db.IdentityProviderConnector{ID: provider.ID, Kind: provider.Type})
 	}
 
+	upstreamHTTP := connectorhost.HTTPOptions{
+		Timeout: cfg.UpstreamHTTP.Timeout, ActionTimeout: cfg.DNS.MutationTimeout,
+		MaxIdleConns: cfg.UpstreamHTTP.MaxIdleConns, MaxIdleConnsPerHost: cfg.UpstreamHTTP.MaxIdleConnsPerHost,
+	}
+	if metrics != nil {
+		upstreamHTTP.Metrics = metrics
+	}
+	if tracing != nil {
+		upstreamHTTP.Tracer = tracing.Tracer()
+	}
+	bundled, err := connectorhost.Bundled(upstreamHTTP)
+	if err != nil {
+		return app.Dependencies{}, err
+	}
+	infrastructure := []app.Component{
+		pool, projectMigrations, authorization,
+		identityProviderRegistrar{pool: pool, providers: providerConnectors}, authentication,
+	}
+	bundledProviders := make([]connector.Provider, 0, len(bundled))
+	for _, provider := range bundled {
+		bundledProviders = append(bundledProviders, provider)
+		infrastructure = append(infrastructure, provider)
+	}
+
 	return app.Dependencies{
-		Tracing: tracing,
-		Infrastructure: []app.Component{
-			pool, projectMigrations, authorization,
-			identityProviderRegistrar{pool: pool, providers: providerConnectors}, authentication,
-		},
+		Tracing:        tracing,
+		Infrastructure: infrastructure,
 		BuildServices: func() (app.Services, error) {
 			relationships, err := authorization.Adapter()
 			if err != nil {
@@ -107,17 +129,6 @@ func newDependencies(cfg *config.Config, ctx context.Context, metrics *observabi
 			if err != nil {
 				return app.Services{}, err
 			}
-			upstreamClients, err := pdns.NewTransportPool(pdns.DefaultTransportPoolCapacity, pdns.DefaultMaxConcurrentRequests)
-			if err != nil {
-				return app.Services{}, err
-			}
-			pdnsClientFactory := server.ClientFactoryFunc(func(clientConfig pdns.Config) (server.Client, error) {
-				clientConfig.Metrics = metrics
-				if tracing != nil {
-					clientConfig.Tracer = tracing.Tracer()
-				}
-				return upstreamClients.NewClient(clientConfig)
-			})
 			membershipLocker, err := locking.NewPostgresLocker(pool)
 			if err != nil {
 				return app.Services{}, err
@@ -134,14 +145,15 @@ func newDependencies(cfg *config.Config, ctx context.Context, metrics *observabi
 				return app.Services{}, err
 			}
 			mutationLocker := browserMutationLocker{locker: membershipLocker, sessions: sessions}
-			serverService, err := server.NewService(pool, requestAuthorizer, relationships, mutationLocker, masterKey, pdnsClientFactory, server.Options{
-				ClientTimeout: cfg.PDNS.Timeout, ActionTimeout: cfg.PDNS.ActionTimeout,
-				MaxIdleConns: cfg.PDNS.MaxIdleConns, MaxIdlePerHost: cfg.PDNS.MaxIdleConnsPerHost,
-			})
+			dnsProviders, err := server.NewRegistry(bundledProviders...)
 			if err != nil {
 				return app.Services{}, err
 			}
-			serverHealth, err := server.NewHealthMonitor(serverService, pool, server.DefaultHealthCheckInterval)
+			serverService, err := server.NewService(pool, requestAuthorizer, relationships, mutationLocker, masterKey, dnsProviders)
+			if err != nil {
+				return app.Services{}, err
+			}
+			serverHealth, err := server.NewHealthMonitor(serverService, pool, server.DefaultHealthCheckInterval, cfg.DNS.HealthTimeout)
 			if err != nil {
 				return app.Services{}, err
 			}
@@ -206,7 +218,7 @@ func newDependencies(cfg *config.Config, ctx context.Context, metrics *observabi
 			if err != nil {
 				return app.Services{}, err
 			}
-			zoneService, err := dns.NewService(serverService, dns.Options{ActionTimeout: cfg.PDNS.ActionTimeout, Audit: auditService.Writer(), Authorizer: requestAuthorizer, ZoneGrantCleaner: relationships, Locker: mutationLocker})
+			zoneService, err := dns.NewService(serverService, dns.Options{ActionTimeout: cfg.DNS.MutationTimeout, Audit: auditService.Writer(), Authorizer: requestAuthorizer, ZoneGrantCleaner: relationships, Locker: mutationLocker})
 			if err != nil {
 				return app.Services{}, err
 			}
@@ -238,7 +250,7 @@ func newDependencies(cfg *config.Config, ctx context.Context, metrics *observabi
 			})
 
 			return app.Services{
-				Components: []app.Component{bootstrap, sessionCleanup, upstreamClients, serverHealth},
+				Components: []app.Component{bootstrap, sessionCleanup, serverHealth},
 				Readiness:  readiness,
 				HTTP:       server,
 			}, nil
@@ -256,7 +268,7 @@ type readinessProbe interface {
 
 // newDependencyReadiness is the production readiness composition point. Keep
 // it limited to dependencies that must be available for every request; server
-// PowerDNS health remains scoped to server operations rather than process
+// DNS connection health remains scoped to server operations rather than process
 // readiness.
 func newDependencyReadiness(database readinessPinger, authorization, authentication readinessProbe) *observability.Readiness {
 	return observability.NewReadiness(func(checkContext context.Context) error {

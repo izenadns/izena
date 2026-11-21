@@ -31,9 +31,10 @@ import { useServerAudit } from '@/features/audit/queries'
 import { useEnvironmentCatalog } from '@/features/environments/queries'
 import type { ServerSearch } from '@/features/servers/search'
 import type { Zone } from '@/features/zones/api'
+import { ZonePageControl } from '@/features/zones/components/zone-page-control'
 import { ZoneRecordCount } from '@/features/zones/components/zone-record-count'
-import { useZones } from '@/features/zones/queries'
-import { zoneKindOptions } from '@/features/zones/zone-kinds'
+import { useZonePages } from '@/features/zones/hooks/use-zone-pages'
+import { availableZoneKinds } from '@/features/zones/zone-kinds'
 import { useToast } from '@/components/feedback/use-toast'
 import { isApiError } from '@/lib/api/errors'
 import {
@@ -161,8 +162,7 @@ function ServerLandingContent({
     ? servers.filter((server) =>
         [
           server.name,
-          server.base_url,
-          server.server_id,
+          ...Object.values(server.settings),
           server.discovered_version,
           server.discovered_daemon_type,
         ].some((value) => value?.toLowerCase().includes(serverQuery)),
@@ -178,9 +178,10 @@ function ServerLandingContent({
   const zoneReadsEnabled = Boolean(
     active && isServerReadEligible(active.last_test_status),
   )
-  const zonesQuery = useZones(environmentId ?? '', active?.id ?? '', {
-    enabled: zoneReadsEnabled,
-  })
+  const zonePages = useZonePages(environmentId ?? '', [
+    zoneReadsEnabled ? (active?.id ?? '') : '',
+  ])[0]!
+  const zonesQuery = zonePages.first
   const auditQuery = useServerAudit(
     environment?.role ? (environmentId ?? '') : '',
     active?.id ?? '',
@@ -201,7 +202,10 @@ function ServerLandingContent({
   )
 
   const auditEvents = auditQuery.data?.items ?? []
-  const activeZones = zonesQuery.data ?? emptyZones
+  const activeZones = zonesQuery.data ? zonePages.items : emptyZones
+  const zonesIncomplete = zonePages.pagination.hasMore
+  const zoneInventoryUnavailable =
+    zonesQuery.isError && (!zonesQuery.data || !zonePages.readable)
   const filteredZones = useMemo(
     () =>
       activeZones.filter((zone) => {
@@ -210,6 +214,7 @@ function ServerLandingContent({
       }),
     [activeZones, zoneKind, zoneSearch],
   )
+  const showSOASerial = activeZones.some((zone) => zone.serial != null)
   const activeServerId = active?.id
   const zoneColumns = useMemo(
     () =>
@@ -241,22 +246,28 @@ function ServerLandingContent({
             width: 'intrinsic',
           },
         }),
-        zoneColumnHelper.accessor((zone) => zone.serial ?? undefined, {
-          id: 'serial',
-          sortFn: 'basic',
-          sortUndefined: 'last',
-          header: () => <span className="whitespace-nowrap">SOA serial</span>,
-          cell: ({ row }) => {
-            const zone = row.original
+        ...(showSOASerial
+          ? [
+              zoneColumnHelper.accessor((zone) => zone.serial ?? undefined, {
+                id: 'serial',
+                sortFn: 'basic',
+                sortUndefined: 'last',
+                header: () => (
+                  <span className="whitespace-nowrap">SOA serial</span>
+                ),
+                cell: ({ row }) => {
+                  const zone = row.original
 
-            return zone.serial ?? '—'
-          },
-          meta: {
-            head: { align: 'right' },
-            cell: { align: 'right', variant: 'mono' },
-            width: 'intrinsic',
-          },
-        }),
+                  return zone.serial ?? '—'
+                },
+                meta: {
+                  head: { align: 'right' },
+                  cell: { align: 'right', variant: 'mono' },
+                  width: 'intrinsic',
+                },
+              }),
+            ]
+          : []),
         zoneColumnHelper.accessor((zone) => zone.dnssec ?? undefined, {
           id: 'dnssec',
           sortFn: 'basic',
@@ -266,7 +277,9 @@ function ServerLandingContent({
             const zone = row.original
             const dnssecLabel =
               zone.dnssec == null
-                ? 'Unknown'
+                ? zone.dnssec_unavailable
+                  ? 'Unavailable'
+                  : 'Unknown'
                 : zone.dnssec
                   ? 'Signed'
                   : 'Unsigned'
@@ -351,7 +364,7 @@ function ServerLandingContent({
           },
         }),
       ]),
-    [environmentId, activeServerId],
+    [environmentId, activeServerId, showSOASerial],
   )
   const zonesTable = useTable({
     features: zoneTableFeatures,
@@ -410,7 +423,7 @@ function ServerLandingContent({
         description={
           isApiError(error)
             ? error.message
-            : 'The server service could not return PowerDNS connections.'
+            : 'The server service could not return these connections.'
         }
         retry={() => {
           void serversQuery.refetch()
@@ -482,7 +495,7 @@ function ServerLandingContent({
     })
     if (currentView.current) notify({ title: 'Connection checks complete' })
   }
-  const openEdit = () => {
+  const openConfigure = () => {
     openForm(environmentId, active)
   }
   const testBelongsToActive = test.variables?.serverId === active.id
@@ -577,7 +590,7 @@ function ServerLandingContent({
               ]}
               detail={
                 <>
-                  PowerDNS Authoritative
+                  {server.provider_name ?? 'DNS provider'}
                   {server.discovered_version ? (
                     <>
                       {' '}
@@ -614,13 +627,13 @@ function ServerLandingContent({
                 canManage={Boolean(canManage)}
                 testPending={connectionCheckBusy}
                 onTest={runTest}
-                onEdit={openEdit}
+                onConfigure={openConfigure}
               />
             }
             summary={
               <MetricStrip>
                 <MetricCell
-                  label="Zones"
+                  label={zonesIncomplete ? 'Zones loaded' : 'Zones'}
                   value={
                     activeServerReadEligible && zonesQuery.isSuccess
                       ? activeZones.length
@@ -636,7 +649,7 @@ function ServerLandingContent({
                           (zone) => typeof zone.dnssec !== 'boolean',
                         )
                         ? 'Unknown'
-                        : `${activeZones.filter((zone) => zone.dnssec === true).length} / ${activeZones.length}`
+                        : `${activeZones.filter((zone) => zone.dnssec === true).length} / ${activeZones.length}${zonesIncomplete ? ' loaded' : ''}`
                       : '—'
                   }
                   compact
@@ -673,7 +686,7 @@ function ServerLandingContent({
                 value: zoneKind,
                 options: [
                   { value: 'all', label: 'All types' },
-                  ...zoneKindOptions,
+                  ...availableZoneKinds(activeZones, zoneKind),
                 ],
                 onValueChange: (value) => {
                   onSearchChange({
@@ -688,13 +701,15 @@ function ServerLandingContent({
                 ? 'Zone reads unavailable'
                 : zonesQuery.isPending
                   ? 'Loading zones…'
-                  : zonesQuery.isError
+                  : zoneInventoryUnavailable
                     ? 'Zones unavailable'
                     : filteredZones.length === 0
                       ? zoneSearch || zoneKind !== 'all'
-                        ? 'No matching zones'
-                        : 'No zones'
-                      : `Showing ${zonePagination.pageIndex * zonePagination.pageSize + 1}–${Math.min((zonePagination.pageIndex + 1) * zonePagination.pageSize, filteredZones.length)} of ${filteredZones.length}`,
+                        ? `No matching${zonesIncomplete ? ' loaded' : ''} zones`
+                        : zonesIncomplete
+                          ? 'No zones loaded'
+                          : 'No zones'
+                      : `Showing ${zonePagination.pageIndex * zonePagination.pageSize + 1}–${Math.min((zonePagination.pageIndex + 1) * zonePagination.pageSize, filteredZones.length)} of ${filteredZones.length}${zonesIncomplete ? ' loaded' : ''}`,
               pageSize: zonePagination.pageSize,
               pageSizeId: 'server-zone-page-size',
               onPageSizeChange: (pageSize) =>
@@ -709,6 +724,9 @@ function ServerLandingContent({
               canPrevious: zonesTable.getCanPreviousPage(),
               canNext: zonesTable.getCanNextPage(),
               pending: zonesQuery.isFetching,
+              continuation: (
+                <ZonePageControl pagination={zonePages.pagination} />
+              ),
               onPrevious: () => zonesTable.previousPage(),
               onNext: () => zonesTable.nextPage(),
             }}
@@ -722,7 +740,7 @@ function ServerLandingContent({
               </div>
             ) : zonesQuery.isPending ? (
               <div className="page-body-copy">Reading zones…</div>
-            ) : zonesQuery.isError ? (
+            ) : zoneInventoryUnavailable ? (
               <div className="page-body-copy">
                 <p>Zones could not be read from this connection.</p>
                 <div className="mt-3">
@@ -734,42 +752,41 @@ function ServerLandingContent({
                   </Button>
                 </div>
               </div>
-            ) : filteredZones.length ? (
-              <DataTable
-                table={zonesTable}
-                scrollParent="desktop"
-                sticky="desktop"
-              />
             ) : (
-              <div className="page-message border-border border-b">
-                {activeZones.length
-                  ? 'No zones match the current filters.'
-                  : 'PowerDNS reports no zones for this connection.'}
-              </div>
+              <>
+                {zonesQuery.isError ? (
+                  <div className="page-body-copy" role="alert">
+                    Zones could not be refreshed. Showing the last-read zones.{' '}
+                    <Button
+                      variant="outline"
+                      onClick={() => void zonesQuery.refetch()}
+                    >
+                      Try again
+                    </Button>
+                  </div>
+                ) : null}
+                {filteredZones.length ? (
+                  <DataTable
+                    table={zonesTable}
+                    scrollParent="desktop"
+                    sticky="desktop"
+                  />
+                ) : (
+                  <div className="page-message border-border border-b">
+                    {activeZones.length
+                      ? `No${zonesIncomplete ? ' loaded' : ''} zones match the current filters.`
+                      : zonesIncomplete
+                        ? 'Load more zones to continue browsing this connection.'
+                        : 'The provider reports no zones for this connection.'}
+                  </div>
+                )}
+              </>
             )}
           </DataPageShell>
         </WorkbenchMain>
 
         <WorkbenchInspector>
           <ServerConnectionSection server={active} testError={testError} />
-          <InspectorSection title="Credential">
-            <StatusMark
-              label={
-                active.api_key_configured
-                  ? 'API key configured'
-                  : 'No credential'
-              }
-              tone={active.api_key_configured ? 'success' : 'error'}
-            />
-            {canManage ? (
-              <div className="mt-3">
-                <Button width="full" variant="outline" onClick={openEdit}>
-                  Replace credential
-                </Button>
-              </div>
-            ) : null}
-          </InspectorSection>
-
           {environment?.role ? (
             <RecentActivityPanel
               action={
@@ -810,7 +827,8 @@ function ServerLandingContent({
           {canManage ? (
             <InspectorSection title="Remove server">
               <p className="text-text-muted text-[11px] leading-relaxed">
-                Removes this connection from Izena. Zones remain in PowerDNS.
+                Removes this connection from Izena. DNS zones remain at the
+                provider.
               </p>
               <div className="mt-3">
                 <Button
@@ -846,8 +864,7 @@ function ServerLandingContent({
           <span className="[overflow-wrap:anywhere]">
             This removes {serverToRemove?.server.name ?? 'this server'} from{' '}
             {serverToRemove?.environmentName ?? 'its environment'}, including
-            its definition and write-only credential. PowerDNS and its zones are
-            untouched.
+            its configuration and stored credentials. DNS zones are untouched.
           </span>
         }
         confirmLabel="Remove server"

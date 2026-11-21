@@ -401,10 +401,11 @@ test('saves a restored connection name without sending untouched settings or cre
     id: accountId,
     environment_id: environmentId,
     name: 'Primary DNS',
-    base_url: 'https://dns.example.test',
-    server_id: 'localhost',
-    api_key_configured: true,
-    ca_bundle_configured: true,
+    provider: 'powerdns-authoritative',
+    provider_name: 'PowerDNS Authoritative',
+    settings: { base_url: 'https://dns.example.test', server_id: 'localhost' },
+    credential_configured: true,
+    configured_fields: ['base_url', 'server_id', 'api_key', 'ca_bundle_pem'],
     last_test_status: 'passed',
     last_test_code: 'ok',
     created_at: '2026-01-01T00:00:00Z',
@@ -423,7 +424,13 @@ test('saves a restored connection name without sending untouched settings or cre
     (route) => {
       const body = route.request().postDataJSON()
       writes.push(body)
-      server = { ...server, ...body, ca_bundle_configured: false }
+      server = {
+        ...server,
+        ...body,
+        configured_fields: server.configured_fields.filter(
+          (field) => field !== 'ca_bundle_pem',
+        ),
+      }
       return route.fulfill(
         writes.length === 1
           ? { status: 503, json: uncertainWrite }
@@ -432,8 +439,8 @@ test('saves a restored connection name without sending untouched settings or cre
     },
   )
   await page.goto(`/environments/${environmentId}/servers`)
-  await page.getByRole('button', { name: 'Edit', exact: true }).click()
-  const sheet = page.getByRole('dialog', { name: 'Edit connection' })
+  await page.getByRole('button', { name: 'Configure', exact: true }).click()
+  const sheet = page.getByRole('dialog', { name: 'Configure connection' })
   await sheet.getByRole('textbox', { name: 'Friendly name' }).fill('Changed')
   await sheet.getByRole('button', { name: 'Save connection' }).click()
   await expect(sheet.getByRole('alert')).toBeVisible()
@@ -446,9 +453,9 @@ test('saves a restored connection name without sending untouched settings or cre
 
   expect(writes).toEqual([{ name: 'Changed' }, { name: 'Primary DNS' }])
   expect(server.name).toBe('Primary DNS')
-  expect(server.server_id).toBe('localhost')
-  expect(server.api_key_configured).toBe(true)
-  expect(server.ca_bundle_configured).toBe(false)
+  expect(server.settings.server_id).toBe('localhost')
+  expect(server.credential_configured).toBe(true)
+  expect(server.configured_fields).not.toContain('ca_bundle_pem')
 })
 
 test('keeps the API key draft after an uncertain rotation', async ({
@@ -463,10 +470,11 @@ test('keeps the API key draft after an uncertain rotation', async ({
     id: accountId,
     environment_id: environmentId,
     name: 'Primary DNS',
-    base_url: 'https://dns.example.test',
-    server_id: 'localhost',
-    api_key_configured: true,
-    ca_bundle_configured: false,
+    provider: 'powerdns-authoritative',
+    provider_name: 'PowerDNS Authoritative',
+    settings: { base_url: 'https://dns.example.test', server_id: 'localhost' },
+    credential_configured: true,
+    configured_fields: ['base_url', 'server_id', 'api_key'],
     last_test_status: 'passed',
     last_test_code: 'ok',
     created_at: '2026-01-01T00:00:00Z',
@@ -487,7 +495,11 @@ test('keeps the API key draft after an uncertain rotation', async ({
       if (route.request().method() === 'GET')
         return route.fulfill({ json: server })
       const body = route.request().postDataJSON()
-      writes.push(Object.keys(body).length === 1 && body.api_key === changedKey)
+      writes.push(
+        Object.keys(body).length === 1 &&
+          body.connection?.provider === 'powerdns-authoritative' &&
+          body.connection?.secrets?.api_key === changedKey,
+      )
       return route.fulfill(
         writes.length === 1
           ? { status: 503, json: uncertainWrite }
@@ -497,8 +509,8 @@ test('keeps the API key draft after an uncertain rotation', async ({
   )
 
   await page.goto(`/environments/${environmentId}/servers`)
-  await page.getByRole('button', { name: 'Edit', exact: true }).click()
-  const sheet = page.getByRole('dialog', { name: 'Edit connection' })
+  await page.getByRole('button', { name: 'Configure', exact: true }).click()
+  const sheet = page.getByRole('dialog', { name: 'Configure connection' })
   const key = sheet.getByLabel('Replace API key (optional)')
   const save = sheet.getByRole('button', { name: 'Save connection' })
   await key.fill(changedKey)

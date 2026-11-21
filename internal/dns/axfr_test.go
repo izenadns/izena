@@ -6,12 +6,12 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/authz"
-	"github.com/izenadns/izena/internal/pdns"
 )
 
 func TestAxfrZoneAuthorizationFailurePerformsNoOutboundCall(t *testing.T) {
-	mutator := &fakeActionMutator{fakeZoneMutator: &fakeZoneMutator{fakeZoneReader: fakeZoneReader{zone: pdns.Zone{ID: "example.org.", Name: "example.org.", Kind: "secondary"}}}}
+	mutator := &fakeActionMutator{fakeZoneMutator: &fakeZoneMutator{fakeZoneReader: fakeZoneReader{zone: connector.Zone{ID: "example.org.", Name: "example.org.", Kind: "secondary"}}}}
 	service, err := newTestService(fakeServerReader{mutator: mutator, err: authz.ErrForbidden}, Options{Authorizer: allowDNSAuthorizer{}})
 	if err != nil {
 		t.Fatalf("NewService() error = %v", err)

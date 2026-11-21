@@ -31,6 +31,8 @@ export function auditResourceLabel(event: AuditEvent): string {
     event.resource_name ??
     event.rrset_name ??
     auditDetail(event, 'rrset_name') ??
+    auditDetail(event, 'record_name') ??
+    auditDetail(event, 'record_id') ??
     auditDetail(event, 'zone_name') ??
     event.zone_id ??
     auditDetail(event, 'zone_id') ??
@@ -44,8 +46,8 @@ export function auditErrorLabel(event: AuditEvent): string {
   const errorCode = event.error_code
   return (
     auditDetail(event, 'error_detail') ??
-    (errorCode === 'powerdns_validation'
-      ? 'PowerDNS rejected the request'
+    (errorCode === 'dns_provider_validation'
+      ? 'The DNS provider rejected the request'
       : (errorCode?.replaceAll('_', ' ') ?? ''))
   )
 }

@@ -1,20 +1,18 @@
 import { describe, expect, it } from 'vite-plus/test'
+import { parseZoneSetting, validateZoneSetting } from './validation'
 
-import { validateZoneNameservers } from './validation'
+const field = { key: 'routes', label: 'Routes', required: true }
 
-describe('zone validation', () => {
-  it('requires a master address for secondary zones', () => {
-    expect(validateZoneNameservers('secondary', '   ')).toBe(
-      'Enter at least one master address for a secondary zone.',
-    )
+describe('zone setting validation', () => {
+  it('uses the provider field requirement', () => {
+    expect(validateZoneSetting(field, ' , ')).toBe('Enter at least one value.')
+    expect(
+      validateZoneSetting({ ...field, required: false }, ''),
+    ).toBeUndefined()
   })
 
-  it('allows nameservers to remain empty for native and primary zones', () => {
-    expect(validateZoneNameservers('native', '')).toBeUndefined()
-    expect(validateZoneNameservers('primary', '')).toBeUndefined()
-  })
-
-  it('accepts whitespace-separated master addresses', () => {
-    expect(validateZoneNameservers('secondary', '192.0.2.53')).toBeUndefined()
+  it('parses lists of provider values', () => {
+    expect(parseZoneSetting('a\nb, c')).toEqual(['a', 'b', 'c'])
+    expect(validateZoneSetting(field, 'a')).toBeUndefined()
   })
 })

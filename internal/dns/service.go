@@ -1,5 +1,5 @@
 // Package dns contains the application service for live authoritative DNS
-// reads. It deliberately has no persistence of zone or RRset state.
+// reads. It deliberately has no persistence of zone or record state.
 package dns
 
 import (
@@ -13,63 +13,62 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/audit"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/locking"
 	"github.com/izenadns/izena/internal/observability"
-	"github.com/izenadns/izena/internal/pdns"
 	"github.com/izenadns/izena/internal/requestcontext"
 	"github.com/izenadns/izena/internal/server"
 )
 
 var (
 	ErrZoneInput             = errors.New("invalid zone input")
-	ErrServerNotFound        = errors.New("PowerDNS server not found")
-	ErrZoneNotFound          = errors.New("PowerDNS zone not found")
-	ErrZoneConflict          = errors.New("PowerDNS zone conflicts with existing state")
-	ErrZoneUnsupported       = errors.New("PowerDNS zone is unsupported")
-	ErrSecondaryConversion   = errors.New("secondary conversion requires transfer primaries")
-	ErrZoneMalformed         = errors.New("PowerDNS zone response was malformed")
-	ErrZoneValidation        = errors.New("PowerDNS rejected the zone request")
-	ErrZoneAuthentication    = errors.New("PowerDNS authentication failed")
-	ErrZoneTimeout           = errors.New("PowerDNS zone request timed out")
-	ErrZoneUnavailable       = errors.New("PowerDNS zone service unavailable")
-	ErrZoneDependency        = errors.New("PowerDNS zone dependency unavailable")
-	ErrZoneMutationUncertain = errors.New("PowerDNS zone mutation outcome is uncertain")
+	ErrServerNotFound        = errors.New("upstream DNS server not found")
+	ErrZoneNotFound          = errors.New("upstream DNS zone not found")
+	ErrZoneConflict          = errors.New("upstream DNS zone conflicts with existing state")
+	ErrZoneUnsupported       = errors.New("upstream DNS zone is unsupported")
+	ErrZoneMalformed         = errors.New("upstream DNS zone response was malformed")
+	ErrZoneValidation        = errors.New("upstream DNS rejected the zone request")
+	ErrZoneAuthentication    = errors.New("upstream DNS authentication failed")
+	ErrZoneTimeout           = errors.New("upstream DNS zone request timed out")
+	ErrZoneUnavailable       = errors.New("upstream DNS zone service unavailable")
+	ErrZoneDependency        = errors.New("upstream DNS zone dependency unavailable")
+	ErrZoneMutationUncertain = errors.New("upstream DNS zone mutation outcome is uncertain")
 )
 
 type Zone struct {
-	ID     string
-	Name   string
-	Kind   string
-	Serial *int64
-	RRsets []RRset
-	DNSSEC *bool
-	Role   authz.Relation
+	DNSSECUnavailable         bool
+	DNSSECDetails             *connector.DNSSEC
+	PublishedRRsets           []connector.PublishedRRset
+	Records                   []connector.IndividualRecord
+	RecordInventoryIncomplete bool
+	ID                        string
+	Name                      string
+	Kind                      string
+	Serial                    *int64
+	RRsets                    []RRset
+	DNSSEC                    *bool
+	Role                      authz.Relation
+	Capabilities              *connector.ZoneCapabilities
 }
 
 // DNSSEC is the stable, high-level DNSSEC projection exposed by the API. It
 // contains public key metadata only; private key material and low-level
-// cryptokey operations remain behind the PowerDNS adapter.
-type DNSSEC struct {
-	Enabled bool
-	Active  *bool
-	Keys    []pdns.DNSSECKey
-}
+// cryptokey operations remain behind the upstream DNS adapter.
+type DNSSEC = connector.DNSSEC
 
 type RRset struct {
-	Name     string
-	Type     string
-	TTL      int64
-	Records  []Record
-	Comments []Comment
+	AutomaticTTL bool
+	Name         string
+	Type         string
+	TTL          int64
+	Records      []Record
+	Comments     []Comment
 }
 
-type Record struct {
-	Content  string
-	Disabled bool
-}
+type Record = connector.Record
 
 type Comment struct {
 	Content    string
@@ -78,13 +77,15 @@ type Comment struct {
 }
 
 type serverClientProvider interface {
-	ClientForMutation(context.Context, authz.Principal, uuid.UUID, uuid.UUID) (pdns.ZoneMutator, error)
+	ClientForMutation(context.Context, authz.Principal, uuid.UUID, uuid.UUID) (connector.ZoneMutator, error)
 	ZoneRegistrations(context.Context, uuid.UUID, uuid.UUID) ([]authz.ServerRegistration, error)
-	GetDNSSEC(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (pdns.DNSSEC, error)
-	ClientForZoneMutation(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (pdns.ZoneMutator, error)
-	ClientForZoneAdministration(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (pdns.ZoneMutator, error)
-	ListZones(context.Context, authz.Principal, uuid.UUID, uuid.UUID) ([]server.Zone, error)
+	GetDNSSEC(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (connector.DNSSEC, error)
+	GetZoneSettings(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (connector.ZoneSettings, error)
+	ClientForZoneMutation(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (connector.ZoneMutator, error)
+	ClientForZoneAdministration(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (connector.ZoneMutator, error)
+	ListZones(context.Context, authz.Principal, uuid.UUID, uuid.UUID, connector.PageInput) (server.ZonePage, error)
 	GetZone(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (server.Zone, error)
+	GetZoneMetadata(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (server.Zone, error)
 }
 
 type ZoneGrantCleaner interface {
@@ -106,7 +107,7 @@ type Options struct {
 	Authorizer interface {
 		Authorize(context.Context, authz.Principal, authz.Permission, authz.Resource) error
 	}
-	// ActionTimeout bounds every synchronous multi-request PowerDNS operation,
+	// ActionTimeout bounds every synchronous multi-request upstream DNS operation,
 	// including zone actions and DNSSEC mutation readback.
 	ActionTimeout time.Duration
 	// Audit records mutation intent and the authoritative result.
@@ -149,10 +150,10 @@ func (s *Service) finishAudit(ctx context.Context, handle audit.Handle, err erro
 		if completion.Details == nil {
 			completion.Details = make(map[string]string, 2)
 		}
-		if diagnostic := pdns.ErrorDetail(err); diagnostic != "" {
+		if diagnostic := connector.ErrorDetail(err); diagnostic != "" {
 			completion.Details["error_detail"] = diagnostic
 		}
-		if statusCode := pdns.ErrorStatusCode(err); statusCode > 0 {
+		if statusCode := connector.ErrorStatusCode(err); statusCode > 0 {
 			completion.Details["upstream_status"] = strconv.Itoa(statusCode)
 		}
 	}
@@ -160,7 +161,7 @@ func (s *Service) finishAudit(ctx context.Context, handle audit.Handle, err erro
 	defer cancel()
 	if finalizeErr := s.audit.Finalize(finalizeCtx, handle, status, code, completion); finalizeErr != nil {
 		audit.NoteFinalizationFailure()
-		// Keep the original PowerDNS result authoritative while making the
+		// Keep the original upstream DNS result authoritative while making the
 		// incomplete audit state visible to operators without dependency text.
 		slog.Default().Error("audit finalization failed", "request_id", handle.RequestID, "event_id", handle.ID.String())
 	}
@@ -168,24 +169,22 @@ func (s *Service) finishAudit(ctx context.Context, handle audit.Handle, err erro
 
 func auditErrorCode(err error) string {
 	switch {
-	case errors.Is(err, ErrSecondaryConversion):
-		return "secondary_conversion_unsupported"
 	case errors.Is(err, ErrZoneMutationUncertain):
-		return "powerdns_outcome_unknown"
+		return "dns_provider_outcome_unknown"
 	case errors.Is(err, ErrZoneTimeout):
-		return "powerdns_timeout"
+		return "dns_provider_timeout"
 	case errors.Is(err, ErrZoneAuthentication):
-		return "powerdns_authentication"
+		return "dns_provider_authentication"
 	case errors.Is(err, ErrZoneNotFound):
-		return "powerdns_not_found"
+		return "dns_provider_not_found"
 	case errors.Is(err, ErrZoneConflict):
-		return "powerdns_conflict"
+		return "dns_provider_conflict"
 	case errors.Is(err, ErrZoneValidation):
-		return "powerdns_validation"
+		return "dns_provider_validation"
 	case errors.Is(err, ErrZoneUnsupported):
-		return "powerdns_unsupported"
+		return "dns_provider_unsupported"
 	case errors.Is(err, ErrZoneUnavailable):
-		return "powerdns_unavailable"
+		return "dns_provider_unavailable"
 	case errors.Is(err, authz.ErrForbidden):
 		return "forbidden"
 	case errors.Is(err, authz.ErrNotFound), errors.Is(err, ErrServerNotFound):
@@ -195,7 +194,7 @@ func auditErrorCode(err error) string {
 	case errors.Is(err, ErrZoneDependency):
 		return "service_unavailable"
 	default:
-		return "powerdns_failed"
+		return "dns_provider_failed"
 	}
 }
 
@@ -205,6 +204,8 @@ func actionResourceType(action audit.Action) string {
 		return "dnssec"
 	case audit.ActionRRsetReplace, audit.ActionRRsetDelete:
 		return "rrset"
+	case audit.ActionRecordCreate, audit.ActionRecordUpdate, audit.ActionRecordDelete:
+		return "record"
 	default:
 		return "zone"
 	}
@@ -214,35 +215,28 @@ func (s *Service) operationContext(ctx context.Context) (context.Context, func()
 	return context.WithTimeout(ctx, s.actionTimeout)
 }
 
-type ZoneCreateInput struct {
-	Name        string
-	Kind        string
-	Nameservers *[]string
-}
+type ZoneCreateInput = connector.ZoneCreateInput
 
 type ZoneUpdateInput struct {
 	Kind string
 }
 
-func (s *Service) ListZones(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID) ([]Zone, error) {
+func (s *Service) ListZones(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, input connector.PageInput) (server.ZonePage, error) {
 	if environmentID == uuid.Nil || serverID == uuid.Nil {
-		return nil, ErrZoneInput
+		return server.ZonePage{}, ErrZoneInput
 	}
-	zones, err := s.servers.ListZones(ctx, actor, environmentID, serverID)
+	zones, err := s.servers.ListZones(ctx, actor, environmentID, serverID, input)
+	if errors.Is(err, server.ErrServerInput) {
+		return server.ZonePage{}, ErrZoneInput
+	}
 	if err != nil {
-		return nil, mapZoneReadError(err)
+		return server.ZonePage{}, mapZoneReadError(err)
 	}
-	result := make([]Zone, 0, len(zones))
-	for _, zone := range zones {
-		value := mapZone(zone.Zone)
-		value.Role = zone.Role
-		result = append(result, value)
-	}
-	return result, nil
+	return zones, nil
 }
 
 func (s *Service) GetZone(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (Zone, error) {
-	if environmentID == uuid.Nil || serverID == uuid.Nil || !validZoneID(zoneID) {
+	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidZoneID(zoneID) {
 		return Zone{}, ErrZoneInput
 	}
 	zone, err := s.servers.GetZone(ctx, actor, environmentID, serverID, zoneID)
@@ -251,11 +245,25 @@ func (s *Service) GetZone(ctx context.Context, actor authz.Principal, environmen
 	}
 	value := mapZone(zone.Zone)
 	value.Role = zone.Role
+	value.Records = zone.Records
 	return value, nil
 }
 
+func (s *Service) GetZoneMetadata(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (Zone, error) {
+	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidZoneID(zoneID) {
+		return Zone{}, ErrZoneInput
+	}
+	zone, err := s.servers.GetZoneMetadata(ctx, actor, environmentID, serverID, zoneID)
+	if err != nil {
+		return Zone{}, mapZoneReadError(err)
+	}
+	result := mapZone(zone.Zone)
+	result.Role = zone.Role
+	return result, nil
+}
+
 func (s *Service) GetDNSSEC(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (DNSSEC, error) {
-	if environmentID == uuid.Nil || serverID == uuid.Nil || !validZoneID(zoneID) {
+	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidZoneID(zoneID) {
 		return DNSSEC{}, ErrZoneInput
 	}
 	operationCtx, cancel := s.operationContext(ctx)
@@ -264,11 +272,11 @@ func (s *Service) GetDNSSEC(ctx context.Context, actor authz.Principal, environm
 	if err != nil {
 		return DNSSEC{}, mapZoneReadError(err)
 	}
-	return DNSSEC{Enabled: status.Enabled, Active: status.Active, Keys: status.Keys}, nil
+	return status, nil
 }
 
 func (s *Service) UpdateDNSSEC(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string, enabled bool) (DNSSEC, error) {
-	if environmentID == uuid.Nil || serverID == uuid.Nil || !validZoneID(zoneID) {
+	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidZoneID(zoneID) {
 		return DNSSEC{}, ErrZoneInput
 	}
 	return runMutation(ctx, s, func(ctx context.Context) (DNSSEC, error) {
@@ -297,7 +305,7 @@ func (s *Service) UpdateDNSSEC(ctx context.Context, actor authz.Principal, envir
 			return DNSSEC{}, ErrZoneMutationUncertain
 		}
 		s.finishAudit(ctx, auditHandle, nil, audit.Completion{Details: map[string]string{"enabled": fmt.Sprint(status.Enabled), "zone_id": zoneID}})
-		return DNSSEC{Enabled: status.Enabled, Active: status.Active, Keys: status.Keys}, nil
+		return status, nil
 	})
 }
 
@@ -309,33 +317,16 @@ func (s *Service) CreateZone(ctx context.Context, actor authz.Principal, environ
 	if err != nil {
 		return Zone{}, err
 	}
-	kind := normalizePublicKind(input.Kind)
-	if kind == "" {
+	if !validZoneKind(input.Kind) {
 		return Zone{}, ErrZoneInput
 	}
-	createInput := pdns.ZoneCreateInput{Name: name, Kind: kind}
-	if input.Nameservers != nil {
-		values, normalizeErr := normalizeNameservers(*input.Nameservers, kind == "secondary")
-		if normalizeErr != nil {
-			return Zone{}, normalizeErr
-		}
-		if kind == "secondary" && len(values) == 0 {
-			return Zone{}, ErrZoneInput
-		}
-		if kind == "secondary" {
-			createInput.Masters = values
-		} else {
-			createInput.Nameservers = values
-		}
-	} else if kind == "secondary" {
-		return Zone{}, ErrZoneInput
-	}
+	input.Name = name
 	return runMutation(ctx, s, func(ctx context.Context) (Zone, error) {
-		return s.createZoneLocked(ctx, actor, environmentID, serverID, createInput)
+		return s.createZoneLocked(ctx, actor, environmentID, serverID, input)
 	})
 }
 
-func (s *Service) createZoneLocked(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, input pdns.ZoneCreateInput) (Zone, error) {
+func (s *Service) createZoneLocked(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, input connector.ZoneCreateInput) (Zone, error) {
 	if err := s.authorizeEnvironmentOwner(ctx, actor, environmentID); err != nil {
 		return Zone{}, err
 	}
@@ -359,14 +350,13 @@ func (s *Service) createZoneLocked(ctx context.Context, actor authz.Principal, e
 }
 
 func (s *Service) UpdateZone(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string, input ZoneUpdateInput) (Zone, error) {
-	if environmentID == uuid.Nil || serverID == uuid.Nil || !validZoneID(zoneID) {
+	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidZoneID(zoneID) {
 		return Zone{}, ErrZoneInput
 	}
-	kind := normalizePublicKind(input.Kind)
-	if kind == "" {
+	if !validZoneKind(input.Kind) {
 		return Zone{}, ErrZoneInput
 	}
-	updateInput := pdns.ZoneUpdateInput{Kind: kind}
+	updateInput := connector.ZoneUpdateInput{Kind: input.Kind}
 	return runMutation(ctx, s, func(ctx context.Context) (Zone, error) {
 		details := map[string]string{"zone_id": zoneID}
 		auditHandle, err := s.startAudit(ctx, actor, environmentID, serverID, audit.ActionZoneUpdate, zoneID, zoneID, "", "", details)
@@ -378,40 +368,30 @@ func (s *Service) UpdateZone(ctx context.Context, actor authz.Principal, environ
 			s.finishAudit(ctx, auditHandle, err, audit.Completion{})
 			return Zone{}, err
 		}
-		if updateInput.Kind == "secondary" {
-			current, err := mutator.GetZoneMetadata(ctx, zoneID)
-			if err != nil {
-				mapped := mapReaderError(err)
-				s.finishAudit(ctx, auditHandle, mapped, audit.Completion{})
-				return Zone{}, mapped
+		update, err := mutator.UpdateZone(ctx, zoneID, updateInput)
+		if update.Previous != nil {
+			details["zone_name"], details["zone_kind"] = update.Previous.Name, update.Previous.Kind
+		}
+		if err != nil {
+			mapped := mapReaderError(err)
+			if update.Attempted {
+				mapped = mapMutationError(err)
 			}
-			details["zone_name"], details["zone_kind"] = current.Name, current.Kind
-			if current.Kind != "secondary" {
-				mapped := errors.Join(ErrZoneUnsupported, ErrSecondaryConversion)
-				s.finishAudit(ctx, auditHandle, mapped, audit.Completion{Details: details})
-				return Zone{}, mapped
-			}
-			// A kind-only API cannot supply transfer primaries. An existing
-			// secondary is a read-only no-op, never a reapplication of its kind.
-		} else {
-			if err := mutator.UpdateZone(ctx, zoneID, updateInput); err != nil {
-				mapped := mapMutationError(err)
-				s.finishAudit(ctx, auditHandle, mapped, audit.Completion{})
-				return Zone{}, mapped
-			}
+			s.finishAudit(ctx, auditHandle, mapped, audit.Completion{Details: details})
+			return Zone{}, mapped
 		}
 		zone, err := mutator.GetZone(ctx, zoneID)
 		if err != nil {
 			mapped := mapReaderError(err)
-			if updateInput.Kind != "secondary" {
+			if update.Attempted {
 				mapped = errors.Join(ErrZoneMutationUncertain, mapped)
 			}
 			s.finishAudit(ctx, auditHandle, mapped, audit.Completion{Details: details})
 			return Zone{}, mapped
 		}
 		details["zone_name"], details["zone_kind"] = zone.Name, zone.Kind
-		if updateInput.Kind == "secondary" && zone.Kind != "secondary" {
-			mapped := errors.Join(ErrZoneUnsupported, ErrSecondaryConversion)
+		if !update.Attempted && zone.Kind != updateInput.Kind {
+			mapped := ErrZoneConflict
 			s.finishAudit(ctx, auditHandle, mapped, audit.Completion{Details: details})
 			return Zone{}, mapped
 		}
@@ -421,11 +401,7 @@ func (s *Service) UpdateZone(ctx context.Context, actor authz.Principal, environ
 	})
 }
 
-func validZoneID(value string) bool {
-	return utf8.ValidString(value) && strings.TrimSpace(value) != "" && utf8.RuneCountInString(value) <= 255 && !strings.ContainsAny(value, "/\\?#\r\n\x00")
-}
-
-func (s *Service) mutationClient(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID) (pdns.ZoneMutator, error) {
+func (s *Service) mutationClient(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID) (connector.ZoneMutator, error) {
 	mutator, err := s.servers.ClientForMutation(ctx, actor, environmentID, serverID)
 	if err != nil {
 		return nil, mapServerError(err)
@@ -436,12 +412,12 @@ func (s *Service) mutationClient(ctx context.Context, actor authz.Principal, env
 	return mutator, nil
 }
 
-func (s *Service) zoneMutationClient(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (pdns.ZoneMutator, error) {
+func (s *Service) zoneMutationClient(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (connector.ZoneMutator, error) {
 	mutator, err := s.servers.ClientForZoneMutation(ctx, actor, environmentID, serverID, zoneID)
 	return mutator, mapServerError(err)
 }
 
-func (s *Service) zoneAdministrationClient(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (pdns.ZoneMutator, error) {
+func (s *Service) zoneAdministrationClient(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (connector.ZoneMutator, error) {
 	mutator, err := s.servers.ClientForZoneAdministration(ctx, actor, environmentID, serverID, zoneID)
 	return mutator, mapServerError(err)
 }
@@ -469,36 +445,9 @@ func canonicalZoneName(value string) (string, error) {
 	return value, nil
 }
 
-func normalizeNameservers(values []string, masters bool) ([]string, error) {
-	if len(values) > 32 {
-		return nil, ErrZoneInput
-	}
-	result := make([]string, 0, len(values))
-	for _, value := range values {
-		if masters {
-			value = strings.TrimSpace(value)
-			if value == "" || len(value) > 255 || strings.ContainsAny(value, " \t\x00\r\n/\\?#") {
-				return nil, ErrZoneInput
-			}
-			result = append(result, value)
-			continue
-		}
-		name, err := canonicalZoneName(value)
-		if err != nil {
-			return nil, err
-		}
-		result = append(result, name)
-	}
-	return result, nil
-}
-
-func normalizePublicKind(value string) string {
-	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "native", "primary", "secondary":
-		return strings.ToLower(strings.TrimSpace(value))
-	default:
-		return ""
-	}
+func validZoneKind(value string) bool {
+	return value != "" && utf8.ValidString(value) && utf8.RuneCountInString(value) <= 100 &&
+		strings.TrimSpace(value) == value && !strings.ContainsAny(value, "\x00\r\n")
 }
 
 func mapServerError(err error) error {
@@ -514,84 +463,93 @@ func mapServerError(err error) error {
 	}
 }
 
+func unavailableZoneMutation(metadata connector.ZoneMetadata) error {
+	if metadata.MutationCapabilitiesUnavailable {
+		return ErrZoneUnavailable
+	}
+	return ErrZoneUnsupported
+}
+
 func mapMutationError(err error) error {
 	switch {
-	case errors.Is(err, pdns.ErrConflict):
-		return preservePDNSError(ErrZoneConflict, err)
-	case errors.Is(err, pdns.ErrNotFound):
-		return preservePDNSError(ErrZoneNotFound, err)
-	case errors.Is(err, pdns.ErrUnsupported):
-		return preservePDNSError(ErrZoneUnsupported, err)
-	case errors.Is(err, pdns.ErrValidation):
-		return preservePDNSError(ErrZoneValidation, err)
-	case errors.Is(err, pdns.ErrMalformed), errors.Is(err, pdns.ErrResponseTooLarge):
-		return preservePDNSError(errors.Join(ErrZoneMutationUncertain, ErrZoneMalformed), err)
-	case errors.Is(err, pdns.ErrAuthentication):
-		return preservePDNSError(ErrZoneAuthentication, err)
-	case errors.Is(err, pdns.ErrTimeout):
-		return preservePDNSError(errors.Join(ErrZoneMutationUncertain, ErrZoneTimeout), err)
-	case errors.Is(err, pdns.ErrUnavailable), errors.Is(err, pdns.ErrTLS), errors.Is(err, pdns.ErrRedirect):
-		return preservePDNSError(errors.Join(ErrZoneMutationUncertain, ErrZoneUnavailable), err)
+	case errors.Is(err, connector.ErrConflict):
+		return preserveConnectorError(ErrZoneConflict, err)
+	case errors.Is(err, connector.ErrNotFound):
+		return preserveConnectorError(ErrZoneNotFound, err)
+	case errors.Is(err, connector.ErrUnsupported):
+		return preserveConnectorError(ErrZoneUnsupported, err)
+	case errors.Is(err, connector.ErrValidation):
+		return preserveConnectorError(ErrZoneValidation, err)
+	case errors.Is(err, connector.ErrMalformed), errors.Is(err, connector.ErrResponseTooLarge):
+		return preserveConnectorError(errors.Join(ErrZoneMutationUncertain, ErrZoneMalformed), err)
+	case errors.Is(err, connector.ErrAuthentication):
+		return preserveConnectorError(ErrZoneAuthentication, err)
+	case errors.Is(err, connector.ErrTimeout):
+		return preserveConnectorError(errors.Join(ErrZoneMutationUncertain, ErrZoneTimeout), err)
+	case errors.Is(err, connector.ErrUnavailable), errors.Is(err, connector.ErrTLS), errors.Is(err, connector.ErrRedirect):
+		return preserveConnectorError(errors.Join(ErrZoneMutationUncertain, ErrZoneUnavailable), err)
 	default:
 		return ErrZoneDependency
 	}
 }
 
-type preservedPDNSError struct {
+type preservedConnectorError struct {
 	kind  error
 	cause error
 }
 
-func (e *preservedPDNSError) Error() string { return e.kind.Error() }
+func (e *preservedConnectorError) Error() string { return e.kind.Error() }
 
-func (e *preservedPDNSError) Unwrap() error { return errors.Join(e.kind, e.cause) }
+func (e *preservedConnectorError) Unwrap() error { return errors.Join(e.kind, e.cause) }
 
-func preservePDNSError(kind, cause error) error {
-	var upstream *pdns.Error
+func preserveConnectorError(kind, cause error) error {
+	var upstream *connector.Error
 	if !errors.As(cause, &upstream) {
 		return kind
 	}
-	return &preservedPDNSError{kind: kind, cause: cause}
+	return &preservedConnectorError{kind: kind, cause: cause}
 }
 
-// ErrorDetail returns the PowerDNS rejection reason preserved by the service.
+// ErrorDetail returns the upstream DNS rejection reason preserved by the service.
 func ErrorDetail(err error) string {
-	return pdns.ErrorDetail(err)
+	return connector.ErrorDetail(err)
 }
 
 func mapZoneReadError(err error) error {
-	var upstream *pdns.Error
-	if errors.As(err, &upstream) {
-		return mapReaderError(err)
+	if mapped := mapReaderError(err); !errors.Is(mapped, ErrZoneDependency) {
+		return mapped
 	}
 	return mapServerError(err)
 }
 
 func mapReaderError(err error) error {
 	switch {
-	case errors.Is(err, pdns.ErrNotFound):
+	case errors.Is(err, connector.ErrNotFound):
 		return ErrZoneNotFound
-	case errors.Is(err, pdns.ErrUnsupported):
-		return preservePDNSError(ErrZoneUnsupported, err)
-	case errors.Is(err, pdns.ErrMalformed), errors.Is(err, pdns.ErrResponseTooLarge):
+	case errors.Is(err, connector.ErrUnsupported):
+		return preserveConnectorError(ErrZoneUnsupported, err)
+	case errors.Is(err, connector.ErrMalformed), errors.Is(err, connector.ErrResponseTooLarge):
 		return ErrZoneMalformed
-	case errors.Is(err, pdns.ErrValidation):
-		return preservePDNSError(ErrZoneValidation, err)
-	case errors.Is(err, pdns.ErrAuthentication):
+	case errors.Is(err, connector.ErrValidation):
+		return preserveConnectorError(ErrZoneValidation, err)
+	case errors.Is(err, connector.ErrAuthentication):
 		return ErrZoneAuthentication
-	case errors.Is(err, pdns.ErrTimeout):
+	case errors.Is(err, connector.ErrTimeout):
 		return ErrZoneTimeout
-	case errors.Is(err, pdns.ErrUnavailable), errors.Is(err, pdns.ErrTLS), errors.Is(err, pdns.ErrRedirect):
+	case errors.Is(err, connector.ErrUnavailable), errors.Is(err, connector.ErrTLS), errors.Is(err, connector.ErrRedirect):
 		return ErrZoneUnavailable
 	default:
 		return ErrZoneDependency
 	}
 }
 
-func mapZone(zone pdns.Zone) Zone {
+func mapZone(zone connector.Zone) Zone {
 	rrsets := make([]RRset, 0, len(zone.RRsets))
 	for _, rrset := range zone.RRsets {
 		rrsets = append(rrsets, mapRRset(rrset))
 	}
-	return Zone{ID: zone.ID, Name: zone.Name, Kind: zone.Kind, Serial: zone.Serial, RRsets: rrsets, DNSSEC: zone.DNSSEC}
+	return Zone{ID: zone.ID, Name: zone.Name, Kind: zone.Kind, Serial: zone.Serial, RRsets: rrsets, DNSSEC: zone.DNSSEC, Capabilities: zone.Capabilities,
+		DNSSECUnavailable: zone.DNSSECUnavailable, DNSSECDetails: zone.DNSSECDetails,
+		PublishedRRsets:           zone.PublishedRRsets,
+		RecordInventoryIncomplete: zone.RecordInventoryIncomplete}
 }

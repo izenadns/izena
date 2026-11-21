@@ -88,7 +88,7 @@ type Relationship struct {
 	ZoneID        string
 }
 
-// ZoneTarget identifies live PowerDNS state without copying its contents.
+// ZoneTarget identifies live DNS provider state without copying its contents.
 // A zone identifier is opaque and is unique only within one connection.
 type ZoneTarget struct {
 	ServerID string
@@ -102,7 +102,7 @@ type ServerRegistration struct {
 }
 
 func (target ZoneTarget) Valid() bool {
-	return validIdentifier(target.ServerID) && validZoneID(target.ZoneID)
+	return validIdentifier(target.ServerID) && ValidZoneID(target.ZoneID)
 }
 
 func CompareZoneTargets(left, right ZoneTarget) int {
@@ -136,7 +136,8 @@ func zoneObjectID(environmentID string, target ZoneTarget) string {
 	return hex.EncodeToString(digest[:])
 }
 
-func validZoneID(value string) bool {
+// ValidZoneID checks the opaque identifier shared by grants and DNS operations.
+func ValidZoneID(value string) bool {
 	if value == "" || !utf8.ValidString(value) || utf8.RuneCountInString(value) > 255 || strings.TrimSpace(value) != value || strings.ContainsAny(value, "\x00\t\r\n") {
 		return false
 	}

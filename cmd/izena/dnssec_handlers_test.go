@@ -7,10 +7,10 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/dns"
-	"github.com/izenadns/izena/internal/pdns"
 )
 
 func TestDNSSECResponseMapsPublicKeyMetadata(t *testing.T) {
@@ -22,7 +22,7 @@ func TestDNSSECResponseMapsPublicKeyMetadata(t *testing.T) {
 	input := dns.DNSSEC{
 		Enabled: true,
 		Active:  &active,
-		Keys: []pdns.DNSSECKey{{
+		Keys: []connector.DNSSECKey{{
 			ID:        7,
 			KeyType:   "ksk",
 			Active:    active,
@@ -67,7 +67,7 @@ func TestDNSSECResponsePreservesDSAvailability(t *testing.T) {
 		{name: "populated", ds: []string{"51288 13 2 ABCD"}, want: `["51288 13 2 ABCD"]`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			response := dnssecResponse(dns.DNSSEC{Enabled: true, Keys: []pdns.DNSSECKey{{ID: 7, KeyType: "zsk", Active: true, Published: true, DNSKEY: "256 3 13 AQID", KeyTag: 2063, DS: test.ds}}})
+			response := dnssecResponse(dns.DNSSEC{Enabled: true, Keys: []connector.DNSSECKey{{ID: 7, KeyType: "zsk", Active: true, Published: true, DNSKEY: "256 3 13 AQID", KeyTag: 2063, DS: test.ds}}})
 			encoded, err := json.Marshal(response)
 			if err != nil {
 				t.Fatal(err)
@@ -108,7 +108,7 @@ func TestUpdateDNSSECMapsMutationUncertaintyBeforeBackendClassification(t *testi
 func TestUpdateDNSSECRejectsMalformedZoneBeforeDependencyCalls(t *testing.T) {
 	handler := apiHandler{zones: &dns.Service{}}
 	ctx := withRequestPrincipal(t.Context(), authz.User(uuid.NewString()))
-	for _, zoneID := range []string{"   ", "invalid/zone"} {
+	for _, zoneID := range []string{"   ", "invalid\nzone"} {
 		t.Run(zoneID, func(t *testing.T) {
 			_, err := handler.UpdateDNSSEC(ctx, api.UpdateDNSSECRequestObject{
 				EnvironmentId: uuid.New(), ServerId: uuid.New(), ZoneId: zoneID,

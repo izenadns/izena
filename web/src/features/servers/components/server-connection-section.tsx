@@ -37,30 +37,18 @@ export function ServerConnectionSection({
         <MetadataList
           items={[
             { label: 'Server', value: server.name, truncate: true },
-            { label: 'Provider', value: 'PowerDNS Authoritative' },
+            { label: 'Provider', value: server.provider_name ?? '—' },
             {
               label: 'Version',
               value: server.discovered_version ?? 'Not discovered',
               technical: true,
             },
-            {
-              label: 'TLS trust',
-              value: server.ca_bundle_configured
-                ? 'Private CA'
-                : 'System trust',
-            },
-            {
-              label: 'Endpoint',
-              value: server.base_url,
+            ...Object.entries(server.settings).map(([key, value]) => ({
+              label: key[0]?.toUpperCase() + key.slice(1).replaceAll('_', ' '),
+              value,
               technical: true,
               truncate: true,
-            },
-            {
-              label: 'Server id',
-              value: server.server_id,
-              technical: true,
-              truncate: true,
-            },
+            })),
             {
               label: 'Last check',
               value: formatProbeDate(server.last_tested_at),

@@ -31,10 +31,14 @@ const server = {
   id: '22222222-2222-4222-8222-222222222222',
   environment_id: environment.id,
   name: 'Primary PowerDNS',
-  base_url: 'https://pdns.example.test/api/v1',
-  server_id: 'localhost',
-  api_key_configured: true,
-  ca_bundle_configured: false,
+  provider: 'powerdns-authoritative',
+  provider_name: 'PowerDNS Authoritative',
+  settings: {
+    base_url: 'https://pdns.example.test/api/v1',
+    server_id: 'localhost',
+  },
+  credential_configured: true,
+  configured_fields: ['base_url', 'server_id', 'api_key'],
   discovered_daemon_type: 'authoritative',
   discovered_version: '4.9.3',
   last_test_status: 'passed' as const,
@@ -104,7 +108,7 @@ describe('OverviewPage', () => {
           response({ items: [server], total: 1, limit: 100, offset: 0 }),
         ) as never
       if (/^\/api\/v1\/environments\/[^/]+\/servers\/[^/]+\/zones$/.test(path))
-        return Promise.resolve(response([zone])) as never
+        return Promise.resolve(response({ items: [zone] })) as never
       if (/^\/api\/v1\/environments\/[^/]+\/audit-events$/.test(path))
         return Promise.resolve(
           response({
@@ -255,7 +259,7 @@ describe('OverviewPage', () => {
       renderApp()
       expect(
         await screen.findByRole('heading', {
-          name: 'No PowerDNS Authoritative connection configured',
+          name: 'No DNS connections configured',
         }),
       ).toBeInTheDocument()
       if (role === 'owner')
@@ -270,65 +274,82 @@ describe('OverviewPage', () => {
     },
   )
 
-  it('does not present sampled connections as complete environment totals', async () => {
-    const sampled = Array.from({ length: 12 }, (_, index) => ({
-      ...server,
-      id: `22222222-2222-4222-8222-${String(index).padStart(12, '0')}`,
-      name: `Connection ${index}`,
-    }))
-    vi.spyOn(globalThis, 'fetch').mockImplementation(((path: string) => {
-      const requestUrl = new URL(path, 'https://izena.test')
-      path = requestUrl.pathname
+  it.each([
+    { source: 'sampled connections', serverCount: 12, cursor: undefined },
+    { source: 'incomplete zone pages', serverCount: 1, cursor: 'next' },
+  ])(
+    'does not present $source as complete environment totals',
+    async ({ serverCount, cursor }) => {
+      const sampled = Array.from({ length: serverCount }, (_, index) => ({
+        ...server,
+        id: `22222222-2222-4222-8222-${String(index).padStart(12, '0')}`,
+        name: `Connection ${index}`,
+      }))
+      vi.spyOn(globalThis, 'fetch').mockImplementation(((path: string) => {
+        const requestUrl = new URL(path, 'https://izena.test')
+        path = requestUrl.pathname
 
-      if (path === '/api/v1/environments')
-        return Promise.resolve(
-          response({ items: [environment], total: 1, limit: 100, offset: 0 }),
-        ) as never
+        if (path === '/api/v1/environments')
+          return Promise.resolve(
+            response({ items: [environment], total: 1, limit: 100, offset: 0 }),
+          ) as never
 
-      if (path === '/api/v1/session')
-        return Promise.resolve(
-          response({
-            password_change_required: false,
-          }),
-        ) as never
-      if (/^\/api\/v1\/environments\/[^/]+\/servers$/.test(path))
-        return Promise.resolve(
-          response({
-            items: sampled.slice(
-              0,
-              Number(requestUrl.searchParams.get('limit')),
-            ),
-            total: sampled.length,
-            limit: Number(requestUrl.searchParams.get('limit')),
-            offset: 0,
-          }),
-        ) as never
-      if (/^\/api\/v1\/environments\/[^/]+\/servers\/[^/]+\/zones$/.test(path))
-        return Promise.resolve(response([zone])) as never
-      if (/^\/api\/v1\/environments\/[^/]+\/audit-events$/.test(path))
-        return Promise.resolve(
-          response({ items: [], next_cursor: null }),
-        ) as never
-      throw new Error(`unexpected GET ${path}`)
-    }) as never)
-    renderApp()
-    expect(
-      await screen.findByText('10 of 12 shown · 10 reachable'),
-    ).toBeInTheDocument()
-    expect(
-      screen.getByText('Authoritative zones').parentElement,
-    ).toHaveTextContent('—')
-    expect(
-      screen.getByText('DNSSEC configured').parentElement,
-    ).toHaveTextContent('—')
-    expect(
-      within(screen.getByRole('complementary')).getByText('Configured servers')
-        .parentElement,
-    ).toHaveTextContent('12')
-    expect(screen.queryByText('Connection 10')).not.toBeInTheDocument()
-    expect(globalThis.fetch).not.toHaveBeenCalledWith(
-      expect.stringMatching(/\/dnssec(?:\?|$)/),
-      expect.anything(),
-    )
-  })
+        if (path === '/api/v1/session')
+          return Promise.resolve(
+            response({
+              password_change_required: false,
+            }),
+          ) as never
+        if (/^\/api\/v1\/environments\/[^/]+\/servers$/.test(path))
+          return Promise.resolve(
+            response({
+              items: sampled.slice(
+                0,
+                Number(requestUrl.searchParams.get('limit')),
+              ),
+              total: sampled.length,
+              limit: Number(requestUrl.searchParams.get('limit')),
+              offset: 0,
+            }),
+          ) as never
+        if (
+          /^\/api\/v1\/environments\/[^/]+\/servers\/[^/]+\/zones$/.test(path)
+        )
+          return Promise.resolve(
+            response({ items: [zone], next_cursor: cursor }),
+          ) as never
+        if (/^\/api\/v1\/environments\/[^/]+\/audit-events$/.test(path))
+          return Promise.resolve(
+            response({ items: [], next_cursor: null }),
+          ) as never
+        throw new Error(`unexpected GET ${path}`)
+      }) as never)
+      renderApp()
+      if (serverCount > 10)
+        expect(
+          await screen.findByText('10 of 12 shown · 10 reachable'),
+        ).toBeInTheDocument()
+      else await screen.findByRole('heading', { name: 'Production' })
+      expect(
+        screen.getByText('Authoritative zones').parentElement,
+      ).toHaveTextContent('—')
+      expect(
+        screen.getByText('DNSSEC configured').parentElement,
+      ).toHaveTextContent('—')
+      expect(
+        within(screen.getByRole('complementary')).getByText(
+          'Configured servers',
+        ).parentElement,
+      ).toHaveTextContent(String(serverCount))
+      expect(screen.queryByText('Connection 10')).not.toBeInTheDocument()
+      expect(globalThis.fetch).not.toHaveBeenCalledWith(
+        expect.stringMatching(/\/dnssec(?:\?|$)/),
+        expect.anything(),
+      )
+      expect(globalThis.fetch).not.toHaveBeenCalledWith(
+        expect.stringMatching(/\/zones\?cursor=/),
+        expect.anything(),
+      )
+    },
+  )
 })

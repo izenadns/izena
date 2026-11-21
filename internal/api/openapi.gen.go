@@ -101,6 +101,48 @@ func (e AuditEventStatus) Valid() bool {
 	}
 }
 
+// Defines values for DNSAction.
+const (
+	Axfr    DNSAction = "axfr"
+	Notify  DNSAction = "notify"
+	Rectify DNSAction = "rectify"
+)
+
+// Valid indicates whether the value is a known member of the DNSAction enum.
+func (e DNSAction) Valid() bool {
+	switch e {
+	case Axfr:
+		return true
+	case Notify:
+		return true
+	case Rectify:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for DNSSECCapabilitiesSigning.
+const (
+	Supported   DNSSECCapabilitiesSigning = "supported"
+	Unknown     DNSSECCapabilitiesSigning = "unknown"
+	Unsupported DNSSECCapabilitiesSigning = "unsupported"
+)
+
+// Valid indicates whether the value is a known member of the DNSSECCapabilitiesSigning enum.
+func (e DNSSECCapabilitiesSigning) Valid() bool {
+	switch e {
+	case Supported:
+		return true
+	case Unknown:
+		return true
+	case Unsupported:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for DNSSECKeyKeyType.
 const (
 	Csk DNSSECKeyKeyType = "csk"
@@ -329,6 +371,33 @@ func (e PersonalTokenGrantRole) Valid() bool {
 	}
 }
 
+// Defines values for RecordOptionKind.
+const (
+	RecordOptionKindBoolean    RecordOptionKind = "boolean"
+	RecordOptionKindEnum       RecordOptionKind = "enum"
+	RecordOptionKindInteger    RecordOptionKind = "integer"
+	RecordOptionKindString     RecordOptionKind = "string"
+	RecordOptionKindStringList RecordOptionKind = "string_list"
+)
+
+// Valid indicates whether the value is a known member of the RecordOptionKind enum.
+func (e RecordOptionKind) Valid() bool {
+	switch e {
+	case RecordOptionKindBoolean:
+		return true
+	case RecordOptionKindEnum:
+		return true
+	case RecordOptionKindInteger:
+		return true
+	case RecordOptionKindString:
+		return true
+	case RecordOptionKindStringList:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ServerLastTestStatus.
 const (
 	ServerLastTestStatusFailed ServerLastTestStatus = "failed"
@@ -365,6 +434,48 @@ func (e ServerRole) Valid() bool {
 	case ServerRoleOwner:
 		return true
 	case ServerRoleViewer:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ServerCapabilitiesRecordModel.
+const (
+	ServerCapabilitiesRecordModelRecords ServerCapabilitiesRecordModel = "records"
+	ServerCapabilitiesRecordModelRrsets  ServerCapabilitiesRecordModel = "rrsets"
+)
+
+// Valid indicates whether the value is a known member of the ServerCapabilitiesRecordModel enum.
+func (e ServerCapabilitiesRecordModel) Valid() bool {
+	switch e {
+	case ServerCapabilitiesRecordModelRecords:
+		return true
+	case ServerCapabilitiesRecordModelRrsets:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ServerProviderFieldInput.
+const (
+	Password ServerProviderFieldInput = "password"
+	Text     ServerProviderFieldInput = "text"
+	Textarea ServerProviderFieldInput = "textarea"
+	Url      ServerProviderFieldInput = "url"
+)
+
+// Valid indicates whether the value is a known member of the ServerProviderFieldInput enum.
+func (e ServerProviderFieldInput) Valid() bool {
+	switch e {
+	case Password:
+		return true
+	case Text:
+		return true
+	case Textarea:
+		return true
+	case Url:
 		return true
 	default:
 		return false
@@ -410,27 +521,6 @@ func (e UserStatus) Valid() bool {
 	}
 }
 
-// Defines values for ZoneKind.
-const (
-	ZoneKindNative    ZoneKind = "native"
-	ZoneKindPrimary   ZoneKind = "primary"
-	ZoneKindSecondary ZoneKind = "secondary"
-)
-
-// Valid indicates whether the value is a known member of the ZoneKind enum.
-func (e ZoneKind) Valid() bool {
-	switch e {
-	case ZoneKindNative:
-		return true
-	case ZoneKindPrimary:
-		return true
-	case ZoneKindSecondary:
-		return true
-	default:
-		return false
-	}
-}
-
 // Defines values for ZoneRole.
 const (
 	ZoneRoleAdmin    ZoneRole = "admin"
@@ -455,42 +545,69 @@ func (e ZoneRole) Valid() bool {
 	}
 }
 
-// Defines values for ZoneCreateRequestKind.
+// Defines values for ZoneCapabilitiesRecordModel.
 const (
-	ZoneCreateRequestKindNative    ZoneCreateRequestKind = "native"
-	ZoneCreateRequestKindPrimary   ZoneCreateRequestKind = "primary"
-	ZoneCreateRequestKindSecondary ZoneCreateRequestKind = "secondary"
+	ZoneCapabilitiesRecordModelRecords ZoneCapabilitiesRecordModel = "records"
+	ZoneCapabilitiesRecordModelRrsets  ZoneCapabilitiesRecordModel = "rrsets"
 )
 
-// Valid indicates whether the value is a known member of the ZoneCreateRequestKind enum.
-func (e ZoneCreateRequestKind) Valid() bool {
+// Valid indicates whether the value is a known member of the ZoneCapabilitiesRecordModel enum.
+func (e ZoneCapabilitiesRecordModel) Valid() bool {
 	switch e {
-	case ZoneCreateRequestKindNative:
+	case ZoneCapabilitiesRecordModelRecords:
 		return true
-	case ZoneCreateRequestKindPrimary:
-		return true
-	case ZoneCreateRequestKindSecondary:
+	case ZoneCapabilitiesRecordModelRrsets:
 		return true
 	default:
 		return false
 	}
 }
 
-// Defines values for ZonePatchKind.
+// Defines values for ZoneSettingFieldKind.
 const (
-	ZonePatchKindNative    ZonePatchKind = "native"
-	ZonePatchKindPrimary   ZonePatchKind = "primary"
-	ZonePatchKindSecondary ZonePatchKind = "secondary"
+	ZoneSettingFieldKindBoolean    ZoneSettingFieldKind = "boolean"
+	ZoneSettingFieldKindEnum       ZoneSettingFieldKind = "enum"
+	ZoneSettingFieldKindInteger    ZoneSettingFieldKind = "integer"
+	ZoneSettingFieldKindString     ZoneSettingFieldKind = "string"
+	ZoneSettingFieldKindStringList ZoneSettingFieldKind = "string_list"
 )
 
-// Valid indicates whether the value is a known member of the ZonePatchKind enum.
-func (e ZonePatchKind) Valid() bool {
+// Valid indicates whether the value is a known member of the ZoneSettingFieldKind enum.
+func (e ZoneSettingFieldKind) Valid() bool {
 	switch e {
-	case ZonePatchKindNative:
+	case ZoneSettingFieldKindBoolean:
 		return true
-	case ZonePatchKindPrimary:
+	case ZoneSettingFieldKindEnum:
 		return true
-	case ZonePatchKindSecondary:
+	case ZoneSettingFieldKindInteger:
+		return true
+	case ZoneSettingFieldKindString:
+		return true
+	case ZoneSettingFieldKindStringList:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ZoneSummaryRole.
+const (
+	ZoneSummaryRoleAdmin    ZoneSummaryRole = "admin"
+	ZoneSummaryRoleOperator ZoneSummaryRole = "operator"
+	ZoneSummaryRoleOwner    ZoneSummaryRole = "owner"
+	ZoneSummaryRoleViewer   ZoneSummaryRole = "viewer"
+)
+
+// Valid indicates whether the value is a known member of the ZoneSummaryRole enum.
+func (e ZoneSummaryRole) Valid() bool {
+	switch e {
+	case ZoneSummaryRoleAdmin:
+		return true
+	case ZoneSummaryRoleOperator:
+		return true
+	case ZoneSummaryRoleOwner:
+		return true
+	case ZoneSummaryRoleViewer:
 		return true
 	default:
 		return false
@@ -696,7 +813,6 @@ type AuditEvent struct {
 	RrsetType          *string             `json:"rrset_type,omitempty"`
 	ServerId           *openapi_types.UUID `json:"server_id,omitempty"`
 	ServerName         *string             `json:"server_name,omitempty"`
-	ServerSlug         *string             `json:"server_slug,omitempty"`
 	ServiceAccountId   *openapi_types.UUID `json:"service_account_id,omitempty"`
 	ServiceAccountName *string             `json:"service_account_name,omitempty"`
 	Status             AuditEventStatus    `json:"status"`
@@ -733,14 +849,70 @@ type AuditPage struct {
 	NextCursor *string      `json:"next_cursor"`
 }
 
+// DNSAction defines model for DNSAction.
+type DNSAction string
+
+// DNSRecord defines model for DNSRecord.
+type DNSRecord struct {
+	// AutomaticTtl Use the provider's automatic TTL. Set ttl to zero when enabled.
+	AutomaticTtl *bool          `json:"automatic_ttl,omitempty"`
+	Comments     []RRsetComment `json:"comments"`
+	Content      string         `json:"content"`
+
+	// Disabled Omitted when the connector cannot report serving state.
+	Disabled *bool `json:"disabled,omitempty"`
+
+	// Id Opaque provider record identifier within the zone.
+	Id      string                        `json:"id"`
+	Name    string                        `json:"name"`
+	Options *map[string]RecordOptionValue `json:"options,omitempty"`
+	Ttl     int64                         `json:"ttl"`
+	Type    string                        `json:"type"`
+}
+
+// DNSRecordInput defines model for DNSRecordInput.
+type DNSRecordInput struct {
+	// AutomaticTtl Use the provider's automatic TTL. Set ttl to zero when enabled.
+	AutomaticTtl *bool                         `json:"automatic_ttl,omitempty"`
+	Comments     []RRsetComment                `json:"comments"`
+	Content      string                        `json:"content"`
+	Name         string                        `json:"name"`
+	Options      *map[string]RecordOptionValue `json:"options,omitempty"`
+	Ttl          int64                         `json:"ttl"`
+	Type         string                        `json:"type"`
+}
+
 // DNSSEC defines model for DNSSEC.
 type DNSSEC struct {
-	Active  *bool `json:"active,omitempty"`
-	Enabled bool  `json:"enabled"`
+	// Active Whether the zone is serving signatures. Omitted when unknown.
+	Active *bool `json:"active,omitempty"`
 
-	// Keys Public DNSSEC key metadata reported by PowerDNS. Private key material is never returned by this API.
+	// Delegated Whether the delegation DS is present. Omitted when unknown.
+	Delegated *bool `json:"delegated,omitempty"`
+
+	// Enabled Whether signing is configured.
+	Enabled bool `json:"enabled"`
+
+	// Keys Public DNSSEC key metadata reported by the DNS provider. Private key material is never returned by this API.
 	Keys *[]DNSSECKey `json:"keys,omitempty"`
+
+	// KeysComplete The connector returned the complete public key inventory.
+	KeysComplete bool `json:"keys_complete"`
 }
+
+// DNSSECCapabilities defines model for DNSSECCapabilities.
+type DNSSECCapabilities struct {
+	Inspect bool `json:"inspect"`
+
+	// KeyMetadata Public key metadata is available.
+	KeyMetadata bool `json:"key_metadata"`
+
+	// Signing Signing capability reported by the connector. Unknown means the upstream API has not established whether signing can be changed for this target.
+	Signing DNSSECCapabilitiesSigning `json:"signing"`
+}
+
+// DNSSECCapabilitiesSigning Signing capability reported by the connector. Unknown means the upstream API has not established whether signing can be changed for this target.
+type DNSSECCapabilitiesSigning string
 
 // DNSSECKey defines model for DNSSECKey.
 type DNSSECKey struct {
@@ -751,7 +923,7 @@ type DNSSECKey struct {
 	// Dnskey Public DNSKEY presentation value. Private key material is never returned.
 	Dnskey string `json:"dnskey"`
 
-	// Ds DS records generated by PowerDNS for this key.
+	// Ds DS records generated by the DNS provider for this key.
 	Ds *[]string `json:"ds,omitempty"`
 	Id int64     `json:"id"`
 
@@ -995,7 +1167,7 @@ type PersonalTokenGrant struct {
 	// ServerId Select one server; omit it for an environment-wide grant.
 	ServerId *openapi_types.UUID `json:"server_id,omitempty"`
 
-	// ZoneId Exact PowerDNS zone within server_id. Omit for every zone on that server. Selected-zone owner grants are not supported.
+	// ZoneId Exact DNS provider zone within server_id. Omit for every zone on that server. Selected-zone owner grants are not supported.
 	ZoneId *string `json:"zone_id,omitempty"`
 }
 
@@ -1026,13 +1198,23 @@ type ProblemError struct {
 	Message string  `json:"message"`
 }
 
+// PublishedRRset defines model for PublishedRRset.
+type PublishedRRset struct {
+	Name    string   `json:"name"`
+	Records []string `json:"records"`
+	Ttl     *int64   `json:"ttl,omitempty"`
+	Type    string   `json:"type"`
+}
+
 // RRset defines model for RRset.
 type RRset struct {
-	Comments []RRsetComment `json:"comments"`
-	Name     string         `json:"name"`
-	Records  []RRsetRecord  `json:"records"`
-	Ttl      int64          `json:"ttl"`
-	Type     string         `json:"type"`
+	// AutomaticTtl Uses provider-managed TTL. Send zero seconds when enabling this mode.
+	AutomaticTtl *bool          `json:"automatic_ttl,omitempty"`
+	Comments     []RRsetComment `json:"comments"`
+	Name         string         `json:"name"`
+	Records      []RRsetRecord  `json:"records"`
+	Ttl          int64          `json:"ttl"`
+	Type         string         `json:"type"`
 }
 
 // RRsetComment defines model for RRsetComment.
@@ -1044,27 +1226,74 @@ type RRsetComment struct {
 
 // RRsetRecord defines model for RRsetRecord.
 type RRsetRecord struct {
-	Content  string `json:"content"`
-	Disabled bool   `json:"disabled"`
+	Content string `json:"content"`
+
+	// Disabled Omitted when the connector cannot report serving state.
+	Disabled *bool                         `json:"disabled,omitempty"`
+	Options  *map[string]RecordOptionValue `json:"options,omitempty"`
+}
+
+// RRsetRecordInput defines model for RRsetRecordInput.
+type RRsetRecordInput struct {
+	Content string                        `json:"content"`
+	Options *map[string]RecordOptionValue `json:"options,omitempty"`
 }
 
 // RRsetReplaceRequest defines model for RRsetReplaceRequest.
 type RRsetReplaceRequest struct {
-	Comments []RRsetComment `json:"comments"`
-	Name     string         `json:"name"`
-	Records  []RRsetRecord  `json:"records"`
-	Ttl      int64          `json:"ttl"`
-	Type     string         `json:"type"`
+	// AutomaticTtl Uses provider-managed TTL. Send zero seconds when enabling this mode.
+	AutomaticTtl *bool              `json:"automatic_ttl,omitempty"`
+	Comments     []RRsetComment     `json:"comments"`
+	Name         string             `json:"name"`
+	Records      []RRsetRecordInput `json:"records"`
+	Ttl          int64              `json:"ttl"`
+	Type         string             `json:"type"`
+}
+
+// RecordOption defines model for RecordOption.
+type RecordOption struct {
+	Create      *RecordOptionCreation `json:"create,omitempty"`
+	Description *string               `json:"description,omitempty"`
+	Key         string                `json:"key"`
+	Kind        RecordOptionKind      `json:"kind"`
+	Label       string                `json:"label"`
+	Options     *[]RecordOptionChoice `json:"options,omitempty"`
+	ReadOnly    bool                  `json:"read_only"`
+
+	// RequiresAutomaticTtl The boolean setting value that requires a provider-managed TTL.
+	RequiresAutomaticTtl *bool `json:"requires_automatic_ttl,omitempty"`
+}
+
+// RecordOptionKind defines model for RecordOption.Kind.
+type RecordOptionKind string
+
+// RecordOptionChoice defines model for RecordOptionChoice.
+type RecordOptionChoice struct {
+	Label string `json:"label"`
+	Value string `json:"value"`
+}
+
+// RecordOptionCreation defines model for RecordOptionCreation.
+type RecordOptionCreation struct {
+	Default      RecordOptionValue `json:"default"`
+	ExcludeTypes *[]string         `json:"exclude_types,omitempty"`
+	Types        *[]string         `json:"types,omitempty"`
+}
+
+// RecordOptionValue defines model for RecordOptionValue.
+type RecordOptionValue struct {
+	Boolean    *bool     `json:"boolean,omitempty"`
+	Integer    *int64    `json:"integer,omitempty"`
+	String     *string   `json:"string,omitempty"`
+	StringList *[]string `json:"string_list,omitempty"`
 }
 
 // Server defines model for Server.
 type Server struct {
-	ApiKeyConfigured bool `json:"api_key_configured"`
-
-	// BaseUrl PowerDNS origin with an optional reverse proxy prefix. Do not include /api/v1; Izena appends the API path.
-	BaseUrl              string                `json:"base_url"`
-	CaBundleConfigured   *bool                 `json:"ca_bundle_configured,omitempty"`
+	// ConfiguredFields Provider field keys currently set, including write-only fields. Values are never included here.
+	ConfiguredFields     []string              `json:"configured_fields"`
 	CreatedAt            time.Time             `json:"created_at"`
+	CredentialConfigured bool                  `json:"credential_configured"`
 	DiscoveredDaemonType *string               `json:"discovered_daemon_type,omitempty"`
 	DiscoveredVersion    *string               `json:"discovered_version,omitempty"`
 	EnvironmentId        openapi_types.UUID    `json:"environment_id"`
@@ -1073,11 +1302,15 @@ type Server struct {
 	LastTestStatus       *ServerLastTestStatus `json:"last_test_status,omitempty"`
 	LastTestedAt         *time.Time            `json:"last_tested_at,omitempty"`
 	Name                 string                `json:"name"`
+	Provider             string                `json:"provider"`
+	ProviderName         string                `json:"provider_name"`
 
 	// Role Effective whole-server role on read/list responses. Absent when visible only through selected-zone access.
-	Role      *ServerRole `json:"role,omitempty"`
-	ServerId  string      `json:"server_id"`
-	UpdatedAt time.Time   `json:"updated_at"`
+	Role *ServerRole `json:"role,omitempty"`
+
+	// Settings Non-secret settings whose provider fields allow reading.
+	Settings  map[string]string `json:"settings"`
+	UpdatedAt time.Time         `json:"updated_at"`
 }
 
 // ServerLastTestStatus defines model for Server.LastTestStatus.
@@ -1086,15 +1319,39 @@ type ServerLastTestStatus string
 // ServerRole Effective whole-server role on read/list responses. Absent when visible only through selected-zone access.
 type ServerRole string
 
+// ServerCapabilities defines model for ServerCapabilities.
+type ServerCapabilities struct {
+	// Actions Actions implemented by the connector. Applicability is reported on the individual zone.
+	Actions           []DNSAction        `json:"actions"`
+	CustomRecordTypes bool               `json:"custom_record_types"`
+	Dnssec            DNSSECCapabilities `json:"dnssec"`
+	Provider          string             `json:"provider"`
+
+	// RecordModel Whether the provider addresses records by owner and type or by individual ID.
+	RecordModel *ServerCapabilitiesRecordModel `json:"record_model,omitempty"`
+
+	// RecordTypes Named types offered by the connector for general DNS record creation.
+	RecordTypes []string `json:"record_types"`
+
+	// ZoneKinds Zone kinds and creation fields offered by the connector.
+	ZoneKinds []ZoneKindOption `json:"zone_kinds"`
+}
+
+// ServerCapabilitiesRecordModel Whether the provider addresses records by owner and type or by individual ID.
+type ServerCapabilitiesRecordModel string
+
+// ServerConnectionConfiguration defines model for ServerConnectionConfiguration.
+type ServerConnectionConfiguration struct {
+	// Provider An installed provider ID. The provider of an existing connection is immutable.
+	Provider string             `json:"provider"`
+	Secrets  *map[string]string `json:"secrets,omitempty"`
+	Settings *map[string]string `json:"settings,omitempty"`
+}
+
 // ServerCreateRequest defines model for ServerCreateRequest.
 type ServerCreateRequest struct {
-	ApiKey *string `json:"api_key,omitempty"`
-
-	// BaseUrl PowerDNS origin with an optional reverse proxy prefix. Do not include /api/v1; Izena appends the API path.
-	BaseUrl     string  `json:"base_url"`
-	CaBundlePem *string `json:"ca_bundle_pem,omitempty"`
-	Name        string  `json:"name"`
-	ServerId    string  `json:"server_id"`
+	Connection ServerConnectionConfiguration `json:"connection"`
+	Name       string                        `json:"name"`
 }
 
 // ServerPage defines model for ServerPage.
@@ -1107,10 +1364,36 @@ type ServerPage struct {
 
 // ServerPatch defines model for ServerPatch.
 type ServerPatch struct {
-	ApiKey      *string `json:"api_key,omitempty"`
-	CaBundlePem *string `json:"ca_bundle_pem,omitempty"`
-	Name        *string `json:"name,omitempty"`
+	Connection *ServerConnectionConfiguration `json:"connection,omitempty"`
+	Name       *string                        `json:"name,omitempty"`
 }
+
+// ServerProvider defines model for ServerProvider.
+type ServerProvider struct {
+	Fields []ServerProviderField `json:"fields"`
+	Id     string                `json:"id"`
+	Name   string                `json:"name"`
+}
+
+// ServerProviderField defines model for ServerProviderField.
+type ServerProviderField struct {
+	ClearDescription *string                  `json:"clear_description,omitempty"`
+	ClearLabel       *string                  `json:"clear_label,omitempty"`
+	DefaultValue     *string                  `json:"default_value,omitempty"`
+	Description      *string                  `json:"description,omitempty"`
+	Editable         bool                     `json:"editable"`
+	Input            ServerProviderFieldInput `json:"input"`
+	Key              string                   `json:"key"`
+	Label            string                   `json:"label"`
+	MaxLength        *int                     `json:"max_length,omitempty"`
+	Placeholder      *string                  `json:"placeholder,omitempty"`
+	Required         bool                     `json:"required"`
+	Secret           bool                     `json:"secret"`
+	WriteOnly        bool                     `json:"write_only"`
+}
+
+// ServerProviderFieldInput defines model for ServerProviderField.Input.
+type ServerProviderFieldInput string
 
 // ServerTestResult defines model for ServerTestResult.
 type ServerTestResult struct {
@@ -1159,6 +1442,13 @@ type SystemVersion struct {
 	Version   string `json:"version"`
 }
 
+// TTLCapabilities defines model for TTLCapabilities.
+type TTLCapabilities struct {
+	Automatic bool   `json:"automatic"`
+	Maximum   *int64 `json:"maximum,omitempty"`
+	Minimum   *int64 `json:"minimum,omitempty"`
+}
+
 // User defines model for User.
 type User struct {
 	CreatedAt          time.Time            `json:"created_at"`
@@ -1202,13 +1492,31 @@ type UserProfilePatch struct {
 
 // Zone defines model for Zone.
 type Zone struct {
-	// Dnssec Current PowerDNS zone signing configuration when reported. Missing or null means unknown, not unsigned. This is not proof of active keys or valid signatures; use the DNSSEC operation for key diagnostics.
+	// Capabilities Connector capabilities included when reading an individual zone.
+	Capabilities *ZoneCapabilities `json:"capabilities,omitempty"`
+
+	// Dnssec The provider's signing configuration. Zone inventories include it for zones that support DNSSEC inspection. The DNSSEC operation reports live signing and key details.
 	Dnssec *bool `json:"dnssec,omitempty"`
 
-	// Id Opaque PowerDNS zone identifier.
-	Id   string   `json:"id"`
-	Kind ZoneKind `json:"kind"`
-	Name string   `json:"name"`
+	// DnssecDetails Public status and key details read with the zone.
+	DnssecDetails *DNSSEC `json:"dnssec_details,omitempty"`
+
+	// DnssecUnavailable The connector could read the zone but could not read its signing configuration.
+	DnssecUnavailable *bool `json:"dnssec_unavailable,omitempty"`
+
+	// Id Opaque DNS provider zone identifier.
+	Id   string `json:"id"`
+	Kind string `json:"kind"`
+	Name string `json:"name"`
+
+	// PublishedRrsets Read-only published values supplied by the connector alongside stored records.
+	PublishedRrsets *[]PublishedRRset `json:"published_rrsets,omitempty"`
+
+	// RecordInventoryIncomplete Some expected records could not be read.
+	RecordInventoryIncomplete *bool `json:"record_inventory_incomplete,omitempty"`
+
+	// Records Individual records when the provider uses record IDs. Present on zone detail, including when empty.
+	Records *[]DNSRecord `json:"records,omitempty"`
 
 	// Role Effective role on read/list responses, combining current environment, server and selected-zone grants within credential scope.
 	Role   *ZoneRole `json:"role,omitempty"`
@@ -1216,35 +1524,135 @@ type Zone struct {
 	Serial *int64    `json:"serial,omitempty"`
 }
 
-// ZoneKind defines model for Zone.Kind.
-type ZoneKind string
-
 // ZoneRole Effective role on read/list responses, combining current environment, server and selected-zone grants within credential scope.
 type ZoneRole string
 
-// ZoneCreateRequest defines model for ZoneCreateRequest.
-type ZoneCreateRequest struct {
-	Kind        ZoneCreateRequestKind `json:"kind"`
-	Name        string                `json:"name"`
-	Nameservers *[]string             `json:"nameservers,omitempty"`
+// ZoneCapabilities defines model for ZoneCapabilities.
+type ZoneCapabilities struct {
+	Actions           []DNSAction `json:"actions"`
+	CustomRecordTypes bool        `json:"custom_record_types"`
+
+	// DeleteZone The connector supports deleting this particular zone.
+	DeleteZone bool               `json:"delete_zone"`
+	Dnssec     DNSSECCapabilities `json:"dnssec"`
+	EditSoa    bool               `json:"edit_soa"`
+
+	// ManagedRecordTypes Types reserved from the general DNS record editor.
+	ManagedRecordTypes []string `json:"managed_record_types"`
+
+	// MaxRecordComments Provider limit per individual record or RRset, when lower than the API limit.
+	MaxRecordComments *int `json:"max_record_comments,omitempty"`
+	RecordComments    bool `json:"record_comments"`
+
+	// RecordModel How the connector addresses records in this zone, including read-only zones.
+	RecordModel   ZoneCapabilitiesRecordModel `json:"record_model"`
+	RecordOptions *[]RecordOption             `json:"record_options,omitempty"`
+
+	// RecordTypes Named types offered by the connector for general DNS record creation.
+	RecordTypes []string            `json:"record_types"`
+	Settings    *[]ZoneSettingField `json:"settings,omitempty"`
+	Ttl         *TTLCapabilities    `json:"ttl,omitempty"`
+
+	// UpdateZoneKinds Zone kinds available for a kind-only update of this zone.
+	UpdateZoneKinds []string `json:"update_zone_kinds"`
+
+	// ViewSoa The connector provides the apex SOA in the zone detail's record inventory, including published records.
+	ViewSoa      bool  `json:"view_soa"`
+	WriteRecords *bool `json:"write_records,omitempty"`
+	WriteRrsets  bool  `json:"write_rrsets"`
 }
 
-// ZoneCreateRequestKind defines model for ZoneCreateRequest.Kind.
-type ZoneCreateRequestKind string
+// ZoneCapabilitiesRecordModel How the connector addresses records in this zone, including read-only zones.
+type ZoneCapabilitiesRecordModel string
 
-// ZoneGrantTarget One exact PowerDNS connection and opaque zone identifier within the environment.
+// ZoneCreateRequest defines model for ZoneCreateRequest.
+type ZoneCreateRequest struct {
+	Kind string `json:"kind"`
+	Name string `json:"name"`
+
+	// Settings Creation values keyed by the fields advertised for the selected zone kind.
+	Settings *map[string][]string `json:"settings,omitempty"`
+}
+
+// ZoneCreationField defines model for ZoneCreationField.
+type ZoneCreationField struct {
+	Description *string `json:"description,omitempty"`
+	Key         string  `json:"key"`
+	Label       string  `json:"label"`
+	Placeholder *string `json:"placeholder,omitempty"`
+	Required    bool    `json:"required"`
+}
+
+// ZoneGrantTarget One exact DNS provider connection and opaque zone identifier within the environment.
 type ZoneGrantTarget struct {
 	ServerId openapi_types.UUID `json:"server_id"`
 	ZoneId   string             `json:"zone_id"`
 }
 
-// ZonePatch defines model for ZonePatch.
-type ZonePatch struct {
-	Kind ZonePatchKind `json:"kind"`
+// ZoneKindOption defines model for ZoneKindOption.
+type ZoneKindOption struct {
+	Fields []ZoneCreationField `json:"fields"`
+	Id     string              `json:"id"`
+	Label  string              `json:"label"`
 }
 
-// ZonePatchKind defines model for ZonePatch.Kind.
-type ZonePatchKind string
+// ZonePage defines model for ZonePage.
+type ZonePage struct {
+	Items []Zone `json:"items"`
+
+	// NextCursor Continuation for the next page, omitted at the end of the inventory.
+	NextCursor *string `json:"next_cursor,omitempty"`
+}
+
+// ZonePatch defines model for ZonePatch.
+type ZonePatch struct {
+	Kind string `json:"kind"`
+}
+
+// ZoneSettingField defines model for ZoneSettingField.
+type ZoneSettingField struct {
+	Description *string               `json:"description,omitempty"`
+	Key         string                `json:"key"`
+	Kind        ZoneSettingFieldKind  `json:"kind"`
+	Label       string                `json:"label"`
+	Options     *[]RecordOptionChoice `json:"options,omitempty"`
+	ReadOnly    bool                  `json:"read_only"`
+	Resettable  bool                  `json:"resettable"`
+}
+
+// ZoneSettingFieldKind defines model for ZoneSettingField.Kind.
+type ZoneSettingFieldKind string
+
+// ZoneSettings defines model for ZoneSettings.
+type ZoneSettings struct {
+	// Values Live settings keyed by the advertised field. Unset values are omitted.
+	Values map[string]RecordOptionValue `json:"values"`
+}
+
+// ZoneSettingsPatch defines model for ZoneSettingsPatch.
+type ZoneSettingsPatch struct {
+	Reset *[]string                     `json:"reset,omitempty"`
+	Set   *map[string]RecordOptionValue `json:"set,omitempty"`
+}
+
+// ZoneSummary defines model for ZoneSummary.
+type ZoneSummary struct {
+	// Dnssec The provider's signing configuration.
+	Dnssec *bool `json:"dnssec,omitempty"`
+
+	// DnssecUnavailable The connector could read the zone but could not read its signing configuration.
+	DnssecUnavailable *bool `json:"dnssec_unavailable,omitempty"`
+
+	// Id Opaque DNS provider zone identifier.
+	Id     string          `json:"id"`
+	Kind   string          `json:"kind"`
+	Name   string          `json:"name"`
+	Role   ZoneSummaryRole `json:"role"`
+	Serial *int64          `json:"serial,omitempty"`
+}
+
+// ZoneSummaryRole defines model for ZoneSummary.Role.
+type ZoneSummaryRole string
 
 // AuditAction defines model for AuditAction.
 type AuditAction = string
@@ -1317,6 +1725,9 @@ type RRsetName = string
 
 // RRsetType defines model for RRsetType.
 type RRsetType = string
+
+// RecordId defines model for RecordId.
+type RecordId = string
 
 // ServerId defines model for ServerId.
 type ServerId = openapi_types.UUID
@@ -1506,6 +1917,15 @@ type ListServerAuditEventsParams struct {
 	To     *AuditTo     `form:"to,omitempty" json:"to,omitempty"`
 }
 
+// ListZonesParams defines parameters for ListZones.
+type ListZonesParams struct {
+	// Limit Requested number of zones. A connector that supplies a single complete inventory may return more.
+	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
+
+	// Cursor Opaque continuation from the previous page for this connection. Use the same limit.
+	Cursor *string `form:"cursor,omitempty" json:"cursor,omitempty"`
+}
+
 // DeleteRRsetParams defines parameters for DeleteRRset.
 type DeleteRRsetParams struct {
 	Name RRsetName `form:"name" json:"name"`
@@ -1574,8 +1994,17 @@ type UpdateZoneJSONRequestBody = ZonePatch
 // UpdateDNSSECJSONRequestBody defines body for UpdateDNSSEC for application/json ContentType.
 type UpdateDNSSECJSONRequestBody = DNSSECPutRequest
 
+// CreateRecordJSONRequestBody defines body for CreateRecord for application/json ContentType.
+type CreateRecordJSONRequestBody = DNSRecordInput
+
+// UpdateRecordJSONRequestBody defines body for UpdateRecord for application/json ContentType.
+type UpdateRecordJSONRequestBody = DNSRecordInput
+
 // ReplaceRRsetJSONRequestBody defines body for ReplaceRRset for application/json ContentType.
 type ReplaceRRsetJSONRequestBody = RRsetReplaceRequest
+
+// PatchZoneSettingsJSONRequestBody defines body for PatchZoneSettings for application/json ContentType.
+type PatchZoneSettingsJSONRequestBody = ZoneSettingsPatch
 
 // CreateGroupJSONRequestBody defines body for CreateGroup for application/json ContentType.
 type CreateGroupJSONRequestBody = GroupCreateRequest
@@ -1676,11 +2105,14 @@ type ServerInterface interface {
 	// (GET /environments/{environment_id}/servers/{server_id}/audit-events)
 	ListServerAuditEvents(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, params ListServerAuditEventsParams)
 
+	// (GET /environments/{environment_id}/servers/{server_id}/capabilities)
+	GetServerCapabilities(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId)
+
 	// (POST /environments/{environment_id}/servers/{server_id}/test)
 	TestServer(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId)
 
 	// (GET /environments/{environment_id}/servers/{server_id}/zones)
-	ListZones(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId)
+	ListZones(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, params ListZonesParams)
 
 	// (POST /environments/{environment_id}/servers/{server_id}/zones)
 	CreateZone(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId)
@@ -1709,11 +2141,29 @@ type ServerInterface interface {
 	// (PUT /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/dnssec)
 	UpdateDNSSEC(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId)
 
+	// (GET /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/metadata)
+	GetZoneMetadata(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId)
+
+	// (POST /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/records)
+	CreateRecord(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId)
+
+	// (DELETE /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/records/{record_id})
+	DeleteRecord(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId, recordId RecordId)
+
+	// (PUT /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/records/{record_id})
+	UpdateRecord(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId, recordId RecordId)
+
 	// (DELETE /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/rrsets)
 	DeleteRRset(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId, params DeleteRRsetParams)
 
 	// (PUT /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/rrsets)
 	ReplaceRRset(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId)
+	// GetZoneSettings Read connector-provided zone settings.
+	// (GET /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/settings)
+	GetZoneSettings(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId)
+	// PatchZoneSettings Patch connector-provided zone settings.
+	// (PATCH /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/settings)
+	PatchZoneSettings(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId)
 
 	// (GET /groups)
 	ListGroups(w http.ResponseWriter, r *http.Request, params ListGroupsParams)
@@ -1735,6 +2185,9 @@ type ServerInterface interface {
 
 	// (PUT /groups/{group_id}/members)
 	ReplaceGroupMembers(w http.ResponseWriter, r *http.Request, groupId GroupId)
+
+	// (GET /server-providers)
+	ListServerProviders(w http.ResponseWriter, r *http.Request)
 
 	// (GET /service-accounts)
 	ListGlobalServiceAccounts(w http.ResponseWriter, r *http.Request, params ListGlobalServiceAccountsParams)
@@ -1946,13 +2399,18 @@ func (_ Unimplemented) ListServerAuditEvents(w http.ResponseWriter, r *http.Requ
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
+// (GET /environments/{environment_id}/servers/{server_id}/capabilities)
+func (_ Unimplemented) GetServerCapabilities(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
 // (POST /environments/{environment_id}/servers/{server_id}/test)
 func (_ Unimplemented) TestServer(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
 // (GET /environments/{environment_id}/servers/{server_id}/zones)
-func (_ Unimplemented) ListZones(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId) {
+func (_ Unimplemented) ListZones(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, params ListZonesParams) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -2001,6 +2459,26 @@ func (_ Unimplemented) UpdateDNSSEC(w http.ResponseWriter, r *http.Request, envi
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
+// (GET /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/metadata)
+func (_ Unimplemented) GetZoneMetadata(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// (POST /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/records)
+func (_ Unimplemented) CreateRecord(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// (DELETE /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/records/{record_id})
+func (_ Unimplemented) DeleteRecord(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId, recordId RecordId) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// (PUT /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/records/{record_id})
+func (_ Unimplemented) UpdateRecord(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId, recordId RecordId) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
 // (DELETE /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/rrsets)
 func (_ Unimplemented) DeleteRRset(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId, params DeleteRRsetParams) {
 	w.WriteHeader(http.StatusNotImplemented)
@@ -2008,6 +2486,18 @@ func (_ Unimplemented) DeleteRRset(w http.ResponseWriter, r *http.Request, envir
 
 // (PUT /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/rrsets)
 func (_ Unimplemented) ReplaceRRset(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// GetZoneSettings Read connector-provided zone settings.
+// (GET /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/settings)
+func (_ Unimplemented) GetZoneSettings(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// PatchZoneSettings Patch connector-provided zone settings.
+// (PATCH /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/settings)
+func (_ Unimplemented) PatchZoneSettings(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -2043,6 +2533,11 @@ func (_ Unimplemented) ListGroupMembers(w http.ResponseWriter, r *http.Request, 
 
 // (PUT /groups/{group_id}/members)
 func (_ Unimplemented) ReplaceGroupMembers(w http.ResponseWriter, r *http.Request, groupId GroupId) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// (GET /server-providers)
+func (_ Unimplemented) ListServerProviders(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -3730,6 +4225,41 @@ func (siw *ServerInterfaceWrapper) ListServerAuditEvents(w http.ResponseWriter, 
 	handler.ServeHTTP(w, r)
 }
 
+// GetServerCapabilities operation middleware
+func (siw *ServerInterfaceWrapper) GetServerCapabilities(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "environment_id" -------------
+	var environmentId EnvironmentId
+
+	err = runtime.BindStyledParameterWithOptions("simple", "environment_id", chi.URLParam(r, "environment_id"), &environmentId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "uuid", ValueIsUnescaped: r.URL.RawPath == ""})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "environment_id", Err: err})
+		return
+	}
+
+	// ------------- Path parameter "server_id" -------------
+	var serverId ServerId
+
+	err = runtime.BindStyledParameterWithOptions("simple", "server_id", chi.URLParam(r, "server_id"), &serverId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "uuid", ValueIsUnescaped: r.URL.RawPath == ""})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "server_id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetServerCapabilities(w, r, environmentId, serverId)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // TestServer operation middleware
 func (siw *ServerInterfaceWrapper) TestServer(w http.ResponseWriter, r *http.Request) {
 
@@ -3789,8 +4319,37 @@ func (siw *ServerInterfaceWrapper) ListZones(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	// Parameter object where we will unmarshal all parameters from the context
+	var params ListZonesParams
+
+	// ------------- Optional query parameter "limit" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "limit", r.URL.Query(), &params.Limit, runtime.BindQueryParameterOptions{Type: "integer", Format: ""})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "limit"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "limit", Err: err})
+		}
+		return
+	}
+
+	// ------------- Optional query parameter "cursor" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "cursor", r.URL.Query(), &params.Cursor, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "cursor"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "cursor", Err: err})
+		}
+		return
+	}
+
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		siw.Handler.ListZones(w, r, environmentId, serverId)
+		siw.Handler.ListZones(w, r, environmentId, serverId, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -4187,6 +4746,200 @@ func (siw *ServerInterfaceWrapper) UpdateDNSSEC(w http.ResponseWriter, r *http.R
 	handler.ServeHTTP(w, r)
 }
 
+// GetZoneMetadata operation middleware
+func (siw *ServerInterfaceWrapper) GetZoneMetadata(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "environment_id" -------------
+	var environmentId EnvironmentId
+
+	err = runtime.BindStyledParameterWithOptions("simple", "environment_id", chi.URLParam(r, "environment_id"), &environmentId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "uuid", ValueIsUnescaped: r.URL.RawPath == ""})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "environment_id", Err: err})
+		return
+	}
+
+	// ------------- Path parameter "server_id" -------------
+	var serverId ServerId
+
+	err = runtime.BindStyledParameterWithOptions("simple", "server_id", chi.URLParam(r, "server_id"), &serverId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "uuid", ValueIsUnescaped: r.URL.RawPath == ""})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "server_id", Err: err})
+		return
+	}
+
+	// ------------- Path parameter "zone_id" -------------
+	var zoneId ZoneId
+
+	err = runtime.BindStyledParameterWithOptions("simple", "zone_id", chi.URLParam(r, "zone_id"), &zoneId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: r.URL.RawPath == ""})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "zone_id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetZoneMetadata(w, r, environmentId, serverId, zoneId)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// CreateRecord operation middleware
+func (siw *ServerInterfaceWrapper) CreateRecord(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "environment_id" -------------
+	var environmentId EnvironmentId
+
+	err = runtime.BindStyledParameterWithOptions("simple", "environment_id", chi.URLParam(r, "environment_id"), &environmentId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "uuid", ValueIsUnescaped: r.URL.RawPath == ""})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "environment_id", Err: err})
+		return
+	}
+
+	// ------------- Path parameter "server_id" -------------
+	var serverId ServerId
+
+	err = runtime.BindStyledParameterWithOptions("simple", "server_id", chi.URLParam(r, "server_id"), &serverId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "uuid", ValueIsUnescaped: r.URL.RawPath == ""})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "server_id", Err: err})
+		return
+	}
+
+	// ------------- Path parameter "zone_id" -------------
+	var zoneId ZoneId
+
+	err = runtime.BindStyledParameterWithOptions("simple", "zone_id", chi.URLParam(r, "zone_id"), &zoneId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: r.URL.RawPath == ""})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "zone_id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.CreateRecord(w, r, environmentId, serverId, zoneId)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// DeleteRecord operation middleware
+func (siw *ServerInterfaceWrapper) DeleteRecord(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "environment_id" -------------
+	var environmentId EnvironmentId
+
+	err = runtime.BindStyledParameterWithOptions("simple", "environment_id", chi.URLParam(r, "environment_id"), &environmentId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "uuid", ValueIsUnescaped: r.URL.RawPath == ""})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "environment_id", Err: err})
+		return
+	}
+
+	// ------------- Path parameter "server_id" -------------
+	var serverId ServerId
+
+	err = runtime.BindStyledParameterWithOptions("simple", "server_id", chi.URLParam(r, "server_id"), &serverId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "uuid", ValueIsUnescaped: r.URL.RawPath == ""})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "server_id", Err: err})
+		return
+	}
+
+	// ------------- Path parameter "zone_id" -------------
+	var zoneId ZoneId
+
+	err = runtime.BindStyledParameterWithOptions("simple", "zone_id", chi.URLParam(r, "zone_id"), &zoneId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: r.URL.RawPath == ""})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "zone_id", Err: err})
+		return
+	}
+
+	// ------------- Path parameter "record_id" -------------
+	var recordId RecordId
+
+	err = runtime.BindStyledParameterWithOptions("simple", "record_id", chi.URLParam(r, "record_id"), &recordId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: r.URL.RawPath == ""})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "record_id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.DeleteRecord(w, r, environmentId, serverId, zoneId, recordId)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// UpdateRecord operation middleware
+func (siw *ServerInterfaceWrapper) UpdateRecord(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "environment_id" -------------
+	var environmentId EnvironmentId
+
+	err = runtime.BindStyledParameterWithOptions("simple", "environment_id", chi.URLParam(r, "environment_id"), &environmentId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "uuid", ValueIsUnescaped: r.URL.RawPath == ""})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "environment_id", Err: err})
+		return
+	}
+
+	// ------------- Path parameter "server_id" -------------
+	var serverId ServerId
+
+	err = runtime.BindStyledParameterWithOptions("simple", "server_id", chi.URLParam(r, "server_id"), &serverId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "uuid", ValueIsUnescaped: r.URL.RawPath == ""})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "server_id", Err: err})
+		return
+	}
+
+	// ------------- Path parameter "zone_id" -------------
+	var zoneId ZoneId
+
+	err = runtime.BindStyledParameterWithOptions("simple", "zone_id", chi.URLParam(r, "zone_id"), &zoneId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: r.URL.RawPath == ""})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "zone_id", Err: err})
+		return
+	}
+
+	// ------------- Path parameter "record_id" -------------
+	var recordId RecordId
+
+	err = runtime.BindStyledParameterWithOptions("simple", "record_id", chi.URLParam(r, "record_id"), &recordId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: r.URL.RawPath == ""})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "record_id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.UpdateRecord(w, r, environmentId, serverId, zoneId, recordId)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // DeleteRRset operation middleware
 func (siw *ServerInterfaceWrapper) DeleteRRset(w http.ResponseWriter, r *http.Request) {
 
@@ -4295,6 +5048,94 @@ func (siw *ServerInterfaceWrapper) ReplaceRRset(w http.ResponseWriter, r *http.R
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.ReplaceRRset(w, r, environmentId, serverId, zoneId)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetZoneSettings operation middleware
+func (siw *ServerInterfaceWrapper) GetZoneSettings(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "environment_id" -------------
+	var environmentId EnvironmentId
+
+	err = runtime.BindStyledParameterWithOptions("simple", "environment_id", chi.URLParam(r, "environment_id"), &environmentId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "uuid", ValueIsUnescaped: r.URL.RawPath == ""})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "environment_id", Err: err})
+		return
+	}
+
+	// ------------- Path parameter "server_id" -------------
+	var serverId ServerId
+
+	err = runtime.BindStyledParameterWithOptions("simple", "server_id", chi.URLParam(r, "server_id"), &serverId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "uuid", ValueIsUnescaped: r.URL.RawPath == ""})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "server_id", Err: err})
+		return
+	}
+
+	// ------------- Path parameter "zone_id" -------------
+	var zoneId ZoneId
+
+	err = runtime.BindStyledParameterWithOptions("simple", "zone_id", chi.URLParam(r, "zone_id"), &zoneId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: r.URL.RawPath == ""})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "zone_id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetZoneSettings(w, r, environmentId, serverId, zoneId)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PatchZoneSettings operation middleware
+func (siw *ServerInterfaceWrapper) PatchZoneSettings(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "environment_id" -------------
+	var environmentId EnvironmentId
+
+	err = runtime.BindStyledParameterWithOptions("simple", "environment_id", chi.URLParam(r, "environment_id"), &environmentId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "uuid", ValueIsUnescaped: r.URL.RawPath == ""})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "environment_id", Err: err})
+		return
+	}
+
+	// ------------- Path parameter "server_id" -------------
+	var serverId ServerId
+
+	err = runtime.BindStyledParameterWithOptions("simple", "server_id", chi.URLParam(r, "server_id"), &serverId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "uuid", ValueIsUnescaped: r.URL.RawPath == ""})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "server_id", Err: err})
+		return
+	}
+
+	// ------------- Path parameter "zone_id" -------------
+	var zoneId ZoneId
+
+	err = runtime.BindStyledParameterWithOptions("simple", "zone_id", chi.URLParam(r, "zone_id"), &zoneId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: r.URL.RawPath == ""})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "zone_id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PatchZoneSettings(w, r, environmentId, serverId, zoneId)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -4498,6 +5339,20 @@ func (siw *ServerInterfaceWrapper) ReplaceGroupMembers(w http.ResponseWriter, r 
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.ReplaceGroupMembers(w, r, groupId)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// ListServerProviders operation middleware
+func (siw *ServerInterfaceWrapper) ListServerProviders(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.ListServerProviders(w, r)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -5677,6 +6532,12 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 		r.Patch(options.BaseURL+"/environments/{environment_id}/servers/{server_id}", wrapper.UpdateServer)
 	})
 	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/server-providers", wrapper.ListServerProviders)
+	})
+	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/environments/{environment_id}/servers/{server_id}/capabilities", wrapper.GetServerCapabilities)
+	})
+	r.Group(func(r chi.Router) {
 		r.Post(options.BaseURL+"/environments/{environment_id}/servers/{server_id}/test", wrapper.TestServer)
 	})
 	r.Group(func(r chi.Router) {
@@ -5695,10 +6556,28 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 		r.Patch(options.BaseURL+"/environments/{environment_id}/servers/{server_id}/zones/{zone_id}", wrapper.UpdateZone)
 	})
 	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/environments/{environment_id}/servers/{server_id}/zones/{zone_id}/metadata", wrapper.GetZoneMetadata)
+	})
+	r.Group(func(r chi.Router) {
 		r.Delete(options.BaseURL+"/environments/{environment_id}/servers/{server_id}/zones/{zone_id}/rrsets", wrapper.DeleteRRset)
 	})
 	r.Group(func(r chi.Router) {
 		r.Put(options.BaseURL+"/environments/{environment_id}/servers/{server_id}/zones/{zone_id}/rrsets", wrapper.ReplaceRRset)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/environments/{environment_id}/servers/{server_id}/zones/{zone_id}/records", wrapper.CreateRecord)
+	})
+	r.Group(func(r chi.Router) {
+		r.Delete(options.BaseURL+"/environments/{environment_id}/servers/{server_id}/zones/{zone_id}/records/{record_id}", wrapper.DeleteRecord)
+	})
+	r.Group(func(r chi.Router) {
+		r.Put(options.BaseURL+"/environments/{environment_id}/servers/{server_id}/zones/{zone_id}/records/{record_id}", wrapper.UpdateRecord)
+	})
+	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/environments/{environment_id}/servers/{server_id}/zones/{zone_id}/settings", wrapper.GetZoneSettings)
+	})
+	r.Group(func(r chi.Router) {
+		r.Patch(options.BaseURL+"/environments/{environment_id}/servers/{server_id}/zones/{zone_id}/settings", wrapper.PatchZoneSettings)
 	})
 	r.Group(func(r chi.Router) {
 		r.Get(options.BaseURL+"/environments/{environment_id}/servers/{server_id}/zones/{zone_id}/dnssec", wrapper.GetDNSSEC)
@@ -7782,6 +8661,157 @@ func (response ListServerAuditEvents503ApplicationProblemPlusJSONResponse) Visit
 	return err
 }
 
+type GetServerCapabilitiesRequestObject struct {
+	EnvironmentId EnvironmentId `json:"environment_id"`
+	ServerId      ServerId      `json:"server_id"`
+}
+
+type GetServerCapabilitiesResponseObject interface {
+	VisitGetServerCapabilitiesResponse(w http.ResponseWriter) error
+}
+
+type GetServerCapabilities200JSONResponse ServerCapabilities
+
+func (response GetServerCapabilities200JSONResponse) VisitGetServerCapabilitiesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetServerCapabilities400ApplicationProblemPlusJSONResponse struct {
+	BadRequestApplicationProblemPlusJSONResponse
+}
+
+func (response GetServerCapabilities400ApplicationProblemPlusJSONResponse) VisitGetServerCapabilitiesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetServerCapabilities401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response GetServerCapabilities401ApplicationProblemPlusJSONResponse) VisitGetServerCapabilitiesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetServerCapabilities403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response GetServerCapabilities403ApplicationProblemPlusJSONResponse) VisitGetServerCapabilitiesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetServerCapabilities404ApplicationProblemPlusJSONResponse struct {
+	NotFoundApplicationProblemPlusJSONResponse
+}
+
+func (response GetServerCapabilities404ApplicationProblemPlusJSONResponse) VisitGetServerCapabilitiesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(404)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetServerCapabilities422ApplicationProblemPlusJSONResponse struct {
+	UnprocessableEntityApplicationProblemPlusJSONResponse
+}
+
+func (response GetServerCapabilities422ApplicationProblemPlusJSONResponse) VisitGetServerCapabilitiesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(422)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetServerCapabilities502ApplicationProblemPlusJSONResponse struct {
+	BadGatewayApplicationProblemPlusJSONResponse
+}
+
+func (response GetServerCapabilities502ApplicationProblemPlusJSONResponse) VisitGetServerCapabilitiesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(502)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetServerCapabilities503ApplicationProblemPlusJSONResponse struct {
+	ServiceUnavailableApplicationProblemPlusJSONResponse
+}
+
+func (response GetServerCapabilities503ApplicationProblemPlusJSONResponse) VisitGetServerCapabilitiesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetServerCapabilities504ApplicationProblemPlusJSONResponse struct {
+	GatewayTimeoutApplicationProblemPlusJSONResponse
+}
+
+func (response GetServerCapabilities504ApplicationProblemPlusJSONResponse) VisitGetServerCapabilitiesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(504)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type TestServerRequestObject struct {
 	EnvironmentId EnvironmentId `json:"environment_id"`
 	ServerId      ServerId      `json:"server_id"`
@@ -7888,13 +8918,14 @@ func (response TestServer503ApplicationProblemPlusJSONResponse) VisitTestServerR
 type ListZonesRequestObject struct {
 	EnvironmentId EnvironmentId `json:"environment_id"`
 	ServerId      ServerId      `json:"server_id"`
+	Params        ListZonesParams
 }
 
 type ListZonesResponseObject interface {
 	VisitListZonesResponse(w http.ResponseWriter) error
 }
 
-type ListZones200JSONResponse []Zone
+type ListZones200JSONResponse ZonePage
 
 func (response ListZones200JSONResponse) VisitListZonesResponse(w http.ResponseWriter) error {
 
@@ -8571,6 +9602,22 @@ func (response UpdateZone404ApplicationProblemPlusJSONResponse) VisitUpdateZoneR
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
 	w.WriteHeader(404)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type UpdateZone409ApplicationProblemPlusJSONResponse struct {
+	ConflictApplicationProblemPlusJSONResponse
+}
+
+func (response UpdateZone409ApplicationProblemPlusJSONResponse) VisitUpdateZoneResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(409)
 	_, err := buf.WriteTo(w)
 	return err
 }
@@ -9448,6 +10495,660 @@ func (response UpdateDNSSEC504ApplicationProblemPlusJSONResponse) VisitUpdateDNS
 	return err
 }
 
+type GetZoneMetadataRequestObject struct {
+	EnvironmentId EnvironmentId `json:"environment_id"`
+	ServerId      ServerId      `json:"server_id"`
+	ZoneId        ZoneId        `json:"zone_id"`
+}
+
+type GetZoneMetadataResponseObject interface {
+	VisitGetZoneMetadataResponse(w http.ResponseWriter) error
+}
+
+type GetZoneMetadata200JSONResponse ZoneSummary
+
+func (response GetZoneMetadata200JSONResponse) VisitGetZoneMetadataResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetZoneMetadata400ApplicationProblemPlusJSONResponse struct {
+	BadRequestApplicationProblemPlusJSONResponse
+}
+
+func (response GetZoneMetadata400ApplicationProblemPlusJSONResponse) VisitGetZoneMetadataResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetZoneMetadata401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response GetZoneMetadata401ApplicationProblemPlusJSONResponse) VisitGetZoneMetadataResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetZoneMetadata403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response GetZoneMetadata403ApplicationProblemPlusJSONResponse) VisitGetZoneMetadataResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetZoneMetadata404ApplicationProblemPlusJSONResponse struct {
+	NotFoundApplicationProblemPlusJSONResponse
+}
+
+func (response GetZoneMetadata404ApplicationProblemPlusJSONResponse) VisitGetZoneMetadataResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(404)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetZoneMetadata422ApplicationProblemPlusJSONResponse struct {
+	UnprocessableEntityApplicationProblemPlusJSONResponse
+}
+
+func (response GetZoneMetadata422ApplicationProblemPlusJSONResponse) VisitGetZoneMetadataResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(422)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetZoneMetadata502ApplicationProblemPlusJSONResponse struct {
+	BadGatewayApplicationProblemPlusJSONResponse
+}
+
+func (response GetZoneMetadata502ApplicationProblemPlusJSONResponse) VisitGetZoneMetadataResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(502)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetZoneMetadata503ApplicationProblemPlusJSONResponse struct {
+	ServiceUnavailableApplicationProblemPlusJSONResponse
+}
+
+func (response GetZoneMetadata503ApplicationProblemPlusJSONResponse) VisitGetZoneMetadataResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetZoneMetadata504ApplicationProblemPlusJSONResponse struct {
+	GatewayTimeoutApplicationProblemPlusJSONResponse
+}
+
+func (response GetZoneMetadata504ApplicationProblemPlusJSONResponse) VisitGetZoneMetadataResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(504)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CreateRecordRequestObject struct {
+	EnvironmentId EnvironmentId `json:"environment_id"`
+	ServerId      ServerId      `json:"server_id"`
+	ZoneId        ZoneId        `json:"zone_id"`
+	Body          *CreateRecordJSONRequestBody
+}
+
+type CreateRecordResponseObject interface {
+	VisitCreateRecordResponse(w http.ResponseWriter) error
+}
+
+type CreateRecord201JSONResponse DNSRecord
+
+func (response CreateRecord201JSONResponse) VisitCreateRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(201)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CreateRecord400ApplicationProblemPlusJSONResponse struct {
+	BadRequestApplicationProblemPlusJSONResponse
+}
+
+func (response CreateRecord400ApplicationProblemPlusJSONResponse) VisitCreateRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CreateRecord401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response CreateRecord401ApplicationProblemPlusJSONResponse) VisitCreateRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CreateRecord403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response CreateRecord403ApplicationProblemPlusJSONResponse) VisitCreateRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CreateRecord404ApplicationProblemPlusJSONResponse struct {
+	NotFoundApplicationProblemPlusJSONResponse
+}
+
+func (response CreateRecord404ApplicationProblemPlusJSONResponse) VisitCreateRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(404)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CreateRecord409ApplicationProblemPlusJSONResponse struct {
+	ConflictApplicationProblemPlusJSONResponse
+}
+
+func (response CreateRecord409ApplicationProblemPlusJSONResponse) VisitCreateRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(409)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CreateRecord422ApplicationProblemPlusJSONResponse struct {
+	UnprocessableEntityApplicationProblemPlusJSONResponse
+}
+
+func (response CreateRecord422ApplicationProblemPlusJSONResponse) VisitCreateRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(422)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CreateRecord502ApplicationProblemPlusJSONResponse struct {
+	BadGatewayApplicationProblemPlusJSONResponse
+}
+
+func (response CreateRecord502ApplicationProblemPlusJSONResponse) VisitCreateRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(502)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CreateRecord503ApplicationProblemPlusJSONResponse struct {
+	ServiceUnavailableApplicationProblemPlusJSONResponse
+}
+
+func (response CreateRecord503ApplicationProblemPlusJSONResponse) VisitCreateRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CreateRecord504ApplicationProblemPlusJSONResponse struct {
+	GatewayTimeoutApplicationProblemPlusJSONResponse
+}
+
+func (response CreateRecord504ApplicationProblemPlusJSONResponse) VisitCreateRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(504)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type DeleteRecordRequestObject struct {
+	EnvironmentId EnvironmentId `json:"environment_id"`
+	ServerId      ServerId      `json:"server_id"`
+	ZoneId        ZoneId        `json:"zone_id"`
+	RecordId      RecordId      `json:"record_id"`
+}
+
+type DeleteRecordResponseObject interface {
+	VisitDeleteRecordResponse(w http.ResponseWriter) error
+}
+
+type DeleteRecord204Response struct {
+}
+
+func (response DeleteRecord204Response) VisitDeleteRecordResponse(w http.ResponseWriter) error {
+	w.WriteHeader(204)
+	return nil
+}
+
+type DeleteRecord400ApplicationProblemPlusJSONResponse struct {
+	BadRequestApplicationProblemPlusJSONResponse
+}
+
+func (response DeleteRecord400ApplicationProblemPlusJSONResponse) VisitDeleteRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type DeleteRecord401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response DeleteRecord401ApplicationProblemPlusJSONResponse) VisitDeleteRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type DeleteRecord403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response DeleteRecord403ApplicationProblemPlusJSONResponse) VisitDeleteRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type DeleteRecord404ApplicationProblemPlusJSONResponse struct {
+	NotFoundApplicationProblemPlusJSONResponse
+}
+
+func (response DeleteRecord404ApplicationProblemPlusJSONResponse) VisitDeleteRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(404)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type DeleteRecord409ApplicationProblemPlusJSONResponse struct {
+	ConflictApplicationProblemPlusJSONResponse
+}
+
+func (response DeleteRecord409ApplicationProblemPlusJSONResponse) VisitDeleteRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(409)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type DeleteRecord422ApplicationProblemPlusJSONResponse struct {
+	UnprocessableEntityApplicationProblemPlusJSONResponse
+}
+
+func (response DeleteRecord422ApplicationProblemPlusJSONResponse) VisitDeleteRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(422)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type DeleteRecord502ApplicationProblemPlusJSONResponse struct {
+	BadGatewayApplicationProblemPlusJSONResponse
+}
+
+func (response DeleteRecord502ApplicationProblemPlusJSONResponse) VisitDeleteRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(502)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type DeleteRecord503ApplicationProblemPlusJSONResponse struct {
+	ServiceUnavailableApplicationProblemPlusJSONResponse
+}
+
+func (response DeleteRecord503ApplicationProblemPlusJSONResponse) VisitDeleteRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type DeleteRecord504ApplicationProblemPlusJSONResponse struct {
+	GatewayTimeoutApplicationProblemPlusJSONResponse
+}
+
+func (response DeleteRecord504ApplicationProblemPlusJSONResponse) VisitDeleteRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(504)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type UpdateRecordRequestObject struct {
+	EnvironmentId EnvironmentId `json:"environment_id"`
+	ServerId      ServerId      `json:"server_id"`
+	ZoneId        ZoneId        `json:"zone_id"`
+	RecordId      RecordId      `json:"record_id"`
+	Body          *UpdateRecordJSONRequestBody
+}
+
+type UpdateRecordResponseObject interface {
+	VisitUpdateRecordResponse(w http.ResponseWriter) error
+}
+
+type UpdateRecord200JSONResponse DNSRecord
+
+func (response UpdateRecord200JSONResponse) VisitUpdateRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type UpdateRecord400ApplicationProblemPlusJSONResponse struct {
+	BadRequestApplicationProblemPlusJSONResponse
+}
+
+func (response UpdateRecord400ApplicationProblemPlusJSONResponse) VisitUpdateRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type UpdateRecord401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response UpdateRecord401ApplicationProblemPlusJSONResponse) VisitUpdateRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type UpdateRecord403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response UpdateRecord403ApplicationProblemPlusJSONResponse) VisitUpdateRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type UpdateRecord404ApplicationProblemPlusJSONResponse struct {
+	NotFoundApplicationProblemPlusJSONResponse
+}
+
+func (response UpdateRecord404ApplicationProblemPlusJSONResponse) VisitUpdateRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(404)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type UpdateRecord409ApplicationProblemPlusJSONResponse struct {
+	ConflictApplicationProblemPlusJSONResponse
+}
+
+func (response UpdateRecord409ApplicationProblemPlusJSONResponse) VisitUpdateRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(409)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type UpdateRecord422ApplicationProblemPlusJSONResponse struct {
+	UnprocessableEntityApplicationProblemPlusJSONResponse
+}
+
+func (response UpdateRecord422ApplicationProblemPlusJSONResponse) VisitUpdateRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(422)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type UpdateRecord502ApplicationProblemPlusJSONResponse struct {
+	BadGatewayApplicationProblemPlusJSONResponse
+}
+
+func (response UpdateRecord502ApplicationProblemPlusJSONResponse) VisitUpdateRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(502)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type UpdateRecord503ApplicationProblemPlusJSONResponse struct {
+	ServiceUnavailableApplicationProblemPlusJSONResponse
+}
+
+func (response UpdateRecord503ApplicationProblemPlusJSONResponse) VisitUpdateRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type UpdateRecord504ApplicationProblemPlusJSONResponse struct {
+	GatewayTimeoutApplicationProblemPlusJSONResponse
+}
+
+func (response UpdateRecord504ApplicationProblemPlusJSONResponse) VisitUpdateRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(504)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type DeleteRRsetRequestObject struct {
 	EnvironmentId EnvironmentId `json:"environment_id"`
 	ServerId      ServerId      `json:"server_id"`
@@ -9737,6 +11438,343 @@ type ReplaceRRset504ApplicationProblemPlusJSONResponse struct {
 }
 
 func (response ReplaceRRset504ApplicationProblemPlusJSONResponse) VisitReplaceRRsetResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(504)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetZoneSettingsRequestObject struct {
+	EnvironmentId EnvironmentId `json:"environment_id"`
+	ServerId      ServerId      `json:"server_id"`
+	ZoneId        ZoneId        `json:"zone_id"`
+}
+
+type GetZoneSettingsResponseObject interface {
+	VisitGetZoneSettingsResponse(w http.ResponseWriter) error
+}
+
+type GetZoneSettings200JSONResponse ZoneSettings
+
+func (response GetZoneSettings200JSONResponse) VisitGetZoneSettingsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetZoneSettings400ApplicationProblemPlusJSONResponse struct {
+	BadRequestApplicationProblemPlusJSONResponse
+}
+
+func (response GetZoneSettings400ApplicationProblemPlusJSONResponse) VisitGetZoneSettingsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetZoneSettings401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response GetZoneSettings401ApplicationProblemPlusJSONResponse) VisitGetZoneSettingsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetZoneSettings403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response GetZoneSettings403ApplicationProblemPlusJSONResponse) VisitGetZoneSettingsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetZoneSettings404ApplicationProblemPlusJSONResponse struct {
+	NotFoundApplicationProblemPlusJSONResponse
+}
+
+func (response GetZoneSettings404ApplicationProblemPlusJSONResponse) VisitGetZoneSettingsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(404)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetZoneSettings409ApplicationProblemPlusJSONResponse struct {
+	ConflictApplicationProblemPlusJSONResponse
+}
+
+func (response GetZoneSettings409ApplicationProblemPlusJSONResponse) VisitGetZoneSettingsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(409)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetZoneSettings422ApplicationProblemPlusJSONResponse struct {
+	UnprocessableEntityApplicationProblemPlusJSONResponse
+}
+
+func (response GetZoneSettings422ApplicationProblemPlusJSONResponse) VisitGetZoneSettingsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(422)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetZoneSettings502ApplicationProblemPlusJSONResponse struct {
+	BadGatewayApplicationProblemPlusJSONResponse
+}
+
+func (response GetZoneSettings502ApplicationProblemPlusJSONResponse) VisitGetZoneSettingsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(502)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetZoneSettings503ApplicationProblemPlusJSONResponse struct {
+	ServiceUnavailableApplicationProblemPlusJSONResponse
+}
+
+func (response GetZoneSettings503ApplicationProblemPlusJSONResponse) VisitGetZoneSettingsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetZoneSettings504ApplicationProblemPlusJSONResponse struct {
+	GatewayTimeoutApplicationProblemPlusJSONResponse
+}
+
+func (response GetZoneSettings504ApplicationProblemPlusJSONResponse) VisitGetZoneSettingsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(504)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PatchZoneSettingsRequestObject struct {
+	EnvironmentId EnvironmentId `json:"environment_id"`
+	ServerId      ServerId      `json:"server_id"`
+	ZoneId        ZoneId        `json:"zone_id"`
+	Body          *PatchZoneSettingsJSONRequestBody
+}
+
+type PatchZoneSettingsResponseObject interface {
+	VisitPatchZoneSettingsResponse(w http.ResponseWriter) error
+}
+
+type PatchZoneSettings200JSONResponse ZoneSettings
+
+func (response PatchZoneSettings200JSONResponse) VisitPatchZoneSettingsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PatchZoneSettings400ApplicationProblemPlusJSONResponse struct {
+	BadRequestApplicationProblemPlusJSONResponse
+}
+
+func (response PatchZoneSettings400ApplicationProblemPlusJSONResponse) VisitPatchZoneSettingsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PatchZoneSettings401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response PatchZoneSettings401ApplicationProblemPlusJSONResponse) VisitPatchZoneSettingsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PatchZoneSettings403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response PatchZoneSettings403ApplicationProblemPlusJSONResponse) VisitPatchZoneSettingsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PatchZoneSettings404ApplicationProblemPlusJSONResponse struct {
+	NotFoundApplicationProblemPlusJSONResponse
+}
+
+func (response PatchZoneSettings404ApplicationProblemPlusJSONResponse) VisitPatchZoneSettingsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(404)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PatchZoneSettings409ApplicationProblemPlusJSONResponse struct {
+	ConflictApplicationProblemPlusJSONResponse
+}
+
+func (response PatchZoneSettings409ApplicationProblemPlusJSONResponse) VisitPatchZoneSettingsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(409)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PatchZoneSettings422ApplicationProblemPlusJSONResponse struct {
+	UnprocessableEntityApplicationProblemPlusJSONResponse
+}
+
+func (response PatchZoneSettings422ApplicationProblemPlusJSONResponse) VisitPatchZoneSettingsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(422)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PatchZoneSettings502ApplicationProblemPlusJSONResponse struct {
+	BadGatewayApplicationProblemPlusJSONResponse
+}
+
+func (response PatchZoneSettings502ApplicationProblemPlusJSONResponse) VisitPatchZoneSettingsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(502)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PatchZoneSettings503ApplicationProblemPlusJSONResponse struct {
+	ServiceUnavailableApplicationProblemPlusJSONResponse
+}
+
+func (response PatchZoneSettings503ApplicationProblemPlusJSONResponse) VisitPatchZoneSettingsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PatchZoneSettings504ApplicationProblemPlusJSONResponse struct {
+	GatewayTimeoutApplicationProblemPlusJSONResponse
+}
+
+func (response PatchZoneSettings504ApplicationProblemPlusJSONResponse) VisitPatchZoneSettingsResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
 	if err := json.NewEncoder(&buf).Encode(response); err != nil {
@@ -10479,6 +12517,59 @@ type ReplaceGroupMembers503ApplicationProblemPlusJSONResponse struct {
 }
 
 func (response ReplaceGroupMembers503ApplicationProblemPlusJSONResponse) VisitReplaceGroupMembersResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ListServerProvidersRequestObject struct {
+}
+
+type ListServerProvidersResponseObject interface {
+	VisitListServerProvidersResponse(w http.ResponseWriter) error
+}
+
+type ListServerProviders200JSONResponse []ServerProvider
+
+func (response ListServerProviders200JSONResponse) VisitListServerProvidersResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ListServerProviders401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response ListServerProviders401ApplicationProblemPlusJSONResponse) VisitListServerProvidersResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ListServerProviders503ApplicationProblemPlusJSONResponse struct {
+	ServiceUnavailableApplicationProblemPlusJSONResponse
+}
+
+func (response ListServerProviders503ApplicationProblemPlusJSONResponse) VisitListServerProvidersResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
 	if err := json.NewEncoder(&buf).Encode(response); err != nil {
@@ -13967,6 +16058,9 @@ type StrictServerInterface interface {
 	// (GET /environments/{environment_id}/servers/{server_id}/audit-events)
 	ListServerAuditEvents(ctx context.Context, request ListServerAuditEventsRequestObject) (ListServerAuditEventsResponseObject, error)
 
+	// (GET /environments/{environment_id}/servers/{server_id}/capabilities)
+	GetServerCapabilities(ctx context.Context, request GetServerCapabilitiesRequestObject) (GetServerCapabilitiesResponseObject, error)
+
 	// (POST /environments/{environment_id}/servers/{server_id}/test)
 	TestServer(ctx context.Context, request TestServerRequestObject) (TestServerResponseObject, error)
 
@@ -14000,11 +16094,29 @@ type StrictServerInterface interface {
 	// (PUT /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/dnssec)
 	UpdateDNSSEC(ctx context.Context, request UpdateDNSSECRequestObject) (UpdateDNSSECResponseObject, error)
 
+	// (GET /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/metadata)
+	GetZoneMetadata(ctx context.Context, request GetZoneMetadataRequestObject) (GetZoneMetadataResponseObject, error)
+
+	// (POST /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/records)
+	CreateRecord(ctx context.Context, request CreateRecordRequestObject) (CreateRecordResponseObject, error)
+
+	// (DELETE /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/records/{record_id})
+	DeleteRecord(ctx context.Context, request DeleteRecordRequestObject) (DeleteRecordResponseObject, error)
+
+	// (PUT /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/records/{record_id})
+	UpdateRecord(ctx context.Context, request UpdateRecordRequestObject) (UpdateRecordResponseObject, error)
+
 	// (DELETE /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/rrsets)
 	DeleteRRset(ctx context.Context, request DeleteRRsetRequestObject) (DeleteRRsetResponseObject, error)
 
 	// (PUT /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/rrsets)
 	ReplaceRRset(ctx context.Context, request ReplaceRRsetRequestObject) (ReplaceRRsetResponseObject, error)
+	// GetZoneSettings Read connector-provided zone settings.
+	// (GET /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/settings)
+	GetZoneSettings(ctx context.Context, request GetZoneSettingsRequestObject) (GetZoneSettingsResponseObject, error)
+	// PatchZoneSettings Patch connector-provided zone settings.
+	// (PATCH /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/settings)
+	PatchZoneSettings(ctx context.Context, request PatchZoneSettingsRequestObject) (PatchZoneSettingsResponseObject, error)
 
 	// (GET /groups)
 	ListGroups(ctx context.Context, request ListGroupsRequestObject) (ListGroupsResponseObject, error)
@@ -14026,6 +16138,9 @@ type StrictServerInterface interface {
 
 	// (PUT /groups/{group_id}/members)
 	ReplaceGroupMembers(ctx context.Context, request ReplaceGroupMembersRequestObject) (ReplaceGroupMembersResponseObject, error)
+
+	// (GET /server-providers)
+	ListServerProviders(ctx context.Context, request ListServerProvidersRequestObject) (ListServerProvidersResponseObject, error)
 
 	// (GET /service-accounts)
 	ListGlobalServiceAccounts(ctx context.Context, request ListGlobalServiceAccountsRequestObject) (ListGlobalServiceAccountsResponseObject, error)
@@ -14744,6 +16859,33 @@ func (sh *strictHandler) ListServerAuditEvents(w http.ResponseWriter, r *http.Re
 	}
 }
 
+// GetServerCapabilities operation middleware
+func (sh *strictHandler) GetServerCapabilities(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId) {
+	var request GetServerCapabilitiesRequestObject
+
+	request.EnvironmentId = environmentId
+	request.ServerId = serverId
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.GetServerCapabilities(ctx, request.(GetServerCapabilitiesRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "GetServerCapabilities")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(GetServerCapabilitiesResponseObject); ok {
+		if err := validResponse.VisitGetServerCapabilitiesResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
 // TestServer operation middleware
 func (sh *strictHandler) TestServer(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId) {
 	var request TestServerRequestObject
@@ -14772,11 +16914,12 @@ func (sh *strictHandler) TestServer(w http.ResponseWriter, r *http.Request, envi
 }
 
 // ListZones operation middleware
-func (sh *strictHandler) ListZones(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId) {
+func (sh *strictHandler) ListZones(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, params ListZonesParams) {
 	var request ListZonesRequestObject
 
 	request.EnvironmentId = environmentId
 	request.ServerId = serverId
+	request.Params = params
 
 	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
 		return sh.ssi.ListZones(ctx, request.(ListZonesRequestObject))
@@ -15070,6 +17213,134 @@ func (sh *strictHandler) UpdateDNSSEC(w http.ResponseWriter, r *http.Request, en
 	}
 }
 
+// GetZoneMetadata operation middleware
+func (sh *strictHandler) GetZoneMetadata(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId) {
+	var request GetZoneMetadataRequestObject
+
+	request.EnvironmentId = environmentId
+	request.ServerId = serverId
+	request.ZoneId = zoneId
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.GetZoneMetadata(ctx, request.(GetZoneMetadataRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "GetZoneMetadata")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(GetZoneMetadataResponseObject); ok {
+		if err := validResponse.VisitGetZoneMetadataResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// CreateRecord operation middleware
+func (sh *strictHandler) CreateRecord(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId) {
+	var request CreateRecordRequestObject
+
+	request.EnvironmentId = environmentId
+	request.ServerId = serverId
+	request.ZoneId = zoneId
+
+	var body CreateRecordJSONRequestBody
+	if err := runtime.BindJSONBody(r, &body); err != nil {
+		sh.options.RequestErrorHandlerFunc(w, r, fmt.Errorf("can't decode JSON body: %w", err))
+		return
+	}
+	request.Body = &body
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.CreateRecord(ctx, request.(CreateRecordRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "CreateRecord")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(CreateRecordResponseObject); ok {
+		if err := validResponse.VisitCreateRecordResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// DeleteRecord operation middleware
+func (sh *strictHandler) DeleteRecord(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId, recordId RecordId) {
+	var request DeleteRecordRequestObject
+
+	request.EnvironmentId = environmentId
+	request.ServerId = serverId
+	request.ZoneId = zoneId
+	request.RecordId = recordId
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.DeleteRecord(ctx, request.(DeleteRecordRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "DeleteRecord")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(DeleteRecordResponseObject); ok {
+		if err := validResponse.VisitDeleteRecordResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// UpdateRecord operation middleware
+func (sh *strictHandler) UpdateRecord(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId, recordId RecordId) {
+	var request UpdateRecordRequestObject
+
+	request.EnvironmentId = environmentId
+	request.ServerId = serverId
+	request.ZoneId = zoneId
+	request.RecordId = recordId
+
+	var body UpdateRecordJSONRequestBody
+	if err := runtime.BindJSONBody(r, &body); err != nil {
+		sh.options.RequestErrorHandlerFunc(w, r, fmt.Errorf("can't decode JSON body: %w", err))
+		return
+	}
+	request.Body = &body
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.UpdateRecord(ctx, request.(UpdateRecordRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "UpdateRecord")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(UpdateRecordResponseObject); ok {
+		if err := validResponse.VisitUpdateRecordResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
 // DeleteRRset operation middleware
 func (sh *strictHandler) DeleteRRset(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId, params DeleteRRsetParams) {
 	var request DeleteRRsetRequestObject
@@ -15127,6 +17398,69 @@ func (sh *strictHandler) ReplaceRRset(w http.ResponseWriter, r *http.Request, en
 		sh.options.ResponseErrorHandlerFunc(w, r, err)
 	} else if validResponse, ok := response.(ReplaceRRsetResponseObject); ok {
 		if err := validResponse.VisitReplaceRRsetResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// GetZoneSettings operation middleware
+func (sh *strictHandler) GetZoneSettings(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId) {
+	var request GetZoneSettingsRequestObject
+
+	request.EnvironmentId = environmentId
+	request.ServerId = serverId
+	request.ZoneId = zoneId
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.GetZoneSettings(ctx, request.(GetZoneSettingsRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "GetZoneSettings")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(GetZoneSettingsResponseObject); ok {
+		if err := validResponse.VisitGetZoneSettingsResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// PatchZoneSettings operation middleware
+func (sh *strictHandler) PatchZoneSettings(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId) {
+	var request PatchZoneSettingsRequestObject
+
+	request.EnvironmentId = environmentId
+	request.ServerId = serverId
+	request.ZoneId = zoneId
+
+	var body PatchZoneSettingsJSONRequestBody
+	if err := runtime.BindJSONBody(r, &body); err != nil {
+		sh.options.RequestErrorHandlerFunc(w, r, fmt.Errorf("can't decode JSON body: %w", err))
+		return
+	}
+	request.Body = &body
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.PatchZoneSettings(ctx, request.(PatchZoneSettingsRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "PatchZoneSettings")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(PatchZoneSettingsResponseObject); ok {
+		if err := validResponse.VisitPatchZoneSettingsResponse(w); err != nil {
 			sh.options.ResponseErrorHandlerFunc(w, r, err)
 		}
 	} else if response != nil {
@@ -15328,6 +17662,30 @@ func (sh *strictHandler) ReplaceGroupMembers(w http.ResponseWriter, r *http.Requ
 		sh.options.ResponseErrorHandlerFunc(w, r, err)
 	} else if validResponse, ok := response.(ReplaceGroupMembersResponseObject); ok {
 		if err := validResponse.VisitReplaceGroupMembersResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// ListServerProviders operation middleware
+func (sh *strictHandler) ListServerProviders(w http.ResponseWriter, r *http.Request) {
+	var request ListServerProvidersRequestObject
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.ListServerProviders(ctx, request.(ListServerProvidersRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "ListServerProviders")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(ListServerProvidersResponseObject); ok {
+		if err := validResponse.VisitListServerProvidersResponse(w); err != nil {
 			sh.options.ResponseErrorHandlerFunc(w, r, err)
 		}
 	} else if response != nil {

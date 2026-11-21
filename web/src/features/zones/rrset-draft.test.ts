@@ -1,3 +1,4 @@
+import type { ZoneCapabilities } from '@/lib/api/openapi.gen'
 import { describe, expect, it } from 'vite-plus/test'
 import {
   recordContent,
@@ -62,10 +63,21 @@ describe('lossless named record drafts', () => {
     `"${'a'.repeat(255)}" "b"`,
   ]) {
     it(`preserves TXT presentation ${JSON.stringify(content).slice(0, 30)}`, () => {
-      const draft = recordDraft('TXT', content, true)
-      expect(recordPayload('TXT', [draft])).toEqual([
-        { content, disabled: true },
-      ])
+      const draft = recordDraft('TXT', content, {
+        opaque: { boolean: true },
+      })
+      expect(
+        recordPayload('TXT', [draft], {
+          record_options: [
+            {
+              key: 'opaque',
+              kind: 'boolean',
+              label: 'Opaque',
+              read_only: false,
+            },
+          ],
+        } as ZoneCapabilities),
+      ).toEqual([{ content, options: { opaque: { boolean: true } } }])
       expect(validateRecordDrafts('TXT', [draft])).toBeUndefined()
       if (content.includes('\\') || content.includes('" "'))
         expect(draft.mode).toBe('raw')

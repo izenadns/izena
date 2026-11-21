@@ -39,7 +39,7 @@ func (h apiHandler) UpdateDNSSEC(ctx context.Context, request api.UpdateDNSSECRe
 }
 
 func dnssecResponse(value dns.DNSSEC) api.DNSSEC {
-	response := api.DNSSEC{Enabled: value.Enabled, Active: value.Active}
+	response := api.DNSSEC{Enabled: value.Enabled, Active: value.Active, Delegated: value.Delegated, KeysComplete: value.KeysComplete}
 	if value.Keys == nil {
 		return response
 	}
@@ -74,13 +74,13 @@ func getDNSSECError(err error) error {
 	case errors.Is(err, dns.ErrServerNotFound), errors.Is(err, authz.ErrNotFound), errors.Is(err, dns.ErrZoneNotFound):
 		return problemError(404, "zone_not_found", "Server or zone not found")
 	case errors.Is(err, dns.ErrZoneUnsupported):
-		return problemError(422, "dnssec_unsupported", powerDNSRejectionDetail(err, "The server does not support DNSSEC status"))
+		return problemError(422, "dnssec_unsupported", providerRejectionDetail(err, "The server does not support DNSSEC status"))
 	case errors.Is(err, dns.ErrZoneValidation):
-		return problemError(422, "dnssec_rejected", powerDNSRejectionDetail(err, "PowerDNS rejected the DNSSEC status request"))
+		return problemError(422, "dnssec_rejected", providerRejectionDetail(err, "the DNS provider rejected the DNSSEC status request"))
 	case errors.Is(err, dns.ErrZoneTimeout):
-		return problemError(504, "dnssec_upstream_timeout", "The PowerDNS server timed out")
+		return problemError(504, "dnssec_upstream_timeout", "The DNS provider timed out")
 	case errors.Is(err, dns.ErrZoneAuthentication), errors.Is(err, dns.ErrZoneMalformed), errors.Is(err, dns.ErrZoneUnavailable):
-		return problemError(502, "dnssec_upstream_failed", "The PowerDNS server could not provide DNSSEC state")
+		return problemError(502, "dnssec_upstream_failed", "The DNS provider could not provide DNSSEC state")
 	default:
 		return problemError(503, "dnssec_service_unavailable", "DNSSEC service is temporarily unavailable")
 	}
@@ -93,17 +93,17 @@ func updateDNSSECError(err error) error {
 	case errors.Is(err, authz.ErrForbidden):
 		return problemError(403, "forbidden", "You are not allowed to change DNSSEC state")
 	case errors.Is(err, dns.ErrZoneTimeout):
-		return problemError(504, "dnssec_upstream_timeout", "The PowerDNS server timed out")
+		return problemError(504, "dnssec_upstream_timeout", "The DNS provider timed out")
 	case errors.Is(err, dns.ErrZoneMutationUncertain):
-		return problemError(502, "dnssec_upstream_failed", "The PowerDNS server could not update DNSSEC state")
+		return problemError(502, "dnssec_upstream_failed", "The DNS provider could not update DNSSEC state")
 	case errors.Is(err, dns.ErrServerNotFound), errors.Is(err, authz.ErrNotFound), errors.Is(err, dns.ErrZoneNotFound):
 		return problemError(404, "zone_not_found", "Server or zone not found")
 	case errors.Is(err, dns.ErrZoneUnsupported):
-		return problemError(422, "dnssec_unsupported", powerDNSRejectionDetail(err, "The server does not support this DNSSEC operation"))
+		return problemError(422, "dnssec_unsupported", providerRejectionDetail(err, "The server does not support this DNSSEC operation"))
 	case errors.Is(err, dns.ErrZoneValidation):
-		return problemError(422, "dnssec_rejected", powerDNSRejectionDetail(err, "PowerDNS rejected the DNSSEC operation"))
+		return problemError(422, "dnssec_rejected", providerRejectionDetail(err, "the DNS provider rejected the DNSSEC operation"))
 	case errors.Is(err, dns.ErrZoneAuthentication), errors.Is(err, dns.ErrZoneMalformed), errors.Is(err, dns.ErrZoneUnavailable):
-		return problemError(502, "dnssec_upstream_failed", "The PowerDNS server could not update DNSSEC state")
+		return problemError(502, "dnssec_upstream_failed", "The DNS provider could not update DNSSEC state")
 	default:
 		return problemError(503, "dnssec_service_unavailable", "DNSSEC service is temporarily unavailable")
 	}
