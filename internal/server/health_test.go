@@ -30,7 +30,7 @@ func (c *periodicClient) Probe(context.Context) (connector.Profile, error) {
 	return connector.Profile{DaemonType: "Authoritative", Version: "5.0.0"}, nil
 }
 
-func (l healthServerLister) ListServerHealthBatch(_ context.Context, after uuid.UUID, limit int) ([]db.ServerRecord, error) {
+func (l healthServerLister) ListServerBatch(_ context.Context, after uuid.UUID, limit int) ([]db.ServerRecord, error) {
 	ordered := slices.Clone(l.records)
 	slices.SortFunc(ordered, func(a, b db.ServerRecord) int { return bytes.Compare(a.ID[:], b.ID[:]) })
 	result := make([]db.ServerRecord, 0, min(limit, len(ordered)))

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -15,12 +16,13 @@ import (
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/db/migrations"
+	"github.com/izenadns/izena/internal/locking"
 )
 
 func TestAuditEventsFinalizeAndPreserveHistoricalData(t *testing.T) {
 	ctx := context.Background()
-	p, err := db.NewPool(integrationDatabaseURL(t), config.DatabaseConfig{
+	databaseURL := os.Getenv("IZENA_TEST_DATABASE_URL")
+	p, err := db.NewPool(databaseURL, config.DatabaseConfig{
 		MaxConns: 4, MinConns: 1, ConnMaxLifetime: time.Minute, ConnMaxIdleTime: time.Minute,
 		StartupTimeout: 20 * time.Second, QueryTimeout: 5 * time.Second,
 	})
@@ -31,11 +33,12 @@ func TestAuditEventsFinalizeAndPreserveHistoricalData(t *testing.T) {
 		t.Fatalf("Start() error = %v", err)
 	}
 	t.Cleanup(func() { _ = p.Close(ctx) })
-	if err := migrations.NewRunnerWithTimeout(p, 20*time.Second).Run(ctx); err != nil {
+	if err := p.Migrate(ctx); err != nil {
 		t.Fatalf("migrations.Run() error = %v", err)
 	}
 
-	rollbackTx, err := p.Begin(ctx)
+	sqlDB := p.SQLDB(t)
+	rollbackTx, err := p.BeginLocked(ctx, locking.MembershipMutationLockKey)
 	if err != nil {
 		t.Fatalf("Begin() error = %v", err)
 	}
@@ -85,7 +88,7 @@ func TestAuditEventsFinalizeAndPreserveHistoricalData(t *testing.T) {
 		t.Fatalf("EnvironmentByID(after rollback) error = %v, want not found", err)
 	}
 	var rollbackEventCount int
-	if err := p.QueryRow(ctx, "select count(*) from izena.audit_events where id = $1", rollbackEventID).Scan(&rollbackEventCount); err != nil {
+	if err := sqlDB.QueryRowContext(ctx, "select count(*) from audit_events where id = $1", rollbackEventID).Scan(&rollbackEventCount); err != nil {
 		t.Fatalf("audit rollback count: %v", err)
 	}
 	if rollbackEventCount != 0 {
@@ -153,7 +156,7 @@ func TestAuditEventsFinalizeAndPreserveHistoricalData(t *testing.T) {
 	}
 	var unchangedStatus string
 	var unchangedDetails []byte
-	if err := p.QueryRow(ctx, "select status, details from izena.audit_events where id = $1", largeEventID).Scan(&unchangedStatus, &unchangedDetails); err != nil {
+	if err := sqlDB.QueryRowContext(ctx, "select status, details from audit_events where id = $1", largeEventID).Scan(&unchangedStatus, &unchangedDetails); err != nil {
 		t.Fatal(err)
 	}
 	var storedDetails map[string]string

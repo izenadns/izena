@@ -160,20 +160,20 @@ func (r *bootstrapRelationships) Check(_ context.Context, principal authz.Princi
 
 type bootstrapLocker struct{}
 
-func (bootstrapLocker) WithAdvisoryLock(ctx context.Context, _ int64, fn func(context.Context) error) error {
+func (bootstrapLocker) WithLock(ctx context.Context, _ int64, fn func(context.Context) error) error {
 	return fn(ctx)
 }
 
 type blockingBootstrapLocker struct{}
 
-func (blockingBootstrapLocker) WithAdvisoryLock(ctx context.Context, _ int64, _ func(context.Context) error) error {
+func (blockingBootstrapLocker) WithLock(ctx context.Context, _ int64, _ func(context.Context) error) error {
 	<-ctx.Done()
 	return ctx.Err()
 }
 
 type lateBootstrapLocker struct{}
 
-func (lateBootstrapLocker) WithAdvisoryLock(_ context.Context, _ int64, _ func(context.Context) error) error {
+func (lateBootstrapLocker) WithLock(_ context.Context, _ int64, _ func(context.Context) error) error {
 	time.Sleep(20 * time.Millisecond)
 	return nil
 }

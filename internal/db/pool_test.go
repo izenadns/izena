@@ -10,11 +10,13 @@ import (
 	"time"
 
 	"github.com/izenadns/izena/internal/config"
+
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func TestNewPoolAppliesDatabaseSettings(t *testing.T) {
-	p, err := NewPool("postgres://izena@localhost/izena?sslmode=disable", config.DatabaseConfig{
+	p, err := NewPool("postgres://izena@localhost/izena?sslmode=disable&standard_conforming_strings=off&default_query_exec_mode=simple_protocol", config.DatabaseConfig{
 		MaxConns:        12,
 		MinConns:        3,
 		ConnMaxLifetime: 4 * time.Minute,
@@ -26,6 +28,12 @@ func TestNewPoolAppliesDatabaseSettings(t *testing.T) {
 		t.Fatalf("NewPool() error = %v", err)
 	}
 	poolConfig := p.config
+	if poolConfig.ConnConfig.RuntimeParams["standard_conforming_strings"] != "on" {
+		t.Fatal("PostgreSQL connection did not require standard-conforming strings")
+	}
+	if poolConfig.ConnConfig.DefaultQueryExecMode != pgx.QueryExecModeExec {
+		t.Fatal("PostgreSQL connection did not replace simple protocol with server-side binding")
+	}
 	if poolConfig.MaxConns != 12 || poolConfig.MinConns != 3 {
 		t.Fatalf("pool limits = (%d, %d), want (12, 3)", poolConfig.MaxConns, poolConfig.MinConns)
 	}
@@ -76,12 +84,12 @@ func TestDatabaseErrorDoesNotExposeDependencyCause(t *testing.T) {
 		t.Fatal("database error exposed the dependency connection error")
 	}
 	for _, code := range []string{"23505", "23503"} {
-		queryError := NewError("query row", ErrQuery, &pgconn.PgError{Code: code})
-		if got, want := isUniqueViolation(queryError), code == "23505"; got != want {
-			t.Fatalf("isUniqueViolation(%s) = %t, want %t", code, got, want)
+		err := queryError("query row", &pgconn.PgError{Code: code})
+		if got, want := errors.Is(err, ErrUnique), code == "23505"; got != want {
+			t.Fatalf("unique constraint classification for %s = %t, want %t", code, got, want)
 		}
 		var postgresError *pgconn.PgError
-		if errors.As(queryError, &postgresError) {
+		if errors.As(err, &postgresError) {
 			t.Fatal("database error exposed the dependency query error")
 		}
 	}

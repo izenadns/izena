@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -16,14 +17,15 @@ import (
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/db/migrations"
+
 	"github.com/izenadns/izena/internal/identity"
 	"github.com/izenadns/izena/internal/locking"
 )
 
 func TestVerifiedIdentityProjectionIsAtomicAndNeverLinksEmails(t *testing.T) {
 	ctx := t.Context()
-	pool, err := db.NewPool(integrationDatabaseURL(t), config.DatabaseConfig{
+	databaseURL := os.Getenv("IZENA_TEST_DATABASE_URL")
+	pool, err := db.NewPool(databaseURL, config.DatabaseConfig{
 		MaxConns: 4, MinConns: 1, ConnMaxLifetime: time.Minute, ConnMaxIdleTime: time.Minute,
 		StartupTimeout: 20 * time.Second, QueryTimeout: 5 * time.Second,
 	})
@@ -34,7 +36,7 @@ func TestVerifiedIdentityProjectionIsAtomicAndNeverLinksEmails(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = pool.Close(context.Background()) })
-	if err := migrations.NewRunnerWithTimeout(pool, 20*time.Second).Run(ctx); err != nil {
+	if err := pool.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
 	t.Run("retired connector IDs remain reserved to their original kind", func(t *testing.T) {
@@ -115,7 +117,7 @@ func TestVerifiedIdentityProjectionIsAtomicAndNeverLinksEmails(t *testing.T) {
 	}
 	// A UUID-shaped external subject and identical email must not choose the
 	// bootstrap principal. Long opaque subjects must fit the bounded hash index.
-	locker, err := locking.NewPostgresLocker(pool)
+	locker, err := locking.NewMutationLocker(pool)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +161,7 @@ func TestVerifiedIdentityProjectionIsAtomicAndNeverLinksEmails(t *testing.T) {
 	}
 	// Projection is not provisioning permissions: the real embedded engine
 	// must deny administration for the newly established principal.
-	authorizationRuntime, err := authz.NewRuntime(pool, integrationDatabaseURL(t), 20*time.Second, directory)
+	authorizationRuntime, err := authz.NewRuntime(pool, databaseURL, 20*time.Second, directory)
 	if err != nil {
 		t.Fatal(err)
 	}

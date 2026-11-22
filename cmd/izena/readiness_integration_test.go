@@ -6,6 +6,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 	"time"
 
@@ -21,7 +22,7 @@ func (integrationReadinessProbe) Ready(context.Context) (bool, error) { return t
 
 func TestProductionReadinessTracksDatabaseOutage(t *testing.T) {
 	ctx := context.Background()
-	p, err := db.NewPool(mainIntegrationDatabaseURL(t), config.DatabaseConfig{
+	p, err := db.NewPool(os.Getenv("IZENA_TEST_DATABASE_URL"), config.DatabaseConfig{
 		MaxConns: 4, MinConns: 1, ConnMaxLifetime: time.Minute, ConnMaxIdleTime: time.Minute,
 		StartupTimeout: 20 * time.Second, QueryTimeout: 5 * time.Second,
 	})

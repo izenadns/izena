@@ -8,14 +8,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net/url"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 
+	"github.com/izenadns/izena/internal/db/connection"
+
 	dexstorage "github.com/dexidp/dex/storage"
-	dexsql "github.com/dexidp/dex/storage/sql"
 )
 
 var (
@@ -51,13 +49,11 @@ func (e *Error) Unwrap() error {
 	return e.Kind
 }
 
-// Storage owns Dex's PostgreSQL-backed storage. Dex runs and owns its own
+// Storage owns the embedded Dex storage. Dex runs and owns its own
 // schema migrations; Izena project migrations never reference those tables.
 type Storage struct {
-	config         *dexsql.Postgres
 	startupTimeout time.Duration
-	logger         *slog.Logger
-	open           func(*dexsql.Postgres, *slog.Logger) (dexstorage.Storage, error)
+	open           func(context.Context) (dexstorage.Storage, error)
 
 	mu    sync.RWMutex
 	store dexstorage.Storage
@@ -78,14 +74,25 @@ func (s *Storage) Format(state fmt.State, _ rune) {
 // Opening is deferred to Start so a caller can compose all startup
 // dependencies before the process is marked ready.
 func NewStorage(databaseURL string, startupTimeout time.Duration, logger *slog.Logger) (*Storage, error) {
-	config, err := postgresConfig(databaseURL, startupTimeout)
+	location, err := connection.ParseURL(databaseURL)
 	if err != nil {
-		return nil, err
+		return nil, ErrInvalidDatabaseURL
 	}
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Storage{config: config, startupTimeout: startupTimeout, logger: identityLogger(logger), open: (*dexsql.Postgres).Open}, nil
+	logger = identityLogger(logger)
+	var open func(context.Context) (dexstorage.Storage, error)
+	switch location.Engine {
+	case connection.PostgreSQL:
+		open, err = postgresOpener(databaseURL, startupTimeout, logger)
+		if err != nil {
+			return nil, err
+		}
+	case connection.SQLite:
+		open = func(ctx context.Context) (dexstorage.Storage, error) { return openSQLite(ctx, location.Directory) }
+	}
+	return &Storage{startupTimeout: startupTimeout, open: open}, nil
 }
 
 // start opens Dex storage and lets the supported Dex SQL implementation run
@@ -105,11 +112,9 @@ func (s *Storage) start(ctx context.Context) error {
 		return nil
 	}
 
-	// Dex's supported SQL implementation exposes a contextless Open method and
-	// runs migrations synchronously. Do not move this call to a goroutine: a
-	// canceled context must not let the caller release its outer advisory lock
-	// or start a concurrent migration while this operation is still in flight.
-	store, err := s.open(s.config, s.logger)
+	startupContext, cancel := context.WithTimeout(ctx, s.startupTimeout)
+	defer cancel()
+	store, err := s.open(startupContext)
 	if err != nil {
 		return &Error{Operation: "start", Kind: ErrStorageStartup, cause: err}
 	}
@@ -152,51 +157,4 @@ func (s *Storage) storeBackend() (dexstorage.Storage, error) {
 		return nil, ErrStorageUnavailable
 	}
 	return s.store, nil
-}
-
-func postgresConfig(databaseURL string, startupTimeout time.Duration) (*dexsql.Postgres, error) {
-	parsed, err := url.Parse(strings.TrimSpace(databaseURL))
-	if err != nil || (parsed.Scheme != "postgres" && parsed.Scheme != "postgresql") || parsed.Hostname() == "" {
-		return nil, ErrInvalidDatabaseURL
-	}
-	database := strings.TrimPrefix(parsed.Path, "/")
-	if database == "" || strings.Contains(database, "/") {
-		return nil, ErrInvalidDatabaseURL
-	}
-	user := ""
-	password := ""
-	if parsed.User != nil {
-		user = parsed.User.Username()
-		password, _ = parsed.User.Password()
-	}
-	port := uint16(0)
-	if parsed.Port() != "" {
-		parsedPort, parseErr := strconv.ParseUint(parsed.Port(), 10, 16)
-		if parseErr != nil || parsedPort == 0 {
-			return nil, ErrInvalidDatabaseURL
-		}
-		port = uint16(parsedPort)
-	}
-	sslMode := parsed.Query().Get("sslmode")
-	if sslMode == "" {
-		sslMode = "verify-full"
-	}
-	connectionTimeout := int((startupTimeout + time.Second - 1) / time.Second)
-	if connectionTimeout < 1 {
-		connectionTimeout = 1
-	}
-	return &dexsql.Postgres{
-		NetworkDB: dexsql.NetworkDB{
-			Database:          database,
-			User:              user,
-			Password:          password,
-			Host:              parsed.Hostname(),
-			Port:              port,
-			ConnectionTimeout: connectionTimeout,
-		},
-		SSL: dexsql.SSL{
-			Mode:   sslMode,
-			CAFile: parsed.Query().Get("sslrootcert"),
-		},
-	}, nil
 }

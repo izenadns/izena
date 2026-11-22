@@ -19,7 +19,8 @@ only offer what that connector reports for a connection.
 - Local groups for shared grants
 - Role grants, service accounts, and personal API tokens
 - Audit events that keep names and IDs after resources are renamed or deleted
-- PostgreSQL for application state
+- PostgreSQL or SQLite for application state (one Izena process per SQLite
+  directory)
 
 ## Install
 
@@ -34,34 +35,37 @@ The HTTP contract is [`api/openapi.yaml`](api/openapi.yaml).
 ### Container
 
 Mount secret and config files into the container and point the `*_FILE`
-variables at those paths.
+variables at those paths. For SQLite, mount a writable data directory as well.
 
 ```sh
-mkdir -p /etc/izena
+mkdir -p /var/lib/izena /etc/izena
 openssl rand -base64 32 >/etc/izena/encryption-key
 # also create /etc/izena/admin-password and optional identity-providers.json
 
 docker run --name izena --rm -p 8080:8080 \
-  -e IZENA_DATABASE_URL=postgres://izena:secret@db:5432/izena \
+  -e IZENA_DATABASE_URL=file:///var/lib/izena \
   -e IZENA_PUBLIC_URL=https://dns.example.test \
   -e IZENA_ENCRYPTION_KEY_FILE=/run/izena/encryption-key \
   -e IZENA_BOOTSTRAP_ADMIN_EMAIL=admin@example.test \
   -e IZENA_BOOTSTRAP_ADMIN_PASSWORD_FILE=/run/izena/admin-password \
   -e IZENA_IDENTITY_PROVIDERS_FILE=/run/izena/identity-providers.json \
+  -v /var/lib/izena:/var/lib/izena \
   -v /etc/izena/encryption-key:/run/izena/encryption-key:ro \
   -v /etc/izena/admin-password:/run/izena/admin-password:ro \
   -v /etc/izena/identity-providers.json:/run/izena/identity-providers.json:ro \
   ghcr.io/izenadns/izena:<version>
 ```
 
-Pin a release tag rather than `latest`. On Kubernetes, prefer the Helm chart
-for values and secret wiring.
+For PostgreSQL, set `IZENA_DATABASE_URL` to a `postgres://` or `postgresql://`
+URL and omit the SQLite data volume. Pin a release tag rather than `latest`.
+On Kubernetes, prefer the Helm chart for values and secret wiring.
 
 ## Configuration
 
 Required:
 
-- `IZENA_DATABASE_URL` — PostgreSQL 16+ (`postgres://` or `postgresql://`)
+- `IZENA_DATABASE_URL` — PostgreSQL (`postgres://` / `postgresql://`) or SQLite
+  (`file:///var/lib/izena` for a private writable directory)
 - `IZENA_PUBLIC_URL` — browser origin (HTTPS outside development)
 - `IZENA_ENCRYPTION_KEY_FILE` — path to a file with a base64-encoded 32-byte key
   (`openssl rand -base64 32`)
@@ -137,7 +141,9 @@ make bootstrap
 make dev
 ```
 
-In a second terminal, `make dev-seed` loads demo data into the running session.
+`make dev` can pick the database and DNS fixtures interactively; set
+`DB_ENGINE=sqlite` or `DNS_PROVIDERS=...` to skip the menu. In a second
+terminal, `make dev-seed` loads demo data into the running session.
 
 ### DNS connectors
 

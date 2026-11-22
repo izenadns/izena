@@ -162,9 +162,6 @@ func newLDAPFixture(t *testing.T, startTLS bool) *ldapFixture {
 
 func TestStalledLDAPBindsDoNotBlockIdentityMutationsOrLocalSignIn(t *testing.T) {
 	databaseURL := os.Getenv("IZENA_TEST_DATABASE_URL")
-	if databaseURL == "" {
-		t.Fatal("IZENA_TEST_DATABASE_URL is required")
-	}
 	pool, err := db.NewPool(databaseURL, config.DatabaseConfig{MaxConns: 4, MinConns: 1, StartupTimeout: 20 * time.Second, QueryTimeout: time.Second, ConnMaxLifetime: time.Minute, ConnMaxIdleTime: time.Minute})
 	if err != nil {
 		t.Fatal(err)
@@ -225,7 +222,7 @@ verification:
 			t.Fatal("LDAP sign-in did not reach its next bind")
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-		err := pool.WithAdvisoryLock(ctx, locking.MembershipMutationLockKey, func(context.Context) error { return nil })
+		err := pool.WithLock(ctx, locking.MembershipMutationLockKey, func(context.Context) error { return nil })
 		cancel()
 		if err != nil {
 			t.Fatal("stalled LDAP bind blocked identity mutations", err)

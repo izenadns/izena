@@ -15,12 +15,17 @@ import (
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/db/migrations"
+	"github.com/izenadns/izena/internal/db/connection"
 )
 
 func TestSessionsRespectUserStatusAndRevocationAcrossReactivation(t *testing.T) {
 	ctx := context.Background()
-	p, err := db.NewPool(integrationDatabaseURL(t), config.DatabaseConfig{
+	databaseURL := os.Getenv("IZENA_TEST_DATABASE_URL")
+	location, err := connection.ParseURL(databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := db.NewPool(databaseURL, config.DatabaseConfig{
 		MaxConns: 4, MinConns: 1, ConnMaxLifetime: time.Minute, ConnMaxIdleTime: time.Minute,
 		StartupTimeout: 20 * time.Second, QueryTimeout: 5 * time.Second,
 	})
@@ -31,7 +36,7 @@ func TestSessionsRespectUserStatusAndRevocationAcrossReactivation(t *testing.T) 
 		t.Fatalf("Start() error = %v", err)
 	}
 	t.Cleanup(func() { _ = p.Close(ctx) })
-	if err := migrations.NewRunnerWithTimeout(p, 20*time.Second).Run(ctx); err != nil {
+	if err := p.Migrate(ctx); err != nil {
 		t.Fatalf("migrations.Run() error = %v", err)
 	}
 
@@ -103,7 +108,7 @@ func TestSessionsRespectUserStatusAndRevocationAcrossReactivation(t *testing.T) 
 		}
 	})
 
-	t.Run("cleanup skips locked rows and preserves active sessions", func(t *testing.T) {
+	t.Run("cleanup preserves active sessions", func(t *testing.T) {
 		expired := db.SessionRecord{UserID: userID, ExpiresAt: now.Add(-time.Hour), BrowserFlowHash: flowHash[:]}
 		var lockedHash []byte
 		for index := range 2 {
@@ -122,25 +127,34 @@ func TestSessionsRespectUserStatusAndRevocationAcrossReactivation(t *testing.T) 
 		if err := p.CreateSessionForBrowserFlow(ctx, active, generation); err != nil {
 			t.Fatal(err)
 		}
-		lock, err := p.Begin(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = lock.Rollback(ctx) }()
-		if _, err := lock.Exec(ctx, "select token_hash from izena.sessions where token_hash = $1 for update", lockedHash); err != nil {
-			t.Fatal(err)
-		}
-		bounded, cancel := context.WithTimeout(ctx, time.Second)
-		defer cancel()
-		count, err := p.DeleteExpiredSessions(bounded, now, 2)
-		if err != nil || count != 1 {
-			t.Fatalf("cleanup with a locked expired row = %d, %v; want one unlocked row without waiting", count, err)
-		}
-		if err := lock.Commit(ctx); err != nil {
-			t.Fatal(err)
-		}
-		if count, err := p.DeleteExpiredSessions(ctx, now, 2); err != nil || count != 1 {
-			t.Fatalf("released expired binding was not collected: %d, %v", count, err)
+		if location.Engine == connection.PostgreSQL {
+			sqlDB := p.SQLDB(t)
+			lock, err := sqlDB.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = lock.Rollback() }()
+			if _, err := lock.ExecContext(ctx, "select token_hash from izena.sessions where token_hash = $1 for update", lockedHash); err != nil {
+				t.Fatal(err)
+			}
+			bounded, cancel := context.WithTimeout(ctx, time.Second)
+			defer cancel()
+			count, err := p.DeleteExpiredSessions(bounded, now, 2)
+			if err != nil || count != 1 {
+				t.Fatalf("cleanup with a locked expired row = %d, %v; want one unlocked row without waiting", count, err)
+			}
+			if err := lock.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			if count, err := p.DeleteExpiredSessions(ctx, now, 2); err != nil || count != 1 {
+				t.Fatalf("released expired binding was not collected: %d, %v", count, err)
+			}
+		} else {
+			for range 2 {
+				if count, err := p.DeleteExpiredSessions(ctx, now, 1); err != nil || count != 1 {
+					t.Fatalf("bounded expired session cleanup = %d, %v; want one row", count, err)
+				}
+			}
 		}
 		if _, _, err := p.SessionByTokenHash(ctx, activeHash[:]); err != nil {
 			t.Fatal("active session was removed")
@@ -216,13 +230,4 @@ func TestSessionsRespectUserStatusAndRevocationAcrossReactivation(t *testing.T) 
 			t.Fatalf("missing user update = %v; want ErrUserNotFound", err)
 		}
 	})
-}
-
-func integrationDatabaseURL(t *testing.T) string {
-	t.Helper()
-	databaseURL := os.Getenv("IZENA_TEST_DATABASE_URL")
-	if databaseURL == "" {
-		t.Fatal("IZENA_TEST_DATABASE_URL is required")
-	}
-	return databaseURL
 }

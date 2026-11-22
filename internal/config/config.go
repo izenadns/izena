@@ -17,6 +17,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/izenadns/izena/internal/db/connection"
+
 	"github.com/izenadns/izena/internal/secrets"
 )
 
@@ -181,6 +183,10 @@ func load(get lookupEnv, read readFile) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	databaseLocation, err := connection.ParseURL(databaseURL)
+	if err != nil {
+		return nil, configError(EnvDatabaseURL, ErrInvalid)
+	}
 	publicURL, err := required(get, EnvPublicURL)
 	if err != nil {
 		return nil, err
@@ -209,7 +215,7 @@ func load(get lookupEnv, read readFile) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	databaseConfig, err := loadDatabase(get)
+	databaseConfig, err := loadDatabase(get, databaseLocation.Engine)
 	if err != nil {
 		return nil, err
 	}
@@ -312,7 +318,19 @@ func loadHTTP(get lookupEnv) (HTTPConfig, error) {
 	return HTTPConfig{Addr: addr, ShutdownTimeout: shutdown, ReadHeaderTimeout: readHeader, ReadTimeout: readTimeout, WriteTimeout: writeTimeout, IdleTimeout: idleTimeout, MaxRequestBodyBytes: maxBody}, nil
 }
 
-func loadDatabase(get lookupEnv) (DatabaseConfig, error) {
+func loadDatabase(get lookupEnv, engine connection.Engine) (DatabaseConfig, error) {
+	startup, err := duration(get, EnvDatabaseStartupTimeout, 60*time.Second, time.Second, 10*time.Minute)
+	if err != nil {
+		return DatabaseConfig{}, err
+	}
+	query, err := duration(get, EnvDatabaseQueryTimeout, 10*time.Second, time.Second, 10*time.Minute)
+	if err != nil {
+		return DatabaseConfig{}, err
+	}
+	settings := DatabaseConfig{StartupTimeout: startup, QueryTimeout: query}
+	if engine == connection.SQLite {
+		return settings, nil
+	}
 	maxConns, err := integer(get, EnvDatabaseMaxConns, 20, 2, 1000)
 	if err != nil {
 		return DatabaseConfig{}, err
@@ -329,15 +347,9 @@ func loadDatabase(get lookupEnv) (DatabaseConfig, error) {
 	if err != nil {
 		return DatabaseConfig{}, err
 	}
-	startup, err := duration(get, EnvDatabaseStartupTimeout, 60*time.Second, time.Second, 10*time.Minute)
-	if err != nil {
-		return DatabaseConfig{}, err
-	}
-	query, err := duration(get, EnvDatabaseQueryTimeout, 10*time.Second, time.Second, 10*time.Minute)
-	if err != nil {
-		return DatabaseConfig{}, err
-	}
-	return DatabaseConfig{MaxConns: int(maxConns), MinConns: int(minConns), ConnMaxLifetime: lifetime, ConnMaxIdleTime: idleTime, StartupTimeout: startup, QueryTimeout: query}, nil
+	settings.MaxConns, settings.MinConns = int(maxConns), int(minConns)
+	settings.ConnMaxLifetime, settings.ConnMaxIdleTime = lifetime, idleTime
+	return settings, nil
 }
 
 func loadSession(get lookupEnv) (SessionConfig, error) {

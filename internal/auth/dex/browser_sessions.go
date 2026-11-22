@@ -52,7 +52,7 @@ func (a *browserSessionAuthority) current(ctx context.Context, proof string, act
 		for _, part := range digest[:6] {
 			lockKey = lockKey<<8 | int64(part)
 		}
-		err = a.locker.WithAdvisoryLock(ctx, lockKey, func(ctx context.Context) error {
+		err = a.locker.WithLock(ctx, lockKey, func(ctx context.Context) error {
 			return a.manager.Storage.UpdateAuthSession(ctx, id, func(value dexstorage.AuthSession) (dexstorage.AuthSession, error) {
 				if checkErr := check(value); checkErr != nil {
 					return value, checkErr

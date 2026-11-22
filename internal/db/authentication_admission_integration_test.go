@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -14,39 +15,31 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/auth/admission"
-	"github.com/izenadns/izena/internal/config"
-	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/db/migrations"
+	"github.com/izenadns/izena/internal/db/connection"
 	"github.com/izenadns/izena/internal/secrets"
 )
 
-func admissionPool(t *testing.T) *db.Pool {
-	t.Helper()
-	p, err := db.NewPool(integrationDatabaseURL(t), config.DatabaseConfig{MaxConns: 4, MinConns: 1, ConnMaxLifetime: time.Minute, ConnMaxIdleTime: time.Minute, StartupTimeout: 20 * time.Second, QueryTimeout: 5 * time.Second})
+func TestAuthenticationAdmissionIsAtomic(t *testing.T) {
+	databaseURL := os.Getenv("IZENA_TEST_DATABASE_URL")
+	location, err := connection.ParseURL(databaseURL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := p.Start(t.Context()); err != nil {
-		t.Fatal(err)
+	first := startRepositoryPool(t, databaseURL)
+	second := first
+	if location.Engine == connection.PostgreSQL {
+		second = startRepositoryPool(t, databaseURL)
 	}
-	t.Cleanup(func() { _ = p.Close(context.Background()) })
-	if err := migrations.NewRunnerWithTimeout(p, 20*time.Second).Run(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	return p
-}
-
-func TestAuthenticationAdmissionIsAtomicAcrossPostgresPools(t *testing.T) {
-	first, second := admissionPool(t), admissionPool(t)
+	sqlDB := first.SQLDB(t)
 	bucket := sha256.Sum256([]byte(uuid.NewString()))
 	t.Cleanup(func() {
-		_, _ = first.Exec(context.Background(), "delete from izena.authentication_admission where bucket = $1", bucket[:])
+		_, _ = sqlDB.ExecContext(context.Background(), "delete from authentication_admission where bucket = $1", bucket[:])
 	})
 	if allowed, _, err := first.TakeAuthenticationAdmission(t.Context(), bucket[:], 10); err != nil || !allowed {
 		t.Fatal("initial admission failed")
 	}
 	// Pin this test window across a possible wall-clock minute boundary.
-	if _, err := first.Exec(t.Context(), "update izena.authentication_admission set window_end = statement_timestamp() + interval '1 hour' where bucket = $1", bucket[:]); err != nil {
+	if _, err := sqlDB.ExecContext(t.Context(), "update authentication_admission set window_end = $1 where bucket = $2", time.Now().UTC().Add(time.Hour), bucket[:]); err != nil {
 		t.Fatal(err)
 	}
 	var allowed atomic.Int32
@@ -69,13 +62,13 @@ func TestAuthenticationAdmissionIsAtomicAcrossPostgresPools(t *testing.T) {
 	}
 	group.Wait()
 	if allowed.Load() != 9 {
-		t.Fatalf("concurrent pools admitted %d plus the seed; want total 10", allowed.Load())
+		t.Fatalf("concurrent requests admitted %d plus the seed; want total 10", allowed.Load())
 	}
 	var attempts int
-	if err := first.QueryRow(t.Context(), "select attempts from izena.authentication_admission where bucket = $1", bucket[:]).Scan(&attempts); err != nil || attempts != 11 {
+	if err := sqlDB.QueryRowContext(t.Context(), "select attempts from authentication_admission where bucket = $1", bucket[:]).Scan(&attempts); err != nil || attempts != 11 {
 		t.Fatal("blocked counter did not saturate safely")
 	}
-	if _, err := first.Exec(t.Context(), "update izena.authentication_admission set window_end = statement_timestamp() - interval '1 minute' where bucket = $1", bucket[:]); err != nil {
+	if _, err := sqlDB.ExecContext(t.Context(), "update authentication_admission set window_end = $1 where bucket = $2", time.Now().UTC().Add(-time.Minute), bucket[:]); err != nil {
 		t.Fatal(err)
 	}
 	if ok, retry, err := second.TakeAuthenticationAdmission(t.Context(), bucket[:], 10); err != nil || !ok || retry <= 0 || retry > time.Minute {
@@ -84,7 +77,17 @@ func TestAuthenticationAdmissionIsAtomicAcrossPostgresPools(t *testing.T) {
 }
 
 func TestAuthenticationAdmissionSharesKeyedIdentitiesAndCleansOnlyExpiredBuckets(t *testing.T) {
-	first, second := admissionPool(t), admissionPool(t)
+	databaseURL := os.Getenv("IZENA_TEST_DATABASE_URL")
+	location, err := connection.ParseURL(databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := startRepositoryPool(t, databaseURL)
+	second := first
+	if location.Engine == connection.PostgreSQL {
+		second = startRepositoryPool(t, databaseURL)
+	}
+	sqlDB := first.SQLDB(t)
 	material := make([]byte, secrets.MasterKeySize)
 	if _, err := rand.Read(material); err != nil {
 		t.Fatal(err)
@@ -99,7 +102,7 @@ func TestAuthenticationAdmissionSharesKeyedIdentitiesAndCleansOnlyExpiredBuckets
 			t.Fatal(err)
 		}
 		t.Cleanup(func() {
-			_, _ = first.Exec(context.Background(), "delete from izena.authentication_admission where bucket = $1", bucket)
+			_, _ = sqlDB.ExecContext(context.Background(), "delete from authentication_admission where bucket = $1", bucket)
 		})
 	}
 	left, err := admission.NewLimiter(first, key)
@@ -127,14 +130,14 @@ func TestAuthenticationAdmissionSharesKeyedIdentitiesAndCleansOnlyExpiredBuckets
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := first.Exec(t.Context(), "update izena.authentication_admission set window_end = statement_timestamp() + interval '1 hour' where bucket = $1", bucket); err != nil {
+				if _, err := sqlDB.ExecContext(t.Context(), "update authentication_admission set window_end = $1 where bucket = $2", time.Now().UTC().Add(time.Hour), bucket); err != nil {
 					t.Fatal(err)
 				}
 			}
 		}
 	}
 	if _, _, err := right.Acquire(t.Context(), admission.Credentials, "192.0.2.1"); !errors.Is(err, admission.ErrLimited) {
-		t.Fatal("replicas did not share address admission")
+		t.Fatal("limiters did not share address admission")
 	}
 	if count, err := first.DeleteExpiredAdmissionBuckets(t.Context(), 256); err != nil || count != 0 {
 		t.Fatal("admission cleanup removed live counters")
@@ -144,7 +147,7 @@ func TestAuthenticationAdmissionSharesKeyedIdentitiesAndCleansOnlyExpiredBuckets
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := first.Exec(t.Context(), "update izena.authentication_admission set window_end = statement_timestamp() - interval '3 minutes' where bucket = $1", bucket); err != nil {
+		if _, err := sqlDB.ExecContext(t.Context(), "update authentication_admission set window_end = $1 where bucket = $2", time.Now().UTC().Add(-3*time.Minute), bucket); err != nil {
 			t.Fatal(err)
 		}
 	}

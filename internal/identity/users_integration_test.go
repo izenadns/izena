@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -21,7 +22,7 @@ import (
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/db/migrations"
+
 	"github.com/izenadns/izena/internal/identity"
 	"github.com/izenadns/izena/internal/locking"
 	"golang.org/x/oauth2"
@@ -65,9 +66,10 @@ func (integrationUserRevoker) DeleteUserCredentials(context.Context, db.UserReco
 	return identity.ErrUserProvisioning
 }
 
-func TestUserServiceUsesPostgreSQLAndDexStorage(t *testing.T) {
+func TestUserServiceUsesDatabaseAndDexStorage(t *testing.T) {
 	ctx := context.Background()
-	p, err := db.NewPool(integrationDatabaseURL(t), config.DatabaseConfig{
+	databaseURL := os.Getenv("IZENA_TEST_DATABASE_URL")
+	p, err := db.NewPool(databaseURL, config.DatabaseConfig{
 		MaxConns: 4, MinConns: 1, ConnMaxLifetime: time.Minute, ConnMaxIdleTime: time.Minute,
 		StartupTimeout: 20 * time.Second, QueryTimeout: 5 * time.Second,
 	})
@@ -78,11 +80,11 @@ func TestUserServiceUsesPostgreSQLAndDexStorage(t *testing.T) {
 		t.Fatalf("db.Pool.Start() error = %v", err)
 	}
 	t.Cleanup(func() { _ = p.Close(ctx) })
-	if err := migrations.NewRunnerWithTimeout(p, 20*time.Second).Run(ctx); err != nil {
+	if err := p.Migrate(ctx); err != nil {
 		t.Fatalf("migrations.Run() error = %v", err)
 	}
 
-	storage, err := dex.NewStorage(integrationDatabaseURL(t), 20*time.Second, slog.Default())
+	storage, err := dex.NewStorage(databaseURL, 20*time.Second, slog.Default())
 	if err != nil {
 		t.Fatalf("dex.NewStorage() error = %v", err)
 	}
@@ -103,7 +105,7 @@ func TestUserServiceUsesPostgreSQLAndDexStorage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("identity.NewDirectory() error = %v", err)
 	}
-	mutationLocker, err := locking.NewPostgresLocker(p)
+	mutationLocker, err := locking.NewMutationLocker(p)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +187,7 @@ func TestUserServiceUsesPostgreSQLAndDexStorage(t *testing.T) {
 
 	// A browser request was authenticated before reset and is waiting to change
 	// the password. It must revalidate its original session after winning the
-	// same real PostgreSQL lock, rather than clearing the reset gate.
+	// same database lock, rather than clearing the reset gate.
 	staleHash := sha256.Sum256([]byte(uniqueID.String()))
 	now := time.Now().UTC()
 	generation, err := p.EnsureBrowserFlow(ctx, staleHash[:], now)

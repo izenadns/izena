@@ -477,9 +477,6 @@ func TestRRsetAuditResourceIDFallsBackToBoundedFields(t *testing.T) {
 func (*auditMemoryStore) GroupByID(context.Context, uuid.UUID) (db.GroupRecord, error) {
 	return db.GroupRecord{}, db.ErrGroupNotFound
 }
-func (*auditMemoryStore) Begin(context.Context) (*db.Transaction, error) {
-	return nil, audit.ErrAuditUnavailable
-}
-func (*auditMemoryStore) BeginWithAdvisoryLock(context.Context, int64) (*db.Transaction, error) {
+func (*auditMemoryStore) BeginLocked(context.Context, int64) (*db.Transaction, error) {
 	return nil, audit.ErrAuditUnavailable
 }

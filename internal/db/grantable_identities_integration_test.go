@@ -4,32 +4,20 @@ package db_test
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/db/migrations"
 )
 
 func TestGrantableIdentitiesPaginateActiveDirectoriesWithoutSizeCeiling(t *testing.T) {
-	ctx := context.Background()
-	p, err := db.NewPool(integrationDatabaseURL(t), config.DatabaseConfig{
-		MaxConns: 4, MinConns: 1, ConnMaxLifetime: time.Minute, ConnMaxIdleTime: time.Minute,
-		StartupTimeout: 20 * time.Second, QueryTimeout: 5 * time.Second,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := p.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = p.Close(ctx) })
-	if err := migrations.NewRunnerWithTimeout(p, 20*time.Second).Run(ctx); err != nil {
-		t.Fatal(err)
-	}
+	p := startRepositoryPool(t, os.Getenv("IZENA_TEST_DATABASE_URL"))
+	ctx := context.WithoutCancel(t.Context())
+
 	tx, err := p.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -37,12 +25,15 @@ func TestGrantableIdentitiesPaginateActiveDirectoriesWithoutSizeCeiling(t *testi
 	defer func() { _ = tx.Rollback(ctx) }()
 	ctx = db.WithTransaction(ctx, tx)
 	prefix := uuid.NewString()
-	if _, err := tx.Exec(ctx, `insert into izena.users
-        (id, email, normalized_email, display_name, status, created_at, updated_at, identity_provider_kind)
-        select md5($1 || ':' || n)::uuid, $1 || n || '@example.test', $1 || n || '@example.test',
-            $1 || ' user ' || lpad(n::text, 4, '0'), 'active', now(), now(), 'local'
-        from generate_series(1, 1002) n`, prefix); err != nil {
-		t.Fatal(err)
+	for n := 1; n <= 1002; n++ {
+		email := fmt.Sprintf("%s%d@example.test", prefix, n)
+		_, err := p.CreateUser(ctx, db.UserRecord{
+			ID: uuid.New(), Email: email, NormalizedEmail: email, DisplayName: fmt.Sprintf("%s user %04d", prefix, n),
+			Status: "active", IdentityProvider: "local", IdentityProviderKind: "local",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	sharedName := prefix + " shared"
 	user, err := p.CreateUser(ctx, db.UserRecord{
@@ -53,7 +44,7 @@ func TestGrantableIdentitiesPaginateActiveDirectoriesWithoutSizeCeiling(t *testi
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
-	group, err := p.CreateGroup(ctx, db.GroupRecord{ID: uuid.New(), Name: sharedName, Description: "groupneedle" + prefix, CreatedAt: now, UpdatedAt: now})
+	group, err := p.CreateGroup(ctx, db.GroupRecord{ID: uuid.New(), Name: sharedName, Description: "Équipe İ K " + prefix, CreatedAt: now, UpdatedAt: now})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +82,7 @@ func TestGrantableIdentitiesPaginateActiveDirectoriesWithoutSizeCeiling(t *testi
 		id     uuid.UUID
 	}{
 		{search: strings.ToUpper("emailonly" + prefix), id: user.ID},
-		{search: "groupneedle" + prefix, id: group.ID},
+		{search: "équipe i k " + prefix, id: group.ID},
 		{search: "botneedle" + prefix, id: account.ID},
 	} {
 		items, total, err := p.ListGrantableIdentities(ctx, test.search, "", 50, 0)

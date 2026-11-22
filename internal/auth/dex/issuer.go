@@ -140,7 +140,7 @@ func (i *Runtime) Handler() (http.Handler, error) {
 		// Dex performs local verification and publishes its native session under
 		// the reset lock. The provider probe alone never admits a local session.
 		if passwordLoginConnector(request) == dexconnectors.LocalConnector {
-			if err := i.locker.WithAdvisoryLock(request.Context(), locking.MembershipMutationLockKey, serve); err != nil {
+			if err := i.locker.WithLock(request.Context(), locking.MembershipMutationLockKey, serve); err != nil {
 				http.Error(writer, "Sign-in is temporarily unavailable.", http.StatusServiceUnavailable)
 			}
 			return
@@ -182,6 +182,10 @@ func (i *Runtime) withClientSecret(fn func([]byte) error) error {
 	return fn(secret)
 }
 
+// Dex's Ent storage requires client display metadata even when the client
+// never shows an approval screen.
+const clientLogoURL = "/theme/favicon.svg"
+
 func (i *Runtime) ensureClient(ctx context.Context, store dexstorage.Storage) ([]byte, error) {
 	client, err := store.GetClient(ctx, clientID)
 	allowedConnectors := i.allowedConnectorIDs()
@@ -195,6 +199,7 @@ func (i *Runtime) ensureClient(ctx context.Context, store dexstorage.Storage) ([
 			Secret:            base32.StdEncoding.EncodeToString(entropy),
 			RedirectURIs:      []string{redirect},
 			Name:              "Izena",
+			LogoURL:           clientLogoURL,
 			AllowedConnectors: allowedConnectors,
 		}
 		clear(entropy)

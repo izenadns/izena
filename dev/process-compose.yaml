@@ -9,24 +9,27 @@ shell:
 processes:
   session:
     command: |
+      bootstrap_password='Configured separately'
+      if [ "$IZENA_DEV_DISPOSABLE_ADMIN_PASSWORD" = true ]; then
+        bootstrap_password=$(cat "$IZENA_BOOTSTRAP_ADMIN_PASSWORD_FILE")
+      fi
       printf '%s\n' \
         "Web origin: $IZENA_PUBLIC_URL" \
         "API backend: $IZENA_DEV_API_URL" \
+        "Database backend: $IZENA_DEV_DB_ENGINE" \
         "Admin email: $IZENA_BOOTSTRAP_ADMIN_EMAIL" \
-        "Bootstrap password: $(cat "$IZENA_BOOTSTRAP_ADMIN_PASSWORD_FILE")" \
-        "PowerDNS API key: $IZENA_PDNS_API_KEY" \
-        "PowerDNS $PDNS_VERSION: $IZENA_PDNS_URL" \
-        "Primary: $IZENA_PDNS_PRIMARY_URL" \
-        "Secondary: $IZENA_PDNS_SECONDARY_URL" \
+        "Bootstrap password: $bootstrap_password" \
+        "DNS fixtures: ${DNS_PROVIDERS:-none}" \
         "OIDC fixture: http://127.0.0.1:$IZENA_OIDC_HOST_PORT/dex" \
         "LDAP fixture (LDAPS): 127.0.0.1:$IZENA_LDAP_HOST_PORT" \
         "Exit this session to remove its disposable containers and data volumes."
-
-  postgres:
-    command: docker compose up --no-deps --exit-code-from postgres postgres
-    shutdown:
-      command: docker compose stop --timeout 35 postgres
-      timeout_seconds: 40
+      case ",$DNS_PROVIDERS," in
+        *,powerdns,*) printf '%s\n' \
+          "PowerDNS API key: $IZENA_PDNS_API_KEY" \
+          "PowerDNS $PDNS_VERSION: $IZENA_PDNS_URL" \
+          "Primary: $IZENA_PDNS_PRIMARY_URL" \
+          "Secondary: $IZENA_PDNS_SECONDARY_URL" ;;
+      esac
 
   idpf-oidc:
     command: docker compose up --no-deps --exit-code-from idpf-oidc idpf-oidc
@@ -41,37 +44,39 @@ processes:
       timeout_seconds: 40
 
   pdns:
+    namespace: powerdns
     command: docker compose up --no-deps --exit-code-from pdns pdns
     shutdown:
       command: docker compose stop --timeout 35 pdns
       timeout_seconds: 40
 
   pdns-primary:
+    namespace: powerdns
     command: docker compose up --no-deps --exit-code-from pdns-primary pdns-primary
     shutdown:
       command: docker compose stop --timeout 35 pdns-primary
       timeout_seconds: 40
 
   pdns-secondary:
+    namespace: powerdns
     command: docker compose up --no-deps --exit-code-from pdns-secondary pdns-secondary
     shutdown:
       command: docker compose stop --timeout 35 pdns-secondary
       timeout_seconds: 40
 
+  postgres:
+    namespace: postgresql
+    command: docker compose up --no-deps --exit-code-from postgres postgres
+    shutdown:
+      command: docker compose stop --timeout 35 postgres
+      timeout_seconds: 40
+
   api:
     command: make dev-api
     depends_on:
-      postgres:
-        condition: process_started
       idpf-oidc:
         condition: process_started
       idpf-ldap:
-        condition: process_started
-      pdns:
-        condition: process_started
-      pdns-primary:
-        condition: process_started
-      pdns-secondary:
         condition: process_started
     readiness_probe:
       exec:

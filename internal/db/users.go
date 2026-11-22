@@ -2,13 +2,12 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/izenadns/izena/internal/db/sqlc"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/uptrace/bun"
 )
 
 var (
@@ -19,8 +18,8 @@ var (
 // IdentityStatusDeleting fences human and machine identities during permanent deletion.
 const IdentityStatusDeleting = "deleting"
 
-// UserRecord is the project-owned representation of an Izena user. It does
-// not contain a password or password hash; local credentials belong to Dex.
+// UserRecord is the project-owned representation of an Izena user. Local
+// credentials belong to Dex.
 type UserRecord struct {
 	ID                   uuid.UUID
 	Email                string
@@ -36,23 +35,28 @@ type UserRecord struct {
 	UpstreamKey          []byte `json:"-"` // Digest of the bound external identity, if present.
 }
 
+type userRow struct {
+	bun.BaseModel `bun:"table:users,alias:u"`
+	UserRecord
+}
+
 func (p *Pool) CountUsers(ctx context.Context) (int64, error) {
-	count, err := p.queries(ctx).CountUsers(ctx)
+	dbConn, err := p.queries(ctx)
 	if err != nil {
-		return 0, &Error{Operation: "count users", Kind: ErrQuery, cause: err}
+		return 0, err
 	}
-	return count, nil
+	count, err := dbConn.NewSelect().Model((*userRow)(nil)).Count(ctx)
+	return count, queryError("count users", err)
 }
 
 func (p *Pool) UserByID(ctx context.Context, id uuid.UUID) (UserRecord, error) {
-	user, err := p.queries(ctx).GetUserByID(ctx, uuidParam(id))
-	if errors.Is(err, pgx.ErrNoRows) {
-		return UserRecord{}, ErrUserNotFound
-	}
+	var user UserRecord
+	dbConn, err := p.queries(ctx)
 	if err != nil {
-		return UserRecord{}, &Error{Operation: "load user", Kind: ErrQuery, cause: err}
+		return UserRecord{}, err
 	}
-	return userRecord(user), nil
+	err = dbConn.NewSelect().Model((*userRow)(nil)).Where("id = ?", id).Scan(ctx, &user)
+	return userResult("load user", user, err)
 }
 
 func (p *Pool) UsersByIDs(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]UserRecord, error) {
@@ -60,16 +64,17 @@ func (p *Pool) UsersByIDs(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]U
 	if len(ids) == 0 {
 		return users, nil
 	}
-	params := make([]pgtype.UUID, len(ids))
-	for index, id := range ids {
-		params[index] = uuidParam(id)
-	}
-	rows, err := p.queries(ctx).GetUsersByIDs(ctx, params)
+	var rows []UserRecord
+	dbConn, err := p.queries(ctx)
 	if err != nil {
-		return nil, &Error{Operation: "load users by id", Kind: ErrQuery, cause: err}
+		return nil, err
 	}
-	for _, row := range rows {
-		user := userRecord(row)
+	err = dbConn.NewSelect().Model((*userRow)(nil)).
+		Where("id IN (?)", bun.List(ids)).Scan(ctx, &rows)
+	if err != nil {
+		return nil, queryError("load users by id", err)
+	}
+	for _, user := range rows {
 		users[user.ID] = user
 	}
 	return users, nil
@@ -87,13 +92,25 @@ func (p *Pool) RegisterIdentityProviderConnectors(ctx context.Context, providers
 		if provider.ID == "" || (provider.Kind != "oidc" && provider.Kind != "ldap") {
 			return ErrUserConflict
 		}
-		registered, err := p.queries(ctx).RegisterIdentityProviderConnector(ctx, sqlc.RegisterIdentityProviderConnectorParams{
-			ConnectorID: provider.ID, ProviderKind: provider.Kind,
-		})
+		// The conflict update is a no-op for the registered kind. A different
+		// kind leaves the reservation untouched and affects no rows.
+		row := map[string]any{"connector_id": provider.ID, "provider_kind": provider.Kind}
+		dbConn, err := p.queries(ctx)
 		if err != nil {
-			return &Error{Operation: "register identity provider connector", Kind: ErrQuery, cause: err}
+			return err
 		}
-		if registered == 0 {
+		result, err := dbConn.NewInsert().Model(&row).Table("identity_provider_connectors").
+			On("CONFLICT (connector_id) DO UPDATE").
+			Set("provider_kind = EXCLUDED.provider_kind").
+			Where("identity_provider_connectors.provider_kind = EXCLUDED.provider_kind").Exec(ctx)
+		if err != nil {
+			return queryError("register identity provider connector", err)
+		}
+		count, err := result.RowsAffected()
+		if err != nil {
+			return queryError("register identity provider connector", err)
+		}
+		if count == 0 {
 			return ErrUserConflict
 		}
 	}
@@ -108,29 +125,18 @@ func (p *Pool) createUser(ctx context.Context, user UserRecord, upstreamKey []by
 	if user.ID == uuid.Nil {
 		return UserRecord{}, ErrUserNotFound
 	}
-	now := time.Now().UTC()
-	created, err := p.queries(ctx).CreateUser(ctx, sqlc.CreateUserParams{
-		ID:                   uuidParam(user.ID),
-		Email:                user.Email,
-		NormalizedEmail:      user.NormalizedEmail,
-		DisplayName:          user.DisplayName,
-		Status:               user.Status,
-		MustChangePassword:   user.MustChangePassword,
-		CreatedAt:            timestamptz(now),
-		UpdatedAt:            timestamptz(now),
-		DisabledAt:           pgtype.Timestamptz{},
-		IdentityProvider:     pgtype.Text{String: user.IdentityProvider, Valid: user.IdentityProvider != ""},
-		IdentityProviderKind: user.IdentityProviderKind,
-		UpstreamKey:          upstreamKey,
-	})
+	now := p.dbTime(time.Now())
+	user.DisabledAt = nil
+	user.UpstreamKey = upstreamKey
+	dbConn, err := p.queries(ctx)
 	if err != nil {
-		kind := ErrQuery
-		if isUniqueViolation(err) {
-			kind = ErrUserConflict
-		}
-		return UserRecord{}, &Error{Operation: "create user", Kind: kind, cause: err}
+		return UserRecord{}, err
 	}
-	return userRecord(created), nil
+	err = dbConn.NewInsert().Model(&userRow{UserRecord: user}).
+		Value("created_at", "?", now).Value("updated_at", "?", now).
+		Value("identity_provider", "?", bun.NullZero(user.IdentityProvider)).
+		Returning("?Columns").Scan(ctx, &user)
+	return userResult("create user", user, err)
 }
 
 // CreateExternalIdentityReservation runs under the shared membership mutation lock.
@@ -148,11 +154,9 @@ func (p *Pool) CreateExternalIdentityReservation(ctx context.Context, user UserR
 		}
 		seen[connectorID] = struct{}{}
 	}
-	exists, err := p.queries(ctx).ExternalUserExists(ctx, sqlc.ExternalUserExistsParams{
-		ConnectorIds: connectorIDs, NormalizedEmail: user.NormalizedEmail,
-	})
+	exists, err := p.externalUserExists(ctx, connectorIDs, user.NormalizedEmail)
 	if err != nil {
-		return UserRecord{}, &Error{Operation: "check existing external identity", Kind: ErrQuery, cause: err}
+		return UserRecord{}, err
 	}
 	if exists {
 		return UserRecord{}, ErrUserConflict
@@ -161,86 +165,103 @@ func (p *Pool) CreateExternalIdentityReservation(ctx context.Context, user UserR
 }
 
 func (p *Pool) ListUsers(ctx context.Context, search, status string, limit, offset int) ([]UserRecord, int64, error) {
-	rows, err := p.queries(ctx).ListUsers(ctx, sqlc.ListUsersParams{Column1: search, Column2: status, Limit: int32(limit), Offset: int32(offset)}) //nolint:gosec // pagination bounds are validated by the identity service
+	dbConn, err := p.queries(ctx)
 	if err != nil {
-		return nil, 0, &Error{Operation: "list users", Kind: ErrQuery, cause: err}
+		return nil, 0, err
 	}
-	users := make([]UserRecord, 0, len(rows))
-	for _, row := range rows {
-		users = append(users, userRecord(row))
+	query := p.matchAny(dbConn.NewSelect().Model((*userRow)(nil)), search, "email", "normalized_email", "display_name")
+	if status != "" {
+		query.Where("status = ?", status)
 	}
-	total, err := p.queries(ctx).CountUsersBySearch(ctx, sqlc.CountUsersBySearchParams{Column1: search, Column2: status})
+	users := make([]UserRecord, 0)
+	total, err := query.Order("created_at DESC", "id DESC").Limit(int64(limit)).Offset(int64(offset)).ScanAndCount(ctx, &users)
 	if err != nil {
-		return nil, 0, &Error{Operation: "count users", Kind: ErrQuery, cause: err}
+		return nil, 0, queryError("list users", err)
 	}
 	return users, total, nil
 }
 
 func (p *Pool) SetLocalUserDisplayName(ctx context.Context, id uuid.UUID, displayName string) (UserRecord, error) {
-	updated, err := p.queries(ctx).SetLocalUserDisplayName(ctx, sqlc.SetLocalUserDisplayNameParams{
-		ID: uuidParam(id), DisplayName: displayName, UpdatedAt: timestamptz(time.Now()),
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return UserRecord{}, ErrUserNotFound
-	}
+	var user UserRecord
+	dbConn, err := p.queries(ctx)
 	if err != nil {
-		return UserRecord{}, &Error{Operation: "update local display name", Kind: ErrQuery, cause: err}
+		return UserRecord{}, err
 	}
-	return userRecord(updated), nil
+	err = dbConn.NewUpdate().Model((*userRow)(nil)).
+		Set("display_name = ?", displayName).Set("updated_at = ?", p.dbTime(time.Now())).
+		Where("id = ? AND identity_provider = 'local'", id).Returning("?Columns").Scan(ctx, &user)
+	return userResult("update local display name", user, err)
 }
 
 func (p *Pool) SetUserStatus(ctx context.Context, id uuid.UUID, status string, disabledAt *time.Time) (UserRecord, error) {
-	updated, err := p.queries(ctx).SetUserStatus(ctx, sqlc.SetUserStatusParams{
-		ID: uuidParam(id), Status: status, DisabledAt: nullableTimestamptz(disabledAt), UpdatedAt: timestamptz(time.Now()),
+	var user UserRecord
+	err := p.inTransaction(ctx, func(ctx context.Context) error {
+		db, err := p.queries(ctx)
+		if err != nil {
+			return err
+		}
+		disabled := p.nullableDBTime(disabledAt)
+		query := db.NewUpdate().Model((*userRow)(nil)).
+			Set("status = ?", status).Set("disabled_at = ?", disabled).
+			Set("updated_at = ?", p.dbTime(time.Now())).Where("id = ?", id)
+		if status != IdentityStatusDeleting {
+			query.Where("status <> ?", IdentityStatusDeleting)
+		}
+		if err := query.Returning("?Columns").Scan(ctx, &user); err != nil {
+			return err
+		}
+		if status == "disabled" {
+			return disableOwnerAPITokens(ctx, db, "user_id", id, disabled)
+		}
+		return nil
 	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return UserRecord{}, ErrUserNotFound
-	}
-	if err != nil {
-		return UserRecord{}, &Error{Operation: "update user status", Kind: ErrQuery, cause: err}
-	}
-	return userRecord(sqlc.IzenaUser(updated)), nil
+	return userResult("update user status", user, err)
 }
 
 func (p *Pool) DeleteUser(ctx context.Context, id uuid.UUID) error {
-	deleted, err := p.queries(ctx).DeleteUser(ctx, uuidParam(id))
+	dbConn, err := p.queries(ctx)
 	if err != nil {
-		return &Error{Operation: "delete user", Kind: ErrQuery, cause: err}
+		return err
 	}
-	if deleted == 0 {
+	result, err := dbConn.NewDelete().Model((*userRow)(nil)).Where("id = ?", id).Exec(ctx)
+	if err != nil {
+		return queryError("delete user", err)
+	}
+	count, err := result.RowsAffected()
+	if err == nil && count == 0 {
 		return ErrUserNotFound
 	}
-	return nil
+	return queryError("delete user", err)
 }
 
 func (p *Pool) SetUserMustChangePassword(ctx context.Context, id uuid.UUID, required bool) error {
-	changed, err := p.queries(ctx).SetUserMustChangePassword(ctx, sqlc.SetUserMustChangePasswordParams{
-		ID:                 uuidParam(id),
-		MustChangePassword: required,
-		UpdatedAt:          timestamptz(time.Now()),
-	})
+	dbConn, err := p.queries(ctx)
 	if err != nil {
-		return &Error{Operation: "update user password requirement", Kind: ErrQuery, cause: err}
+		return err
 	}
-	if changed == 0 {
+	result, err := dbConn.NewUpdate().Model((*userRow)(nil)).
+		Set("must_change_password = ?", required).Set("updated_at = ?", p.dbTime(time.Now())).
+		Where("id = ?", id).Exec(ctx)
+	if err != nil {
+		return queryError("update user password requirement", err)
+	}
+	count, err := result.RowsAffected()
+	if err == nil && count == 0 {
 		return ErrUserNotFound
 	}
-	return nil
+	return queryError("update user password requirement", err)
 }
 
-func userRecord(user sqlc.IzenaUser) UserRecord {
-	return UserRecord{
-		ID:                   uuidFromParam(user.ID),
-		Email:                user.Email,
-		NormalizedEmail:      user.NormalizedEmail,
-		DisplayName:          user.DisplayName,
-		Status:               user.Status,
-		MustChangePassword:   user.MustChangePassword,
-		CreatedAt:            user.CreatedAt.Time,
-		UpdatedAt:            user.UpdatedAt.Time,
-		DisabledAt:           nullableTime(user.DisabledAt),
-		IdentityProvider:     user.IdentityProvider.String,
-		IdentityProviderKind: user.IdentityProviderKind,
-		UpstreamKey:          user.UpstreamKey,
+func userResult(operation string, user UserRecord, err error) (UserRecord, error) {
+	if errors.Is(err, sql.ErrNoRows) {
+		return UserRecord{}, ErrUserNotFound
 	}
+	if err != nil {
+		err = queryError(operation, err)
+		if isUniqueViolation(err) {
+			err = NewError(operation, ErrUserConflict, err)
+		}
+		return UserRecord{}, err
+	}
+	return user, nil
 }

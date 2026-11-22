@@ -1,6 +1,5 @@
 // Package session owns the browser OIDC flow and server-side sessions.
-// External handlers depend on this package's ports rather than Dex, SQLC, or
-// database implementation details.
+// Its interfaces keep Dex and database implementation details out of handlers.
 package session
 
 import (
@@ -64,7 +63,7 @@ func failLogin(stage string, cause error) error {
 	return &loginFailure{stage: stage, cause: cause}
 }
 
-// LoginStateStore persists one-time OIDC state without exposing SQLC models.
+// LoginStateStore persists one-time OIDC state.
 type LoginStateStore interface {
 	EnsureBrowserFlow(context.Context, []byte, time.Time) (int64, error)
 	CreateLoginState(context.Context, db.LoginStateRecord) error

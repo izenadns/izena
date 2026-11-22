@@ -11,7 +11,6 @@ import (
 
 	dexstorage "github.com/dexidp/dex/storage"
 	"github.com/dexidp/dex/storage/memory"
-	dexsql "github.com/dexidp/dex/storage/sql"
 	"github.com/google/uuid"
 )
 
@@ -64,7 +63,7 @@ func (s *closeTrackingStorage) Close() error {
 
 func TestRuntimeCloseDoesNotSkipStorageCleanupWhenContextCanceled(t *testing.T) {
 	backend := &closeTrackingStorage{Storage: memory.New(slog.Default())}
-	storage := &Storage{store: backend, logger: slog.Default()}
+	storage := &Storage{store: backend}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if err := (&Runtime{storage: storage}).Close(ctx); err != nil {
@@ -93,7 +92,7 @@ func TestStorageStartCancellationWaitsForUpstreamOpen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	storage.open = func(*dexsql.Postgres, *slog.Logger) (dexstorage.Storage, error) {
+	storage.open = func(context.Context) (dexstorage.Storage, error) {
 		close(openStarted)
 		<-releaseOpen
 		return backend, nil

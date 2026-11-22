@@ -6,16 +6,18 @@ import (
 	"sync"
 	"time"
 
+	"github.com/izenadns/izena/internal/db/connection"
+	"github.com/izenadns/izena/internal/locking"
+
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/db/migrations"
 )
 
 // Runtime combines the embedded OpenFGA storage, durable model bootstrap and
 // project-owned relationship adapter into one application component.
 type Runtime struct {
 	pool           *db.Pool
-	databaseURL    string
+	openStorage    func(startup, runtime context.Context) (*Storage, error)
 	startupTimeout time.Duration
 
 	startMu  sync.Mutex
@@ -29,7 +31,22 @@ func NewRuntime(pool *db.Pool, databaseURL string, startupTimeout time.Duration,
 	if pool == nil || databaseURL == "" || activity == nil {
 		return nil, ErrBootstrap
 	}
-	return &Runtime{pool: pool, databaseURL: databaseURL, startupTimeout: startupTimeout, activity: activity}, nil
+	location, err := connection.ParseURL(databaseURL)
+	if err != nil {
+		return nil, ErrInvalidDatabaseURL
+	}
+	var open func(context.Context, context.Context) (*Storage, error)
+	switch location.Engine {
+	case connection.PostgreSQL:
+		open = func(ctx, runtime context.Context) (*Storage, error) {
+			return openPostgresStorage(ctx, runtime, databaseURL, startupTimeout)
+		}
+	case connection.SQLite:
+		open = func(ctx, runtime context.Context) (*Storage, error) {
+			return openSQLiteStorage(ctx, runtime, location.Directory)
+		}
+	}
+	return &Runtime{pool: pool, openStorage: open, startupTimeout: startupTimeout, activity: activity}, nil
 }
 
 func (r *Runtime) Start(ctx context.Context) error {
@@ -46,10 +63,10 @@ func (r *Runtime) Start(ctx context.Context) error {
 	}
 	startupContext, cancel := context.WithTimeout(ctx, r.startupTimeout)
 	defer cancel()
-	return r.pool.WithAdvisoryLock(startupContext, migrations.AdvisoryLockKey, func(lockContext context.Context) error {
+	return r.pool.WithLock(startupContext, locking.MembershipMutationLockKey, func(lockContext context.Context) error {
 		// Keep the server's long-lived background context separate from the
 		// bounded migration/lock context.
-		storage, err := openPostgresStorage(lockContext, ctx, r.databaseURL, r.startupTimeout)
+		storage, err := r.openStorage(lockContext, ctx)
 		if err != nil {
 			return err
 		}

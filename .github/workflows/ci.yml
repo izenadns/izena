@@ -163,6 +163,8 @@ jobs:
       - *setup-go
       - name: run backend unit tests
         run: make test-backend
+      - name: run development script tests
+        run: make test-dev
 
   frontend-unit:
     name: frontend unit tests
@@ -196,7 +198,7 @@ jobs:
         run: make test-e2e
 
   integration:
-    name: backend integration tests
+    name: backend integration tests (${{ matrix.db }}, PowerDNS ${{ matrix.pdns }})
     needs: *unit-tests
     environment: *test-environment
     runs-on: ubuntu-26.04
@@ -204,36 +206,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        db: [postgresql, sqlite]
         pdns: ['5.0', '5.1']
     env:
+      DB_ENGINE: ${{ matrix.db }}
       PDNS_VERSION: ${{ matrix.pdns }}
-      COMPOSE_FILE: dev/docker-compose.yaml
     steps:
       - *checkout
       - *setup-go
-      - name: configure test services
-        run: |
-          password="$(openssl rand -hex 24)"
-          echo "::add-mask::$password"
-          echo "IZENA_POSTGRES_PASSWORD=$password" >> "$GITHUB_ENV"
-          echo "IZENA_TEST_DATABASE_URL=postgres://izena:$password@127.0.0.1:55432/izena?sslmode=disable" >> "$GITHUB_ENV"
-          key="$(openssl rand -hex 24)"
-          echo "::add-mask::$key"
-          echo "IZENA_PDNS_API_KEY=$key" >> "$GITHUB_ENV"
-          image="$(./dev/pdns-image.sh "$PDNS_VERSION")"
-          echo "IZENA_PDNS_IMAGE=$image" >> "$GITHUB_ENV"
       - name: run integration tests
-        env:
-          IZENA_PDNS_URL: http://127.0.0.1:58081
-          IZENA_PDNS_PRIMARY_URL: http://127.0.0.1:58082
-          IZENA_PDNS_PRIMARY_IP: 10.253.0.10
-          IZENA_PDNS_SECONDARY_URL: http://127.0.0.1:58083
-        run: |
-          docker compose up -d --wait postgres pdns pdns-primary pdns-secondary
-          make test-integration
-      - name: stop test services
-        if: always()
-        run: docker compose down --volumes
+        run: make test-integration
 
   release-please:
     name: update release pull request

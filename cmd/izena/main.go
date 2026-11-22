@@ -16,7 +16,7 @@ import (
 	"github.com/izenadns/izena/internal/buildinfo"
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/db/migrations"
+
 	"github.com/izenadns/izena/internal/identity"
 	"github.com/izenadns/izena/internal/observability"
 )
@@ -79,7 +79,7 @@ func startupCode(err error) observability.StartupCode {
 	switch {
 	case errors.Is(err, config.ErrMissing), errors.Is(err, config.ErrInvalid), errors.Is(err, config.ErrUnreadable), errors.Is(err, config.ErrConflict):
 		return observability.StartupConfig
-	case errors.Is(err, db.ErrInvalidURL), errors.Is(err, db.ErrInvalidConfig), errors.Is(err, db.ErrStartup), errors.Is(err, db.ErrClosed), errors.Is(err, db.ErrQuery), errors.Is(err, db.ErrInvalidLock), errors.Is(err, migrations.ErrNoPool), errors.Is(err, migrations.ErrMigration), errors.Is(err, migrations.ErrFutureSchema):
+	case errors.Is(err, db.ErrInvalidURL), errors.Is(err, db.ErrInvalidConfig), errors.Is(err, db.ErrStartup), errors.Is(err, db.ErrClosed), errors.Is(err, db.ErrQuery), errors.Is(err, db.ErrInvalidLock), errors.Is(err, db.ErrDirectoryInUse), errors.Is(err, db.ErrMigration), errors.Is(err, db.ErrFutureSchema):
 		return observability.StartupDatabase
 	case errors.Is(err, dex.ErrClientConflict):
 		return observability.StartupConflict

@@ -2,16 +2,14 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/izenadns/izena/internal/db/sqlc"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/uptrace/bun"
 )
 
-// EnvironmentRecord is the project-owned representation of an Izena environment.
 type EnvironmentRecord struct {
 	ID        uuid.UUID
 	Name      string
@@ -19,105 +17,113 @@ type EnvironmentRecord struct {
 	UpdatedAt time.Time
 }
 
-func (p *Pool) EnvironmentByID(ctx context.Context, id uuid.UUID) (EnvironmentRecord, error) {
-	environment, err := p.queries(ctx).GetEnvironmentByID(ctx, uuidParam(id))
-	if errors.Is(err, pgx.ErrNoRows) {
-		return EnvironmentRecord{}, ErrEnvironmentNotFound
-	}
-	if err != nil {
-		return EnvironmentRecord{}, &Error{Operation: "load environment", Kind: ErrQuery, cause: err}
-	}
-	return environmentRecord(environment), nil
-}
-
-func (p *Pool) ListEnvironments(ctx context.Context, search string, allowedIDs []uuid.UUID, limit, offset int) ([]EnvironmentRecord, int64, error) {
-	var ids []pgtype.UUID
-	if allowedIDs != nil {
-		ids = make([]pgtype.UUID, len(allowedIDs))
-		for i, id := range allowedIDs {
-			ids[i] = uuidParam(id)
-		}
-	}
-	rows, err := p.queries(ctx).ListEnvironments(ctx, sqlc.ListEnvironmentsParams{Limit: int32(limit), Offset: int32(offset), EnvironmentIds: ids, Search: search}) //nolint:gosec // pagination bounds are validated by the environment service
-	if err != nil {
-		return nil, 0, &Error{Operation: "list environments", Kind: ErrQuery, cause: err}
-	}
-	items := make([]EnvironmentRecord, 0, len(rows))
-	for _, row := range rows {
-		items = append(items, environmentRecord(row))
-	}
-	total, err := p.queries(ctx).CountVisibleEnvironments(ctx, sqlc.CountVisibleEnvironmentsParams{EnvironmentIds: ids, Search: search})
-	if err != nil {
-		return nil, 0, &Error{Operation: "count environments", Kind: ErrQuery, cause: err}
-	}
-	return items, total, nil
-}
-
-func (p *Pool) CountEnvironments(ctx context.Context) (int64, error) {
-	count, err := p.queries(ctx).CountEnvironments(ctx)
-	if err != nil {
-		return 0, &Error{Operation: "count environments", Kind: ErrQuery, cause: err}
-	}
-	return count, nil
-}
-
-func (p *Pool) UpdateEnvironment(ctx context.Context, environment EnvironmentRecord) (EnvironmentRecord, error) {
-	updated, err := p.queries(ctx).UpdateEnvironment(ctx, sqlc.UpdateEnvironmentParams{
-		ID: uuidParam(environment.ID), Name: environment.Name,
-		UpdatedAt: timestamptz(environment.UpdatedAt),
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return EnvironmentRecord{}, ErrEnvironmentNotFound
-	}
-	if err != nil {
-		return EnvironmentRecord{}, &Error{Operation: "update environment", Kind: ErrQuery, cause: err}
-	}
-	return environmentRecord(updated), nil
-}
-
-func (p *Pool) DeleteEnvironment(ctx context.Context, id uuid.UUID) error {
-	deleted, err := p.queries(ctx).DeleteEnvironment(ctx, uuidParam(id))
-	if err != nil {
-		return &Error{Operation: "delete environment", Kind: ErrQuery, cause: err}
-	}
-	if deleted == 0 {
-		return ErrEnvironmentNotFound
-	}
-	return nil
-}
-
-func (p *Pool) EnvironmentHasServers(ctx context.Context, id uuid.UUID) (bool, error) {
-	hasServers, err := p.queries(ctx).EnvironmentHasServers(ctx, uuidParam(id))
-	if err != nil {
-		return false, &Error{Operation: "check environment servers", Kind: ErrQuery, cause: err}
-	}
-	return hasServers, nil
-}
-
-func (p *Pool) CreateEnvironment(ctx context.Context, environment EnvironmentRecord) (EnvironmentRecord, error) {
-	if environment.ID == uuid.Nil {
-		return EnvironmentRecord{}, ErrEnvironmentNotFound
-	}
-	created, err := p.queries(ctx).CreateEnvironment(ctx, sqlc.CreateEnvironmentParams{
-		ID:        uuidParam(environment.ID),
-		Name:      environment.Name,
-		CreatedAt: timestamptz(environment.CreatedAt),
-		UpdatedAt: timestamptz(environment.UpdatedAt),
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return EnvironmentRecord{}, ErrEnvironmentIDConflict
-	}
-	if err != nil {
-		return EnvironmentRecord{}, &Error{Operation: "create environment", Kind: ErrQuery, cause: err}
-	}
-	return environmentRecord(created), nil
-}
-
-func environmentRecord(environment sqlc.IzenaEnvironment) EnvironmentRecord {
-	return EnvironmentRecord{ID: uuidFromParam(environment.ID), Name: environment.Name, CreatedAt: environment.CreatedAt.Time, UpdatedAt: environment.UpdatedAt.Time}
+type environmentRow struct {
+	bun.BaseModel `bun:"table:environments,alias:e"`
+	EnvironmentRecord
 }
 
 var (
 	ErrEnvironmentNotFound   = errors.New("environment not found")
 	ErrEnvironmentIDConflict = errors.New("environment id already exists")
 )
+
+func (p *Pool) EnvironmentByID(ctx context.Context, id uuid.UUID) (EnvironmentRecord, error) {
+	var record EnvironmentRecord
+	dbConn, err := p.queries(ctx)
+	if err != nil {
+		return EnvironmentRecord{}, err
+	}
+	err = dbConn.NewSelect().Model((*environmentRow)(nil)).Where("id = ?", id).Scan(ctx, &record)
+	return environmentResult("load environment", record, err)
+}
+
+func (p *Pool) ListEnvironments(ctx context.Context, search string, allowedIDs []uuid.UUID, limit, offset int) ([]EnvironmentRecord, int64, error) {
+	items := make([]EnvironmentRecord, 0)
+	dbConn, err := p.queries(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	query := p.matchAny(dbConn.NewSelect().Model((*environmentRow)(nil)), search, "name")
+	if allowedIDs != nil {
+		query.Where("id IN (?)", bun.List(allowedIDs))
+	}
+	total, err := query.Order("id").Limit(int64(limit)).Offset(int64(offset)).ScanAndCount(ctx, &items)
+	if err != nil {
+		return nil, 0, queryError("list environments", err)
+	}
+	return items, total, nil
+}
+
+func (p *Pool) CountEnvironments(ctx context.Context) (int64, error) {
+	dbConn, err := p.queries(ctx)
+	if err != nil {
+		return 0, err
+	}
+	count, err := dbConn.NewSelect().Model((*environmentRow)(nil)).Count(ctx)
+	return count, queryError("count environments", err)
+}
+
+func (p *Pool) UpdateEnvironment(ctx context.Context, record EnvironmentRecord) (EnvironmentRecord, error) {
+	dbConn, err := p.queries(ctx)
+	if err != nil {
+		return EnvironmentRecord{}, err
+	}
+	err = dbConn.NewUpdate().Model((*environmentRow)(nil)).
+		Set("name = ?", record.Name).Set("updated_at = ?", p.dbTime(record.UpdatedAt)).
+		Where("id = ?", record.ID).Returning("?Columns").Scan(ctx, &record)
+	return environmentResult("update environment", record, err)
+}
+
+func (p *Pool) DeleteEnvironment(ctx context.Context, id uuid.UUID) error {
+	dbConn, err := p.queries(ctx)
+	if err != nil {
+		return err
+	}
+	result, err := dbConn.NewDelete().Model((*environmentRow)(nil)).Where("id = ?", id).Exec(ctx)
+	if err != nil {
+		return queryError("delete environment", err)
+	}
+	count, err := result.RowsAffected()
+	if err == nil && count == 0 {
+		return ErrEnvironmentNotFound
+	}
+	return queryError("delete environment", err)
+}
+
+func (p *Pool) EnvironmentHasServers(ctx context.Context, id uuid.UUID) (bool, error) {
+	dbConn, err := p.queries(ctx)
+	if err != nil {
+		return false, err
+	}
+	exists, err := dbConn.NewSelect().Table("servers").Where("environment_id = ?", id).Exists(ctx)
+	return exists, queryError("check environment servers", err)
+}
+
+func (p *Pool) CreateEnvironment(ctx context.Context, record EnvironmentRecord) (EnvironmentRecord, error) {
+	if record.ID == uuid.Nil {
+		return EnvironmentRecord{}, ErrEnvironmentNotFound
+	}
+	// An ID collision leaves the transaction usable so the caller can retry.
+	dbConn, err := p.queries(ctx)
+	if err != nil {
+		return EnvironmentRecord{}, err
+	}
+	err = dbConn.NewInsert().Model(&environmentRow{EnvironmentRecord: record}).
+		Value("created_at", "?", p.dbTime(record.CreatedAt)).
+		Value("updated_at", "?", p.dbTime(record.UpdatedAt)).
+		On("CONFLICT (id) DO NOTHING").Returning("?Columns").Scan(ctx, &record)
+	if errors.Is(err, sql.ErrNoRows) {
+		return EnvironmentRecord{}, ErrEnvironmentIDConflict
+	}
+	return environmentResult("create environment", record, err)
+}
+
+func environmentResult(operation string, row EnvironmentRecord, err error) (EnvironmentRecord, error) {
+	if errors.Is(err, sql.ErrNoRows) {
+		return EnvironmentRecord{}, ErrEnvironmentNotFound
+	}
+	if err != nil {
+		return EnvironmentRecord{}, queryError(operation, err)
+	}
+	return row, nil
+}

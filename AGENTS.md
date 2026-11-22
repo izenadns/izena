@@ -22,7 +22,9 @@ machine-local material.
 - Go application with an embedded TypeScript/React browser client.
 - Embedded Dex for identity and OpenFGA for authorization (not separate
   production services; no production Node.js server).
-- PostgreSQL for Izena application state.
+- PostgreSQL or a local SQLite data directory for Izena application state
+  (one Izena process per SQLite directory). Persistence uses Bun models and
+  paired forward SQL migrations.
 - Bundled Wasm DNS connectors behind a shared connector interface; each
   connected provider remains the source of truth for DNS data.
 - Toolchains and package managers are locked by committed project files
@@ -38,6 +40,7 @@ Use the root `Makefile` as the workflow authority (`make help` lists targets):
 - `make generate` / `make generate-check` — regenerate committed generated sources
 - `make fmt` / `make fmt-check`, `make lint`, `make security` — format and static checks
 - `make test`, `make test-integration`, `make test-e2e` — unit, integration, and browser tests
+- `make test-integration DB_ENGINE=postgresql` or `DB_ENGINE=sqlite` — engine-specific integration suites
 - `make ci` — CI-equivalent checks available in the repository
 - `make build`, `make image` — production binary and container image
 - `make dev`, `make dev-api`, `make dev-web` — local development workflows
@@ -53,7 +56,8 @@ relevant check before broader suites.
 - Do not add Izena shadow DNS tables, desired-state models, changesets,
   snapshots, reconciliation, drift detection, or automatic DNS rollback.
 - The production topology is one Go application and the DNS providers it
-  manages. Izena uses PostgreSQL.
+  manages. Izena uses PostgreSQL or a local SQLite data directory. Run one
+  Izena process per SQLite directory.
 - The production application embeds the browser client, Dex identity
   implementation, and OpenFGA authorization engine. Do not turn them into
   separately deployed services or add a production Node.js server.
@@ -143,9 +147,12 @@ relevant check before broader suites.
   public operation. Regenerate server and client types, implement behavior, add
   tests, and update user documentation in the same change.
 - Do not add undocumented public routes.
-- Use numbered, forward database migrations. Never edit a migration that has
-  shipped, and never couple an Izena transaction to Dex or OpenFGA internal
-  tables.
+- Add matching numbered forward SQL migrations under `internal/db/migrations`
+  for PostgreSQL and SQLite. Bun applies pending revisions at startup. Never edit
+  a migration that has shipped. Izena transactions never access Dex or OpenFGA
+  internal tables.
+- Keep application persistence in the repositories under `internal/db`.
+  Use Bun models and queries at that boundary.
 - Never hand-edit generated output. Change its source definition and run the
   committed generator. If no generator exists yet, establish the source and
   reproducible workflow before checking in generated files.

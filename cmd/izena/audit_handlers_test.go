@@ -56,10 +56,7 @@ type auditHTTPStore struct {
 	choices         []db.AuditFilterChoiceRecord
 }
 
-func (s *auditHTTPStore) Begin(context.Context) (*db.Transaction, error) {
-	return nil, audit.ErrAuditUnavailable
-}
-func (s *auditHTTPStore) BeginWithAdvisoryLock(context.Context, int64) (*db.Transaction, error) {
+func (s *auditHTTPStore) BeginLocked(context.Context, int64) (*db.Transaction, error) {
 	return nil, audit.ErrAuditUnavailable
 }
 func (s *auditHTTPStore) EnvironmentByID(_ context.Context, id uuid.UUID) (db.EnvironmentRecord, error) {

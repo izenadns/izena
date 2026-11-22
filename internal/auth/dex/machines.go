@@ -26,6 +26,8 @@ const machineClientPrefix = "izena-machine-"
 func newMachineClient(id uuid.UUID, secret string) dexstorage.Client {
 	return dexstorage.Client{
 		ID:            machineClientPrefix + id.String(),
+		Name:          "Izena API credential",
+		LogoURL:       clientLogoURL,
 		Secret:        secret,
 		RedirectURIs:  []string{},
 		SSOSharedWith: []string{},

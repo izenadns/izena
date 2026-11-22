@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -31,7 +32,8 @@ import (
 	"github.com/izenadns/izena/internal/config"
 	connectorhost "github.com/izenadns/izena/internal/connector"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/db/migrations"
+	"github.com/izenadns/izena/internal/db/connection"
+
 	"github.com/izenadns/izena/internal/dns"
 	"github.com/izenadns/izena/internal/environment"
 	"github.com/izenadns/izena/internal/group"
@@ -40,11 +42,13 @@ import (
 	"github.com/izenadns/izena/internal/locking"
 	"github.com/izenadns/izena/internal/secrets"
 	"github.com/izenadns/izena/internal/server"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 )
 
-func TestEnvironmentAdministrationUsesPostgreSQLOpenFGAAndHTTP(t *testing.T) {
-	ctx := context.Background()
-	databaseURL := mainIntegrationDatabaseURL(t)
+func TestEnvironmentAdministrationUsesOpenFGAAndHTTP(t *testing.T) {
+	databaseURL := os.Getenv("IZENA_TEST_DATABASE_URL")
+	ctx := context.WithoutCancel(t.Context())
 	pool, err := db.NewPool(databaseURL, config.DatabaseConfig{
 		MaxConns: 4, MinConns: 1, ConnMaxLifetime: time.Minute, ConnMaxIdleTime: time.Minute,
 		StartupTimeout: 20 * time.Second, QueryTimeout: 5 * time.Second,
@@ -56,9 +60,28 @@ func TestEnvironmentAdministrationUsesPostgreSQLOpenFGAAndHTTP(t *testing.T) {
 		t.Fatalf("pool.Start() error = %v", err)
 	}
 	t.Cleanup(func() { _ = pool.Close(ctx) })
-	if err := migrations.NewRunnerWithTimeout(pool, 20*time.Second).Run(ctx); err != nil {
+	if err := pool.Migrate(ctx); err != nil {
 		t.Fatalf("migrations.Run() error = %v", err)
 	}
+	location, err := connection.ParseURL(databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var auditDB *sql.DB
+	if location.Engine == connection.SQLite {
+		auditDB, err = connection.Open(ctx, location.Directory, connection.ApplicationFile)
+		if err != nil {
+			t.Fatal("open SQLite audit database")
+		}
+	} else {
+		cfg, err := pgx.ParseConfig(databaseURL)
+		if err != nil {
+			t.Fatal("configure PostgreSQL audit database")
+		}
+		cfg.RuntimeParams["search_path"] = "izena"
+		auditDB = stdlib.OpenDB(*cfg)
+	}
+	t.Cleanup(func() { _ = auditDB.Close() })
 	directory, err := identity.NewDirectory(pool, []identity.Provider{{ID: "local", Kind: "local"}})
 	if err != nil {
 		t.Fatalf("identity.NewDirectory() error = %v", err)
@@ -76,9 +99,9 @@ func TestEnvironmentAdministrationUsesPostgreSQLOpenFGAAndHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	locker, err := locking.NewPostgresLocker(pool)
+	locker, err := locking.NewMutationLocker(pool)
 	if err != nil {
-		t.Fatalf("locking.NewPostgresLocker() error = %v", err)
+		t.Fatalf("locking.NewMutationLocker() error = %v", err)
 	}
 	requestAuthorizer, err := authz.NewRequestAuthorizer(authorization, directory, pool.ActiveAPIToken, nil)
 	if err != nil {
@@ -227,7 +250,7 @@ func TestEnvironmentAdministrationUsesPostgreSQLOpenFGAAndHTTP(t *testing.T) {
 			t.Fatal("mutation response did not include a request ID")
 		}
 		var count int
-		if err := pool.QueryRow(ctx, "select count(*) from izena.audit_events where request_id = $1 and action = $2", requestID, action).Scan(&count); err != nil {
+		if err := auditDB.QueryRowContext(ctx, "select count(*) from audit_events where request_id = $1 and action = $2", requestID, action).Scan(&count); err != nil {
 			t.Fatalf("count %s audit events for request %s: %v", action, requestID, err)
 		}
 		if count != 1 {
@@ -235,7 +258,7 @@ func TestEnvironmentAdministrationUsesPostgreSQLOpenFGAAndHTTP(t *testing.T) {
 		}
 		var status string
 		var completedAt time.Time
-		if err := pool.QueryRow(ctx, "select status, completed_at from izena.audit_events where request_id = $1 and action = $2", requestID, action).Scan(&status, &completedAt); err != nil {
+		if err := auditDB.QueryRowContext(ctx, "select status, completed_at from audit_events where request_id = $1 and action = $2", requestID, action).Scan(&status, &completedAt); err != nil {
 			t.Fatalf("read %s audit event for request %s: %v", action, requestID, err)
 		}
 		if status != string(audit.StatusSucceeded) || completedAt.IsZero() {
@@ -296,7 +319,7 @@ func TestEnvironmentAdministrationUsesPostgreSQLOpenFGAAndHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("created environment id = %q: %v", environmentID, err)
 	}
-	t.Run("invalid environment text is rejected before PostgreSQL", func(t *testing.T) {
+	t.Run("invalid environment text is rejected before persistence", func(t *testing.T) {
 		before, err := pool.EnvironmentByID(ctx, parsedEnvironmentID)
 		if err != nil {
 			t.Fatal(err)
@@ -322,7 +345,7 @@ func TestEnvironmentAdministrationUsesPostgreSQLOpenFGAAndHTTP(t *testing.T) {
 					_, err = environmentService.List(ctx, adminPrincipal, input.text, 50, 0)
 				}
 				if !errors.Is(err, environment.ErrEnvironmentInput) {
-					t.Fatalf("%s = %v, want invalid input rather than a PostgreSQL error", input.operation, err)
+					t.Fatalf("%s = %v, want invalid input rather than a database error", input.operation, err)
 				}
 			})
 		}
@@ -374,7 +397,7 @@ func TestEnvironmentAdministrationUsesPostgreSQLOpenFGAAndHTTP(t *testing.T) {
 			t.Fatalf("audit failure committed the environment update: %+v, %v", after, err)
 		}
 		var count, failures int
-		if err := pool.QueryRow(ctx, "select count(*), count(*) filter (where status = 'failed') from izena.audit_events where request_id = $1", response.Header().Get(httpserver.RequestIDHeader)).Scan(&count, &failures); err != nil {
+		if err := auditDB.QueryRowContext(ctx, "select count(*), count(*) filter (where status = 'failed') from audit_events where request_id = $1", response.Header().Get(httpserver.RequestIDHeader)).Scan(&count, &failures); err != nil {
 			t.Fatal(err)
 		}
 		if count != 1 || failures != 1 {
@@ -634,7 +657,7 @@ func TestEnvironmentAdministrationUsesPostgreSQLOpenFGAAndHTTP(t *testing.T) {
 	}
 	assertAuditEvent(createGrant, audit.ActionEnvironmentGrantCreate)
 	var auditedPrincipalName string
-	if err := pool.QueryRow(ctx, "select details->>'user_name' from izena.audit_events where request_id = $1 and action = $2", createGrant.Header().Get(httpserver.RequestIDHeader), audit.ActionEnvironmentGrantCreate).Scan(&auditedPrincipalName); err != nil || auditedPrincipalName != member.DisplayName {
+	if err := auditDB.QueryRowContext(ctx, "select details->>'user_name' from audit_events where request_id = $1 and action = $2", createGrant.Header().Get(httpserver.RequestIDHeader), audit.ActionEnvironmentGrantCreate).Scan(&auditedPrincipalName); err != nil || auditedPrincipalName != member.DisplayName {
 		t.Fatalf("created grant audit name = %q, err = %v", auditedPrincipalName, err)
 	}
 	listGrants := do(http.MethodGet, grantPath, "")
@@ -888,7 +911,7 @@ func TestEnvironmentAdministrationUsesPostgreSQLOpenFGAAndHTTP(t *testing.T) {
 	}
 	createMutationZone(mutationNative, "native", "ns1."+mutationNative)
 	var nativeCreateAuditCount int
-	if err := pool.QueryRow(ctx, "select count(*) from izena.audit_events where server_id = $1 and action = $2 and resource_id = $3", createdServerID, audit.ActionZoneCreate, mutationNative).Scan(&nativeCreateAuditCount); err != nil {
+	if err := auditDB.QueryRowContext(ctx, "select count(*) from audit_events where server_id = $1 and action = $2 and resource_id = $3", createdServerID, audit.ActionZoneCreate, mutationNative).Scan(&nativeCreateAuditCount); err != nil {
 		t.Fatalf("count native zone audit events: %v", err)
 	}
 	if nativeCreateAuditCount != 1 {
@@ -912,7 +935,7 @@ func TestEnvironmentAdministrationUsesPostgreSQLOpenFGAAndHTTP(t *testing.T) {
 			assertAuditEvent(response, audit.ActionZoneUpdate)
 		} else {
 			var status, errorCode string
-			if err := pool.QueryRow(ctx, "select status, error_code from izena.audit_events where request_id = $1 and action = $2", response.Header().Get(httpserver.RequestIDHeader), audit.ActionZoneUpdate).Scan(&status, &errorCode); err != nil || status != string(audit.StatusFailed) || errorCode != "dns_provider_unsupported" {
+			if err := auditDB.QueryRowContext(ctx, "select status, error_code from audit_events where request_id = $1 and action = $2", response.Header().Get(httpserver.RequestIDHeader), audit.ActionZoneUpdate).Scan(&status, &errorCode); err != nil || status != string(audit.StatusFailed) || errorCode != "dns_provider_unsupported" {
 				t.Fatalf("rejected transition audit status/code = %q/%q, %v", status, errorCode, err)
 			}
 		}
@@ -1150,7 +1173,7 @@ func TestEnvironmentAdministrationUsesPostgreSQLOpenFGAAndHTTP(t *testing.T) {
 		}
 		assertAuditEvent(deletedMutationZone, audit.ActionZoneDelete)
 		var auditedZoneName string
-		if err := pool.QueryRow(ctx, "select details->>'zone_name' from izena.audit_events where request_id = $1 and action = $2", deletedMutationZone.Header().Get(httpserver.RequestIDHeader), string(audit.ActionZoneDelete)).Scan(&auditedZoneName); err != nil || auditedZoneName != name {
+		if err := auditDB.QueryRowContext(ctx, "select details->>'zone_name' from audit_events where request_id = $1 and action = $2", deletedMutationZone.Header().Get(httpserver.RequestIDHeader), string(audit.ActionZoneDelete)).Scan(&auditedZoneName); err != nil || auditedZoneName != name {
 			t.Fatalf("deleted zone audit name = %q, err=%v; want %q", auditedZoneName, err, name)
 		}
 		if deleted := do(http.MethodGet, "/api/v1/environments/"+environmentID+"/servers/"+createdServer.ID+"/zones/"+name, ""); deleted.Code != http.StatusNotFound {
@@ -1195,7 +1218,7 @@ func TestEnvironmentAdministrationUsesPostgreSQLOpenFGAAndHTTP(t *testing.T) {
 		t.Fatalf("delete environment grant = %d; %s", revoke.Code, revoke.Body.String())
 	}
 	assertAuditEvent(revoke, audit.ActionEnvironmentGrantDelete)
-	if err := pool.QueryRow(ctx, "select details->>'user_name' from izena.audit_events where request_id = $1 and action = $2", revoke.Header().Get(httpserver.RequestIDHeader), audit.ActionEnvironmentGrantDelete).Scan(&auditedPrincipalName); err != nil || auditedPrincipalName != member.DisplayName {
+	if err := auditDB.QueryRowContext(ctx, "select details->>'user_name' from audit_events where request_id = $1 and action = $2", revoke.Header().Get(httpserver.RequestIDHeader), audit.ActionEnvironmentGrantDelete).Scan(&auditedPrincipalName); err != nil || auditedPrincipalName != member.DisplayName {
 		t.Fatalf("deleted grant audit name = %q, err = %v", auditedPrincipalName, err)
 	}
 	if err := authorization.EnsureEnvironmentGrant(ctx, memberPrincipal, authz.RelationAdmin, environmentID, []authz.ZoneTarget{selectedTarget}); err != nil {
@@ -1241,15 +1264,6 @@ func TestEnvironmentAdministrationUsesPostgreSQLOpenFGAAndHTTP(t *testing.T) {
 	if response := do(http.MethodDelete, "/api/v1/environments/"+environmentID, ""); response.Code != http.StatusNoContent {
 		t.Fatalf("delete environment status = %d; body = %s", response.Code, response.Body.String())
 	}
-}
-
-func mainIntegrationDatabaseURL(t *testing.T) string {
-	t.Helper()
-	databaseURL := os.Getenv("IZENA_TEST_DATABASE_URL")
-	if databaseURL == "" {
-		t.Fatal("IZENA_TEST_DATABASE_URL is required")
-	}
-	return databaseURL
 }
 
 type auditFinalizeFailureStore struct{ *db.Pool }

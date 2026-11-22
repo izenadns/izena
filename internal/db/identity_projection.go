@@ -3,13 +3,12 @@ package db
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"errors"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/izenadns/izena/internal/db/sqlc"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/uptrace/bun"
 )
 
 // ExternalIdentity is the validated directory projection of a federated login.
@@ -26,75 +25,60 @@ type ExternalIdentity struct {
 // ResolveExternalIdentity binds a federated account while the caller holds
 // the shared membership mutation lock.
 func (p *Pool) ResolveExternalIdentity(ctx context.Context, identity ExternalIdentity) (UserRecord, error) {
-	bound, err := p.queries(ctx).GetBoundIdentityUser(ctx, identity.UpstreamKey[:])
-	switch {
-	case err == nil:
-		user := userRecord(bound)
-		if user.IdentityProvider != identity.ConnectorID || user.IdentityProviderKind != identity.ProviderKind {
-			return UserRecord{}, ErrUserConflict
-		}
-		if user.Email != identity.Email || user.DisplayName != identity.DisplayName {
-			return p.updateExternalUserProfile(ctx, user.ID, identity)
-		}
-		return user, nil
-	case errors.Is(err, pgx.ErrNoRows):
-		return p.bindExternalUser(ctx, identity)
-	default:
-		return UserRecord{}, &Error{Operation: "load verified identity", Kind: ErrQuery, cause: err}
+	var user UserRecord
+	dbConn, err := p.queries(ctx)
+	if err != nil {
+		return UserRecord{}, err
 	}
-}
-
-func (p *Pool) updateExternalUserProfile(ctx context.Context, id uuid.UUID, identity ExternalIdentity) (UserRecord, error) {
-	updated, err := p.queries(ctx).UpdateExternalUserProfile(ctx, sqlc.UpdateExternalUserProfileParams{
-		ID: uuidParam(id), Email: identity.Email, NormalizedEmail: identity.NormalizedEmail, DisplayName: identity.DisplayName,
-		UpdatedAt: timestamptz(time.Now()),
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return UserRecord{}, ErrUserNotFound
+	err = dbConn.NewSelect().Model((*userRow)(nil)).
+		Where("upstream_key = ?", identity.UpstreamKey[:]).Scan(ctx, &user)
+	if errors.Is(err, sql.ErrNoRows) {
+		return p.bindExternalUser(ctx, identity)
 	}
 	if err != nil {
-		kind := ErrQuery
-		if isUniqueViolation(err) {
-			kind = ErrUserConflict
-		}
-		return UserRecord{}, &Error{Operation: "update external user profile", Kind: kind, cause: err}
+		return UserRecord{}, queryError("load verified identity", err)
 	}
-	return userRecord(updated), nil
+	if user.IdentityProvider != identity.ConnectorID || user.IdentityProviderKind != identity.ProviderKind {
+		return UserRecord{}, ErrUserConflict
+	}
+	if user.Email != identity.Email || user.DisplayName != identity.DisplayName {
+		query := p.updateExternalProfile(dbConn, user.ID, identity).Where("identity_provider <> 'local'")
+		err := query.Returning("?Columns").Scan(ctx, &user)
+		return userResult("update external user profile", user, err)
+	}
+	return user, nil
+}
+
+func (p *Pool) updateExternalProfile(queries bun.IDB, id uuid.UUID, identity ExternalIdentity) *bun.UpdateQuery {
+	return queries.NewUpdate().Model((*userRow)(nil)).
+		Set("email = ?", identity.Email).Set("normalized_email = ?", identity.NormalizedEmail).
+		Set("display_name = ?", identity.DisplayName).Set("updated_at = ?", p.dbTime(time.Now())).
+		Where("id = ?", id)
 }
 
 func (p *Pool) bindExternalUser(ctx context.Context, identity ExternalIdentity) (UserRecord, error) {
-	queries := p.queries(ctx)
-	reserved, err := queries.GetPendingExternalUser(ctx, sqlc.GetPendingExternalUserParams{
-		IdentityProviderKind: identity.ProviderKind, NormalizedEmail: identity.NormalizedEmail,
-	})
+	var id uuid.UUID
+	dbConn, err := p.queries(ctx)
+	if err != nil {
+		return UserRecord{}, err
+	}
+	err = dbConn.NewSelect().Model((*userRow)(nil)).Column("id").
+		Where("identity_provider IS NULL AND identity_provider_kind = ? AND normalized_email = ?", identity.ProviderKind, identity.NormalizedEmail).
+		Scan(ctx, &id)
 	switch {
 	case err == nil:
 		if !identity.EmailVerified {
 			return UserRecord{}, ErrUserConflict
 		}
-		updated, updateErr := queries.BindUserIdentityProvider(ctx, sqlc.BindUserIdentityProviderParams{
-			ID:               reserved.ID,
-			IdentityProvider: pgtype.Text{String: identity.ConnectorID, Valid: true},
-			UpstreamKey:      identity.UpstreamKey[:],
-			Email:            identity.Email,
-			NormalizedEmail:  identity.NormalizedEmail,
-			DisplayName:      identity.DisplayName,
-			UpdatedAt:        timestamptz(time.Now()),
-		})
-		if updateErr != nil {
-			kind := ErrQuery
-			if isUniqueViolation(updateErr) {
-				kind = ErrUserConflict
-			}
-			return UserRecord{}, &Error{Operation: "bind reserved identity provider", Kind: kind, cause: updateErr}
-		}
-		return userRecord(updated), nil
-	case errors.Is(err, pgx.ErrNoRows):
-		exists, checkErr := queries.ExternalUserExists(ctx, sqlc.ExternalUserExistsParams{
-			ConnectorIds: []string{identity.ConnectorID}, NormalizedEmail: identity.NormalizedEmail,
-		})
-		if checkErr != nil {
-			return UserRecord{}, &Error{Operation: "check existing external identity", Kind: ErrQuery, cause: checkErr}
+		var user UserRecord
+		err = p.updateExternalProfile(dbConn, id, identity).
+			Set("identity_provider = ?", identity.ConnectorID).Set("upstream_key = ?", identity.UpstreamKey[:]).
+			Where("identity_provider IS NULL").Returning("?Columns").Scan(ctx, &user)
+		return userResult("bind reserved identity provider", user, err)
+	case errors.Is(err, sql.ErrNoRows):
+		exists, err := p.externalUserExists(ctx, []string{identity.ConnectorID}, identity.NormalizedEmail)
+		if err != nil {
+			return UserRecord{}, err
 		}
 		if exists {
 			return UserRecord{}, ErrUserConflict
@@ -104,6 +88,16 @@ func (p *Pool) bindExternalUser(ctx context.Context, identity ExternalIdentity) 
 			DisplayName: identity.DisplayName, Status: "active", IdentityProvider: identity.ConnectorID, IdentityProviderKind: identity.ProviderKind,
 		}, identity.UpstreamKey[:])
 	default:
-		return UserRecord{}, &Error{Operation: "load identity reservation", Kind: ErrQuery, cause: err}
+		return UserRecord{}, queryError("load identity reservation", err)
 	}
+}
+
+func (p *Pool) externalUserExists(ctx context.Context, connectorIDs []string, email string) (bool, error) {
+	dbConn, err := p.queries(ctx)
+	if err != nil {
+		return false, err
+	}
+	exists, err := dbConn.NewSelect().Model((*userRow)(nil)).
+		Where("identity_provider IN (?) AND normalized_email = ?", bun.List(connectorIDs), email).Exists(ctx)
+	return exists, queryError("check existing external identity", err)
 }

@@ -92,6 +92,7 @@ func (a *PasswordAdapter) Create(ctx context.Context, identity directory.LocalId
 	err = store.CreatePassword(ctx, dexstorage.Password{
 		Email:             identity.Email,
 		Hash:              hash,
+		Username:          identity.Email,
 		PreferredUsername: identity.Email,
 		UserID:            identity.UserID,
 	})

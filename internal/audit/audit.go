@@ -245,8 +245,7 @@ type Store interface {
 	UserByID(context.Context, uuid.UUID) (db.UserRecord, error)
 	GlobalServiceAccountByID(context.Context, uuid.UUID) (db.ServiceAccountRecord, error)
 	GroupByID(context.Context, uuid.UUID) (db.GroupRecord, error)
-	Begin(context.Context) (*db.Transaction, error)
-	BeginWithAdvisoryLock(context.Context, int64) (*db.Transaction, error)
+	BeginLocked(context.Context, int64) (*db.Transaction, error)
 }
 
 type QueryStore interface {
@@ -283,17 +282,12 @@ func (w *Writer) Start(ctx context.Context, input Input) (Handle, error) {
 	return Handle{ID: event.ID, RequestID: event.RequestID}, nil
 }
 
-// BeginTransaction opens the store's project-owned transaction boundary.
-func (w *Writer) BeginTransaction(ctx context.Context) (*db.Transaction, error) {
-	return w.store.Begin(ctx)
-}
-
-// BeginTransactionWithAdvisoryLock waits for the shared mutation lock without
+// BeginLockedTransaction waits for the shared mutation lock without
 // consuming an application pool connection, then starts the transaction on the
 // lock-owning connection. This keeps transactional mutation waiters from
 // starving the pool while another mutation is still using the lock.
-func (w *Writer) BeginTransactionWithAdvisoryLock(ctx context.Context, key int64) (*db.Transaction, error) {
-	return w.store.BeginWithAdvisoryLock(ctx, key)
+func (w *Writer) BeginLockedTransaction(ctx context.Context, key int64) (*db.Transaction, error) {
+	return w.store.BeginLocked(ctx, key)
 }
 
 // snapshotInput captures historical identifiers and display metadata while

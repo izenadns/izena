@@ -2,14 +2,14 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"maps"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/izenadns/izena/internal/db/sqlc"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/uptrace/bun"
 )
 
 var (
@@ -21,6 +21,8 @@ var (
 // administrative event. Details must already be selected by the audit
 // service; this type intentionally has no request or credential fields.
 type AuditEventRecord struct {
+	bun.BaseModel `bun:"table:audit_events"`
+
 	ID            uuid.UUID
 	EnvironmentID *uuid.UUID
 	ActorKind     string
@@ -30,8 +32,8 @@ type AuditEventRecord struct {
 	ResourceID    *string
 	ServerID      *uuid.UUID
 	ZoneID        *string
-	RRsetName     *string
-	RRsetType     *string
+	RRsetName     *string `bun:"rrset_name"`
+	RRsetType     *string `bun:"rrset_type"`
 	Status        string
 	RequestID     string
 	Details       json.RawMessage
@@ -73,99 +75,131 @@ type AuditEventFilter struct {
 }
 
 func (p *Pool) CreateAuditEvent(ctx context.Context, event AuditEventRecord) (AuditEventRecord, error) {
-	created, err := p.queries(ctx).CreateAuditEvent(ctx, sqlc.CreateAuditEventParams{
-		ID:            uuidParam(event.ID),
-		EnvironmentID: nullableUUID(event.EnvironmentID),
-		ActorKind:     event.ActorKind,
-		ActorID:       nullableUUID(event.ActorID),
-		Action:        event.Action,
-		ResourceType:  event.ResourceType,
-		ResourceID:    nullableText(event.ResourceID),
-		ServerID:      nullableUUID(event.ServerID),
-		ZoneID:        nullableText(event.ZoneID),
-		RrsetName:     nullableText(event.RRsetName),
-		RrsetType:     nullableText(event.RRsetType),
-		Status:        event.Status,
-		RequestID:     event.RequestID,
-		Details:       event.Details,
-		ErrorCode:     nullableText(event.ErrorCode),
-		CreatedAt:     timestamptz(event.CreatedAt),
-		CompletedAt:   nullableTimestamptz(event.CompletedAt),
-	})
+	event.EnvironmentID = optionalUUID(event.EnvironmentID)
+	event.ActorID = optionalUUID(event.ActorID)
+	event.ServerID = optionalUUID(event.ServerID)
+	dbConn, err := p.queries(ctx)
 	if err != nil {
-		return AuditEventRecord{}, &Error{Operation: "create audit event", Kind: ErrQuery, cause: err}
+		return AuditEventRecord{}, err
 	}
-	return auditEventRecord(created), nil
+	err = dbConn.NewInsert().Model(&event).
+		Value("created_at", "?", p.dbTime(event.CreatedAt)).
+		Value("completed_at", "?", p.nullableDBTime(event.CompletedAt)).
+		Returning("?Columns").Scan(ctx)
+	if err != nil {
+		return AuditEventRecord{}, queryError("create audit event", err)
+	}
+	return event, nil
 }
 
 func (p *Pool) FinalizeAuditEvent(ctx context.Context, id uuid.UUID, finalization AuditEventFinalization) (AuditEventRecord, error) {
-	errorCodeValue := ""
-	if finalization.ErrorCode != nil {
-		errorCodeValue = *finalization.ErrorCode
-	}
-	updated, err := p.queries(ctx).FinalizeAuditEvent(ctx, sqlc.FinalizeAuditEventParams{
-		ID: uuidParam(id), Status: finalization.Status, Details: finalization.Details,
-		ErrorCode: errorCodeValue, CompletedAt: timestamptz(finalization.CompletedAt),
-		EnvironmentID: nullableUUID(finalization.EnvironmentID), ServerID: nullableUUID(finalization.ServerID), ZoneID: nullableText(finalization.ZoneID),
-		ResourceID: nullableText(finalization.ResourceID),
+	var record AuditEventRecord
+	err := p.inTransaction(ctx, func(ctx context.Context) error {
+		q, err := p.queries(ctx)
+		if err != nil {
+			return err
+		}
+		lookup := q.NewSelect().Model(&record).Where("id = ? AND status = 'started'", id)
+		if p.engine == enginePostgres {
+			lookup.For("UPDATE")
+		}
+		if err := lookup.Scan(ctx); err != nil {
+			return err
+		}
+
+		var details, extra map[string]json.RawMessage
+		if err := json.Unmarshal(record.Details, &details); err != nil {
+			return err
+		}
+		if details == nil {
+			details = make(map[string]json.RawMessage)
+		}
+		if finalization.Details != nil {
+			if err := json.Unmarshal(finalization.Details, &extra); err != nil {
+				return err
+			}
+			maps.Copy(details, extra)
+		}
+		encoded, err := json.Marshal(details)
+		if err != nil {
+			return err
+		}
+		errorCode := finalization.ErrorCode
+		if errorCode != nil && *errorCode == "" {
+			errorCode = nil
+		}
+		return q.NewUpdate().Model(&record).Where("id = ?", id).
+			Set("status = ?", finalization.Status).
+			Set("completed_at = ?", p.dbTime(finalization.CompletedAt)).
+			Set("details = ?", string(encoded)).
+			Set("error_code = ?", errorCode).
+			Set("environment_id = coalesce(environment_id, ?)", optionalUUID(finalization.EnvironmentID)).
+			Set("server_id = coalesce(server_id, ?)", optionalUUID(finalization.ServerID)).
+			Set("zone_id = coalesce(zone_id, ?)", finalization.ZoneID).
+			Set("resource_id = coalesce(resource_id, ?)", finalization.ResourceID).
+			Returning("?Columns").Scan(ctx)
 	})
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, sql.ErrNoRows) {
 		return AuditEventRecord{}, ErrAuditEventNotFound
 	}
 	if err != nil {
-		return AuditEventRecord{}, &Error{Operation: "finalize audit event", Kind: ErrQuery, cause: err}
+		return AuditEventRecord{}, queryError("finalize audit event", err)
 	}
-	return auditEventRecord(updated), nil
+	return record, nil
 }
 
 func (p *Pool) ListAuditEvents(ctx context.Context, filter AuditEventFilter) ([]AuditEventRecord, error) {
-	limit := filter.Limit
 	// The service requests one look-ahead row to determine next_cursor.
-	if limit < 1 || limit > 101 {
+	if filter.Limit < 1 || filter.Limit > 101 {
 		return nil, ErrAuditEventInvalid
 	}
-	var beforeID pgtype.UUID
-	if filter.BeforeID != nil {
-		beforeID = uuidParam(*filter.BeforeID)
-	}
-	rows, err := p.queries(ctx).ListAuditEvents(ctx, sqlc.ListAuditEventsParams{
-		Column1: nullableUUID(filter.EnvironmentID), Column2: nullableUUID(filter.ServerID), Column3: nullableUUID(filter.ActorID),
-		Column4: filter.Action, Column5: filter.ResourceType, Column6: filter.Status, Column7: filter.ZoneID, Column8: filter.Query,
-		Column9: nullableTimestamptz(filter.CreatedAfter), Column10: nullableTimestamptz(filter.CreatedBefore), Column11: nullableTimestamptz(filter.BeforeTime), Column12: beforeID,
-		Limit:    int32(limit), //nolint:gosec // the explicit bounds above prove this conversion is safe
-		Column14: filter.ActorKind,
-	})
+	rows := make([]AuditEventRecord, 0)
+	dbConn, err := p.queries(ctx)
 	if err != nil {
-		return nil, &Error{Operation: "list audit events", Kind: ErrQuery, cause: err}
+		return nil, err
 	}
-	result := make([]AuditEventRecord, 0, len(rows))
-	for _, row := range rows {
-		result = append(result, auditEventRecord(row))
+	err = p.auditQuery(dbConn, filter).Order("created_at DESC", "id DESC").Limit(int64(filter.Limit)).Scan(ctx, &rows)
+	if err != nil {
+		return nil, queryError("list audit events", err)
 	}
-	return result, nil
+	return rows, nil
 }
 
-func nullableUUID(value *uuid.UUID) pgtype.UUID {
-	if value == nil || *value == uuid.Nil {
-		return pgtype.UUID{}
+func (p *Pool) auditQuery(queries bun.IDB, filter AuditEventFilter) *bun.SelectQuery {
+	query := queries.NewSelect().Model((*AuditEventRecord)(nil))
+	if id := optionalUUID(filter.EnvironmentID); id != nil {
+		query.Where("environment_id = ?", id)
 	}
-	return uuidParam(*value)
-}
-
-func auditEventRecord(event sqlc.IzenaAuditEvent) AuditEventRecord {
-	return AuditEventRecord{
-		ID: uuidFromParam(event.ID), EnvironmentID: uuidPointer(event.EnvironmentID), ActorKind: event.ActorKind, ActorID: uuidPointer(event.ActorID),
-		Action: event.Action, ResourceType: event.ResourceType, ResourceID: nullableString(event.ResourceID), ServerID: uuidPointer(event.ServerID),
-		ZoneID: nullableString(event.ZoneID), RRsetName: nullableString(event.RrsetName), RRsetType: nullableString(event.RrsetType), Status: event.Status,
-		RequestID: event.RequestID, Details: append(json.RawMessage(nil), event.Details...), ErrorCode: nullableString(event.ErrorCode),
-		CreatedAt: event.CreatedAt.Time, CompletedAt: nullableTime(event.CompletedAt),
+	if id := optionalUUID(filter.ServerID); id != nil {
+		query.Where("server_id = ?", id)
 	}
-}
-
-func uuidPointer(value pgtype.UUID) *uuid.UUID {
-	if !value.Valid {
-		return nil
+	if id := optionalUUID(filter.ActorID); id != nil {
+		query.Where("actor_id = ?", id)
 	}
-	result := uuidFromParam(value)
-	return &result
+	if filter.ActorKind != "" {
+		query.Where("actor_kind = ?", filter.ActorKind)
+	}
+	if filter.Action != "" {
+		query.Where("action = ?", filter.Action)
+	}
+	if filter.ResourceType != "" {
+		query.Where("resource_type = ?", filter.ResourceType)
+	}
+	if filter.Status != "" {
+		query.Where("status = ?", filter.Status)
+	}
+	if filter.ZoneID != "" {
+		query.Where("zone_id = ?", filter.ZoneID)
+	}
+	if filter.CreatedAfter != nil {
+		query.Where("created_at >= ?", p.dbTime(*filter.CreatedAfter))
+	}
+	if filter.CreatedBefore != nil {
+		query.Where("created_at < ?", p.dbTime(*filter.CreatedBefore))
+	}
+	if filter.BeforeTime != nil {
+		before := p.dbTime(*filter.BeforeTime)
+		query.Where("created_at < ? OR (created_at = ? AND id < ?)", before, before, optionalValue(filter.BeforeID))
+	}
+	return p.containsText(query, filter.Query, "action", "resource_type", "resource_id", "zone_id", "rrset_name", "rrset_type", "details")
 }

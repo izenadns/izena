@@ -16,15 +16,10 @@ import (
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/db/migrations"
 )
 
-func auditChoicePool(t *testing.T) (*db.Pool, string) {
+func auditChoicePool(t *testing.T, databaseURL string) *db.Pool {
 	t.Helper()
-	databaseURL := os.Getenv("IZENA_TEST_DATABASE_URL")
-	if databaseURL == "" {
-		t.Fatal("IZENA_TEST_DATABASE_URL is required")
-	}
 	pool, err := db.NewPool(databaseURL, config.DatabaseConfig{MaxConns: 4, MinConns: 1, ConnMaxLifetime: time.Minute, ConnMaxIdleTime: time.Minute, StartupTimeout: 20 * time.Second, QueryTimeout: 5 * time.Second})
 	if err != nil {
 		t.Fatal(err)
@@ -33,14 +28,14 @@ func auditChoicePool(t *testing.T) (*db.Pool, string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = pool.Close(context.Background()) })
-	if err := migrations.NewRunnerWithTimeout(pool, 20*time.Second).Run(t.Context()); err != nil {
+	if err := pool.Migrate(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	return pool, databaseURL
+	return pool
 }
 
-func TestAuditFilterChoicesPostgreSQLHistoryAndContext(t *testing.T) {
-	pool, _ := auditChoicePool(t)
+func TestAuditFilterChoicesHistoryAndContext(t *testing.T) {
+	pool := auditChoicePool(t, os.Getenv("IZENA_TEST_DATABASE_URL"))
 	tx, err := pool.Begin(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -223,11 +218,11 @@ func TestAuditFilterChoicesPostgreSQLHistoryAndContext(t *testing.T) {
 	}
 	check(ChoiceAction, Filter{ServerID: &createdServerID}, []string{string(ActionServerCreate)})
 	check(ChoiceActor, Filter{ServerID: &createdServerID}, []string{"system"})
-	verifyHistoricalChoiceLabels(t, tx, ctx, service, environmentID, now, seed)
+	verifyHistoricalChoiceLabels(t, pool, ctx, service, environmentID, now, seed)
 	verifyHistoricalChoicePagination(t, ctx, service, environmentID, now, seed)
 }
 
-func verifyHistoricalChoiceLabels(t *testing.T, tx *db.Transaction, ctx context.Context, service *Service, environmentID uuid.UUID, now time.Time, seed func(db.AuditEventRecord, map[string]string)) {
+func verifyHistoricalChoiceLabels(t *testing.T, pool *db.Pool, ctx context.Context, service *Service, environmentID uuid.UUID, now time.Time, seed func(db.AuditEventRecord, map[string]string)) {
 	t.Helper()
 	historicalActor, targetActor := uuid.New(), uuid.New()
 	tag := "snapshot-" + uuid.NewString()
@@ -236,7 +231,12 @@ func verifyHistoricalChoiceLabels(t *testing.T, tx *db.Transaction, ctx context.
 	// Insert an invalid display snapshot without weakening the
 	// production insert adapter. The transaction is rolled back by the test.
 	completed := now.Add(2 * time.Second)
-	_, err := tx.Exec(ctx, `insert into izena.audit_events (id,environment_id,actor_kind,actor_id,action,resource_type,status,request_id,details,created_at,completed_at) values ($1,$2,'user',$3,'user.update','user','succeeded',$4,$5,$6,$7)`, uuid.New(), environmentID, historicalActor, uuid.NewString(), json.RawMessage(fmt.Sprintf(`{"actor_name":"line\nbreak","actor_email":" ","user_id":%q,"user_name":"Affected user","user_email":"target@example.test"}`, historicalActor.String())), now.Add(time.Second), completed)
+	_, err := pool.CreateAuditEvent(ctx, db.AuditEventRecord{
+		ID: uuid.New(), EnvironmentID: &environmentID, ActorKind: "user", ActorID: &historicalActor,
+		Action: "user.update", ResourceType: "user", Status: "succeeded", RequestID: uuid.NewString(),
+		Details:   json.RawMessage(fmt.Sprintf(`{"actor_name":"line\nbreak","actor_email":" ","user_id":%q,"user_name":"Affected user","user_email":"target@example.test"}`, historicalActor.String())),
+		CreatedAt: now.Add(time.Second), CompletedAt: &completed,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -294,7 +294,8 @@ func verifyHistoricalChoicePagination(t *testing.T, ctx context.Context, service
 }
 
 func TestAuditChoiceAuthorizationUsesRealCredentialCeiling(t *testing.T) {
-	pool, databaseURL := auditChoicePool(t)
+	databaseURL := os.Getenv("IZENA_TEST_DATABASE_URL")
+	pool := auditChoicePool(t, databaseURL)
 	runtime, err := authz.NewRuntime(pool, databaseURL, 20*time.Second, allowEnvironmentChecker{})
 	if err != nil {
 		t.Fatal(err)
@@ -365,7 +366,7 @@ func TestAuditChoiceAuthorizationUsesRealCredentialCeiling(t *testing.T) {
 		t.Fatalf("environment credential reached global choices: %v", err)
 	}
 
-	// PostgreSQL can finish deletion while OpenFGA cleanup is still pending.
+	// The database can finish deletion while OpenFGA cleanup is still pending.
 	if err := pool.DeleteEnvironment(t.Context(), environmentUUID); err != nil {
 		t.Fatal(err)
 	}

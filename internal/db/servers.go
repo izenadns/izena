@@ -2,14 +2,12 @@ package db
 
 import (
 	"context"
-	"encoding/json"
+	"database/sql"
 	"errors"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/izenadns/izena/internal/db/sqlc"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/uptrace/bun"
 )
 
 var (
@@ -22,13 +20,15 @@ var (
 // ServerRecord is the application-owned persistence representation.
 // Provider secrets are stored as encrypted envelopes.
 type ServerRecord struct {
+	bun.BaseModel `bun:"table:servers"`
+
 	ID                     uuid.UUID
 	EnvironmentID          uuid.UUID
 	Name                   string
 	ProviderID             string
 	TargetKey              string
-	Settings               map[string]string
-	EncryptedSecrets       map[string]ServerSecret
+	Settings               map[string]string       `bun:"type:json"`
+	EncryptedSecrets       map[string]ServerSecret `bun:"type:json"`
 	DiscoveredDaemonType   *string
 	DiscoveredVersion      *string
 	LastTestStatus         *string
@@ -51,6 +51,13 @@ type ServerRegistration struct {
 	EnvironmentID uuid.UUID
 }
 
+// ServerBinding holds the saved settings and identity used for a connection.
+// An empty target key marks settings the connector rejected.
+type ServerBinding struct {
+	TargetKey string
+	Settings  map[string]string
+}
+
 // ServerDiagnosticsRevision guards connection configuration, and optionally
 // the observed diagnostic revision for background probes. A nil LastTestedAt
 // with MatchLastTestedAt set matches an untested server, not any diagnostic.
@@ -60,69 +67,65 @@ type ServerDiagnosticsRevision struct {
 	MatchLastTestedAt      bool
 }
 
-func (p *Pool) CreateServer(ctx context.Context, server ServerRecord) (ServerRecord, error) {
-	if server.ID == uuid.Nil || server.EnvironmentID == uuid.Nil || server.ProviderID == "" || server.TargetKey == "" {
+func (p *Pool) CreateServer(ctx context.Context, record ServerRecord) (ServerRecord, error) {
+	if record.ID == uuid.Nil || record.EnvironmentID == uuid.Nil || record.ProviderID == "" || record.TargetKey == "" {
 		return ServerRecord{}, ErrServerNotFound
 	}
-	settings, encrypted, err := encodeServerStorage(server)
+	normalizeServerStorage(&record)
+	var created ServerRecord
+	dbConn, err := p.queries(ctx)
 	if err != nil {
 		return ServerRecord{}, err
 	}
-	created, err := p.queries(ctx).CreateServer(ctx, sqlc.CreateServerParams{
-		ID: uuidParam(server.ID), EnvironmentID: uuidParam(server.EnvironmentID), Name: server.Name,
-		ProviderID: server.ProviderID, TargetKey: server.TargetKey, Settings: settings, EncryptedSecrets: encrypted,
-		DiscoveredDaemonType: nullableText(server.DiscoveredDaemonType),
-		DiscoveredVersion:    nullableText(server.DiscoveredVersion), LastTestStatus: nullableText(server.LastTestStatus),
-		LastTestCode: nullableText(server.LastTestCode),
-		LastTestedAt: nullableTimestamptz(server.LastTestedAt), CreatedAt: timestamptz(server.CreatedAt), UpdatedAt: timestamptz(server.UpdatedAt), ConfigurationUpdatedAt: timestamptz(server.ConfigurationUpdatedAt),
-	})
-	if err != nil {
-		kind := ErrQuery
-		if isUniqueViolation(err) {
-			kind = ErrServerConflict
-		}
-		return ServerRecord{}, &Error{Operation: "create DNS connection", Kind: kind, cause: err}
-	}
-	return serverRecord(created)
+	err = dbConn.NewInsert().Model(&record).
+		Value("last_tested_at", "?", p.nullableDBTime(record.LastTestedAt)).
+		Value("created_at", "?", p.dbTime(record.CreatedAt)).
+		Value("updated_at", "?", p.dbTime(record.UpdatedAt)).
+		Value("configuration_updated_at", "?", p.dbTime(record.ConfigurationUpdatedAt)).
+		Returning("?Columns").Scan(ctx, &created)
+	return serverResult("create DNS connection", created, err)
 }
 
 func (p *Pool) ServerByID(ctx context.Context, id uuid.UUID) (ServerRecord, error) {
 	if id == uuid.Nil {
 		return ServerRecord{}, ErrServerNotFound
 	}
-	server, err := p.queries(ctx).GetServerByID(ctx, uuidParam(id))
-	if errors.Is(err, pgx.ErrNoRows) {
-		return ServerRecord{}, ErrServerNotFound
-	}
+	var row ServerRecord
+	dbConn, err := p.queries(ctx)
 	if err != nil {
-		return ServerRecord{}, &Error{Operation: "load DNS connection", Kind: ErrQuery, cause: err}
+		return ServerRecord{}, err
 	}
-	return serverRecord(server)
+	err = dbConn.NewSelect().Model(&row).Where("id = ?", id).Scan(ctx)
+	return serverResult("load DNS connection", row, err)
 }
 
 func (p *Pool) ServerEnvironment(ctx context.Context, id uuid.UUID) (uuid.UUID, error) {
-	environmentID, err := p.queries(ctx).GetServerEnvironment(ctx, uuidParam(id))
-	if errors.Is(err, pgx.ErrNoRows) {
+	var environmentID uuid.UUID
+	dbConn, err := p.queries(ctx)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	err = dbConn.NewSelect().Model((*ServerRecord)(nil)).
+		Column("environment_id").Where("id = ?", id).Scan(ctx, &environmentID)
+	if errors.Is(err, sql.ErrNoRows) {
 		return uuid.Nil, ErrServerNotFound
 	}
-	if err != nil {
-		return uuid.Nil, &Error{Operation: "load DNS connection environment", Kind: ErrQuery, cause: err}
-	}
-	return uuidFromParam(environmentID), nil
+	return environmentID, queryError("load DNS connection environment", err)
 }
 
 func (p *Pool) ServerRegistrations(ctx context.Context, environmentID, id uuid.UUID) ([]ServerRegistration, error) {
-	rows, err := p.queries(ctx).ListServerRegistrations(ctx, sqlc.ListServerRegistrationsParams{
-		EnvironmentID: uuidParam(environmentID), ServerID: uuidParam(id),
-	})
+	result := make([]ServerRegistration, 0)
+	dbConn, err := p.queries(ctx)
 	if err != nil {
-		return nil, &Error{Operation: "list DNS connection registrations", Kind: ErrQuery, cause: err}
+		return nil, err
 	}
-	result := make([]ServerRegistration, 0, len(rows))
-	for _, row := range rows {
-		result = append(result, ServerRegistration{
-			ID: uuidFromParam(row.ID), EnvironmentID: uuidFromParam(row.EnvironmentID),
-		})
+	err = dbConn.NewSelect().TableExpr("servers AS source").
+		Join("JOIN servers AS registration ON registration.provider_id = source.provider_id AND registration.target_key = source.target_key").
+		Column("registration.id", "registration.environment_id").
+		Where("source.id = ? AND source.environment_id = ?", id, environmentID).
+		Order("registration.id").Scan(ctx, &result)
+	if err != nil {
+		return nil, queryError("list DNS connection registrations", err)
 	}
 	return result, nil
 }
@@ -131,184 +134,210 @@ func (p *Pool) ListServersByEnvironment(ctx context.Context, environmentID uuid.
 	if environmentID == uuid.Nil {
 		return nil, 0, ErrServerNotFound
 	}
-	var serverIDs []pgtype.UUID
+	dbConn, err := p.queries(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	visible := dbConn.NewSelect().Model((*ServerRecord)(nil)).Where("environment_id = ?", environmentID)
 	if allowedIDs != nil {
-		serverIDs = make([]pgtype.UUID, len(allowedIDs))
-		for i, id := range allowedIDs {
-			serverIDs[i] = uuidParam(id)
-		}
+		visible.Where("id IN (?)", bun.List(allowedIDs))
 	}
-	queries := p.queries(ctx)
-	environment := uuidParam(environmentID)
-	rows, err := queries.ListServersByEnvironment(ctx, sqlc.ListServersByEnvironmentParams{
-		EnvironmentID: environment, Limit: int32(limit), Offset: int32(offset), ServerIds: serverIDs, //nolint:gosec // service layer bounds pagination
-	})
+	records := make([]ServerRecord, 0)
+	total, err := visible.OrderExpr("name COLLATE ?, id", p.binaryCollation()).
+		Limit(int64(limit)).Offset(int64(offset)).ScanAndCount(ctx, &records)
 	if err != nil {
-		return nil, 0, &Error{Operation: "list DNS connections", Kind: ErrQuery, cause: err}
+		return nil, 0, queryError("list DNS connections", err)
 	}
-	total, err := queries.CountServersByEnvironment(ctx, sqlc.CountServersByEnvironmentParams{
-		EnvironmentID: environment, ServerIds: serverIDs,
-	})
-	if err != nil {
-		return nil, 0, &Error{Operation: "count DNS connections", Kind: ErrQuery, cause: err}
-	}
-	result := make([]ServerRecord, 0, len(rows))
-	for _, row := range rows {
-		record, err := serverRecord(row)
-		if err != nil {
-			return nil, 0, err
-		}
-		result = append(result, record)
-	}
-	return result, total, nil
+	return records, total, nil
 }
 
-// ListServerHealthBatch bounds encrypted configuration reads for internal
-// diagnostics. The primary-key cursor is exclusive and independent of names.
-func (p *Pool) ListServerHealthBatch(ctx context.Context, after uuid.UUID, limit int) ([]ServerRecord, error) {
+// ListServerBatch uses an exclusive primary-key cursor independent of names.
+func (p *Pool) ListServerBatch(ctx context.Context, after uuid.UUID, limit int) ([]ServerRecord, error) {
 	if limit <= 0 || limit > 128 {
 		return nil, ErrInvalidServer
 	}
-	rows, err := p.queries(ctx).ListServerHealthBatch(ctx, sqlc.ListServerHealthBatchParams{ID: uuidParam(after), Limit: int32(limit)})
+	records := make([]ServerRecord, 0)
+	dbConn, err := p.queries(ctx)
 	if err != nil {
-		return nil, &Error{Operation: "list DNS connections for health checks", Kind: ErrQuery, cause: err}
+		return nil, err
 	}
-	result := make([]ServerRecord, 0, len(rows))
-	for _, row := range rows {
-		record, err := serverRecord(row)
+	err = dbConn.NewSelect().Model((*ServerRecord)(nil)).Where("id > ?", after).Order("id").Limit(int64(limit)).Scan(ctx, &records)
+	if err != nil {
+		return nil, queryError("list DNS connection batch", err)
+	}
+	return records, nil
+}
+
+func (p *Pool) UpdateServerBindings(ctx context.Context, bindings map[uuid.UUID]ServerBinding) error {
+	configuredAt := time.Now().UTC()
+	return p.inTransaction(ctx, func(ctx context.Context) error {
+		dbConn, err := p.queries(ctx)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		result = append(result, record)
-	}
-	return result, nil
+		for id, binding := range bindings {
+			update := dbConn.NewUpdate().Model((*ServerRecord)(nil)).Where("id = ?", id).
+				Set("target_key = ?", binding.TargetKey).
+				Set("settings = ?", binding.Settings).
+				Set("configuration_updated_at = ?", p.dbTime(configuredAt)).
+				Set("discovered_daemon_type = NULL").
+				Set("discovered_version = NULL")
+			if binding.TargetKey == "" {
+				update.Set("last_test_status = ?", "failed").
+					Set("last_test_code = ?", "invalid_server").
+					Set("last_tested_at = ?", p.dbTime(configuredAt))
+			} else {
+				update.Set("last_test_status = NULL").
+					Set("last_test_code = NULL").
+					Set("last_tested_at = NULL")
+			}
+			if _, err := update.Exec(ctx); err != nil {
+				return queryError("update DNS connection binding", err)
+			}
+		}
+		return nil
+	})
 }
 
 func (p *Pool) DeleteServer(ctx context.Context, environmentID, id uuid.UUID) error {
 	if environmentID == uuid.Nil || id == uuid.Nil {
 		return ErrServerNotFound
 	}
-	deleted, err := p.queries(ctx).DeleteServer(ctx, sqlc.DeleteServerParams{ID: uuidParam(id), EnvironmentID: uuidParam(environmentID)})
+	dbConn, err := p.queries(ctx)
 	if err != nil {
-		return &Error{Operation: "delete DNS connection", Kind: ErrQuery, cause: err}
+		return err
 	}
-	if deleted == 0 {
+	result, err := dbConn.NewDelete().Model((*ServerRecord)(nil)).
+		Where("id = ? AND environment_id = ?", id, environmentID).Exec(ctx)
+	if err != nil {
+		return queryError("delete DNS connection", err)
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return queryError("delete DNS connection", err)
+	}
+	if count == 0 {
 		return ErrServerNotFound
 	}
 	return nil
 }
 
-func (p *Pool) UpdateServer(ctx context.Context, server ServerRecord, expectedUpdatedAt, expectedConfigurationUpdatedAt time.Time, nameSet bool) (ServerRecord, error) {
-	if server.EnvironmentID == uuid.Nil || server.ID == uuid.Nil || server.ProviderID == "" || server.TargetKey == "" || expectedUpdatedAt.IsZero() || expectedConfigurationUpdatedAt.IsZero() {
+func (p *Pool) UpdateServer(ctx context.Context, record ServerRecord, expectedUpdatedAt, expectedConfigurationUpdatedAt time.Time, nameSet bool) (ServerRecord, error) {
+	if record.EnvironmentID == uuid.Nil || record.ID == uuid.Nil || record.ProviderID == "" || record.TargetKey == "" || expectedUpdatedAt.IsZero() || expectedConfigurationUpdatedAt.IsZero() {
 		return ServerRecord{}, ErrServerNotFound
 	}
-	settings, encrypted, err := encodeServerStorage(server)
+	normalizeServerStorage(&record)
+	dbConn, err := p.queries(ctx)
 	if err != nil {
 		return ServerRecord{}, err
 	}
-	updated, err := p.queries(ctx).UpdateServer(ctx, sqlc.UpdateServerParams{
-		NameSet: nameSet,
-		ID:      uuidParam(server.ID), EnvironmentID: uuidParam(server.EnvironmentID), Name: server.Name,
-		Settings: settings, EncryptedSecrets: encrypted, UpdatedAt: timestamptz(server.UpdatedAt), ConfigurationUpdatedAt: timestamptz(server.ConfigurationUpdatedAt), ConfigurationUpdatedAt_2: timestamptz(expectedConfigurationUpdatedAt), UpdatedAt_2: timestamptz(expectedUpdatedAt),
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return ServerRecord{}, p.classifyServerUpdate(ctx, server)
+	update := p.serverUpdate(dbConn, record).
+		Where("configuration_updated_at = ?", p.dbTime(expectedConfigurationUpdatedAt)).
+		Set("settings = ?", record.Settings).
+		Set("encrypted_secrets = ?", record.EncryptedSecrets).
+		Set("discovered_daemon_type = NULL").
+		Set("discovered_version = NULL").
+		Set("last_test_status = NULL").
+		Set("last_test_code = NULL").
+		Set("last_tested_at = NULL").
+		Set("configuration_updated_at = ?", p.dbTime(record.ConfigurationUpdatedAt))
+	if nameSet {
+		update.Where("updated_at = ?", p.dbTime(expectedUpdatedAt)).Set("name = ?", record.Name)
 	}
-	if err != nil {
-		kind := ErrQuery
-		if isUniqueViolation(err) {
-			kind = ErrServerConflict
-		}
-		return ServerRecord{}, &Error{Operation: "update DNS connection", Kind: kind, cause: err}
+	var row ServerRecord
+	err = update.Scan(ctx, &row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ServerRecord{}, p.classifyServerUpdate(ctx, record)
 	}
-	return serverRecord(updated)
+	return serverResult("update DNS connection", row, err)
 }
 
-func (p *Pool) UpdateServerName(ctx context.Context, server ServerRecord) (ServerRecord, error) {
-	if server.EnvironmentID == uuid.Nil || server.ID == uuid.Nil {
+func (p *Pool) UpdateServerName(ctx context.Context, record ServerRecord) (ServerRecord, error) {
+	if record.EnvironmentID == uuid.Nil || record.ID == uuid.Nil {
 		return ServerRecord{}, ErrServerNotFound
 	}
-	updated, err := p.queries(ctx).UpdateServerName(ctx, sqlc.UpdateServerNameParams{
-		ID: uuidParam(server.ID), EnvironmentID: uuidParam(server.EnvironmentID), Name: server.Name,
-		UpdatedAt: timestamptz(server.UpdatedAt),
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return ServerRecord{}, ErrServerNotFound
-	}
+	var row ServerRecord
+	dbConn, err := p.queries(ctx)
 	if err != nil {
-		kind := ErrQuery
-		if isUniqueViolation(err) {
-			kind = ErrServerConflict
-		}
-		return ServerRecord{}, NewError("update DNS connection name", kind, err)
+		return ServerRecord{}, err
 	}
-	return serverRecord(updated)
+	err = p.serverUpdate(dbConn, record).Set("name = ?", record.Name).Scan(ctx, &row)
+	return serverResult("update DNS connection name", row, err)
 }
 
 func (p *Pool) classifyServerUpdate(ctx context.Context, server ServerRecord) error {
 	current, err := p.ServerByID(ctx, server.ID)
-	if errors.Is(err, ErrServerNotFound) || (err == nil && current.EnvironmentID != server.EnvironmentID) {
-		return ErrServerNotFound
-	}
 	if err != nil {
 		return err
+	}
+	if current.EnvironmentID != server.EnvironmentID {
+		return ErrServerNotFound
 	}
 	return ErrServerChanged
 }
 
-func (p *Pool) UpdateServerDiagnostics(ctx context.Context, server ServerRecord, expected ServerDiagnosticsRevision) (ServerRecord, error) {
-	if server.EnvironmentID == uuid.Nil || server.ID == uuid.Nil {
+func (p *Pool) UpdateServerDiagnostics(ctx context.Context, record ServerRecord, expected ServerDiagnosticsRevision) (ServerRecord, error) {
+	if record.EnvironmentID == uuid.Nil || record.ID == uuid.Nil {
 		return ServerRecord{}, ErrServerNotFound
 	}
-	updated, err := p.queries(ctx).UpdateServerDiagnostics(ctx, sqlc.UpdateServerDiagnosticsParams{
-		ID: uuidParam(server.ID), EnvironmentID: uuidParam(server.EnvironmentID),
-		DiscoveredDaemonType: nullableText(server.DiscoveredDaemonType), DiscoveredVersion: nullableText(server.DiscoveredVersion),
-		LastTestStatus: nullableText(server.LastTestStatus), LastTestCode: nullableText(server.LastTestCode),
-		LastTestedAt: nullableTimestamptz(server.LastTestedAt),
-		UpdatedAt:    timestamptz(server.UpdatedAt), ConfigurationUpdatedAt: timestamptz(expected.ConfigurationUpdatedAt),
-		MatchLastTestedAt: expected.MatchLastTestedAt, ExpectedLastTestedAt: nullableTimestamptz(expected.LastTestedAt),
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return ServerRecord{}, ErrServerChanged
-	}
+	dbConn, err := p.queries(ctx)
 	if err != nil {
-		return ServerRecord{}, &Error{Operation: "update DNS connection diagnostics", Kind: ErrQuery, cause: err}
+		return ServerRecord{}, err
 	}
-	return serverRecord(updated)
+	update := p.serverUpdate(dbConn, record).
+		Where("configuration_updated_at = ?", p.dbTime(expected.ConfigurationUpdatedAt)).
+		Set("discovered_daemon_type = ?", record.DiscoveredDaemonType).
+		Set("discovered_version = ?", record.DiscoveredVersion).
+		Set("last_test_status = ?", record.LastTestStatus).
+		Set("last_test_code = ?", record.LastTestCode).
+		Set("last_tested_at = ?", p.nullableDBTime(record.LastTestedAt))
+	if expected.MatchLastTestedAt {
+		if expected.LastTestedAt == nil {
+			update.Where("last_tested_at IS NULL")
+		} else {
+			update.Where("last_tested_at = ?", p.dbTime(*expected.LastTestedAt))
+		}
+	}
+	var row ServerRecord
+	if err := update.Scan(ctx, &row); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ServerRecord{}, ErrServerChanged
+		}
+		return ServerRecord{}, queryError("update DNS connection diagnostics", err)
+	}
+	return row, nil
 }
 
-func encodeServerStorage(server ServerRecord) ([]byte, []byte, error) {
-	if server.Settings == nil {
-		server.Settings = map[string]string{}
+func (p *Pool) serverUpdate(queries bun.IDB, record ServerRecord) *bun.UpdateQuery {
+	biggest := "greatest"
+	if p.engine == engineSQLite {
+		biggest = "max"
 	}
-	if server.EncryptedSecrets == nil {
-		server.EncryptedSecrets = map[string]ServerSecret{}
-	}
-	settings, err := json.Marshal(server.Settings)
-	if err != nil {
-		return nil, nil, NewError("encode DNS connection settings", ErrInvalidServer, err)
-	}
-	encrypted, err := json.Marshal(server.EncryptedSecrets)
-	if err != nil {
-		return nil, nil, NewError("encode DNS connection secrets", ErrInvalidServer, err)
-	}
-	return settings, encrypted, nil
+	return queries.NewUpdate().Model((*ServerRecord)(nil)).
+		Where("id = ? AND environment_id = ?", record.ID, record.EnvironmentID).
+		Set("updated_at = "+biggest+"(updated_at, ?)", p.dbTime(record.UpdatedAt)).
+		Returning("?Columns")
 }
 
-func serverRecord(value sqlc.IzenaServer) (ServerRecord, error) {
-	record := ServerRecord{
-		ID: uuidFromParam(value.ID), EnvironmentID: uuidFromParam(value.EnvironmentID), Name: value.Name,
-		ProviderID: value.ProviderID, TargetKey: value.TargetKey,
-		DiscoveredDaemonType: nullableString(value.DiscoveredDaemonType),
-		DiscoveredVersion:    nullableString(value.DiscoveredVersion), LastTestStatus: nullableString(value.LastTestStatus),
-		LastTestCode: nullableString(value.LastTestCode),
-		LastTestedAt: nullableTime(value.LastTestedAt), CreatedAt: value.CreatedAt.Time, UpdatedAt: value.UpdatedAt.Time, ConfigurationUpdatedAt: value.ConfigurationUpdatedAt.Time,
+func serverResult(operation string, row ServerRecord, err error) (ServerRecord, error) {
+	err = queryError(operation, err)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return ServerRecord{}, ErrServerNotFound
+	case isUniqueViolation(err):
+		return ServerRecord{}, NewError(operation, ErrServerConflict, err)
+	case err != nil:
+		return ServerRecord{}, err
+	default:
+		return row, nil
 	}
-	if err := json.Unmarshal(value.Settings, &record.Settings); err != nil {
-		return ServerRecord{}, NewError("decode DNS connection settings", ErrQuery, err)
+}
+
+func normalizeServerStorage(record *ServerRecord) {
+	if record.Settings == nil {
+		record.Settings = map[string]string{}
 	}
-	if err := json.Unmarshal(value.EncryptedSecrets, &record.EncryptedSecrets); err != nil {
-		return ServerRecord{}, NewError("decode DNS connection secrets", ErrQuery, err)
+	if record.EncryptedSecrets == nil {
+		record.EncryptedSecrets = map[string]ServerSecret{}
 	}
-	return record, nil
 }

@@ -5,60 +5,38 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgtype"
 )
 
-func uuidParam(value uuid.UUID) pgtype.UUID {
-	return pgtype.UUID{Bytes: value, Valid: true}
-}
+func isUniqueViolation(err error) bool { return errors.Is(err, ErrUnique) }
 
-func uuidFromParam(value pgtype.UUID) uuid.UUID {
-	if !value.Valid {
-		return uuid.Nil
+func storageTime(value time.Time) time.Time { return value.UTC().Truncate(time.Microsecond) }
+
+func optionalValue[T any](value *T) T {
+	if value != nil {
+		return *value
 	}
-	return uuid.UUID(value.Bytes)
+	var zero T
+	return zero
 }
 
-func isUniqueViolation(err error) bool {
-	var queryError *Error
-	if errors.As(err, &queryError) {
-		err = queryError.cause
-	}
-	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && pgErr.Code == "23505"
-}
-
-func timestamptz(value time.Time) pgtype.Timestamptz {
-	return pgtype.Timestamptz{Time: value.UTC(), Valid: true}
-}
-
-func nullableTimestamptz(value *time.Time) pgtype.Timestamptz {
-	if value == nil {
-		return pgtype.Timestamptz{}
-	}
-	return timestamptz(*value)
-}
-
-func nullableText(value *string) pgtype.Text {
-	if value == nil {
-		return pgtype.Text{}
-	}
-	return pgtype.Text{String: *value, Valid: true}
-}
-
-func nullableString(value pgtype.Text) *string {
-	if !value.Valid {
+func optionalUUID(value *uuid.UUID) *uuid.UUID {
+	if value != nil && *value == uuid.Nil {
 		return nil
 	}
-	result := value.String
-	return &result
+	return value
 }
 
-func nullableTime(value pgtype.Timestamptz) *time.Time {
-	if !value.Valid {
+func (p *Pool) dbTime(value time.Time) any {
+	value = storageTime(value)
+	if p.engine == engineSQLite {
+		return value.UnixMicro()
+	}
+	return value
+}
+
+func (p *Pool) nullableDBTime(value *time.Time) any {
+	if value == nil {
 		return nil
 	}
-	t := value.Time
-	return &t
+	return p.dbTime(*value)
 }

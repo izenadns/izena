@@ -2,12 +2,12 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/izenadns/izena/internal/db/sqlc"
-	"github.com/jackc/pgx/v5"
+	"github.com/uptrace/bun"
 )
 
 var (
@@ -23,88 +23,96 @@ type GroupRecord struct {
 	UpdatedAt   time.Time
 }
 
+type groupRow struct {
+	bun.BaseModel `bun:"table:groups,alias:g"`
+	GroupRecord
+}
+
 type GroupPage struct {
 	Items []GroupRecord
 	Total int64
 }
 
-func (p *Pool) CreateGroup(ctx context.Context, group GroupRecord) (GroupRecord, error) {
-	if group.ID == uuid.Nil {
+func (p *Pool) CreateGroup(ctx context.Context, record GroupRecord) (GroupRecord, error) {
+	if record.ID == uuid.Nil {
 		return GroupRecord{}, ErrGroupNotFound
 	}
-	created, err := p.queries(ctx).CreateGroup(ctx, sqlc.CreateGroupParams{
-		ID: uuidParam(group.ID), Name: group.Name, Description: group.Description,
-		CreatedAt: timestamptz(group.CreatedAt), UpdatedAt: timestamptz(group.UpdatedAt),
-	})
+	dbConn, err := p.queries(ctx)
 	if err != nil {
-		kind := ErrQuery
-		if isUniqueViolation(err) {
-			kind = ErrGroupConflict
-		}
-		return GroupRecord{}, &Error{Operation: "create group", Kind: kind, cause: err}
+		return GroupRecord{}, err
 	}
-	return groupRecord(created), nil
+	err = dbConn.NewInsert().Model(&groupRow{GroupRecord: record}).
+		Value("created_at", "?", p.dbTime(record.CreatedAt)).
+		Value("updated_at", "?", p.dbTime(record.UpdatedAt)).
+		Returning("?Columns").Scan(ctx, &record)
+	return groupResult("create group", record, err)
 }
 
 func (p *Pool) GroupByID(ctx context.Context, id uuid.UUID) (GroupRecord, error) {
 	if id == uuid.Nil {
 		return GroupRecord{}, ErrGroupNotFound
 	}
-	group, err := p.queries(ctx).GetGroupByID(ctx, uuidParam(id))
-	if errors.Is(err, pgx.ErrNoRows) {
-		return GroupRecord{}, ErrGroupNotFound
-	}
+	var record GroupRecord
+	dbConn, err := p.queries(ctx)
 	if err != nil {
-		return GroupRecord{}, &Error{Operation: "load group", Kind: ErrQuery, cause: err}
+		return GroupRecord{}, err
 	}
-	return groupRecord(group), nil
+	err = dbConn.NewSelect().Model((*groupRow)(nil)).Where("id = ?", id).Scan(ctx, &record)
+	return groupResult("load group", record, err)
 }
 
 func (p *Pool) ListGroups(ctx context.Context, search string, limit, offset int) (GroupPage, error) {
-	rows, err := p.queries(ctx).ListGroups(ctx, sqlc.ListGroupsParams{Column1: search, Limit: int32(limit), Offset: int32(offset)}) //nolint:gosec // service layer bounds pagination
+	dbConn, err := p.queries(ctx)
 	if err != nil {
-		return GroupPage{}, &Error{Operation: "list groups", Kind: ErrQuery, cause: err}
+		return GroupPage{}, err
 	}
-	items := make([]GroupRecord, 0, len(rows))
-	for _, row := range rows {
-		items = append(items, groupRecord(row))
-	}
-	total, err := p.queries(ctx).CountGroups(ctx, search)
+	query := p.matchAny(dbConn.NewSelect().Model((*groupRow)(nil)), search, "name", "description")
+	items := make([]GroupRecord, 0)
+	total, err := query.Order("created_at DESC", "id DESC").Limit(int64(limit)).Offset(int64(offset)).ScanAndCount(ctx, &items)
 	if err != nil {
-		return GroupPage{}, &Error{Operation: "count groups", Kind: ErrQuery, cause: err}
+		return GroupPage{}, queryError("list groups", err)
 	}
 	return GroupPage{Items: items, Total: total}, nil
 }
 
-func (p *Pool) UpdateGroup(ctx context.Context, group GroupRecord) (GroupRecord, error) {
-	updated, err := p.queries(ctx).UpdateGroup(ctx, sqlc.UpdateGroupParams{
-		ID: uuidParam(group.ID), Name: group.Name, Description: group.Description,
-		UpdatedAt: timestamptz(group.UpdatedAt),
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return GroupRecord{}, ErrGroupNotFound
-	}
+func (p *Pool) UpdateGroup(ctx context.Context, record GroupRecord) (GroupRecord, error) {
+	dbConn, err := p.queries(ctx)
 	if err != nil {
-		kind := ErrQuery
-		if isUniqueViolation(err) {
-			kind = ErrGroupConflict
-		}
-		return GroupRecord{}, &Error{Operation: "update group", Kind: kind, cause: err}
+		return GroupRecord{}, err
 	}
-	return groupRecord(updated), nil
+	err = dbConn.NewUpdate().Model((*groupRow)(nil)).
+		Set("name = ?", record.Name).Set("description = ?", record.Description).
+		Set("updated_at = ?", p.dbTime(record.UpdatedAt)).
+		Where("id = ?", record.ID).Returning("?Columns").Scan(ctx, &record)
+	return groupResult("update group", record, err)
 }
 
 func (p *Pool) DeleteGroup(ctx context.Context, id uuid.UUID) error {
-	deleted, err := p.queries(ctx).DeleteGroup(ctx, uuidParam(id))
+	dbConn, err := p.queries(ctx)
 	if err != nil {
-		return &Error{Operation: "delete group", Kind: ErrQuery, cause: err}
+		return err
 	}
-	if deleted == 0 {
+	result, err := dbConn.NewDelete().Model((*groupRow)(nil)).Where("id = ?", id).Exec(ctx)
+	if err != nil {
+		return queryError("delete group", err)
+	}
+	count, err := result.RowsAffected()
+	if err == nil && count == 0 {
 		return ErrGroupNotFound
 	}
-	return nil
+	return queryError("delete group", err)
 }
 
-func groupRecord(value sqlc.IzenaGroup) GroupRecord {
-	return GroupRecord{ID: uuidFromParam(value.ID), Name: value.Name, Description: value.Description, CreatedAt: value.CreatedAt.Time, UpdatedAt: value.UpdatedAt.Time}
+func groupResult(operation string, row GroupRecord, err error) (GroupRecord, error) {
+	if errors.Is(err, sql.ErrNoRows) {
+		return GroupRecord{}, ErrGroupNotFound
+	}
+	if err != nil {
+		err = queryError(operation, err)
+		if isUniqueViolation(err) {
+			err = NewError(operation, ErrGroupConflict, err)
+		}
+		return GroupRecord{}, err
+	}
+	return row, nil
 }

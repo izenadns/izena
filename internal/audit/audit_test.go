@@ -481,8 +481,7 @@ func TestWriterKeepsReferencesAndSnapshotsWithinRequestedEnvironment(t *testing.
 	}
 }
 
-func (*memoryStore) Begin(context.Context) (*db.Transaction, error) { return nil, ErrAuditUnavailable }
-func (*memoryStore) BeginWithAdvisoryLock(context.Context, int64) (*db.Transaction, error) {
+func (*memoryStore) BeginLocked(context.Context, int64) (*db.Transaction, error) {
 	return nil, ErrAuditUnavailable
 }
 

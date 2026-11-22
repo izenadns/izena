@@ -8,15 +8,16 @@ import (
 	"net/http"
 	"sync"
 
+	"github.com/izenadns/izena/internal/locking"
+
 	dexserver "github.com/dexidp/dex/server"
 	"github.com/izenadns/izena/internal/config"
-	"github.com/izenadns/izena/internal/db/migrations"
 )
 
 // StartupLocker serializes stateful issuer initialization across replicas.
 // db.Pool implements this interface with the shared PostgreSQL advisory lock.
 type StartupLocker interface {
-	WithAdvisoryLock(context.Context, int64, func(context.Context) error) error
+	WithLock(context.Context, int64, func(context.Context) error) error
 }
 
 // Runtime owns the embedded Dex server and its internal OIDC client. Dex types
@@ -88,7 +89,7 @@ func (i *Runtime) Start(ctx context.Context) error {
 	}
 	startupContext, cancel := context.WithTimeout(ctx, i.storage.startupTimeout)
 	defer cancel()
-	err := i.locker.WithAdvisoryLock(startupContext, migrations.AdvisoryLockKey, func(lockContext context.Context) error {
+	err := i.locker.WithLock(startupContext, locking.MembershipMutationLockKey, func(lockContext context.Context) error {
 		if err := i.storage.start(lockContext); err != nil {
 			return err
 		}

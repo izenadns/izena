@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"os"
 	"testing"
 	"time"
 
@@ -14,15 +15,15 @@ import (
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/db/migrations"
+
 	"github.com/izenadns/izena/internal/environment"
 	"github.com/izenadns/izena/internal/identity"
 	"github.com/izenadns/izena/internal/locking"
 )
 
-func TestUserLifecycleUsesPostgreSQLAndOpenFGA(t *testing.T) {
+func TestUserLifecycleUsesDatabaseAndOpenFGA(t *testing.T) {
 	ctx := context.Background()
-	databaseURL := integrationDatabaseURL(t)
+	databaseURL := os.Getenv("IZENA_TEST_DATABASE_URL")
 	projectPool, err := db.NewPool(databaseURL, config.DatabaseConfig{
 		MaxConns: 4, MinConns: 1, ConnMaxLifetime: time.Minute, ConnMaxIdleTime: time.Minute,
 		StartupTimeout: 20 * time.Second, QueryTimeout: 5 * time.Second,
@@ -34,7 +35,7 @@ func TestUserLifecycleUsesPostgreSQLAndOpenFGA(t *testing.T) {
 		t.Fatalf("projectPool.Start() error = %v", err)
 	}
 	t.Cleanup(func() { _ = projectPool.Close(ctx) })
-	if err := migrations.NewRunnerWithTimeout(projectPool, 20*time.Second).Run(ctx); err != nil {
+	if err := projectPool.Migrate(ctx); err != nil {
 		t.Fatalf("project migrations error = %v", err)
 	}
 
@@ -56,9 +57,9 @@ func TestUserLifecycleUsesPostgreSQLAndOpenFGA(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	locker, err := locking.NewPostgresLocker(projectPool)
+	locker, err := locking.NewMutationLocker(projectPool)
 	if err != nil {
-		t.Fatalf("NewPostgresLocker() error = %v", err)
+		t.Fatalf("NewMutationLocker() error = %v", err)
 	}
 	credentials := &lifecycleTestCredentials{sessions: projectPool}
 	newService := func(locker locking.Locker, credentials *lifecycleTestCredentials) *identity.UserService {
@@ -223,7 +224,7 @@ func TestUserLifecycleUsesPostgreSQLAndOpenFGA(t *testing.T) {
 	}
 
 	t.Run("cleanup excludes a competing lifecycle request", func(t *testing.T) {
-		secondLocker, err := locking.NewPostgresLocker(projectPool)
+		secondLocker, err := locking.NewMutationLocker(projectPool)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -271,7 +272,7 @@ func TestUserLifecycleUsesPostgreSQLAndOpenFGA(t *testing.T) {
 		secondCredentials.before = func(context.Context) error { called = true; return nil }
 		_, err = secondService.Enable(waitContext, actor, firstUser)
 		if !errors.Is(err, context.DeadlineExceeded) || called {
-			t.Fatal("competing enable escaped the PostgreSQL lifecycle lock")
+			t.Fatal("competing enable escaped the database lifecycle lock")
 		}
 		if current, err := projectPool.UserByID(ctx, firstUser); err != nil || current.Status != "disabled" {
 			t.Fatal("competing enable changed the disabled projection")
@@ -365,7 +366,7 @@ func TestUserLifecycleUsesPostgreSQLAndOpenFGA(t *testing.T) {
 }
 
 // This test uses external identities; local password behavior is covered with Dex
-// in users_integration_test.go. Session revocation still uses real PostgreSQL.
+// in users_integration_test.go. Session revocation still uses the real database.
 type lifecycleTestCredentials struct {
 	identity.PasswordManager
 	sessions *db.Pool

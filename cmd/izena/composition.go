@@ -16,7 +16,7 @@ import (
 	"github.com/izenadns/izena/internal/config"
 	connectorhost "github.com/izenadns/izena/internal/connector"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/db/migrations"
+
 	"github.com/izenadns/izena/internal/dns"
 	"github.com/izenadns/izena/internal/environment"
 	"github.com/izenadns/izena/internal/group"
@@ -53,12 +53,11 @@ func newDependencies(cfg *config.Config, ctx context.Context, metrics *observabi
 			return observability.DBPoolStats{Acquired: float64(stats.Acquired), Idle: float64(stats.Idle)}
 		})
 	}
-	projectMigrations := migrations.NewRunnerWithTimeout(pool, cfg.Database.StartupTimeout)
-	masterKey, err := cfg.EncryptionMasterKey()
+	dexStorage, err := dex.NewStorage(cfg.DatabaseURL(), cfg.Database.StartupTimeout, logger)
 	if err != nil {
 		return app.Dependencies{}, err
 	}
-	dexStorage, err := dex.NewStorage(cfg.DatabaseURL(), cfg.Database.StartupTimeout, logger)
+	masterKey, err := cfg.EncryptionMasterKey()
 	if err != nil {
 		return app.Dependencies{}, err
 	}
@@ -96,7 +95,7 @@ func newDependencies(cfg *config.Config, ctx context.Context, metrics *observabi
 		return app.Dependencies{}, err
 	}
 	infrastructure := []app.Component{
-		pool, projectMigrations, authorization,
+		migratedDatabase{pool}, authorization,
 		identityProviderRegistrar{pool: pool, providers: providerConnectors}, authentication,
 	}
 	bundledProviders := make([]connector.Provider, 0, len(bundled))
@@ -129,7 +128,7 @@ func newDependencies(cfg *config.Config, ctx context.Context, metrics *observabi
 			if err != nil {
 				return app.Services{}, err
 			}
-			membershipLocker, err := locking.NewPostgresLocker(pool)
+			membershipLocker, err := locking.NewMutationLocker(pool)
 			if err != nil {
 				return app.Services{}, err
 			}
@@ -289,4 +288,14 @@ func newDependencyReadiness(database readinessPinger, authorization, authenticat
 		}
 		return nil
 	})
+}
+
+// migratedDatabase prepares Izena storage before Dex or OpenFGA starts.
+type migratedDatabase struct{ *db.Pool }
+
+func (d migratedDatabase) Start(ctx context.Context) error {
+	if err := d.Pool.Start(ctx); err != nil {
+		return err
+	}
+	return d.Migrate(ctx)
 }

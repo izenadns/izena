@@ -7,33 +7,18 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/db/migrations"
-	"github.com/jackc/pgx/v5/pgtype"
 )
 
 func TestServerPersistenceRejectsStaleWritesAndPaginatesHealth(t *testing.T) {
-	ctx := context.Background()
-	p, err := db.NewPool(integrationDatabaseURL(t), config.DatabaseConfig{
-		MaxConns: 4, MinConns: 1, ConnMaxLifetime: time.Minute, ConnMaxIdleTime: time.Minute,
-		StartupTimeout: 20 * time.Second, QueryTimeout: 5 * time.Second,
-	})
-	if err != nil {
-		t.Fatalf("NewPool() error = %v", err)
-	}
-	if err := p.Start(ctx); err != nil {
-		t.Fatalf("Start() error = %v", err)
-	}
-	t.Cleanup(func() { _ = p.Close(ctx) })
-	if err := migrations.NewRunnerWithTimeout(p, 20*time.Second).Run(ctx); err != nil {
-		t.Fatalf("migrations.Run() error = %v", err)
-	}
+	p := startRepositoryPool(t, os.Getenv("IZENA_TEST_DATABASE_URL"))
+	ctx := context.WithoutCancel(t.Context())
 
 	environmentID := uuid.New()
 	environmentCreatedAt := time.Now().UTC()
@@ -210,11 +195,17 @@ func TestServerPersistenceRejectsStaleWritesAndPaginatesHealth(t *testing.T) {
 		t.Fatalf("ListServersByEnvironment() = %d items, total %d, %v", len(items), total, err)
 	}
 	second := created
-	second.ID, second.Name = uuid.New(), "second health page connection"
+	second.ID, second.Name = uuid.New(), "Second health page connection"
 	if _, err := p.CreateServer(ctx, second); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = p.DeleteServer(ctx, environmentID, second.ID) })
+	for offset, want := range []uuid.UUID{second.ID, serverID} {
+		items, total, err = p.ListServersByEnvironment(ctx, environmentID, nil, 1, offset)
+		if err != nil || total != 2 || len(items) != 1 || items[0].ID != want {
+			t.Fatalf("server page at offset %d = %v, total %d, %v; want server %s", offset, items, total, err, want)
+		}
+	}
 	allowedIDs := []uuid.UUID{second.ID, uuid.New()}
 	items, total, err = p.ListServersByEnvironment(ctx, environmentID, allowedIDs, 1, 0)
 	if err != nil || len(items) != 1 || items[0].ID != second.ID || total != 1 {
@@ -234,7 +225,7 @@ func TestServerPersistenceRejectsStaleWritesAndPaginatesHealth(t *testing.T) {
 		if pageNumber > 10000 {
 			t.Fatal("health keyset listing failed to terminate")
 		}
-		page, err := p.ListServerHealthBatch(ctx, cursor, 2)
+		page, err := p.ListServerBatch(ctx, cursor, 2)
 		if err != nil || len(page) > 2 {
 			t.Fatalf("health keyset page size = %d, error = %v", len(page), err)
 		}
@@ -252,13 +243,18 @@ func TestServerPersistenceRejectsStaleWritesAndPaginatesHealth(t *testing.T) {
 		t.Fatal("health keyset listing skipped a configured connection")
 	}
 	for _, limit := range []int{0, 129} {
-		if _, err := p.ListServerHealthBatch(ctx, uuid.Nil, limit); !errors.Is(err, db.ErrInvalidServer) {
+		if _, err := p.ListServerBatch(ctx, uuid.Nil, limit); !errors.Is(err, db.ErrInvalidServer) {
 			t.Fatalf("unbounded health page accepted: %v", err)
 		}
 	}
-	auditID := uuid.New()
 	actorID := uuid.New()
-	if _, err := p.Exec(ctx, `insert into izena.audit_events (id, environment_id, actor_kind, actor_id, action, resource_type, resource_id, server_id, status, request_id, details, created_at, completed_at) values ($1, $2, 'user', $3, 'server.detach', 'server', $4, $5, 'succeeded', $6, $7::jsonb, $8, $9)`, auditID, environmentID, actorID, serverID.String(), serverID, uuid.NewString(), `{"server_name":"primary"}`, now, now.Add(time.Second)); err != nil {
+	complete := now.Add(time.Second)
+	if _, err := p.CreateAuditEvent(ctx, db.AuditEventRecord{
+		ID: uuid.New(), EnvironmentID: &environmentID, ActorKind: "user", ActorID: &actorID,
+		Action: "server.detach", ResourceType: "server", ServerID: &serverID,
+		Status: "succeeded", RequestID: uuid.NewString(), Details: []byte(`{"server_name":"primary"}`),
+		CreatedAt: now, CompletedAt: &complete,
+	}); err != nil {
 		t.Fatalf("insert audit event: %v", err)
 	}
 	if err := p.DeleteServer(ctx, environmentID, serverID); err != nil {
@@ -267,12 +263,11 @@ func TestServerPersistenceRejectsStaleWritesAndPaginatesHealth(t *testing.T) {
 	if _, err := p.ServerByID(ctx, serverID); err != db.ErrServerNotFound {
 		t.Fatalf("ServerByID(after delete) error = %v, want not found", err)
 	}
-	var detachedServer pgtype.UUID
-	var details []byte
-	if err := p.QueryRow(ctx, "select server_id, details from izena.audit_events where id = $1", auditID).Scan(&detachedServer, &details); err != nil {
+	events, err := p.ListAuditEvents(ctx, db.AuditEventFilter{ActorID: &actorID, Limit: 1})
+	if err != nil || len(events) != 1 {
 		t.Fatalf("read audit event after detach: %v", err)
 	}
-	if !detachedServer.Valid || uuid.UUID(detachedServer.Bytes) != serverID || !strings.Contains(string(details), "server_name") {
-		t.Fatalf("audit event after detach = server reference %v, details %q; want original server identifier and name retained", detachedServer, details)
+	if events[0].ServerID == nil || *events[0].ServerID != serverID || !strings.Contains(string(events[0].Details), "server_name") {
+		t.Fatal("audit event lost the historical server identifier or name")
 	}
 }

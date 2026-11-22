@@ -6,7 +6,7 @@ import (
 	"errors"
 )
 
-// MembershipMutationLockKey is the stable PostgreSQL advisory-lock key for
+// MembershipMutationLockKey is the stable coordination key for
 // all identity, membership, environment-grant, and global-admin mutations.
 const MembershipMutationLockKey int64 = 0x495A454E41
 
@@ -16,27 +16,27 @@ type Locker interface {
 	Lock(context.Context, func(context.Context) error) error
 }
 
-type advisoryLocker interface {
-	WithAdvisoryLock(context.Context, int64, func(context.Context) error) error
+type keyedLocker interface {
+	WithLock(context.Context, int64, func(context.Context) error) error
 }
 
-// PostgresLocker serializes application identity and grant mutations across replicas.
-type PostgresLocker struct {
-	locker advisoryLocker
+// MutationLocker serializes application identity and grant mutations.
+type MutationLocker struct {
+	locker keyedLocker
 }
 
-func NewPostgresLocker(locker advisoryLocker) (*PostgresLocker, error) {
+func NewMutationLocker(locker keyedLocker) (*MutationLocker, error) {
 	if locker == nil {
 		return nil, ErrInvalidLock
 	}
-	return &PostgresLocker{locker: locker}, nil
+	return &MutationLocker{locker: locker}, nil
 }
 
-func (l *PostgresLocker) Lock(ctx context.Context, fn func(context.Context) error) error {
+func (l *MutationLocker) Lock(ctx context.Context, fn func(context.Context) error) error {
 	if fn == nil {
 		return ErrInvalidLock
 	}
-	return l.locker.WithAdvisoryLock(ctx, MembershipMutationLockKey, func(ctx context.Context) error {
+	return l.locker.WithLock(ctx, MembershipMutationLockKey, func(ctx context.Context) error {
 		return fn(WithMutationLock(ctx))
 	})
 }

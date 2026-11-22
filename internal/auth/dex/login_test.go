@@ -83,7 +83,7 @@ func (s *countingPasswordStorage) GetPassword(ctx context.Context, email string)
 	return s.Storage.GetPassword(ctx, email)
 }
 
-func (l *localLoginLocker) WithAdvisoryLock(ctx context.Context, key int64, fn func(context.Context) error) error {
+func (l *localLoginLocker) WithLock(ctx context.Context, key int64, fn func(context.Context) error) error {
 	if key != locking.MembershipMutationLockKey {
 		return ErrInvalidIdentity
 	}

@@ -29,7 +29,7 @@ import (
 
 type memoryLocker struct{}
 
-func (memoryLocker) WithAdvisoryLock(ctx context.Context, _ int64, fn func(context.Context) error) error {
+func (memoryLocker) WithLock(ctx context.Context, _ int64, fn func(context.Context) error) error {
 	return fn(ctx)
 }
 

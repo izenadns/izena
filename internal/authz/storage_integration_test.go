@@ -8,38 +8,32 @@ import (
 	"testing"
 	"time"
 
-	"github.com/izenadns/izena/internal/db/migrations"
+	"github.com/izenadns/izena/internal/locking"
 )
 
-func integrationDatabaseURL(t *testing.T) string {
-	t.Helper()
+func TestAtomicBudgetSupportsMaximumAdministrativeReplacements(t *testing.T) {
 	databaseURL := os.Getenv("IZENA_TEST_DATABASE_URL")
-	if databaseURL == "" {
-		t.Fatal("IZENA_TEST_DATABASE_URL is required")
-	}
-	return databaseURL
-}
-
-func TestPostgresAtomicBudgetSupportsMaximumAdministrativeReplacements(t *testing.T) {
-	databaseURL := integrationDatabaseURL(t)
 	pool := integrationPool(t, databaseURL)
+	runtime, err := NewRuntime(pool, databaseURL, 20*time.Second, activeTestPrincipals{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	var runtime *Storage
-	err := pool.WithAdvisoryLock(ctx, migrations.AdvisoryLockKey, func(lockContext context.Context) error {
+	var storage *Storage
+	if err := pool.WithLock(ctx, locking.MembershipMutationLockKey, func(ctx context.Context) error {
 		var err error
-		runtime, err = openPostgresStorage(lockContext, t.Context(), databaseURL, 20*time.Second)
+		storage, err = runtime.openStorage(ctx, t.Context())
 		return err
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(storage.close)
+	state, err := bootstrap(t.Context(), storage, newMemoryState())
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(runtime.close)
-	state, err := bootstrap(t.Context(), runtime, newMemoryState())
-	if err != nil {
-		t.Fatal(err)
-	}
-	adapter, err := NewRelationshipAdapter(runtime, state, activeTestPrincipals{}, testServerParents(nil).lookup, testEnvironmentExists)
+	adapter, err := NewRelationshipAdapter(storage, state, activeTestPrincipals{}, testServerParents(nil).lookup, testEnvironmentExists)
 	if err != nil {
 		t.Fatal(err)
 	}

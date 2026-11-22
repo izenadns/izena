@@ -8,11 +8,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/izenadns/izena/internal/locking"
+
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/db/migrations"
+
 	"github.com/izenadns/izena/internal/environment"
 	"github.com/izenadns/izena/internal/serviceaccount"
 )
@@ -47,7 +49,7 @@ type RelationshipProvisioner interface {
 }
 
 type BootstrapLocker interface {
-	WithAdvisoryLock(context.Context, int64, func(context.Context) error) error
+	WithLock(context.Context, int64, func(context.Context) error) error
 }
 
 // Bootstrapper creates the first system administrator, default environment and
@@ -113,7 +115,7 @@ func (b *Bootstrapper) Start(ctx context.Context) error {
 	if err := startupCtx.Err(); err != nil {
 		return errors.Join(ErrBootstrapFailed, err)
 	}
-	if err := b.locker.WithAdvisoryLock(startupCtx, migrations.AdvisoryLockKey, b.runLocked); err != nil {
+	if err := b.locker.WithLock(startupCtx, locking.MembershipMutationLockKey, b.runLocked); err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return errors.Join(ErrBootstrapFailed, err)
 		}

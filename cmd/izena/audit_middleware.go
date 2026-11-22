@@ -131,13 +131,7 @@ func strictAuditMiddleware(writer *audit.Writer) api.StrictMiddlewareFunc {
 			if !policy.Transactional {
 				return strictAuditStandalone(writer, next, ctx, response, request, value, input)
 			}
-			beginTransaction := writer.BeginTransaction
-			if policy.RequiresMutationLock {
-				beginTransaction = func(beginContext context.Context) (*db.Transaction, error) {
-					return writer.BeginTransactionWithAdvisoryLock(beginContext, locking.MembershipMutationLockKey)
-				}
-			}
-			tx, err := beginTransaction(ctx)
+			tx, err := writer.BeginLockedTransaction(ctx, locking.MembershipMutationLockKey)
 			if err != nil {
 				recordAuditFailure(ctx, writer, input, "audit_unavailable")
 				return nil, err

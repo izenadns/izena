@@ -5,31 +5,17 @@ package db_test
 import (
 	"context"
 	"errors"
+	"os"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/db/migrations"
 )
 
 func TestOwnerCredentialDisablePreservesOtherOwnersAndExistingState(t *testing.T) {
-	ctx := context.Background()
-	p, err := db.NewPool(integrationDatabaseURL(t), config.DatabaseConfig{
-		MaxConns: 2, MinConns: 1, ConnMaxLifetime: time.Minute, ConnMaxIdleTime: time.Minute,
-		StartupTimeout: 20 * time.Second, QueryTimeout: 5 * time.Second,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := p.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = p.Close(ctx) })
-	if err := migrations.NewRunnerWithTimeout(p, 20*time.Second).Run(ctx); err != nil {
-		t.Fatal(err)
-	}
+	p := startRepositoryPool(t, os.Getenv("IZENA_TEST_DATABASE_URL"))
+	ctx := context.WithoutCancel(t.Context())
 
 	ownerID, otherID := uuid.New(), uuid.New()
 	now := time.Now().UTC().Truncate(time.Microsecond)

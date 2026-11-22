@@ -4,20 +4,19 @@ package authz
 
 import (
 	"context"
+	"os"
 	"testing"
 	"time"
 
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/db/migrations"
 )
 
-func TestPostgresBootstrapPersistsAndReusesModelState(t *testing.T) {
-	databaseURL := integrationDatabaseURL(t)
+func TestBootstrapPersistsAndReusesModelState(t *testing.T) {
+	databaseURL := os.Getenv("IZENA_TEST_DATABASE_URL")
 	projectPool := integrationPool(t, databaseURL)
 
-	runner := migrations.NewRunnerWithTimeout(projectPool, 20*time.Second)
-	if err := runner.Run(context.Background()); err != nil {
+	if err := projectPool.Migrate(context.Background()); err != nil {
 		t.Fatalf("project migrations error = %v", err)
 	}
 	firstRuntime, err := NewRuntime(projectPool, databaseURL, 20*time.Second, activeTestPrincipals{})

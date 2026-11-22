@@ -27,7 +27,7 @@ var ErrInvalidHealthMonitor = errors.New("invalid DNS server health monitor")
 // ServerLister is the internal persistence boundary used by the diagnostics
 // monitor. Environment-scoped HTTP listing remains owned by Store.List.
 type ServerLister interface {
-	ListServerHealthBatch(context.Context, uuid.UUID, int) ([]db.ServerRecord, error)
+	ListServerBatch(context.Context, uuid.UUID, int) ([]db.ServerRecord, error)
 }
 
 // HealthMonitor periodically probes every configured server and persists only
@@ -123,7 +123,7 @@ func (m *HealthMonitor) run(ctx context.Context, done chan struct{}) {
 func (m *HealthMonitor) checkOnce(ctx context.Context) bool {
 	sweepContext, cancel := context.WithTimeout(ctx, m.options.SweepTimeout)
 	defer cancel()
-	servers, err := m.lister.ListServerHealthBatch(sweepContext, m.cursor, healthBatchSize)
+	servers, err := m.lister.ListServerBatch(sweepContext, m.cursor, healthBatchSize)
 	if err != nil {
 		if ctx.Err() == nil {
 			slog.Default().Warn("DNS connection health check listing failed")

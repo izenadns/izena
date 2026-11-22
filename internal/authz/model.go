@@ -41,7 +41,7 @@ type ModelState struct {
 }
 
 // bootstrap creates or reuses the OpenFGA store and policy model while
-// Runtime.Start holds the shared PostgreSQL startup lock.
+// Runtime.Start holds the shared startup lock.
 func bootstrap(ctx context.Context, runtime *Storage, state StateStore) (ModelState, error) {
 	if runtime == nil || runtime.server == nil || state == nil {
 		return ModelState{}, ErrBootstrap

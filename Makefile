@@ -1,6 +1,7 @@
 .DEFAULT_GOAL := help
 
 GO_PACKAGES := ./api ./cmd/... ./internal/...
+GO_SOURCE_DIRS := api cmd internal
 
 BUILD_DATE ?= unknown
 COMMIT ?= unknown
@@ -20,16 +21,15 @@ RELEASE_ARTIFACTS := \
 SHA256 := $(shell command -v sha256sum 2>/dev/null || printf 'shasum -a 256')
 
 DEV_TUI ?= true
-PDNS_VERSION ?= 5.0
-export DEV_TUI PDNS_VERSION
+export DEV_TUI PDNS_VERSION DB_ENGINE
 
 .PHONY: help bootstrap generate generate-check
 .PHONY: fmt fmt-backend fmt-frontend fmt-check fmt-check-backend fmt-check-frontend
 .PHONY: lint lint-backend lint-frontend security security-backend security-frontend
 .PHONY: module-check
-.PHONY: test test-backend test-frontend test-integration test-e2e playwright-install
+.PHONY: test test-backend test-frontend test-dev test-integration test-e2e playwright-install
 .PHONY: build build-web image prepare-connectors release-checksums
-.PHONY: ci dev dev-api dev-web dev-seed migration
+.PHONY: ci dev dev-api dev-web dev-seed
 
 help: ## Show the canonical repository commands.
 	@awk 'BEGIN {FS = ":.*## "; print "Izena development commands:"} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-18s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -41,20 +41,19 @@ bootstrap: ## Check toolchains and install locked frontend dependencies.
 	@pnpm_version="$$(pnpm --version)"; test "$$pnpm_version" = 12.18.0 || { echo "pnpm 12.18.0 is required (found $$pnpm_version)" >&2; exit 1; }
 	@pnpm --dir web install --frozen-lockfile
 
-generate: ## Regenerate committed API and database types.
+generate: ## Regenerate committed API types.
 	@go tool oapi-codegen --config api/oapi-codegen.yaml api/openapi.yaml
-	@go tool sqlc generate
 	@pnpm --dir web exec orval
 	@gofmt -w internal/api/openapi.gen.go
 
 generate-check: ## Regenerate sources and fail when committed output is stale.
 	@$(MAKE) generate
-	@git diff --exit-code HEAD -- api/openapi.yaml api/oapi-codegen.yaml internal/api internal/db/sqlc web/src/lib/api/openapi.gen.ts
+	@git diff --exit-code HEAD -- api/openapi.yaml api/oapi-codegen.yaml internal/api web/src/lib/api/openapi.gen.ts
 
 fmt: fmt-backend fmt-frontend ## Format Go and frontend source files.
 
 fmt-backend: ## Format Go source files.
-	@go tool goimports -w api cmd internal
+	@go tool goimports -w $(GO_SOURCE_DIRS)
 
 fmt-frontend: ## Format frontend source files.
 	@pnpm --dir web format
@@ -62,7 +61,7 @@ fmt-frontend: ## Format frontend source files.
 fmt-check: fmt-check-backend fmt-check-frontend ## Fail when Go or frontend source is not formatted.
 
 fmt-check-backend: ## Fail when Go source is not formatted.
-	@unformatted="$$(go tool goimports -l api cmd internal)" || exit $$?; \
+	@unformatted="$$(go tool goimports -l $(GO_SOURCE_DIRS))" || exit $$?; \
 	test -z "$$unformatted" || { printf 'Run make fmt-backend for:\n%s\n' "$$unformatted" >&2; exit 1; }
 
 fmt-check-frontend: ## Fail when frontend source is not formatted.
@@ -89,7 +88,7 @@ security-frontend: ## Scan frontend dependencies for known vulnerabilities.
 module-check: ## Check standalone module dependencies.
 	@GOWORK=off go mod tidy -diff
 
-test: test-backend test-frontend ## Run infrastructure-free unit tests.
+test: test-backend test-frontend test-dev ## Run infrastructure-free unit tests.
 
 test-backend: prepare-connectors ## Run Go unit tests with the race detector.
 	@go test -race $(GO_PACKAGES)
@@ -97,9 +96,11 @@ test-backend: prepare-connectors ## Run Go unit tests with the race detector.
 test-frontend: ## Run frontend unit tests.
 	@pnpm --dir web test
 
-# Serialize tests that share a disposable PowerDNS server.
-test-integration: prepare-connectors ## Run integration tests without starting Docker implicitly.
-	@go test -p 1 -tags=integration ./cmd/... ./internal/...
+test-dev: ## Run development script tests.
+	@python3 -B -m unittest discover -s dev/session -p '*_test.py'
+
+test-integration: prepare-connectors ## Run integration tests with disposable fixtures (DB_ENGINE=postgresql or sqlite).
+	@sh dev/test-integration.sh
 
 test-e2e: ## Run browser interaction tests with stubbed API responses.
 	@pnpm --dir web test:e2e
@@ -171,8 +172,8 @@ image: ## Build the production container image.
 
 ci: fmt-check lint security module-check generate-check test test-e2e ## Run the repository checks currently available in CI.
 
-dev: ## Start the complete development stack in a TUI (PDNS_VERSION=5.0 or 5.1).
-	@./dev/environment.sh
+dev: ## Configure and start the development environment.
+	@./dev/session/start.sh
 
 dev-api: ## Run the Go API with automatic rebuild and restart.
 	@go tool air -c dev/air.toml
@@ -181,8 +182,4 @@ dev-web: ## Run the browser client with Vite HMR.
 	@pnpm --dir web dev --port "$${IZENA_WEB_PORT:-5173}" --strictPort
 
 dev-seed: ## Populate the running development session with optional demo data.
-	@./dev/seed.py
-
-migration: ## Create a migration (NAME=snake_case_name).
-	@test -n "$(NAME)" || { echo 'NAME is required' >&2; exit 2; }
-	@go tool tern new --migrations internal/db/migrations "$(NAME)"
+	@python3 -B dev/session/seed.py

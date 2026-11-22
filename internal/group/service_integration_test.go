@@ -16,19 +16,16 @@ import (
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/db/migrations"
+
 	"github.com/izenadns/izena/internal/environment"
 	"github.com/izenadns/izena/internal/group"
 	"github.com/izenadns/izena/internal/identity"
 	"github.com/izenadns/izena/internal/locking"
 )
 
-func TestGroupLifecycleUsesPostgreSQLAndOpenFGA(t *testing.T) {
+func TestGroupLifecycleUsesDatabaseAndOpenFGA(t *testing.T) {
 	ctx := t.Context()
 	databaseURL := os.Getenv("IZENA_TEST_DATABASE_URL")
-	if databaseURL == "" {
-		t.Fatal("IZENA_TEST_DATABASE_URL is required")
-	}
 	pool, err := db.NewPool(databaseURL, config.DatabaseConfig{MaxConns: 4, MinConns: 1, ConnMaxLifetime: time.Minute, ConnMaxIdleTime: time.Minute, StartupTimeout: 20 * time.Second, QueryTimeout: 5 * time.Second})
 	if err != nil {
 		t.Fatal(err)
@@ -37,7 +34,7 @@ func TestGroupLifecycleUsesPostgreSQLAndOpenFGA(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = pool.Close(context.Background()) })
-	if err := migrations.NewRunnerWithTimeout(pool, 20*time.Second).Run(ctx); err != nil {
+	if err := pool.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
 	directory, err := identity.NewDirectory(pool, []identity.Provider{{ID: "local", Kind: "local"}})
@@ -61,7 +58,7 @@ func TestGroupLifecycleUsesPostgreSQLAndOpenFGA(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	locker, err := locking.NewPostgresLocker(pool)
+	locker, err := locking.NewMutationLocker(pool)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 	"time"
 
@@ -18,7 +19,7 @@ import (
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/db/migrations"
+
 	"github.com/izenadns/izena/internal/identity"
 	"github.com/izenadns/izena/internal/locking"
 	"github.com/izenadns/izena/internal/serviceaccount"
@@ -42,9 +43,9 @@ func (r interruptedMachineRevocation) RevokeMachineCredential(context.Context, u
 	return r.err
 }
 
-func TestPersonalCredentialsUseRealDexOpenFGAAndPostgres(t *testing.T) {
+func TestPersonalCredentialsUseRealDexAndOpenFGA(t *testing.T) {
+	dsn := os.Getenv("IZENA_TEST_DATABASE_URL")
 	ctx := t.Context()
-	dsn := mainIntegrationDatabaseURL(t)
 	pool, err := db.NewPool(dsn, config.DatabaseConfig{MaxConns: 4, MinConns: 1, StartupTimeout: 20 * time.Second, QueryTimeout: 5 * time.Second, ConnMaxLifetime: time.Minute, ConnMaxIdleTime: time.Minute})
 	if err != nil {
 		t.Fatal(err)
@@ -53,7 +54,7 @@ func TestPersonalCredentialsUseRealDexOpenFGAAndPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = pool.Close(context.Background()) })
-	if err := migrations.NewRunnerWithTimeout(pool, 20*time.Second).Run(ctx); err != nil {
+	if err := pool.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
 	directory, err := identity.NewDirectory(pool, []identity.Provider{{ID: "local", Kind: "local"}})
@@ -116,7 +117,7 @@ func TestPersonalCredentialsUseRealDexOpenFGAAndPostgres(t *testing.T) {
 	if err := authorization.Ensure(ctx, owner, authz.RelationOperator, resource); err != nil {
 		t.Fatal(err)
 	}
-	locker, err := locking.NewPostgresLocker(pool)
+	locker, err := locking.NewMutationLocker(pool)
 	if err != nil {
 		t.Fatal(err)
 	}
