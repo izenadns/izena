@@ -2,7 +2,6 @@ package observability
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -37,12 +36,7 @@ func TestLivenessIsIndependentOfReadiness(t *testing.T) {
 
 func TestReadinessChecksRequiredDependenciesAfterStartup(t *testing.T) {
 	available := false
-	readiness := NewReadiness(func(context.Context) error {
-		if !available {
-			return errors.New("database unavailable")
-		}
-		return nil
-	})
+	readiness := NewReadiness(func(context.Context) bool { return true }, func(context.Context) bool { return available })
 	readiness.SetReady()
 	recorder := httptest.NewRecorder()
 	readiness.Handler().ServeHTTP(recorder, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/health/ready", nil))

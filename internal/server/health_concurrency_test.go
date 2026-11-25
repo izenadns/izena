@@ -50,7 +50,7 @@ func newHealthFixture(t *testing.T, count int) (*Service, *concurrentHealthStore
 	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{})
 	records := make([]db.ServerRecord, 0, count)
 	for index := range count {
-		created, err := service.Create(context.Background(), authz.User("user"), uuid.New(), powerDNSCreate(uuid.NewString(), "https://dns.example.test", "localhost", "request-only-value"))
+		created, err := service.Create(context.Background(), authz.User(uuid.New()), uuid.New(), powerDNSCreate(uuid.NewString(), "https://dns.example.test", "localhost", "request-only-value"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -225,7 +225,7 @@ func TestHealthMonitorCloseCancelsAllWorkersWithoutPublishingFailures(t *testing
 func TestStaleBackgroundProbeDoesNotUndoANewerSuccessfulRecheck(t *testing.T) {
 	store := &serverTestStore{}
 	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{})
-	created, err := service.Create(context.Background(), authz.User("user"), uuid.New(), powerDNSCreate("primary", "https://dns.example.test", "localhost", "request-only-value"))
+	created, err := service.Create(context.Background(), authz.User(uuid.New()), uuid.New(), powerDNSCreate("primary", "https://dns.example.test", "localhost", "request-only-value"))
 	if err != nil {
 		t.Fatal(err)
 	}

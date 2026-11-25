@@ -14,6 +14,7 @@ import (
 	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/httpserver"
 	"github.com/izenadns/izena/internal/identity"
+	"github.com/izenadns/izena/internal/locking"
 	"github.com/izenadns/izena/internal/server"
 )
 
@@ -28,18 +29,7 @@ func (b deadlineBearer) AuthenticateRequest(request *http.Request) (context.Cont
 	return request.Context(), principal, err
 }
 
-type readinessPingerFake struct{ err error }
-
-func (f readinessPingerFake) Ping(context.Context) error { return f.err }
-
-type readinessProbeFake struct {
-	ready bool
-	err   error
-}
-
-func (f readinessProbeFake) Ready(context.Context) (bool, error) { return f.ready, f.err }
-
-func newSessionTestUsers(t *testing.T) *identity.UserService {
+func newSessionTestUsers(t *testing.T, locker locking.Locker) *identity.UserService {
 	t.Helper()
 	users, err := identity.NewUserService(
 		struct{ identity.Repository }{},
@@ -48,7 +38,7 @@ func newSessionTestUsers(t *testing.T) *identity.UserService {
 		struct{ identity.UserRelationships }{},
 		struct{ identity.UserCredentialRevoker }{},
 		[]identity.Provider{{ID: "local", Kind: "local"}},
-		securityTestLocker{},
+		locker,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -56,38 +46,42 @@ func newSessionTestUsers(t *testing.T) *identity.UserService {
 	return users
 }
 
-func (f actionHandlerServerProvider) ClientForMutation(context.Context, authz.Principal, uuid.UUID, uuid.UUID) (connector.ZoneMutator, error) {
-	return nil, f.err
+func (p actionHandlerServerProvider) PrepareZoneLifecycle(context.Context, authz.Principal, uuid.UUID, uuid.UUID) (func(bool) (server.ZoneLifecycle, error), error) {
+	return func(bool) (server.ZoneLifecycle, error) { return server.ZoneLifecycle{}, p.err }, nil
 }
 
 type httpBearerTokens struct {
 	token db.APITokenRecord
 }
 
-func (r *httpBearerTokens) ActiveAPIToken(_ context.Context, id uuid.UUID) (db.APITokenRecord, error) {
+func (r *httpBearerTokens) ActiveAPIToken(_ context.Context, id uuid.UUID, _ bool) (db.APITokenRecord, error) {
 	if r.token.ID != id || r.token.DisabledAt != nil {
 		return db.APITokenRecord{}, db.ErrAPITokenNotFound
 	}
 	return r.token, nil
 }
 
-func (p actionHandlerServerProvider) Authorize(context.Context, authz.Principal, authz.Permission, authz.Resource) error {
-	return p.err
+func (actionHandlerServerProvider) GetZoneSettings(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (connector.ZoneSettings, error) {
+	return connector.ZoneSettings{}, connector.ErrUnsupported
 }
 
 func (p actionHandlerServerProvider) GetDNSSEC(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (connector.DNSSEC, error) {
 	return connector.DNSSEC{}, p.err
 }
 
-func (p actionHandlerServerProvider) ClientForZoneMutation(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, _ string) (connector.ZoneMutator, error) {
-	return p.ClientForMutation(ctx, actor, environmentID, serverID)
+func (p actionHandlerServerProvider) ClientForZoneMutation(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (connector.ZoneMutator, error) {
+	return nil, p.err
 }
 
-func (p actionHandlerServerProvider) ClientForZoneAdministration(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, _ string) (connector.ZoneMutator, error) {
-	return p.ClientForMutation(ctx, actor, environmentID, serverID)
+func (p actionHandlerServerProvider) ClientForZoneAdministration(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (connector.ZoneMutator, error) {
+	return nil, p.err
 }
 
 func (p actionHandlerServerProvider) GetZone(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (server.Zone, error) {
+	return server.Zone{}, p.err
+}
+
+func (p actionHandlerServerProvider) GetZoneMetadata(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (server.Zone, error) {
 	return server.Zone{}, p.err
 }
 
@@ -99,12 +93,8 @@ func (p actionHandlerServerProvider) Lock(ctx context.Context, fn func(context.C
 	return fn(ctx)
 }
 
-func (p actionHandlerServerProvider) ZoneRegistrations(_ context.Context, environmentID, serverID uuid.UUID) ([]authz.ServerRegistration, error) {
-	return []authz.ServerRegistration{{EnvironmentID: environmentID.String(), ServerID: serverID.String()}}, nil
-}
-
-func (p actionHandlerServerProvider) DeleteZoneGrants(context.Context, string, ...authz.ServerRegistration) error {
-	return nil
+func (p actionHandlerServerProvider) DeleteResourceGrants(context.Context, ...authz.Resource) (bool, error) {
+	return false, nil
 }
 
 // Exercise the error writer used by the strict HTTP handler, including its public body.
@@ -123,12 +113,4 @@ func handlerProblem(t *testing.T, err error) api.Problem {
 		t.Fatalf("invalid problem response: %+v", body)
 	}
 	return body
-}
-
-func (p actionHandlerServerProvider) GetZoneMetadata(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (server.Zone, error) {
-	return server.Zone{}, p.err
-}
-
-func (actionHandlerServerProvider) GetZoneSettings(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (connector.ZoneSettings, error) {
-	return connector.ZoneSettings{}, connector.ErrUnsupported
 }

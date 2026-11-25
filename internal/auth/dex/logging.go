@@ -5,36 +5,22 @@ import (
 	"log/slog"
 )
 
-// Provider failures can contain upstream response bodies and credential-entry
-// data. Do not forward vendor messages, attributes or attached logger fields.
-// Application errors retain their project-owned diagnostic codes separately.
-type identityLogBoundary struct{ target slog.Handler }
+// Dex fields can contain provider response bodies and credentials. Emit only
+// the reviewed messages below and discard attributes originating in Dex.
+type identityLogBoundary struct{ slog.Handler }
 
 func identityLogger(target *slog.Logger) *slog.Logger {
-	return slog.New(identityLogBoundary{target: target.Handler()})
+	return slog.New(identityLogBoundary{target.With("component", "dex").Handler()})
 }
 
-func (h identityLogBoundary) Enabled(ctx context.Context, level slog.Level) bool {
-	return h.target.Enabled(ctx, level)
-}
 func (h identityLogBoundary) Handle(ctx context.Context, record slog.Record) error {
-	safe := slog.NewRecord(record.Time, record.Level, "embedded identity event", record.PC)
-	safe.AddAttrs(slog.String("component", "dex"))
-	// Map exact upstream literals to project-owned event codes. Never copy a
-	// dynamic message, reason, error, identity or inherited logger attribute.
-	code := "identity_event"
 	switch record.Message {
-	case "rotating signing keys":
-		code = "signing_key_rotation_started"
-	case "keys rotated":
-		code = "signing_key_rotation_completed"
-	case "failed to rotate keys":
-		code = "signing_key_rotation_failed"
-	case "failed to parse provider metadata":
-		code = "provider_metadata_invalid"
+	case "rotating signing keys", "keys rotated", "failed to rotate keys", "failed to parse provider metadata", "garbage collection failed":
+		if ctx.Err() == nil {
+			return h.Handler.Handle(ctx, slog.NewRecord(record.Time, record.Level, record.Message, record.PC))
+		}
 	}
-	safe.AddAttrs(slog.String("event", code))
-	return h.target.Handle(ctx, safe)
+	return nil
 }
 func (h identityLogBoundary) WithAttrs([]slog.Attr) slog.Handler { return h }
 func (h identityLogBoundary) WithGroup(string) slog.Handler      { return h }

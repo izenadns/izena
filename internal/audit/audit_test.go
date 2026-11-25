@@ -122,7 +122,7 @@ func TestWriterSelectsDisplayDetailsAndSupportsStartedFinalizedLifecycle(t *test
 	}
 	requestID := uuid.NewString()
 	handle, err := writer.Start(context.Background(), Input{
-		EnvironmentID: &environmentID, ServerID: &serverID, Actor: authz.User(uuid.NewString()), Action: ActionZoneCreate,
+		EnvironmentID: &environmentID, ServerID: &serverID, Actor: authz.User(uuid.New()), Action: ActionZoneCreate,
 		ResourceType: "zone", ResourceID: "zone.example.", RequestID: requestID,
 		Details: map[string]string{"zone_name": "token.example.", "display_name": "Password operations", "password": "excluded", "api_key": "excluded", "request_body": "excluded", "zone_kind": "primary", "outcome": "started"},
 	})
@@ -160,7 +160,7 @@ func TestWriterBoundsDisplayMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 	event, err := writer.Record(t.Context(), Input{
-		Actor: authz.User(uuid.NewString()), Action: ActionServerTest, ResourceType: "server", RequestID: uuid.NewString(),
+		Actor: authz.User(uuid.New()), Action: ActionServerTest, ResourceType: "server", RequestID: uuid.NewString(),
 		Details: map[string]string{
 			"resource_name": strings.Repeat("x", 2049), "server_name": "line\nbreak", "actor_name": string([]byte{0xff}),
 			"actor_email": "nul\x00@example.test", "error_detail": "Record token.example. has invalid content", "test_code": "invalid_server",
@@ -194,7 +194,7 @@ func TestWriterCapturesImmutableHumanSnapshots(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			input := Input{EnvironmentID: &environmentID, ServerID: &serverID, Actor: authz.User(actorID.String()), Action: target.action, ResourceType: target.kind, ResourceID: target.id, RequestID: uuid.NewString()}
+			input := Input{EnvironmentID: &environmentID, ServerID: &serverID, Actor: authz.User(actorID), Action: target.action, ResourceType: target.kind, ResourceID: target.id, RequestID: uuid.NewString()}
 			switch target.kind {
 			case "environment":
 				input.EnvironmentID = nil
@@ -235,7 +235,7 @@ func TestWriterFinalizationRetainsDeletedResourceSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	handle, err := writer.Start(context.Background(), Input{
-		Actor: authz.User(uuid.NewString()), Action: ActionGlobalServiceAccountDelete,
+		Actor: authz.User(uuid.New()), Action: ActionGlobalServiceAccountDelete,
 		ResourceType: "service_account", ResourceID: accountID.String(), RequestID: uuid.NewString(),
 	})
 	if err != nil {
@@ -263,7 +263,7 @@ func TestWriterFinalizationRetainsDeletedScopeAndActorSnapshots(t *testing.T) {
 		t.Fatal(err)
 	}
 	handle, err := writer.Start(t.Context(), Input{
-		EnvironmentID: &environmentID, ServerID: &serverID, Actor: authz.User(actorID.String()),
+		EnvironmentID: &environmentID, ServerID: &serverID, Actor: authz.User(actorID),
 		Action: ActionServerDetach, ResourceType: "server", ResourceID: serverID.String(), RequestID: uuid.NewString(),
 	})
 	if err != nil {
@@ -303,7 +303,7 @@ func TestWriterKeepsFailedGrantIdentifierWithoutResolvingTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 	event, err := writer.Record(context.Background(), Input{
-		Actor: authz.User(uuid.NewString()), Action: ActionEnvironmentGrantDelete, ResourceType: "grant", ResourceID: groupID.String(), RequestID: uuid.NewString(),
+		Actor: authz.User(uuid.New()), Action: ActionEnvironmentGrantDelete, ResourceType: "grant", ResourceID: groupID.String(), RequestID: uuid.NewString(),
 		Details: map[string]string{"principal_kind": string(authz.PrincipalGroup)},
 	}, StatusFailed, "operation_failed")
 	if err != nil {
@@ -327,7 +327,7 @@ func TestWriterKeepsTokenIdentifierButDropsTokenSecret(t *testing.T) {
 	}
 	tokenID := uuid.New()
 	handle, err := writer.Start(context.Background(), Input{
-		Actor: authz.User(uuid.NewString()), Action: ActionTokenCreate, ResourceType: "service_account_token", RequestID: uuid.NewString(),
+		Actor: authz.User(uuid.New()), Action: ActionTokenCreate, ResourceType: "service_account_token", RequestID: uuid.NewString(),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -351,7 +351,7 @@ func TestWriterSnapshotsTokenOwnerForRevocation(t *testing.T) {
 		t.Fatalf("NewWriter() error = %v", err)
 	}
 	_, err = writer.Record(context.Background(), Input{
-		Actor: authz.User(uuid.NewString()), Action: ActionTokenDelete, ResourceType: "service_account_token", ResourceID: tokenID.String(), RequestID: uuid.NewString(),
+		Actor: authz.User(uuid.New()), Action: ActionTokenDelete, ResourceType: "service_account_token", ResourceID: tokenID.String(), RequestID: uuid.NewString(),
 		Details: map[string]string{"service_account_id": accountID.String(), "token_id": tokenID.String()},
 	}, StatusSucceeded, "")
 	if err != nil {
@@ -367,16 +367,16 @@ func TestWriterRejectsUnknownActionsAndInvalidActors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	input := Input{Actor: authz.User(uuid.NewString()), Action: Action("not-a-policy"), ResourceType: "environment", RequestID: uuid.NewString()}
+	input := Input{Actor: authz.User(uuid.New()), Action: Action("not-a-policy"), ResourceType: "environment", RequestID: uuid.NewString()}
 	if _, err := writer.Record(context.Background(), input, StatusSucceeded, ""); !errors.Is(err, ErrInvalidEvent) {
 		t.Fatalf("unknown action error = %v, want ErrInvalidEvent", err)
 	}
 	input.Action = ActionEnvironmentCreate
-	input.Actor = authz.User("not-a-uuid")
+	input.Actor = authz.User(uuid.Nil)
 	if _, err := writer.Record(context.Background(), input, StatusSucceeded, ""); !errors.Is(err, ErrInvalidEvent) {
 		t.Fatalf("invalid actor error = %v, want ErrInvalidEvent", err)
 	}
-	input.Actor = authz.Principal{Kind: authz.PrincipalKind("unknown"), ID: ""}
+	input.Actor = authz.Principal{Kind: authz.PrincipalKind("unknown"), ID: uuid.New()}
 	if _, err := writer.Record(context.Background(), input, StatusSucceeded, ""); !errors.Is(err, ErrInvalidEvent) {
 		t.Fatalf("unknown actor kind error = %v, want ErrInvalidEvent", err)
 	}
@@ -400,8 +400,8 @@ func TestPersonalCredentialAuditRetainsOwnerAndCredentialReference(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	actor := authz.User(uuid.NewString())
-	actor.CredentialID = uuid.NewString()
+	actor := authz.User(uuid.New())
+	actor.CredentialID = uuid.New()
 	handle, err := writer.Start(t.Context(), Input{
 		Actor: actor, Action: ActionRRsetReplace, ResourceType: "rrset", RequestID: uuid.NewString(),
 	})
@@ -415,7 +415,7 @@ func TestPersonalCredentialAuditRetainsOwnerAndCredentialReference(t *testing.T)
 	if err := json.Unmarshal(store.events[0].Details, &details); err != nil {
 		t.Fatal(err)
 	}
-	if store.events[0].ActorID == nil || *store.events[0].ActorID != uuid.MustParse(actor.ID) || details["credential_id"] != actor.CredentialID {
+	if store.events[0].ActorID == nil || *store.events[0].ActorID != actor.ID || details["credential_id"] != actor.CredentialID.String() {
 		t.Fatal("audit lost the owner or the non-secret credential reference")
 	}
 }
@@ -451,7 +451,7 @@ func TestWriterKeepsReferencesAndSnapshotsWithinRequestedEnvironment(t *testing.
 				t.Fatal(err)
 			}
 			event, err := writer.Record(t.Context(), Input{
-				EnvironmentID: test.environmentID, ServerID: test.serverID, Actor: authz.User(uuid.NewString()),
+				EnvironmentID: test.environmentID, ServerID: test.serverID, Actor: authz.User(uuid.New()),
 				Action: ActionServerUpdate, ResourceType: "server", ResourceID: test.resourceID.String(), RequestID: uuid.NewString(),
 			}, StatusFailed, "operation_failed")
 			if err != nil {
@@ -481,7 +481,7 @@ func TestWriterKeepsReferencesAndSnapshotsWithinRequestedEnvironment(t *testing.
 	}
 }
 
-func (*memoryStore) BeginLocked(context.Context, int64) (*db.Transaction, error) {
+func (*memoryStore) BeginLocked(context.Context) (*db.Transaction, error) {
 	return nil, ErrAuditUnavailable
 }
 
@@ -494,7 +494,7 @@ func TestWriterPreservesValidUnicodeNamesAndDropsObsoleteConnectionFields(t *tes
 	name := strings.Repeat("界", 200)
 	endpoint := "https://dns.example.test/" + strings.Repeat("x", 1000)
 	metadata := map[string]string{"actor_name": name, "resource_name": name, "environment_name": name, "server_name": name, "server_base_url": endpoint, "server_slug": "obsolete"}
-	event, err := writer.Record(t.Context(), Input{Actor: authz.User(uuid.NewString()), Action: ActionServerTest, ResourceType: "server", RequestID: uuid.NewString(), Details: metadata}, StatusSucceeded, "")
+	event, err := writer.Record(t.Context(), Input{Actor: authz.User(uuid.New()), Action: ActionServerTest, ResourceType: "server", RequestID: uuid.NewString(), Details: metadata}, StatusSucceeded, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -526,7 +526,7 @@ func TestWriterUsesCharacterBoundsForResourceIdentifiers(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			handle, err := writer.Start(t.Context(), Input{Actor: authz.User(uuid.NewString()), Action: ActionRRsetReplace, ResourceType: "rrset", ResourceID: test.value, ZoneID: test.value, RRsetName: test.value, RRsetType: "TXT", RequestID: uuid.NewString()})
+			handle, err := writer.Start(t.Context(), Input{Actor: authz.User(uuid.New()), Action: ActionRRsetReplace, ResourceType: "rrset", ResourceID: test.value, ZoneID: test.value, RRsetName: test.value, RRsetType: "TXT", RequestID: uuid.NewString()})
 			if test.wantError {
 				if !errors.Is(err, ErrInvalidEvent) || len(store.events) != 0 {
 					t.Fatalf("invalid identifier reached storage: %v", err)

@@ -2,8 +2,7 @@ package main
 
 import (
 	"context"
-	"errors"
-	"log/slog"
+	"fmt"
 
 	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/access"
@@ -21,25 +20,12 @@ import (
 	"github.com/izenadns/izena/internal/environment"
 	"github.com/izenadns/izena/internal/group"
 	"github.com/izenadns/izena/internal/identity"
-	"github.com/izenadns/izena/internal/locking"
 	"github.com/izenadns/izena/internal/observability"
 	"github.com/izenadns/izena/internal/server"
 	"github.com/izenadns/izena/internal/serviceaccount"
 )
 
-type identityProviderRegistrar struct {
-	pool      *db.Pool
-	providers []db.IdentityProviderConnector
-}
-
-func (r identityProviderRegistrar) Start(ctx context.Context) error {
-	return r.pool.RegisterIdentityProviderConnectors(ctx, r.providers)
-}
-
-func (identityProviderRegistrar) Close(context.Context) error { return nil }
-
 func newDependencies(cfg *config.Config, ctx context.Context, metrics *observability.Metrics, tracing *observability.Tracing) (app.Dependencies, error) {
-	logger := slog.Default()
 	pool, err := db.NewPool(cfg.DatabaseURL(), cfg.Database)
 	if err != nil {
 		return app.Dependencies{}, err
@@ -53,15 +39,11 @@ func newDependencies(cfg *config.Config, ctx context.Context, metrics *observabi
 			return observability.DBPoolStats{Acquired: float64(stats.Acquired), Idle: float64(stats.Idle)}
 		})
 	}
-	dexStorage, err := dex.NewStorage(cfg.DatabaseURL(), cfg.Database.StartupTimeout, logger)
-	if err != nil {
-		return app.Dependencies{}, err
-	}
 	masterKey, err := cfg.EncryptionMasterKey()
 	if err != nil {
 		return app.Dependencies{}, err
 	}
-	authentication, err := dex.NewRuntime(dexStorage, pool, cfg.PublicURL, logger, cfg.IdentityProviders, cfg.Session)
+	authentication, err := dex.NewRuntime(cfg.DatabaseURL(), cfg.Database.StartupTimeout, pool, cfg.PublicURL, masterKey, cfg.IdentityProviders, cfg.Session)
 	if err != nil {
 		return app.Dependencies{}, err
 	}
@@ -73,11 +55,6 @@ func newDependencies(cfg *config.Config, ctx context.Context, metrics *observabi
 	authorization, err := authz.NewRuntime(pool, cfg.DatabaseURL(), cfg.Database.StartupTimeout, directory)
 	if err != nil {
 		return app.Dependencies{}, err
-	}
-
-	providerConnectors := make([]db.IdentityProviderConnector, 0, len(cfg.IdentityProviders.Providers))
-	for _, provider := range cfg.IdentityProviders.Providers {
-		providerConnectors = append(providerConnectors, db.IdentityProviderConnector{ID: provider.ID, Kind: provider.Type})
 	}
 
 	upstreamHTTP := connectorhost.HTTPOptions{
@@ -95,8 +72,7 @@ func newDependencies(cfg *config.Config, ctx context.Context, metrics *observabi
 		return app.Dependencies{}, err
 	}
 	infrastructure := []app.Component{
-		migratedDatabase{pool}, authorization,
-		identityProviderRegistrar{pool: pool, providers: providerConnectors}, authentication,
+		migratedDatabase{pool}, authorization, authentication,
 	}
 	bundledProviders := make([]connector.Provider, 0, len(bundled))
 	for _, provider := range bundled {
@@ -112,15 +88,7 @@ func newDependencies(cfg *config.Config, ctx context.Context, metrics *observabi
 			if err != nil {
 				return app.Services{}, err
 			}
-			passwords, err := dex.NewPasswordAdapter(dexStorage, cfg.Session.PasswordMinLength, cfg.Session.PasswordMaxLength)
-			if err != nil {
-				return app.Services{}, err
-			}
-			var authorizationObserver authz.AuthorizationObserver
-			if metrics != nil {
-				authorizationObserver = metrics
-			}
-			requestAuthorizer, err := authz.NewRequestAuthorizer(relationships, directory, pool.ActiveAPIToken, authorizationObserver)
+			requestAuthorizer, err := authz.NewRequestAuthorizer(relationships.ResourceRole, allowsBrowserPrincipal, pool.ActiveAPIToken, metrics.ObserveAuthz)
 			if err != nil {
 				return app.Services{}, err
 			}
@@ -128,25 +96,22 @@ func newDependencies(cfg *config.Config, ctx context.Context, metrics *observabi
 			if err != nil {
 				return app.Services{}, err
 			}
-			membershipLocker, err := locking.NewMutationLocker(pool)
-			if err != nil {
-				return app.Services{}, err
-			}
-			oidcClient, err := authentication.OIDCClient()
-			if err != nil {
-				return app.Services{}, err
-			}
-			sessions, err := session.NewService(pool, pool, directory, masterKey, oidcClient, session.Config{
-				AdmissionLocker: membershipLocker, Authority: authentication,
-				LoginStateTimeout: cfg.Session.LoginStateTimeout, CookieName: effectiveSessionCookieName(cfg),
+			sessions, err := session.NewService(pool, directory, authentication, session.Config{
+				AdmissionLocker:   pool,
+				LoginStateTimeout: cfg.Session.LoginStateTimeout, CookieName: session.BrowserCookieName(cfg.PublicURL),
 			})
 			if err != nil {
 				return app.Services{}, err
 			}
-			mutationLocker := browserMutationLocker{locker: membershipLocker, sessions: sessions}
+			mutationLocker := browserMutationLocker{locker: pool, sessions: sessions}
 			dnsProviders, err := server.NewRegistry(bundledProviders...)
 			if err != nil {
 				return app.Services{}, err
+			}
+			bindingContext, cancelBindings := context.WithTimeout(ctx, cfg.Database.StartupTimeout)
+			defer cancelBindings()
+			if err := dnsProviders.RefreshBindings(bindingContext, pool); err != nil {
+				return app.Services{}, fmt.Errorf("refresh DNS connection bindings: %w", err)
 			}
 			serverService, err := server.NewService(pool, requestAuthorizer, relationships, mutationLocker, masterKey, dnsProviders)
 			if err != nil {
@@ -156,19 +121,16 @@ func newDependencies(cfg *config.Config, ctx context.Context, metrics *observabi
 			if err != nil {
 				return app.Services{}, err
 			}
-			groupService, err := group.NewService(pool, relationships, requestAuthorizer, mutationLocker)
+			administration := access.NewAdministration(relationships, pool)
+			groupService, err := group.NewService(pool, administration, requestAuthorizer, mutationLocker, directory.CanSignIn)
 			if err != nil {
 				return app.Services{}, err
 			}
-			globalServiceAccountService, err := serviceaccount.NewGlobalService(pool, pool, requestAuthorizer, mutationLocker, relationships, authentication)
+			globalServiceAccountService, err := serviceaccount.NewGlobalService(pool, pool, requestAuthorizer, mutationLocker, administration, authentication)
 			if err != nil {
 				return app.Services{}, err
 			}
-			globalTokenService, err := serviceaccount.NewGlobalTokenService(pool, pool, requestAuthorizer, mutationLocker, authentication, relationships)
-			if err != nil {
-				return app.Services{}, err
-			}
-			personalTokens, err := serviceaccount.NewPersonalTokenService(pool, pool, relationships, authentication, mutationLocker)
+			personalTokens, err := serviceaccount.NewPersonalTokenService(pool, relationships, authentication, mutationLocker)
 			if err != nil {
 				return app.Services{}, err
 			}
@@ -184,40 +146,25 @@ func newDependencies(cfg *config.Config, ctx context.Context, metrics *observabi
 			if err != nil {
 				return app.Services{}, err
 			}
-			userService, err := identity.NewUserService(pool, passwords, requestAuthorizer, relationships, credentialRevoker, providers, mutationLocker)
+			userService, err := identity.NewUserService(pool, authentication, requestAuthorizer, administration, credentialRevoker, providers, mutationLocker)
 			if err != nil {
 				return app.Services{}, err
 			}
-			bearerAuthenticator, err := serviceaccount.NewBearerAuthenticator(pool, authentication)
+			bearerAuthenticator, err := serviceaccount.NewBearerAuthenticator(requestAuthorizer, authentication)
 			if err != nil {
 				return app.Services{}, err
 			}
-			passwordChange, err := identity.NewPasswordChangeService(pool, passwords, membershipLocker)
-			if err != nil {
-				return app.Services{}, err
-			}
-			bootstrap, err := identity.NewBootstrapperWithTimeout(
-				pool,
-				pool,
-				passwords,
-				relationships,
-				pool,
-				pool,
-				cfg.Bootstrap,
-				cfg.BootstrapAdminPassword(),
-				cfg.Database.StartupTimeout,
-				identity.BootstrapServiceAccount{Store: pool, Authority: authentication, Secret: cfg.BootstrapServiceAccountSecret()},
-				providers,
+			bootstrap, err := identity.NewBootstrapper(
+				pool, authentication, relationships, cfg.Bootstrap,
+				cfg.BootstrapAdminPassword(), cfg.BootstrapServiceAccountSecret(), cfg.Database.StartupTimeout, providers,
 			)
 			if err != nil {
 				return app.Services{}, err
 			}
-			readiness := newDependencyReadiness(pool, authorization, authentication)
-			sessionCleanup, err := session.NewCleanup(pool)
-			if err != nil {
-				return app.Services{}, err
-			}
-			zoneService, err := dns.NewService(serverService, dns.Options{ActionTimeout: cfg.DNS.MutationTimeout, Audit: auditService.Writer(), Authorizer: requestAuthorizer, ZoneGrantCleaner: relationships, Locker: mutationLocker})
+			readiness := observability.NewReadiness(func(ctx context.Context) bool {
+				return pool.Ping(ctx) == nil
+			}, authorization.Ready)
+			zoneService, err := dns.NewService(serverService, dns.Options{ActionTimeout: cfg.DNS.MutationTimeout, Audit: auditService.Writer(), ZoneGrantCleaner: relationships, Locker: mutationLocker})
 			if err != nil {
 				return app.Services{}, err
 			}
@@ -225,13 +172,16 @@ func newDependencies(cfg *config.Config, ctx context.Context, metrics *observabi
 			if err != nil {
 				return app.Services{}, err
 			}
+			dexHandler, err := authentication.Handler()
+			if err != nil {
+				return app.Services{}, err
+			}
 			server := newHTTPServer(cfg, ctx, httpDependencies{
 				Metrics:          metrics,
 				Tracing:          tracing,
-				Authentication:   authentication,
+				Authentication:   dexHandler,
 				Readiness:        readiness,
 				Sessions:         sessions,
-				PasswordChange:   passwordChange,
 				Users:            userService,
 				Environments:     environmentService,
 				Servers:          serverService,
@@ -239,7 +189,6 @@ func newDependencies(cfg *config.Config, ctx context.Context, metrics *observabi
 				Audits:           auditService,
 				Groups:           groupService,
 				GlobalAccounts:   globalServiceAccountService,
-				GlobalTokens:     globalTokenService,
 				PersonalTokens:   personalTokens,
 				Access:           accessService,
 				Authorizer:       requestAuthorizer,
@@ -249,45 +198,12 @@ func newDependencies(cfg *config.Config, ctx context.Context, metrics *observabi
 			})
 
 			return app.Services{
-				Components: []app.Component{bootstrap, sessionCleanup, serverHealth},
+				Components: []app.Component{bootstrap, serverHealth},
 				Readiness:  readiness,
 				HTTP:       server,
 			}, nil
 		},
 	}, nil
-}
-
-type readinessPinger interface {
-	Ping(context.Context) error
-}
-
-type readinessProbe interface {
-	Ready(context.Context) (bool, error)
-}
-
-// newDependencyReadiness is the production readiness composition point. Keep
-// it limited to dependencies that must be available for every request; server
-// DNS connection health remains scoped to server operations rather than process
-// readiness.
-func newDependencyReadiness(database readinessPinger, authorization, authentication readinessProbe) *observability.Readiness {
-	return observability.NewReadiness(func(checkContext context.Context) error {
-		if err := database.Ping(checkContext); err != nil {
-			return err
-		}
-		if ready, err := authorization.Ready(checkContext); err != nil || !ready {
-			if err != nil {
-				return err
-			}
-			return errors.New("authorization is not ready")
-		}
-		if ready, err := authentication.Ready(checkContext); err != nil || !ready {
-			if err != nil {
-				return err
-			}
-			return errors.New("authentication is not ready")
-		}
-		return nil
-	})
 }
 
 // migratedDatabase prepares Izena storage before Dex or OpenFGA starts.

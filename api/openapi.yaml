@@ -7,7 +7,6 @@ servers:
   - url: /api/v1
 security:
   - browserSession: []
-    dexSession: []
   - serviceAccountBearer: []
 paths:
   /system/version:
@@ -30,7 +29,6 @@ paths:
       operationId: getSystemCapabilities
       security:
         - browserSession: []
-          dexSession: []
       tags: [system]
       description: Returns the current browser user's system administration capability. Server operations still authorize each request independently.
       responses:
@@ -48,7 +46,6 @@ paths:
       operationId: getSession
       security:
         - browserSession: []
-          dexSession: []
       tags:
         - session
       responses:
@@ -82,7 +79,6 @@ paths:
       operationId: recordSessionActivity
       security:
         - browserSession: []
-          dexSession: []
       tags: [session]
       description: Record user activity on the current Dex browser session. Extends its sliding idle deadline without changing its absolute deadline. Passive reads and background polling do not extend the session.
       responses:
@@ -102,7 +98,6 @@ paths:
         - environments
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       parameters:
         - name: search
@@ -217,7 +212,6 @@ paths:
         - environments
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       responses:
         '200':
@@ -343,7 +337,6 @@ paths:
         - identity
       security:
         - browserSession: []
-          dexSession: []
       description: Cookie-authenticated requests must include the X-CSRF-Token header returned by GET /session.
       requestBody:
         required: true
@@ -505,7 +498,7 @@ paths:
     get:
       operationId: listPersonalTokens
       tags: [users]
-      security: [{ browserSession: [], dexSession: [] }]
+      security: [{ browserSession: [] }]
       responses:
         '200':
           description: The current user's credential metadata. Secrets are never returned by lists.
@@ -519,7 +512,7 @@ paths:
     post:
       operationId: createPersonalToken
       tags: [users]
-      security: [{ browserSession: [], dexSession: [] }]
+      security: [{ browserSession: [] }]
       description: Create an automation credential bound to the current user. A non-empty grant list defines its explicit access ceiling; an empty list inherits the user's live permissions. The effective access is checked against the user's current access on every request. The credential cannot administer the global directory or create further credentials.
       requestBody:
         required: true
@@ -556,7 +549,7 @@ paths:
     delete:
       operationId: deletePersonalToken
       tags: [users]
-      security: [{ browserSession: [], dexSession: [] }]
+      security: [{ browserSession: [] }]
       responses:
         '204': { description: The current user's credential is permanently deleted. }
         '400': { $ref: '#/components/responses/BadRequest' }
@@ -570,7 +563,7 @@ paths:
     post:
       operationId: disablePersonalToken
       tags: [users]
-      security: [{ browserSession: [], dexSession: [] }]
+      security: [{ browserSession: [] }]
       responses:
         '200':
           description: The disabled credential metadata.
@@ -587,7 +580,7 @@ paths:
     post:
       operationId: enablePersonalToken
       tags: [users]
-      security: [{ browserSession: [], dexSession: [] }]
+      security: [{ browserSession: [] }]
       responses:
         '200':
           description: The enabled credential metadata.
@@ -604,7 +597,7 @@ paths:
     put:
       operationId: replacePersonalTokenGrants
       tags: [users]
-      security: [{ browserSession: [], dexSession: [] }]
+      security: [{ browserSession: [] }]
       description: Replace the role and scope limits on one of the current user's personal tokens, including disabled tokens. An empty list inherits the user's live permissions. A scope limits access by resource identifier and never grants access on its own.
       requestBody:
         required: true
@@ -909,7 +902,6 @@ paths:
       tags: [groups]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       parameters:
         - name: search
@@ -938,7 +930,6 @@ paths:
       tags: [groups]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       requestBody:
         required: true
@@ -960,7 +951,6 @@ paths:
       tags: [groups]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       responses:
         '200':
@@ -976,7 +966,6 @@ paths:
       tags: [groups]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       requestBody:
         required: true
@@ -997,7 +986,6 @@ paths:
       tags: [groups]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       responses:
         '204': { description: The global group and its OpenFGA grants were removed. }
@@ -1015,7 +1003,6 @@ paths:
       tags: [groups]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       responses:
         '200':
@@ -1033,7 +1020,6 @@ paths:
       tags: [groups]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       requestBody:
         required: true
@@ -1055,7 +1041,6 @@ paths:
       tags: [service-accounts]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       parameters:
         - name: search
@@ -1084,7 +1069,6 @@ paths:
       tags: [service-accounts]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       requestBody:
         required: true
@@ -1106,7 +1090,6 @@ paths:
       tags: [service-accounts]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       responses:
         '200':
@@ -1123,7 +1106,6 @@ paths:
       tags: [service-accounts]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       requestBody:
         required: true
@@ -1144,7 +1126,6 @@ paths:
       tags: [service-accounts]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       responses:
         '204': { description: The global service account and its tokens were removed. }
@@ -1162,7 +1143,6 @@ paths:
       tags: [service-accounts]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       responses:
         '200':
@@ -1183,7 +1163,6 @@ paths:
       tags: [service-accounts]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       responses:
         '200':
@@ -1203,7 +1182,6 @@ paths:
       tags: [service-accounts]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       responses:
         '200':
@@ -1219,7 +1197,6 @@ paths:
       tags: [service-accounts]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       requestBody:
         required: true
@@ -1244,7 +1221,6 @@ paths:
       description: Deletion is refused if it would leave the installation without a usable global administrator or an environment without a usable owner.
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       responses:
         '204': { description: The service-account token is permanently deleted. }
@@ -1264,7 +1240,6 @@ paths:
       description: Disabling is refused if it would leave the installation without a usable global administrator or an environment without a usable owner.
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       responses:
         '200':
@@ -1285,7 +1260,6 @@ paths:
       tags: [service-accounts]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       responses:
         '200':
@@ -1305,7 +1279,6 @@ paths:
       tags: [access]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       responses:
         '200':
@@ -1323,7 +1296,6 @@ paths:
       tags: [access]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       requestBody:
         required: true
@@ -1344,7 +1316,6 @@ paths:
       tags: [access]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       responses:
         '200':
@@ -1363,7 +1334,6 @@ paths:
       tags: [access]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       responses:
         '204': { description: The principal is a global administrator. }
@@ -1379,7 +1349,6 @@ paths:
       tags: [access]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       responses:
         '204': { description: The principal is no longer a global administrator. }
@@ -1397,7 +1366,6 @@ paths:
       tags: [access]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       parameters:
         - $ref: '#/components/parameters/IdentitySearch'
@@ -1431,7 +1399,6 @@ paths:
       tags: [access]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       requestBody:
         required: true
@@ -1451,7 +1418,6 @@ paths:
       tags: [access]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       responses:
         '204': { description: The environment grant was removed. }
@@ -1469,7 +1435,6 @@ paths:
       tags: [servers]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       parameters:
         - name: limit
@@ -1506,7 +1471,6 @@ paths:
       tags: [servers]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       requestBody:
         required: true
@@ -1536,7 +1500,6 @@ paths:
       tags: [servers]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       responses:
         '200':
@@ -1556,7 +1519,6 @@ paths:
       tags: [servers]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       requestBody:
         required: true
@@ -1582,7 +1544,6 @@ paths:
       tags: [servers]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       responses:
         '204': { description: The server connection and its selected-zone grants were removed. DNS provider state is unchanged. }
@@ -1598,7 +1559,6 @@ paths:
       description: List the DNS connection providers installed in Izena and their public configuration fields.
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       responses:
         '200':
@@ -1620,7 +1580,6 @@ paths:
       description: Discover DNS functions implemented for a reachable connection. Requires whole-server visibility. Individual operations also depend on the upstream backend configuration and Izena permissions.
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       responses:
         '200':
@@ -1646,7 +1605,6 @@ paths:
       tags: [servers]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       responses:
         '200':
@@ -1669,7 +1627,6 @@ paths:
       tags: [zones]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       parameters:
         - name: limit
@@ -1700,7 +1657,6 @@ paths:
       tags: [zones]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       requestBody:
         required: true
@@ -1733,7 +1689,6 @@ paths:
       tags: [zones]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       responses:
         '200':
@@ -1761,7 +1716,6 @@ paths:
       tags: [zones]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       requestBody:
         required: true
@@ -1793,7 +1747,6 @@ paths:
       tags: [zones]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       responses:
         '204': { description: The zone was deleted from the DNS provider. }
@@ -1816,7 +1769,6 @@ paths:
       description: Read a zone's current identity and signing configuration without fetching its records.
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       responses:
         '200':
@@ -1843,7 +1795,6 @@ paths:
       tags: [rrsets]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       requestBody:
         required: true
@@ -1871,7 +1822,6 @@ paths:
       tags: [rrsets]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       parameters:
         - $ref: '#/components/parameters/RRsetName'
@@ -1896,7 +1846,6 @@ paths:
       tags: [records]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       requestBody:
         required: true
@@ -1931,7 +1880,6 @@ paths:
       tags: [records]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       requestBody:
         required: true
@@ -1960,7 +1908,6 @@ paths:
       tags: [records]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       responses:
         '204': { description: The individual record was deleted from the DNS provider. }
@@ -1984,7 +1931,6 @@ paths:
       tags: [zones]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       responses:
         '200':
@@ -2008,7 +1954,6 @@ paths:
       tags: [zones]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       requestBody:
         required: true
@@ -2042,7 +1987,6 @@ paths:
       tags: [dnssec]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       responses:
         '200':
@@ -2064,7 +2008,6 @@ paths:
       tags: [dnssec]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       requestBody:
         required: true
@@ -2097,7 +2040,6 @@ paths:
       tags: [actions]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       responses:
         '200': { description: The DNS provider accepted and completed the rectify request synchronously; Izena does not track later DNS convergence., content: { application/json: { schema: { $ref: '#/components/schemas/ActionResult' } } } }
@@ -2120,7 +2062,6 @@ paths:
       tags: [actions]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       responses:
         '200': { description: The DNS provider accepted the notify request synchronously; NOTIFY delivery and later convergence are not tracked by Izena., content: { application/json: { schema: { $ref: '#/components/schemas/ActionResult' } } } }
@@ -2143,7 +2084,6 @@ paths:
       tags: [actions]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       responses:
         '200': { description: The DNS provider accepted the AXFR request synchronously. Izena does not track transfer completion., content: { application/json: { schema: { $ref: '#/components/schemas/ActionResult' } } } }
@@ -2176,7 +2116,6 @@ paths:
       tags: [audit]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       responses:
         '200':
@@ -2211,7 +2150,6 @@ paths:
       description: Audit events across all environments. This endpoint is restricted to system administrators.
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       responses:
         '200':
@@ -2244,7 +2182,6 @@ paths:
       tags: [audit]
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       responses:
         '200':
@@ -2296,7 +2233,6 @@ paths:
         retain that selection using its previous label or the stable value.
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       responses:
         '200':
@@ -2347,7 +2283,6 @@ paths:
         retain that selection using its previous label or the stable value.
       security:
         - browserSession: []
-          dexSession: []
         - serviceAccountBearer: []
       responses:
         '200':
@@ -2366,11 +2301,7 @@ components:
       type: apiKey
       in: cookie
       name: izena_session
-    dexSession:
-      type: apiKey
-      in: cookie
-      name: izena_dex
-      description: Native Dex authentication proof, required together with the Izena browser binding.
+      description: Dex issues this browser session cookie. HTTPS uses the name `__Host-izena_session`.
     serviceAccountBearer:
       type: http
       scheme: bearer

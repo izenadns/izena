@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -52,14 +53,22 @@ func TestGrantableIdentitiesPaginateActiveDirectoriesWithoutSizeCeiling(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.CreateUser(ctx, db.UserRecord{
+	disabled, err := p.CreateUser(ctx, db.UserRecord{
 		ID: uuid.New(), Email: "disabled" + prefix + "@example.test", NormalizedEmail: "disabled" + prefix + "@example.test",
 		DisplayName: prefix + " disabled", Status: "disabled", IdentityProvider: "local", IdentityProviderKind: "local",
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := p.CreateGlobalServiceAccount(ctx, db.ServiceAccountRecord{ID: uuid.New(), Name: prefix + " disabled", Status: "disabled", CreatedAt: now, UpdatedAt: now}); err != nil {
 		t.Fatal(err)
+	}
+	identities, err := p.GrantIdentities(ctx, map[string][]uuid.UUID{
+		"group": {group.ID}, "service_account": {account.ID, group.ID}, "user": {user.ID, disabled.ID},
+	})
+	if err != nil || len(identities) != 4 || identities[0].Kind != "group" || identities[1].Kind != "service_account" ||
+		!slices.Contains(identities, db.GrantIdentityRecord{ID: disabled.ID, Kind: "user", Name: disabled.DisplayName, Email: disabled.Email}) {
+		t.Fatalf("mixed grant identities = %+v, error=%v", identities, err)
 	}
 	items, total, err := p.ListGrantableIdentities(ctx, prefix, "", 2, 0)
 	if err != nil || total != 1005 || len(items) != 2 || items[0].ID != group.ID || items[1].ID != account.ID {

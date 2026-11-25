@@ -54,12 +54,12 @@ func TestPowerDNSSecondaryKindPreservesPrimariesAndTransfers(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = secondary.DeleteZone(context.Background(), name) })
-	service, err := newTestService(fakeServerReader{mutator: secondary}, Options{Authorizer: allowDNSAuthorizer{}})
+	service, err := newTestService(fakeServerReader{mutator: secondary}, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	kind := "secondary"
-	actor, environmentID, serverID := authz.User(uuid.NewString()), uuid.New(), uuid.New()
+	actor, environmentID, serverID := authz.User(uuid.New()), uuid.New(), uuid.New()
 	if _, err := service.UpdateZone(ctx, actor, environmentID, serverID, name, ZoneUpdateInput{Kind: kind}); err != nil {
 		t.Fatal(err)
 	}

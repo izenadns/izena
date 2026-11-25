@@ -33,7 +33,7 @@ func TestOwnerCredentialDisablePreservesOtherOwnersAndExistingState(t *testing.T
 	}
 
 	var records []db.APITokenRecord
-	var revokingIDs []uuid.UUID
+	var revoking []db.APITokenRecord
 	for _, userOwned := range []bool{true, false} {
 		for index := range 6 {
 			record := db.APITokenRecord{ID: uuid.New(), Name: "Owner disable", CreatedAt: earlier, Status: db.APITokenActive}
@@ -53,26 +53,37 @@ func TestOwnerCredentialDisablePreservesOtherOwnersAndExistingState(t *testing.T
 			if index == 5 {
 				record.Status = db.APITokenProvisioning
 			}
-			if _, err := p.CreateAPIToken(ctx, record); err != nil {
+			if err := p.CreateAPIToken(ctx, record); err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = p.DeleteAPIToken(ctx, record.ID) })
 			if index == 3 {
-				if err := p.BeginAPITokenRevocation(ctx, record.ID, earlier); err != nil {
+				if _, err := p.SetAPITokenStatus(ctx, record, db.APITokenRevoking, earlier); err != nil {
 					t.Fatal(err)
 				}
 				record.Status = db.APITokenRevoking
-				revokingIDs = append(revokingIDs, record.ID)
+				revoking = append(revoking, record)
 			}
 			records = append(records, record)
 		}
 	}
 
 	for _, record := range records {
-		accountStatus, tokenStatus, err := p.ServiceAccountTokenState(ctx, ownerID, record.ID)
+		wrongKind := db.APITokenRecord{ID: record.ID, UserID: record.ServiceAccountID, ServiceAccountID: record.UserID}
+		if _, err := p.SetAPITokenStatus(ctx, wrongKind, db.APITokenRevoking, now); !errors.Is(err, db.ErrAPITokenNotFound) {
+			t.Fatalf("token status write from another owner kind = %v, want not found", err)
+		}
+		if record.Status == db.APITokenProvisioning {
+			target := record
+			target.Status = ""
+			if _, err := p.SetAPITokenStatus(ctx, target, db.APITokenActive, now); !errors.Is(err, db.ErrAPITokenNotFound) {
+				t.Fatalf("ordinary enable published an unfinished credential: %v", err)
+			}
+		}
+		accountStatus, tokenStatus, lastUsable, err := p.ServiceAccountTokenState(ctx, ownerID, record.ID)
 		if record.ServiceAccountID == ownerID {
-			if err != nil || accountStatus != "active" || tokenStatus != record.Status {
-				t.Fatalf("owned service account token state = %q, %q, %v", accountStatus, tokenStatus, err)
+			if err != nil || accountStatus != "active" || tokenStatus != record.Status || lastUsable {
+				t.Fatalf("owned service account token state = %q, %q, last usable %t, %v", accountStatus, tokenStatus, lastUsable, err)
 			}
 		} else if !errors.Is(err, db.ErrAPITokenNotFound) {
 			t.Fatalf("token outside the account scope = %v, want not found", err)
@@ -80,28 +91,28 @@ func TestOwnerCredentialDisablePreservesOtherOwnersAndExistingState(t *testing.T
 		if record.ServiceAccountID != otherID {
 			continue
 		}
-		hasCredential, err := p.ServiceAccountHasUsableCredential(ctx, otherID, uuid.Nil)
+		hasCredential, err := p.ServiceAccountHasUsableCredential(ctx, otherID)
 		if err != nil || !hasCredential {
 			t.Fatalf("account with enabled credential = %t, %v", hasCredential, err)
 		}
-		hasOther, err := p.ServiceAccountHasUsableCredential(ctx, otherID, record.ID)
-		if err != nil || hasOther {
-			t.Fatalf("account excluding its only credential = %t, %v", hasOther, err)
+		_, _, lastUsable, err = p.ServiceAccountTokenState(ctx, otherID, record.ID)
+		if err != nil || !lastUsable {
+			t.Fatalf("account's last usable credential = %t, %v", lastUsable, err)
 		}
 		if _, err := p.SetGlobalServiceAccountStatus(ctx, otherID, "disabled", &now); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := p.EnableAPIToken(ctx, record.ID); err != nil {
+		if _, err := p.SetAPITokenStatus(ctx, record, db.APITokenActive, now); err != nil {
 			t.Fatal(err)
 		}
-		if usable, err := p.ServiceAccountHasUsableCredential(ctx, otherID, uuid.Nil); err != nil || usable {
+		if usable, err := p.ServiceAccountHasUsableCredential(ctx, otherID); err != nil || usable {
 			t.Fatalf("disabled account with an enabled credential = %t, %v", usable, err)
 		}
 		if _, err := p.SetGlobalServiceAccountStatus(ctx, otherID, "active", nil); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := p.ServiceAccountHasUsableCredential(ctx, uuid.New(), uuid.Nil); !errors.Is(err, db.ErrServiceAccountNotFound) {
+	if _, err := p.ServiceAccountHasUsableCredential(ctx, uuid.New()); !errors.Is(err, db.ErrServiceAccountNotFound) {
 		t.Fatalf("missing service account = %v, want not found", err)
 	}
 
@@ -134,7 +145,7 @@ func TestOwnerCredentialDisablePreservesOtherOwnersAndExistingState(t *testing.T
 					if err != nil || stored.Status != records[i].Status || (stored.DisabledAt == nil) != (want == nil) || want != nil && !stored.DisabledAt.Equal(*want) {
 						t.Fatalf("credential %s disabled_at = %v, %v; want %v", records[i].ID, stored.DisabledAt, err, want)
 					}
-					_, err = p.ActiveAPIToken(ctx, records[i].ID)
+					_, err = p.ActiveAPIToken(ctx, records[i].ID, false)
 					if records[i].Status == db.APITokenActive && err != nil || records[i].Status != db.APITokenActive && !errors.Is(err, db.ErrAPITokenNotFound) {
 						t.Fatalf("credential %s admission with disabled_at %v: %v", records[i].ID, want, err)
 					}
@@ -162,12 +173,12 @@ func TestOwnerCredentialDisablePreservesOtherOwnersAndExistingState(t *testing.T
 		if record.ServiceAccountID == otherID {
 			continue
 		}
-		if _, err := p.ActiveAPIToken(ctx, record.ID); !errors.Is(err, db.ErrAPITokenNotFound) {
+		if _, err := p.ActiveAPIToken(ctx, record.ID, false); !errors.Is(err, db.ErrAPITokenNotFound) {
 			t.Fatalf("credential %s admitted after owner re-enable or password gate: %v", record.ID, err)
 		}
 	}
-	for _, id := range revokingIDs {
-		if _, err := p.EnableAPIToken(ctx, id); !errors.Is(err, db.ErrAPITokenNotFound) {
+	for _, record := range revoking {
+		if _, err := p.SetAPITokenStatus(ctx, record, db.APITokenActive, now); !errors.Is(err, db.ErrAPITokenNotFound) {
 			t.Fatalf("revoking credential enable = %v; want ErrAPITokenNotFound", err)
 		}
 	}

@@ -27,12 +27,12 @@ func TestZoneMutationLockWaitHonorsActionTimeout(t *testing.T) {
 	for _, operation := range []string{"create", "delete", "replace rrset", "delete rrset", "update zone", "update DNSSEC", "rectify", "notify", "request AXFR"} {
 		t.Run(operation, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				service, err := newTestService(fakeServerReader{mutator: &fakeZoneMutator{}}, Options{Authorizer: allowDNSAuthorizer{}, ActionTimeout: time.Second, Locker: deadlineDNSLocker{}})
+				service, err := newTestService(fakeServerReader{mutator: &fakeZoneMutator{}}, Options{ActionTimeout: time.Second, Locker: deadlineDNSLocker{}})
 				if err != nil {
 					t.Fatal(err)
 				}
 				started := time.Now()
-				ctx, actor := t.Context(), authz.User(uuid.NewString())
+				ctx, actor := t.Context(), authz.User(uuid.New())
 				environment, server := uuid.New(), uuid.New()
 				const zone = "example.org."
 				switch operation {
@@ -74,12 +74,12 @@ func (deadlineRRsetMutator) DeleteRRset(ctx context.Context, _, _, _ string) err
 
 func TestRRsetDeletionHonorsActionTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		service, err := newTestService(fakeServerReader{mutator: deadlineRRsetMutator{&fakeZoneMutator{}}}, Options{Authorizer: allowDNSAuthorizer{}, ActionTimeout: time.Second})
+		service, err := newTestService(fakeServerReader{mutator: deadlineRRsetMutator{&fakeZoneMutator{}}}, Options{ActionTimeout: time.Second})
 		if err != nil {
 			t.Fatal(err)
 		}
 		started := time.Now()
-		err = service.DeleteRRset(context.Background(), authz.User(uuid.NewString()), uuid.New(), uuid.New(), "example.org.", "www.example.org.", "A")
+		err = service.DeleteRRset(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", "www.example.org.", "A")
 		if !errors.Is(err, ErrZoneTimeout) || time.Since(started) != time.Second {
 			t.Fatalf("RRset deletion = %v after %v; want action deadline", err, time.Since(started))
 		}
@@ -96,7 +96,7 @@ func TestMutationReadbackSharesOverallOperationTimeout(t *testing.T) {
 		{
 			name: "replace rrset", wantWrites: 1,
 			invoke: func(service *Service) error {
-				_, err := service.ReplaceRRset(context.Background(), authz.User(uuid.NewString()), uuid.New(), uuid.New(), "example.org.", RRsetReplaceInput{
+				_, err := service.ReplaceRRset(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", RRsetReplaceInput{
 					Name: "www.example.org.", Type: "A", TTL: 300, Records: []Record{{Content: "192.0.2.1"}},
 				})
 				return err
@@ -106,7 +106,7 @@ func TestMutationReadbackSharesOverallOperationTimeout(t *testing.T) {
 			name: "update zone", kind: "primary", wantWrites: 1,
 			invoke: func(service *Service) error {
 				kind := "primary"
-				_, err := service.UpdateZone(context.Background(), authz.User(uuid.NewString()), uuid.New(), uuid.New(), "example.org.", ZoneUpdateInput{Kind: kind})
+				_, err := service.UpdateZone(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", ZoneUpdateInput{Kind: kind})
 				return err
 			},
 		},
@@ -114,7 +114,7 @@ func TestMutationReadbackSharesOverallOperationTimeout(t *testing.T) {
 			name: "secondary no-op", kind: "secondary",
 			invoke: func(service *Service) error {
 				kind := "secondary"
-				_, err := service.UpdateZone(context.Background(), authz.User(uuid.NewString()), uuid.New(), uuid.New(), "example.org.", ZoneUpdateInput{Kind: kind})
+				_, err := service.UpdateZone(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", ZoneUpdateInput{Kind: kind})
 				return err
 			},
 		},
@@ -128,7 +128,7 @@ func TestMutationReadbackSharesOverallOperationTimeout(t *testing.T) {
 				}
 				mutator := &twoRequestMutator{fakeZoneMutator: &fakeZoneMutator{}, kind: test.kind}
 				const timeout = 10 * time.Second
-				service, err := newTestService(fakeServerReader{mutator: mutator}, Options{Authorizer: allowDNSAuthorizer{}, ActionTimeout: timeout, Audit: writer})
+				service, err := newTestService(fakeServerReader{mutator: mutator}, Options{ActionTimeout: timeout, Audit: writer})
 				if err != nil {
 					t.Fatal(err)
 				}

@@ -245,7 +245,7 @@ type Store interface {
 	UserByID(context.Context, uuid.UUID) (db.UserRecord, error)
 	GlobalServiceAccountByID(context.Context, uuid.UUID) (db.ServiceAccountRecord, error)
 	GroupByID(context.Context, uuid.UUID) (db.GroupRecord, error)
-	BeginLocked(context.Context, int64) (*db.Transaction, error)
+	BeginLocked(context.Context) (*db.Transaction, error)
 }
 
 type QueryStore interface {
@@ -286,8 +286,8 @@ func (w *Writer) Start(ctx context.Context, input Input) (Handle, error) {
 // consuming an application pool connection, then starts the transaction on the
 // lock-owning connection. This keeps transactional mutation waiters from
 // starving the pool while another mutation is still using the lock.
-func (w *Writer) BeginLockedTransaction(ctx context.Context, key int64) (*db.Transaction, error) {
-	return w.store.BeginLocked(ctx, key)
+func (w *Writer) BeginLockedTransaction(ctx context.Context) (*db.Transaction, error) {
+	return w.store.BeginLocked(ctx)
 }
 
 // snapshotInput captures historical identifiers and display metadata while
@@ -357,19 +357,17 @@ func snapshotInput(ctx context.Context, resolver Store, input Input) (Input, err
 			}
 		}
 	}
-	if input.Actor.ID != "" {
-		if actorID, err := uuid.Parse(input.Actor.ID); err == nil && actorID != uuid.Nil {
-			details["actor_id"] = actorID.String()
-			switch input.Actor.Kind {
-			case authz.PrincipalUser:
-				if user, err := resolver.UserByID(ctx, actorID); err == nil {
-					details["actor_name"] = user.DisplayName
-					details["actor_email"] = user.Email
-				}
-			case authz.PrincipalServiceAccount:
-				if account, err := resolver.GlobalServiceAccountByID(ctx, actorID); err == nil {
-					details["actor_name"] = account.Name
-				}
+	if actorID := input.Actor.ID; actorID != uuid.Nil {
+		details["actor_id"] = actorID.String()
+		switch input.Actor.Kind {
+		case authz.PrincipalUser:
+			if user, err := resolver.UserByID(ctx, actorID); err == nil {
+				details["actor_name"] = user.DisplayName
+				details["actor_email"] = user.Email
+			}
+		case authz.PrincipalServiceAccount:
+			if account, err := resolver.GlobalServiceAccountByID(ctx, actorID); err == nil {
+				details["actor_name"] = account.Name
 			}
 		}
 	}
@@ -449,9 +447,7 @@ func (w *Writer) Record(ctx context.Context, input Input, status Status, errorCo
 	}
 	detailValues := make(map[string]string, len(input.Details)+1)
 	if input.Actor.UsesPersonalCredential() {
-		if id, err := uuid.Parse(input.Actor.CredentialID); err == nil {
-			detailValues["credential_id"] = id.String()
-		}
+		detailValues["credential_id"] = input.Actor.CredentialID.String()
 	}
 	for key, value := range input.Details {
 		detailValues[key] = value
@@ -541,18 +537,13 @@ func knownAction(action Action) bool {
 }
 
 func actorFields(principal authz.Principal) (string, *uuid.UUID, error) {
-	if principal.Kind == authz.PrincipalSystem && principal.ID == "" {
+	if principal.Kind == authz.PrincipalSystem && principal.ID == uuid.Nil {
 		return "system", nil, nil
 	}
-	if principal.Kind != authz.PrincipalUser && principal.Kind != authz.PrincipalServiceAccount {
+	if principal.ID == uuid.Nil || principal.Kind != authz.PrincipalUser && principal.Kind != authz.PrincipalServiceAccount {
 		return "", nil, ErrInvalidEvent
 	}
-	id, err := uuid.Parse(principal.ID)
-	if err != nil || id == uuid.Nil {
-		return "", nil, ErrInvalidEvent
-	}
-	kind := string(principal.Kind)
-	return kind, &id, nil
+	return string(principal.Kind), &principal.ID, nil
 }
 
 func optionalText(value string) *string {

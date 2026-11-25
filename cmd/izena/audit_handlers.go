@@ -13,10 +13,7 @@ import (
 )
 
 func (h apiHandler) ListSystemAuditEvents(ctx context.Context, request api.ListSystemAuditEventsRequestObject) (api.ListSystemAuditEventsResponseObject, error) {
-	principal, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
-	}
+	principal, _ := requestPrincipal(ctx)
 	filter, err := systemAuditFilter(request.Params)
 	if err != nil {
 		return nil, problemError(400, "invalid_audit_filter", "The audit filter is invalid")
@@ -29,10 +26,7 @@ func (h apiHandler) ListSystemAuditEvents(ctx context.Context, request api.ListS
 }
 
 func (h apiHandler) ListAuditEvents(ctx context.Context, request api.ListAuditEventsRequestObject) (api.ListAuditEventsResponseObject, error) {
-	principal, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
-	}
+	principal, _ := requestPrincipal(ctx)
 	filter, err := auditFilter(request.Params)
 	if err != nil {
 		return nil, problemError(400, "invalid_audit_filter", "The audit filter is invalid")
@@ -45,10 +39,7 @@ func (h apiHandler) ListAuditEvents(ctx context.Context, request api.ListAuditEv
 }
 
 func (h apiHandler) ListServerAuditEvents(ctx context.Context, request api.ListServerAuditEventsRequestObject) (api.ListServerAuditEventsResponseObject, error) {
-	principal, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
-	}
+	principal, _ := requestPrincipal(ctx)
 	filter, err := serverAuditFilter(request.Params, auditUUIDPointer(uuid.UUID(request.ServerId)))
 	if err != nil {
 		return nil, problemError(400, "invalid_audit_filter", "The audit filter is invalid")

@@ -51,9 +51,3 @@ create table groups (
 );
 
 create unique index groups_name_key on groups (name);
-
-create table identity_provider_connectors (
-    connector_id text primary key,
-    provider_kind text not null check (provider_kind in ('oidc', 'ldap')),
-    check (length(connector_id) between 1 and 2048)
-);

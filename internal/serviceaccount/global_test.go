@@ -17,7 +17,7 @@ func (globalTestRelationships) DeletePrincipalGrants(context.Context, authz.Prin
 	return nil
 }
 
-func (globalTestRelationships) EnsureAdministrationRetainedAfterRemoval(context.Context, authz.Principal) error {
+func (globalTestRelationships) EnsureAdministrationRetainedAfterRemoval(context.Context, authz.Principal, *bool) error {
 	return nil
 }
 
@@ -48,7 +48,7 @@ func TestGlobalServiceRepeatedStatusPreservesAccountAndCredential(t *testing.T) 
 			if err != nil {
 				t.Fatal(err)
 			}
-			updated, err := service.SetStatus(t.Context(), authz.User(uuid.NewString()), id, test.enabled)
+			updated, err := service.SetStatus(t.Context(), authz.User(uuid.New()), id, test.enabled)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -112,7 +112,7 @@ func TestGlobalServiceDeletionRetainsCredentialReferencesUntilRevocationSucceeds
 	if err != nil {
 		t.Fatal(err)
 	}
-	actor := authz.User(uuid.NewString())
+	actor := authz.User(uuid.New())
 	if err := service.Delete(t.Context(), actor, id); !errors.Is(err, unavailable) {
 		t.Fatalf("failed deletion = %v, want issuer error", err)
 	}
@@ -140,7 +140,7 @@ type globalOwnerRelationships struct {
 	globalTestRelationships
 }
 
-func (globalOwnerRelationships) EnsureAdministrationRetainedAfterRemoval(context.Context, authz.Principal) error {
+func (globalOwnerRelationships) EnsureAdministrationRetainedAfterRemoval(context.Context, authz.Principal, *bool) error {
 	return authz.ErrLastOwner
 }
 
@@ -152,7 +152,7 @@ func TestGlobalServiceCannotDisableLastEnvironmentOwner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.SetStatus(t.Context(), authz.User(uuid.NewString()), id, false); !errors.Is(err, authz.ErrLastOwner) {
+	if _, err := service.SetStatus(t.Context(), authz.User(uuid.New()), id, false); !errors.Is(err, authz.ErrLastOwner) {
 		t.Fatalf("disable sole environment owner = %v, want last owner error", err)
 	}
 	if accounts.account.Status != "active" {
@@ -161,14 +161,14 @@ func TestGlobalServiceCannotDisableLastEnvironmentOwner(t *testing.T) {
 }
 
 func TestGlobalAccountChangesRejectActorsDisabledBeforeMutationLock(t *testing.T) {
-	for _, actor := range []authz.Principal{authz.User(uuid.NewString()), authz.ServiceAccount(uuid.NewString())} {
+	for _, actor := range []authz.Principal{authz.User(uuid.New()), authz.ServiceAccount(uuid.New())} {
 		t.Run(string(actor.Kind), func(t *testing.T) {
 			id := uuid.New()
 			tokens := &globalTokenTestRepository{}
 			accounts := &globalDeletionAccounts{globalTokenTestAccounts: globalTokenTestAccounts{account: db.ServiceAccountRecord{ID: id, Status: "disabled"}}, tokens: tokens}
 			activity := &globalTokenTestStatus{enabled: true}
 			locker := globalTokenTestLocker{before: func() { activity.enabled = false }}
-			authorizer, err := authz.NewRequestAuthorizer(globalTokenTestAuthorizer{}, activity, unavailableTestCredential, nil)
+			authorizer, err := authz.NewRequestAuthorizer(globalTokenTestAuthorizer{}.ResourceRole, activity.AllowsBrowserPrincipal, unavailableTestCredential, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -208,7 +208,7 @@ func TestGlobalServiceDeletionCannotBeEnabledAndRetriesAfterRelationshipFailure(
 	if err != nil {
 		t.Fatal(err)
 	}
-	actor := authz.User(uuid.NewString())
+	actor := authz.User(uuid.New())
 	if err := service.Delete(t.Context(), actor, id); !errors.Is(err, authz.ErrAuthorizationStore) {
 		t.Fatalf("deletion error = %v, want authorization store failure", err)
 	}
@@ -231,18 +231,6 @@ func TestGlobalServiceDeletionCannotBeEnabledAndRetriesAfterRelationshipFailure(
 	if !accounts.deleted || len(tokens.rows) != 0 || len(authority.tokens) != 0 {
 		t.Fatal("retry did not complete deletion after relationship cleanup failure")
 	}
-}
-
-func (globalDeletionAccounts) CreateGlobalServiceAccount(context.Context, db.ServiceAccountRecord) (db.ServiceAccountRecord, error) {
-	return db.ServiceAccountRecord{}, db.ErrServiceAccountNotFound
-}
-
-func (globalDeletionAccounts) ListGlobalServiceAccounts(context.Context, string, int, int) ([]db.ServiceAccountRecord, int64, error) {
-	return nil, 0, nil
-}
-
-func (globalDeletionAccounts) UpdateGlobalServiceAccount(context.Context, db.ServiceAccountRecord) (db.ServiceAccountRecord, error) {
-	return db.ServiceAccountRecord{}, db.ErrServiceAccountNotFound
 }
 
 type accountTextRepository struct {
@@ -286,7 +274,7 @@ func TestServiceAccountTextRejectsInvalidInput(t *testing.T) {
 			id := uuid.New()
 			repository := &accountTextRepository{account: db.ServiceAccountRecord{ID: id, Name: "Automation", Status: "active"}}
 			service := &GlobalService{repository: repository, authorizer: globalTokenTestAuthorizer{}, locker: globalTokenTestLocker{}}
-			actor, text := authz.User("administrator"), input.text
+			actor, text := authz.User(uuid.New()), input.text
 			var err error
 			switch input.operation {
 			case "create name":
@@ -314,7 +302,7 @@ func TestServiceAccountTextPreservesUnicodeAndEmptyDescriptions(t *testing.T) {
 	for _, description := range []string{"", "  Línea uno\nLínea dos\t界  "} {
 		repository := &accountTextRepository{}
 		service := &GlobalService{repository: repository, authorizer: globalTokenTestAuthorizer{}, locker: globalTokenTestLocker{}}
-		account, err := service.Create(t.Context(), authz.User("administrator"), "  Operación\t界  ", description)
+		account, err := service.Create(t.Context(), authz.User(uuid.New()), "  Operación\t界  ", description)
 		if err != nil || account.Name != "Operación\t界" {
 			t.Fatalf("create Unicode name = %q, %v", account.Name, err)
 		}

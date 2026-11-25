@@ -8,10 +8,7 @@ import (
 	"github.com/izenadns/izena/internal/server"
 )
 
-func (h apiHandler) ListServerProviders(ctx context.Context, _ api.ListServerProvidersRequestObject) (api.ListServerProvidersResponseObject, error) {
-	if _, ok := requestPrincipal(ctx); !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
-	}
+func (h apiHandler) ListServerProviders(_ context.Context, _ api.ListServerProvidersRequestObject) (api.ListServerProvidersResponseObject, error) {
 	if h.servers == nil {
 		return nil, problemError(503, "server_service_unavailable", "Server service is temporarily unavailable")
 	}

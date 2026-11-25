@@ -4,157 +4,137 @@ package dex
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
-	"fmt"
-	"io"
 	"log/slog"
+	"net/url"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/izenadns/izena/internal/db/connection"
 
+	"entgo.io/ent/dialect"
+	entsql "entgo.io/ent/dialect/sql"
 	dexstorage "github.com/dexidp/dex/storage"
+	dexclient "github.com/dexidp/dex/storage/ent/client"
+	dexdb "github.com/dexidp/dex/storage/ent/db"
+	dexsql "github.com/dexidp/dex/storage/sql"
 )
 
 var (
 	ErrInvalidDatabaseURL = errors.New("invalid dex database URL")
-	ErrStorageUnavailable = errors.New("dex storage is unavailable")
 	ErrStorageStartup     = errors.New("dex storage startup failed")
 	ErrStorageClosed      = errors.New("dex storage is closed")
 )
 
-// Error is the stable error boundary exposed by the embedded Dex component.
-// Dependency error text is intentionally private so DSNs and SQL details do
-// not escape through logs or HTTP diagnostics.
-type Error struct {
-	Operation string
-	Kind      error
-	cause     error
-}
-
-func (e *Error) Error() string {
-	return fmt.Sprintf("dex %s: %s", e.Operation, e.Kind)
-}
-
-func (e *Error) Unwrap() error {
-	if e == nil {
+// dexLifecycleError preserves cancellation without exposing dependency text
+// that can contain database connection details.
+func dexLifecycleError(kind, cause error) error {
+	switch {
+	case cause == nil:
 		return nil
+	case errors.Is(cause, context.Canceled):
+		return errors.Join(kind, context.Canceled)
+	case errors.Is(cause, context.DeadlineExceeded):
+		return errors.Join(kind, context.DeadlineExceeded)
+	default:
+		return kind
 	}
-	if errors.Is(e.cause, context.Canceled) {
-		return errors.Join(e.Kind, context.Canceled)
+}
+
+type storageOpener func(context.Context) (dexstorage.Storage, error)
+
+// authenticationGC lets the issuer schedule cleanup of Izena's browser metadata
+// alongside Dex's own sweep. Closing joins any in-flight metadata cleanup.
+type authenticationGC struct {
+	dexstorage.Storage
+	mu      sync.Mutex
+	cleanup func(context.Context, time.Time) error
+}
+
+func (s *authenticationGC) GarbageCollect(ctx context.Context, now time.Time) (dexstorage.GCResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return dexstorage.GCResult{}, err
 	}
-	if errors.Is(e.cause, context.DeadlineExceeded) {
-		return errors.Join(e.Kind, context.DeadlineExceeded)
-	}
-	return e.Kind
+	cleanupErr := s.cleanup(ctx, now)
+	result, err := s.Storage.GarbageCollect(ctx, now)
+	return result, errors.Join(cleanupErr, err)
 }
 
-// Storage owns the embedded Dex storage. Dex runs and owns its own
-// schema migrations; Izena project migrations never reference those tables.
-type Storage struct {
-	startupTimeout time.Duration
-	open           func(context.Context) (dexstorage.Storage, error)
-
-	mu    sync.RWMutex
-	store dexstorage.Storage
+func (s *authenticationGC) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.Storage.Close()
 }
 
-// String intentionally omits the configured DSN and all upstream connection
-// details. Storage values may appear in startup diagnostics or test failures;
-// formatting them must never disclose database credentials.
-func (s *Storage) String() string {
-	return "dex storage"
-}
-
-func (s *Storage) Format(state fmt.State, _ rune) {
-	_, _ = io.WriteString(state, "dex storage")
-}
-
-// NewStorage validates the connection settings without opening a database.
-// Opening is deferred to Start so a caller can compose all startup
-// dependencies before the process is marked ready.
-func NewStorage(databaseURL string, startupTimeout time.Duration, logger *slog.Logger) (*Storage, error) {
+// Dex runs its own storage migrations when the runtime opens the backend.
+func storageFor(databaseURL string, startupTimeout time.Duration, logger *slog.Logger) (storageOpener, error) {
 	location, err := connection.ParseURL(databaseURL)
 	if err != nil {
 		return nil, ErrInvalidDatabaseURL
 	}
-	if logger == nil {
-		logger = slog.Default()
+	if location.Engine == connection.SQLite {
+		return func(ctx context.Context) (dexstorage.Storage, error) { return openSQLite(ctx, location.Directory) }, nil
 	}
-	logger = identityLogger(logger)
-	var open func(context.Context) (dexstorage.Storage, error)
-	switch location.Engine {
-	case connection.PostgreSQL:
-		open, err = postgresOpener(databaseURL, startupTimeout, logger)
-		if err != nil {
-			return nil, err
-		}
-	case connection.SQLite:
-		open = func(ctx context.Context) (dexstorage.Storage, error) { return openSQLite(ctx, location.Directory) }
-	}
-	return &Storage{startupTimeout: startupTimeout, open: open}, nil
-}
-
-// start opens Dex storage and lets the supported Dex SQL implementation run
-// its migrations. Runtime serializes storage startup and shutdown.
-func (s *Storage) start(ctx context.Context) error {
-	if s == nil {
-		return &Error{Operation: "start", Kind: ErrStorageUnavailable}
-	}
-	if err := ctx.Err(); err != nil {
-		return &Error{Operation: "start", Kind: ErrStorageStartup, cause: err}
-	}
-
-	s.mu.RLock()
-	started := s.store != nil
-	s.mu.RUnlock()
-	if started {
-		return nil
-	}
-
-	startupContext, cancel := context.WithTimeout(ctx, s.startupTimeout)
-	defer cancel()
-	store, err := s.open(startupContext)
+	settings, err := postgresConfig(location.PostgresURL, startupTimeout)
 	if err != nil {
-		return &Error{Operation: "start", Kind: ErrStorageStartup, cause: err}
+		return nil, err
 	}
-	if err := ctx.Err(); err != nil {
+	// Dex runs PostgreSQL migrations synchronously. The startup lock stays
+	// held until its native opener returns, even if the context is canceled.
+	return func(context.Context) (dexstorage.Storage, error) { return settings.Open(logger) }, nil
+}
+
+func postgresConfig(parsed *url.URL, startupTimeout time.Duration) (*dexsql.Postgres, error) {
+	if parsed.Hostname() == "" {
+		return nil, ErrInvalidDatabaseURL
+	}
+	database := strings.TrimPrefix(parsed.Path, "/")
+	if database == "" || strings.Contains(database, "/") {
+		return nil, ErrInvalidDatabaseURL
+	}
+	port, err := strconv.ParseUint(parsed.Port(), 10, 16)
+	if parsed.Port() != "" && (err != nil || port == 0) {
+		return nil, ErrInvalidDatabaseURL
+	}
+	password, _ := parsed.User.Password()
+	settings := parsed.Query()
+	connectionTimeout := max(1, int((startupTimeout+time.Second-1)/time.Second))
+	return &dexsql.Postgres{
+		NetworkDB: dexsql.NetworkDB{
+			Database:          database,
+			User:              parsed.User.Username(),
+			Password:          password,
+			Host:              parsed.Hostname(),
+			Port:              uint16(port), //nolint:gosec // ParseUint checked the 16-bit range.
+			ConnectionTimeout: connectionTimeout,
+		},
+		SSL: dexsql.SSL{
+			Mode:   settings.Get("sslmode"),
+			CAFile: settings.Get("sslrootcert"),
+		},
+	}, nil
+}
+
+// Build Dex's storage client with its own schema and hashing configuration,
+// supplying the SQLite driver through Ent's public database/sql adapter.
+func openSQLite(ctx context.Context, directory string) (dexstorage.Storage, error) {
+	pool, err := connection.Open(ctx, directory, connection.DexFile)
+	if err != nil {
+		return nil, err
+	}
+	driver := entsql.OpenDB(dialect.SQLite, pool)
+	store := dexclient.NewDatabase(
+		dexclient.WithClient(dexdb.NewClient(dexdb.Driver(driver))),
+		dexclient.WithHasher(sha256.New),
+	)
+	if err := store.Schema().Create(ctx); err != nil {
 		_ = store.Close()
-		return &Error{Operation: "start", Kind: ErrStorageStartup, cause: err}
+		return nil, err
 	}
-	s.mu.Lock()
-	s.store = store
-	s.mu.Unlock()
-	return nil
-}
-
-func (s *Storage) close() error {
-	if s == nil {
-		return nil
-	}
-	s.mu.Lock()
-	store := s.store
-	s.store = nil
-	s.mu.Unlock()
-	if store == nil {
-		return nil
-	}
-	if err := store.Close(); err != nil {
-		return &Error{Operation: "close", Kind: ErrStorageClosed, cause: err}
-	}
-	return nil
-}
-
-// Store returns the upstream storage only to code in this package. Keeping
-// this method unexported prevents application packages from coupling to Dex.
-func (s *Storage) storeBackend() (dexstorage.Storage, error) {
-	if s == nil {
-		return nil, ErrStorageUnavailable
-	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.store == nil {
-		return nil, ErrStorageUnavailable
-	}
-	return s.store, nil
+	return store, nil
 }

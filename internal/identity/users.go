@@ -67,15 +67,9 @@ func NewUserService(users Repository, passwords PasswordManager, authorizer Syst
 }
 
 func (s *UserService) EnabledProviderKinds() []string {
-	seen := make(map[string]bool)
-	for _, provider := range s.providers {
-		if provider.Kind == "local" || provider.Kind == "oidc" || provider.Kind == "ldap" {
-			seen[provider.Kind] = true
-		}
-	}
-	result := make([]string, 0, len(seen))
+	result := make([]string, 0, 3)
 	for _, kind := range []string{"local", "oidc", "ldap"} {
-		if seen[kind] {
+		if providerEnabled(s.providers, kind) {
 			result = append(result, kind)
 		}
 	}
@@ -119,14 +113,10 @@ func (s *UserService) createWithProviderLocked(ctx context.Context, actor authz.
 	if err != nil {
 		return db.UserRecord{}, err
 	}
-	created, err := s.users.CreateExternalIdentityReservation(ctx, db.UserRecord{
+	return s.users.CreateExternalIdentityReservation(ctx, db.UserRecord{
 		ID: uuid.New(), Email: email, NormalizedEmail: normalizedEmail,
 		DisplayName: displayName, Status: "active", IdentityProviderKind: kind,
 	}, connectorIDs)
-	if err != nil {
-		return db.UserRecord{}, userRepositoryError(err)
-	}
-	return created, nil
 }
 
 func providerEnabled(providers []Provider, kind string) bool {
@@ -148,7 +138,7 @@ func (s *UserService) List(ctx context.Context, actor authz.Principal, search, s
 	}
 	items, total, err := s.users.ListUsers(ctx, search, status, limit, offset)
 	if err != nil {
-		return UserPage{}, userRepositoryError(err)
+		return UserPage{}, err
 	}
 	return UserPage{Items: items, Total: total, Limit: limit, Offset: offset}, nil
 }
@@ -160,11 +150,7 @@ func (s *UserService) Get(ctx context.Context, actor authz.Principal, id uuid.UU
 	if id == uuid.Nil {
 		return db.UserRecord{}, ErrInvalidUserInput
 	}
-	user, err := s.users.UserByID(ctx, id)
-	if err != nil {
-		return db.UserRecord{}, userRepositoryError(err)
-	}
-	return user, nil
+	return s.users.UserByID(ctx, id)
 }
 
 func (s *UserService) createLocalUser(ctx context.Context, email, displayName string, password []byte) (db.UserRecord, error) {
@@ -182,16 +168,16 @@ func (s *UserService) createLocalUser(ctx context.Context, email, displayName st
 	}
 	created, err := s.users.CreateUser(ctx, requested)
 	if err != nil {
-		return db.UserRecord{}, userRepositoryError(err)
+		return db.UserRecord{}, err
 	}
-	identity := LocalIdentity{UserID: created.ID.String(), Email: created.Email}
+	identity := LocalIdentity{UserID: created.ID, Email: created.Email}
 	if err := s.passwords.Create(ctx, identity, password); err != nil {
 		if errors.Is(err, ErrIdentityExists) {
 			return db.UserRecord{}, errors.Join(ErrUserExists, s.users.DeleteUser(ctx, created.ID))
 		}
 		return db.UserRecord{}, userPasswordError(err)
 	}
-	return activateUser(ctx, s.users, s.passwords, created)
+	return s.users.SetUserStatus(ctx, created.ID, "active", nil)
 }
 
 // UpdateDisplayName changes the local directory label without writing to Dex.
@@ -204,7 +190,7 @@ func (s *UserService) UpdateDisplayName(ctx context.Context, actor authz.Princip
 		if id == uuid.Nil {
 			return ErrInvalidUserInput
 		}
-		current, err := s.userForMutation(lockContext, id)
+		current, err := s.userForMutation(lockContext, id, false)
 		if err != nil {
 			return err
 		}
@@ -219,7 +205,7 @@ func (s *UserService) UpdateDisplayName(ctx context.Context, actor authz.Princip
 			return nil
 		}
 		result, err = s.users.SetLocalUserDisplayName(lockContext, id, displayName)
-		return userRepositoryError(err)
+		return err
 	})
 	return result, err
 }
@@ -230,7 +216,7 @@ func (s *UserService) ResetPassword(ctx context.Context, actor authz.Principal, 
 		if err := s.authorizer.RequireGlobalAdministrator(ctx, actor); err != nil {
 			return err
 		}
-		if actor.Identity() == authz.User(id.String()) {
+		if actor.Identity() == authz.User(id) {
 			return authz.ErrForbidden
 		}
 		if id == uuid.Nil {
@@ -239,7 +225,7 @@ func (s *UserService) ResetPassword(ctx context.Context, actor authz.Principal, 
 		if err := s.passwords.ValidatePassword(password); err != nil {
 			return err
 		}
-		current, err := s.userForMutation(ctx, id)
+		current, err := s.userForMutation(ctx, id, false)
 		if err != nil {
 			return err
 		}
@@ -250,9 +236,9 @@ func (s *UserService) ResetPassword(ctx context.Context, actor authz.Principal, 
 			return err
 		}
 		if err := s.users.SetUserMustChangePassword(ctx, id, true); err != nil {
-			return userRepositoryError(err)
+			return err
 		}
-		identity := LocalIdentity{UserID: current.ID.String(), Email: current.Email}
+		identity := LocalIdentity{UserID: current.ID, Email: current.Email}
 		return userPasswordError(s.passwords.ReplacePassword(ctx, identity, password))
 	})
 }
@@ -281,16 +267,6 @@ func validateEmail(email string) (string, string, error) {
 		return "", "", ErrInvalidUserInput
 	}
 	return email, normalizeEmail(email), nil
-}
-
-func userRepositoryError(err error) error {
-	if errors.Is(err, db.ErrUserNotFound) {
-		return ErrUserNotFound
-	}
-	if errors.Is(err, db.ErrUserConflict) {
-		return ErrUserExists
-	}
-	return err
 }
 
 func userPasswordError(err error) error {

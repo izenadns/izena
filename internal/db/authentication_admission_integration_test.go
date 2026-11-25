@@ -96,11 +96,13 @@ func TestAuthenticationAdmissionSharesKeyedIdentitiesAndCleansOnlyExpiredBuckets
 	if err != nil {
 		t.Fatal(err)
 	}
+	var buckets [][]byte
 	for _, identity := range []string{"credentials/global", "credentials/address/192.0.2.1"} {
 		bucket, err := key.KeyedDigest("authentication-admission", []byte(identity))
 		if err != nil {
 			t.Fatal(err)
 		}
+		buckets = append(buckets, bucket)
 		t.Cleanup(func() {
 			_, _ = sqlDB.ExecContext(context.Background(), "delete from authentication_admission where bucket = $1", bucket)
 		})
@@ -125,11 +127,7 @@ func TestAuthenticationAdmissionSharesKeyedIdentitiesAndCleansOnlyExpiredBuckets
 		release()
 		if index == 0 {
 			// Keep this shared-window assertion deterministic across minute edges.
-			for _, identity := range []string{"credentials/global", "credentials/address/192.0.2.1"} {
-				bucket, err := key.KeyedDigest("authentication-admission", []byte(identity))
-				if err != nil {
-					t.Fatal(err)
-				}
+			for _, bucket := range buckets {
 				if _, err := sqlDB.ExecContext(t.Context(), "update authentication_admission set window_end = $1 where bucket = $2", time.Now().UTC().Add(time.Hour), bucket); err != nil {
 					t.Fatal(err)
 				}
@@ -139,24 +137,19 @@ func TestAuthenticationAdmissionSharesKeyedIdentitiesAndCleansOnlyExpiredBuckets
 	if _, _, err := right.Acquire(t.Context(), admission.Credentials, "192.0.2.1"); !errors.Is(err, admission.ErrLimited) {
 		t.Fatal("limiters did not share address admission")
 	}
-	if count, err := first.DeleteExpiredAdmissionBuckets(t.Context(), 256); err != nil || count != 0 {
-		t.Fatal("admission cleanup removed live counters")
-	}
-	for _, identity := range []string{"credentials/global", "credentials/address/192.0.2.1"} {
-		bucket, err := key.KeyedDigest("authentication-admission", []byte(identity))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := sqlDB.ExecContext(t.Context(), "update authentication_admission set window_end = $1 where bucket = $2", time.Now().UTC().Add(-3*time.Minute), bucket); err != nil {
-			t.Fatal(err)
-		}
+	now := time.Now().UTC()
+	if _, err := sqlDB.ExecContext(t.Context(), "update authentication_admission set window_end = $1 where bucket = $2", now.Add(-3*time.Minute), buckets[0]); err != nil {
+		t.Fatal(err)
 	}
 	for range 2 {
-		if count, err := first.DeleteExpiredAdmissionBuckets(t.Context(), 1); err != nil || count != 1 {
-			t.Fatal("expired admission cleanup did not respect its batch cap")
+		if err := first.CleanupAuthenticationMetadata(t.Context(), now); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if count, err := first.DeleteExpiredAdmissionBuckets(t.Context(), 1); err != nil || count != 0 {
-		t.Fatal("admission cleanup was not idempotent")
+	for index, bucket := range buckets {
+		var exists bool
+		if err := sqlDB.QueryRowContext(t.Context(), "select exists(select 1 from authentication_admission where bucket = $1)", bucket).Scan(&exists); err != nil || exists != (index != 0) {
+			t.Fatal("cleanup did not remove only the expired admission bucket", err)
+		}
 	}
 }

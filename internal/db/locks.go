@@ -4,47 +4,30 @@ import (
 	"context"
 	"database/sql/driver"
 	"log/slog"
-	"sync"
 	"time"
 
 	"github.com/izenadns/izena/internal/db/connection"
+	"github.com/izenadns/izena/internal/locking"
 	"github.com/uptrace/bun"
 
 	"github.com/jackc/pgx/v5/stdlib"
 )
 
-type lockKey struct{}
+type lockKey struct{ pool *Pool }
 
-type heldLock struct {
-	pool       *Pool
-	key        int64
-	connection *bun.Conn
-	parent     *heldLock
-}
+type heldLock struct{ connection *bun.Conn }
 
 func (p *Pool) lockScope(ctx context.Context) *heldLock {
-	for scope, _ := ctx.Value(lockKey{}).(*heldLock); scope != nil; scope = scope.parent {
-		if scope.pool == p {
-			return scope
-		}
-	}
-	return nil
+	scope, _ := ctx.Value(lockKey{p}).(*heldLock)
+	return scope
 }
 
-func (p *Pool) holdsLock(ctx context.Context, key int64) bool {
-	for scope := p.lockScope(ctx); scope != nil; scope = scope.parent {
-		if scope.pool == p && scope.key == key {
-			return true
-		}
-	}
-	return false
-}
-
-func (p *Pool) WithLock(ctx context.Context, key int64, run func(context.Context) error) error {
+// Lock serializes application mutations and allows reentry by the lock holder.
+func (p *Pool) Lock(ctx context.Context, run func(context.Context) error) error {
 	if run == nil {
 		return NewError("acquire lock", ErrInvalidLock, nil)
 	}
-	if p.holdsLock(ctx, key) {
+	if p.lockScope(ctx) != nil {
 		return run(ctx)
 	}
 	if tx := p.transaction(ctx); tx != nil {
@@ -55,15 +38,14 @@ func (p *Pool) WithLock(ctx context.Context, key int64, run func(context.Context
 			return NewError("reenter transaction lock", ErrClosed, nil)
 		}
 		// New locks must be acquired before taking a transaction connection.
-		if tx.lockKey == nil || *tx.lockKey != key {
+		if !tx.locked {
 			return NewError("reenter transaction lock", ErrInvalidLock, nil)
 		}
-		return run(ctx)
+		return run(locking.WithMutationLock(ctx))
 	}
-	parent, _ := ctx.Value(lockKey{}).(*heldLock)
-	scope := &heldLock{pool: p, key: key, parent: parent}
+	scope := &heldLock{}
 	if p.engine == connection.PostgreSQL {
-		conn, release, err := p.advisoryLock(ctx, key)
+		conn, release, err := p.advisoryLock(ctx)
 		if err != nil {
 			return err
 		}
@@ -78,26 +60,16 @@ func (p *Pool) WithLock(ctx context.Context, key int64, run func(context.Context
 		p.sqliteCallbacks.Add(1)
 		p.mu.Unlock()
 		defer p.sqliteCallbacks.Done()
-		release, err := p.locks.acquire(ctx, key)
+		release, err := p.lockSQLite(ctx)
 		if err != nil {
 			return err
 		}
 		defer release()
 	}
-	return run(context.WithValue(ctx, lockKey{}, scope))
+	return run(locking.WithMutationLock(context.WithValue(ctx, lockKey{p}, scope)))
 }
 
-func (p *Pool) advisoryLock(ctx context.Context, key int64) (*bun.Conn, func(), error) {
-	if scope := p.lockScope(ctx); scope != nil {
-		conn := scope.connection
-		deadline, cancel := p.QueryContext(ctx)
-		defer cancel()
-		if _, err := conn.Conn.ExecContext(deadline, "select pg_advisory_lock($1)", key); err != nil {
-			discardConnection(conn)
-			return nil, nil, queryError("acquire advisory lock", err)
-		}
-		return conn, func() { unlockAdvisory(ctx, conn, key) }, nil
-	}
+func (p *Pool) advisoryLock(ctx context.Context) (*bun.Conn, func(), error) {
 	// A waiter returns its pool slot between attempts.
 	for delay := 5 * time.Millisecond; ; delay = min(2*delay, 100*time.Millisecond) {
 		attempt, cancel := p.QueryContext(ctx)
@@ -107,7 +79,7 @@ func (p *Pool) advisoryLock(ctx context.Context, key int64) (*bun.Conn, func(), 
 			return nil, nil, err
 		}
 		var acquired bool
-		err = conn.Conn.QueryRowContext(attempt, "select pg_try_advisory_lock($1)", key).Scan(&acquired)
+		err = conn.Conn.QueryRowContext(attempt, "select pg_try_advisory_lock($1)", locking.MembershipMutationLockKey).Scan(&acquired)
 		cancel()
 		if err != nil {
 			discardConnection(conn)
@@ -116,7 +88,7 @@ func (p *Pool) advisoryLock(ctx context.Context, key int64) (*bun.Conn, func(), 
 		}
 		if acquired {
 			return conn, func() {
-				unlockAdvisory(ctx, conn, key)
+				unlockAdvisory(ctx, conn)
 				p.release(conn)
 			}, nil
 		}
@@ -127,12 +99,12 @@ func (p *Pool) advisoryLock(ctx context.Context, key int64) (*bun.Conn, func(), 
 	}
 }
 
-func unlockAdvisory(ctx context.Context, conn *bun.Conn, key int64) {
+func unlockAdvisory(ctx context.Context, conn *bun.Conn) {
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 	defer cancel()
 	var released bool
-	if err := conn.Conn.QueryRowContext(cleanup, "select pg_advisory_unlock($1)", key).Scan(&released); err != nil || !released {
-		slog.ErrorContext(ctx, "database advisory lock release failed", "lock_key", key)
+	if err := conn.Conn.QueryRowContext(cleanup, "select pg_advisory_unlock($1)", locking.MembershipMutationLockKey).Scan(&released); err != nil || !released {
+		slog.ErrorContext(ctx, "database advisory lock release failed", "lock_key", locking.MembershipMutationLockKey)
 		discardConnection(conn)
 	}
 }
@@ -148,46 +120,15 @@ func discardConnection(conn *bun.Conn) {
 	})
 }
 
-type keyedLocks struct {
-	mu      sync.Mutex
-	entries map[int64]*lockEntry
-}
-
-type lockEntry struct {
-	gate  chan struct{}
-	users int
-}
-
-func (locks *keyedLocks) acquire(ctx context.Context, key int64) (func(), error) {
-	locks.mu.Lock()
-	entry := locks.entries[key]
-	if entry == nil {
-		entry = &lockEntry{gate: make(chan struct{}, 1)}
-		locks.entries[key] = entry
-	}
-	entry.users++
-	locks.mu.Unlock()
-	drop := func() {
-		locks.mu.Lock()
-		defer locks.mu.Unlock()
-		entry.users--
-		if entry.users == 0 {
-			delete(locks.entries, key)
-		}
-	}
+func (p *Pool) lockSQLite(ctx context.Context) (func(), error) {
 	select {
-	case entry.gate <- struct{}{}:
+	case p.sqliteLock <- struct{}{}:
 		if err := ctx.Err(); err != nil {
-			<-entry.gate
-			drop()
+			<-p.sqliteLock
 			return nil, queryError("acquire lock", err)
 		}
-		return func() {
-			<-entry.gate
-			drop()
-		}, nil
+		return func() { <-p.sqliteLock }, nil
 	case <-ctx.Done():
-		drop()
 		return nil, queryError("acquire lock", ctx.Err())
 	}
 }

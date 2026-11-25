@@ -11,7 +11,7 @@ import (
 
 func TestZoneSummaryPreservesKnownAndUnknownSigningState(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
-		encoded, err := json.Marshal(zoneResponse(dns.Zone{ID: "example.test.", Name: "example.test.", Kind: "native", DNSSEC: &enabled}))
+		encoded, err := json.Marshal(zoneResponse(dns.Zone{Zone: connector.Zone{ID: "example.test.", Name: "example.test.", Kind: "native", DNSSEC: &enabled}}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -23,7 +23,7 @@ func TestZoneSummaryPreservesKnownAndUnknownSigningState(t *testing.T) {
 			t.Fatalf("zone summary signing state = %v, want %v", value["dnssec"], enabled)
 		}
 	}
-	encoded, err := json.Marshal(zoneResponse(dns.Zone{ID: "example.test.", Name: "example.test.", Kind: "native"}))
+	encoded, err := json.Marshal(zoneResponse(dns.Zone{Zone: connector.Zone{ID: "example.test.", Name: "example.test.", Kind: "native"}}))
 	if err != nil {
 		t.Fatal(err)
 	}

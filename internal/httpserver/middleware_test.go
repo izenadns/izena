@@ -92,7 +92,7 @@ func TestClassifyErrorSanitizesKnownFailures(t *testing.T) {
 		{name: "internal identity", err: identity.ErrInvalidUser, status: http.StatusInternalServerError, code: "internal_error"},
 		{name: "csrf", err: session.ErrCSRF, status: http.StatusForbidden, code: "csrf_failed"},
 		{name: "forbidden", err: authz.ErrForbidden, status: http.StatusForbidden, code: "forbidden"},
-		{name: "wrapped database", err: errors.Join(errors.New("secret DSN"), authz.ErrAuthorizationUnavailable), status: http.StatusServiceUnavailable, code: "dependency_unavailable"},
+		{name: "wrapped database", err: errors.Join(errors.New("secret DSN"), authz.ErrAuthorizationStore), status: http.StatusServiceUnavailable, code: "dependency_unavailable"},
 		{name: "unavailable endpoint", err: ErrOperationUnavailable, status: http.StatusServiceUnavailable, code: "dependency_unavailable"},
 	}
 	for _, test := range tests {

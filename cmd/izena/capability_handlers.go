@@ -11,10 +11,7 @@ import (
 )
 
 func (h apiHandler) GetServerCapabilities(ctx context.Context, request api.GetServerCapabilitiesRequestObject) (api.GetServerCapabilitiesResponseObject, error) {
-	principal, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
-	}
+	principal, _ := requestPrincipal(ctx)
 	value, err := h.servers.GetCapabilities(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId))
 	if err != nil {
 		switch {

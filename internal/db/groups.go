@@ -2,7 +2,6 @@ package db
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"time"
 
@@ -45,7 +44,7 @@ func (p *Pool) CreateGroup(ctx context.Context, record GroupRecord) (GroupRecord
 		Value("created_at", "?", p.dbTime(record.CreatedAt)).
 		Value("updated_at", "?", p.dbTime(record.UpdatedAt)).
 		Returning("?Columns").Scan(ctx, &record)
-	return groupResult("create group", record, err)
+	return recordResult("create group", record, err, ErrGroupNotFound, ErrGroupConflict)
 }
 
 func (p *Pool) GroupByID(ctx context.Context, id uuid.UUID) (GroupRecord, error) {
@@ -58,7 +57,7 @@ func (p *Pool) GroupByID(ctx context.Context, id uuid.UUID) (GroupRecord, error)
 		return GroupRecord{}, err
 	}
 	err = dbConn.NewSelect().Model((*groupRow)(nil)).Where("id = ?", id).Scan(ctx, &record)
-	return groupResult("load group", record, err)
+	return recordResult("load group", record, err, ErrGroupNotFound, ErrGroupConflict)
 }
 
 func (p *Pool) ListGroups(ctx context.Context, search string, limit, offset int) (GroupPage, error) {
@@ -84,7 +83,7 @@ func (p *Pool) UpdateGroup(ctx context.Context, record GroupRecord) (GroupRecord
 		Set("name = ?", record.Name).Set("description = ?", record.Description).
 		Set("updated_at = ?", p.dbTime(record.UpdatedAt)).
 		Where("id = ?", record.ID).Returning("?Columns").Scan(ctx, &record)
-	return groupResult("update group", record, err)
+	return recordResult("update group", record, err, ErrGroupNotFound, ErrGroupConflict)
 }
 
 func (p *Pool) DeleteGroup(ctx context.Context, id uuid.UUID) error {
@@ -92,27 +91,8 @@ func (p *Pool) DeleteGroup(ctx context.Context, id uuid.UUID) error {
 	if err != nil {
 		return err
 	}
-	result, err := dbConn.NewDelete().Model((*groupRow)(nil)).Where("id = ?", id).Exec(ctx)
-	if err != nil {
-		return queryError("delete group", err)
-	}
-	count, err := result.RowsAffected()
-	if err == nil && count == 0 {
-		return ErrGroupNotFound
-	}
-	return queryError("delete group", err)
-}
-
-func groupResult(operation string, row GroupRecord, err error) (GroupRecord, error) {
-	if errors.Is(err, sql.ErrNoRows) {
-		return GroupRecord{}, ErrGroupNotFound
-	}
-	if err != nil {
-		err = queryError(operation, err)
-		if isUniqueViolation(err) {
-			err = NewError(operation, ErrGroupConflict, err)
-		}
-		return GroupRecord{}, err
-	}
-	return row, nil
+	var deleted uuid.UUID
+	err = dbConn.NewDelete().Model((*groupRow)(nil)).Where("id = ?", id).Returning("id").Scan(ctx, &deleted)
+	_, err = recordResult("delete group", deleted, err, ErrGroupNotFound, nil)
+	return err
 }

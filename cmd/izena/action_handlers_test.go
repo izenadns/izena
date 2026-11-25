@@ -16,11 +16,11 @@ func TestNotifyHandlerMapsAuthorizationFailureBeforePowerDNSCall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	service, err := dns.NewService(actionHandlerServerProvider{err: authz.ErrForbidden}, dns.Options{Authorizer: actionHandlerServerProvider{}, Audit: writer, Locker: actionHandlerServerProvider{}, ZoneGrantCleaner: actionHandlerServerProvider{}})
+	service, err := dns.NewService(actionHandlerServerProvider{err: authz.ErrForbidden}, dns.Options{Audit: writer, Locker: actionHandlerServerProvider{}, ZoneGrantCleaner: actionHandlerServerProvider{}})
 	if err != nil {
 		t.Fatalf("dns.NewService() error = %v", err)
 	}
-	ctx := withRequestPrincipal(context.Background(), authz.User(uuid.NewString()))
+	ctx := withRequestPrincipal(context.Background(), authz.User(uuid.New()))
 	handler := apiHandler{zones: service}
 	_, err = handler.NotifyZone(ctx, api.NotifyZoneRequestObject{EnvironmentId: api.EnvironmentId(uuid.New()), ServerId: api.ServerId(uuid.New()), ZoneId: api.ZoneId("example.org.")})
 	body := handlerProblem(t, err)

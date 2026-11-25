@@ -2,81 +2,96 @@ package dex
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
-	"net/http"
 	"sync"
+	"sync/atomic"
+	"time"
 
-	"github.com/izenadns/izena/internal/locking"
-
+	"github.com/coreos/go-oidc/v3/oidc"
+	dexapi "github.com/dexidp/dex/api/v2"
 	dexserver "github.com/dexidp/dex/server"
+	dexsession "github.com/dexidp/dex/server/session"
+	dexstorage "github.com/dexidp/dex/storage"
+	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/config"
+	"github.com/izenadns/izena/internal/db"
+	"github.com/izenadns/izena/internal/locking"
+	"github.com/izenadns/izena/internal/secrets"
+	"golang.org/x/oauth2"
 )
-
-// StartupLocker serializes stateful issuer initialization across replicas.
-// db.Pool implements this interface with the shared PostgreSQL advisory lock.
-type StartupLocker interface {
-	WithLock(context.Context, int64, func(context.Context) error) error
-}
 
 // Runtime owns the embedded Dex server and its internal OIDC client. Dex types
 // are kept behind this package boundary.
 type Runtime struct {
-	storage *Storage
-	locker  StartupLocker
+	openStorage    storageOpener
+	startupTimeout time.Duration
+	application    applicationStore
 
-	issuerURL   string
-	logger      *slog.Logger
-	backchannel *http.Client
+	issuerURL           string
+	logger              *slog.Logger
+	browserClientSecret string
+	browserCookieKey    []byte
 
-	startMu         sync.Mutex
-	mu              sync.RWMutex
-	server          *dexserver.Server
-	serverCancel    context.CancelFunc
-	clientSecret    []byte
-	providers       config.IdentityProvidersConfig
-	sessionConfig   config.SessionConfig
-	browserSessions *browserSessionAuthority
+	startMu       sync.Mutex
+	active        atomic.Pointer[runningIssuer]
+	providers     config.IdentityProvidersConfig
+	sessionConfig config.SessionConfig
 }
 
-// NewRuntime validates issuer settings without opening storage. Start performs
-// all durable initialization under the shared startup lock.
-func NewRuntime(storage *Storage, locker StartupLocker, publicURL string, logger *slog.Logger, providers config.IdentityProvidersConfig, sessionConfig config.SessionConfig) (*Runtime, error) {
-	issuerURL, err := issuerURLFor(publicURL)
+type runningIssuer struct {
+	store              dexstorage.Storage
+	server             *dexserver.Server
+	clients            dexapi.DexServer
+	stop               context.CancelFunc
+	oidcConfig         oauth2.Config
+	idTokenVerifier    *oidc.IDTokenVerifier
+	passwordConnectors []string
+	sessionManager     *dexsession.Manager
+}
+
+type applicationStore interface {
+	locking.Locker
+	UserByID(context.Context, uuid.UUID) (db.UserRecord, error)
+	CleanupAuthenticationMetadata(context.Context, time.Time) error
+}
+
+// NewRuntime takes the issuer origin and provider settings from config.Load.
+// Start performs durable initialization under the shared startup lock.
+func NewRuntime(databaseURL string, startupTimeout time.Duration, store applicationStore, issuerURL string, masterKey secrets.MasterKey, providers config.IdentityProvidersConfig, sessionConfig config.SessionConfig) (*Runtime, error) {
+	logger := identityLogger(slog.Default())
+	open, err := storageFor(databaseURL, startupTimeout, logger)
 	if err != nil {
 		return nil, err
 	}
-	if storage == nil || locker == nil {
+	if store == nil || sessionConfig.IdleTimeout <= 0 || sessionConfig.AbsoluteTimeout < sessionConfig.IdleTimeout {
 		return nil, ErrIssuerUnavailable
 	}
-	if sessionConfig.IdleTimeout <= 0 || sessionConfig.AbsoluteTimeout < sessionConfig.IdleTimeout {
+	clientSecret, clientErr := masterKey.KeyedDigest("dex-browser-client", []byte(issuerURL))
+	cookieKey, cookieErr := masterKey.KeyedDigest("dex-browser-cookie", []byte(issuerURL))
+	defer clear(clientSecret)
+	if clientErr != nil || cookieErr != nil {
 		return nil, ErrIssuerUnavailable
 	}
-	if err := providers.Validate(); err != nil {
-		return nil, ErrProviderConfiguration
-	}
-	if logger == nil {
-		logger = slog.Default()
-	}
-	runtime := &Runtime{
-		storage:       storage,
-		locker:        locker,
-		issuerURL:     issuerURL,
-		logger:        identityLogger(logger),
-		providers:     providers,
-		sessionConfig: sessionConfig,
-	}
-	runtime.backchannel, err = newBackchannelClient(issuerURL, runtime.Handler)
-	if err != nil {
-		return nil, err
-	}
-	return runtime, nil
+	return &Runtime{
+		openStorage:         open,
+		startupTimeout:      startupTimeout,
+		application:         store,
+		issuerURL:           issuerURL,
+		logger:              logger,
+		browserClientSecret: base64.RawURLEncoding.EncodeToString(clientSecret),
+		browserCookieKey:    cookieKey,
+		providers:           providers,
+		sessionConfig:       sessionConfig,
+	}, nil
 }
 
 // Start initializes the embedded issuer and its storage under one lifecycle lock.
 func (i *Runtime) Start(ctx context.Context) error {
-	if i == nil {
+	if i == nil || i.openStorage == nil {
 		return ErrIssuerUnavailable
 	}
 	i.startMu.Lock()
@@ -84,19 +99,32 @@ func (i *Runtime) Start(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return errors.Join(ErrIssuerStartup, err)
 	}
-	if i.ready() {
+	if i.active.Load() != nil {
 		return nil
 	}
-	startupContext, cancel := context.WithTimeout(ctx, i.storage.startupTimeout)
+	startupContext, cancel := context.WithTimeout(ctx, i.startupTimeout)
 	defer cancel()
-	err := i.locker.WithLock(startupContext, locking.MembershipMutationLockKey, func(lockContext context.Context) error {
-		if err := i.storage.start(lockContext); err != nil {
+	err := i.application.Lock(startupContext, func(lockContext context.Context) error {
+		if err := lockContext.Err(); err != nil {
+			return dexLifecycleError(ErrStorageStartup, err)
+		}
+		store, err := i.openStorage(lockContext)
+		if err != nil {
+			return dexLifecycleError(ErrStorageStartup, err)
+		}
+		store = &authenticationGC{Storage: store, cleanup: i.application.CleanupAuthenticationMetadata}
+		serverContext, stop := context.WithCancel(ctx)
+		issuer := &runningIssuer{store: store, stop: stop}
+		err = i.startIssuer(lockContext, serverContext, issuer)
+		// Native storage can finish a call after the startup context expires.
+		if err := errors.Join(err, lockContext.Err()); err != nil {
+			_ = i.closeIssuer(issuer)
 			return err
 		}
-		return i.startIssuer(lockContext, ctx)
+		i.active.Store(issuer)
+		return nil
 	})
 	if err != nil {
-		_ = i.storage.close()
 		return errors.Join(ErrIssuerStartup, err)
 	}
 	return nil
@@ -110,43 +138,33 @@ func (i *Runtime) Close(context.Context) error {
 	}
 	i.startMu.Lock()
 	defer i.startMu.Unlock()
-	i.mu.Lock()
-	serverCancel := i.serverCancel
-	server := i.server
-	i.server = nil
-	i.serverCancel = nil
-	i.browserSessions = nil
-	clear(i.clientSecret)
-	i.clientSecret = nil
-	i.mu.Unlock()
-	if serverCancel != nil {
-		serverCancel()
+	return i.closeIssuer(i.active.Swap(nil))
+}
+
+func (i *Runtime) closeIssuer(current *runningIssuer) error {
+	if current == nil {
+		return nil
 	}
-	if server != nil {
+	current.stop()
+	if current.server != nil {
 		for _, provider := range i.providers.Providers {
-			if cached, found := server.Connectors().Cached(provider.ID); found {
-				if closer, ok := cached.Connector.(io.Closer); ok {
-					_ = closer.Close()
-				}
+			cached, _ := current.server.Connectors().Cached(provider.ID)
+			if closer, ok := cached.Connector.(io.Closer); ok {
+				_ = closer.Close()
 			}
 		}
 	}
-	return i.storage.close()
+	return dexLifecycleError(ErrStorageClosed, current.store.Close())
 }
 
-func (i *Runtime) ready() bool {
-	if i == nil {
-		return false
-	}
-	i.mu.RLock()
-	defer i.mu.RUnlock()
-	return i.server != nil && len(i.clientSecret) > 0
+// Format excludes the native store, client secret, and provider configuration.
+func (*Runtime) Format(state fmt.State, _ rune) {
+	_, _ = io.WriteString(state, "embedded Dex runtime")
 }
 
-// Ready reports the shared authentication lifecycle's current state.
-func (i *Runtime) Ready(context.Context) (bool, error) {
+func (i *Runtime) currentIssuer() *runningIssuer {
 	if i == nil {
-		return false, ErrIssuerUnavailable
+		return nil
 	}
-	return i.ready(), nil
+	return i.active.Load()
 }

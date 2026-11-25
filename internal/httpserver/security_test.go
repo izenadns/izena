@@ -9,7 +9,7 @@ import (
 )
 
 func TestSecurityHeadersApplyWithoutCORSOrWildcards(t *testing.T) {
-	handler := SecurityHeaders("default-src 'self'; script-src 'self' 'sha256-example'; frame-ancestors 'none'", "https://izena.example.test", nil)(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+	handler := SecurityHeaders("default-src 'self'; script-src 'self' 'sha256-example'; frame-ancestors 'none'", "https://izena.example.test")(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 		writer.WriteHeader(http.StatusNoContent)
 	}))
 	request, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "/api/v1/system/version", nil)
@@ -43,7 +43,7 @@ func TestSecurityHeadersApplyWithoutCORSOrWildcards(t *testing.T) {
 }
 
 func TestSecurityHeadersSkipHSTSForLocalHTTP(t *testing.T) {
-	handler := SecurityHeaders("default-src 'none'", "http://localhost:8080", nil)(http.NotFoundHandler())
+	handler := SecurityHeaders("default-src 'none'", "http://localhost:8080")(http.NotFoundHandler())
 	recorder := httptest.NewRecorder()
 
 	request, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "/", nil)
@@ -54,38 +54,6 @@ func TestSecurityHeadersSkipHSTSForLocalHTTP(t *testing.T) {
 
 	if got := recorder.Header().Get("Strict-Transport-Security"); got != "" {
 		t.Fatalf("HSTS = %q, want omitted for HTTP development", got)
-	}
-}
-
-func TestSecurityHeadersCanLeaveCSPToAnotherApplication(t *testing.T) {
-	handler := SecurityHeaders("default-src 'none'", "https://izena.example.test", func(request *http.Request) bool {
-		return request.URL.Path != "/idp" && !strings.HasPrefix(request.URL.Path, "/idp/")
-	})(http.NotFoundHandler())
-
-	for _, test := range []struct {
-		path    string
-		wantCSP bool
-	}{
-		{path: "/idp", wantCSP: false},
-		{path: "/idp/auth/local", wantCSP: false},
-		{path: "/login", wantCSP: true},
-	} {
-		t.Run(test.path, func(t *testing.T) {
-			recorder := httptest.NewRecorder()
-			request, err := http.NewRequestWithContext(context.Background(), http.MethodGet, test.path, nil)
-			if err != nil {
-				t.Fatalf("create request: %v", err)
-			}
-			handler.ServeHTTP(recorder, request)
-
-			gotCSP := recorder.Header().Get(contentSecurityPolicyHeader) != ""
-			if gotCSP != test.wantCSP {
-				t.Fatalf("CSP present = %t, want %t", gotCSP, test.wantCSP)
-			}
-			if got := recorder.Header().Get("Cache-Control"); got != "no-store" {
-				t.Fatalf("Cache-Control = %q, want no-store", got)
-			}
-		})
 	}
 }
 

@@ -17,8 +17,9 @@ const (
 )
 
 type Location struct {
-	Engine    Engine
-	Directory string
+	Engine      Engine
+	Directory   string
+	PostgresURL *url.URL
 }
 
 // ParseURL accepts a PostgreSQL URL or an absolute local file URL naming the
@@ -30,7 +31,7 @@ func ParseURL(raw string) (Location, error) {
 	}
 	switch location.Scheme {
 	case "postgres", "postgresql":
-		return Location{Engine: PostgreSQL}, nil
+		return Location{Engine: PostgreSQL, PostgresURL: location}, nil
 	case "file":
 		directory := filepath.FromSlash(location.Path)
 		if location.Host != "" || location.User != nil || location.Opaque != "" ||

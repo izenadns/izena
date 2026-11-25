@@ -3,11 +3,12 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"strings"
 
 	"github.com/getkin/kin-openapi/openapi3"
+	"github.com/getkin/kin-openapi/routers"
+	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/auth/session"
 	"github.com/izenadns/izena/internal/authz"
@@ -23,67 +24,14 @@ type bearerRequestAuthenticator interface {
 	AuthenticateRequest(*http.Request) (context.Context, authz.Principal, error)
 }
 
-type authenticationPolicy struct {
-	browserSession bool
-	bearer         bool
-}
-
-type authenticationPolicies map[string]authenticationPolicy
-
-func buildAuthenticationPolicies(spec *openapi3.T) (authenticationPolicies, error) {
-	if spec == nil || spec.Paths == nil {
-		return nil, errors.New("OpenAPI contract has no paths")
-	}
-	policies := make(authenticationPolicies)
-	for path, item := range spec.Paths.Map() {
-		if item == nil {
-			continue
-		}
-		for method, operation := range item.Operations() {
-			if operation == nil || operation.OperationID == "" {
-				return nil, fmt.Errorf("%s %s has no operationId", method, path)
-			}
-			requirements := operation.Security
-			if requirements == nil {
-				requirements = &spec.Security
-			}
-			var policy authenticationPolicy
-			for _, requirement := range *requirements {
-				_, binding := requirement["browserSession"]
-				_, native := requirement["dexSession"]
-				if len(requirement) == 2 && binding && native {
-					policy.browserSession = true
-					continue
-				}
-				if len(requirement) != 1 {
-					return nil, fmt.Errorf("%s %s combines authentication schemes in one security requirement", method, path)
-				}
-				for scheme := range requirement {
-					switch scheme {
-					case "serviceAccountBearer":
-						policy.bearer = true
-					default:
-						return nil, fmt.Errorf("%s %s uses unsupported authentication scheme %q", method, path, scheme)
-					}
-				}
-			}
-			policies[operationKey(operation.OperationID)] = policy
-		}
-	}
-	return policies, nil
-}
-
-func operationKey(operationID string) string {
-	if operationID == "" {
-		return ""
-	}
-	return strings.ToLower(operationID[:1]) + operationID[1:]
-}
-
-func strictSessionMiddleware(policies authenticationPolicies, sessions *session.Service, publicURL string, bearer bearerRequestAuthenticator, tracer trace.Tracer) api.StrictMiddlewareFunc {
+func strictSessionMiddleware(sessions *session.Service, publicURL string, bearer bearerRequestAuthenticator, tracer trace.Tracer) api.StrictMiddlewareFunc {
 	return func(next api.StrictHandlerFunc, operationID string) api.StrictHandlerFunc {
 		return func(ctx context.Context, writer http.ResponseWriter, request *http.Request, value any) (any, error) {
-			authenticated, err := authenticateAPIRequest(ctx, request, operationID, policies, sessions, publicURL, bearer, tracer)
+			route, _ := ctx.Value(validatedRouteKey{}).(*routers.Route)
+			if route == nil || !strings.EqualFold(route.Operation.OperationID, operationID) {
+				return nil, httpserver.ErrAuthenticationRequired
+			}
+			authenticated, err := authenticateAPIRequest(ctx, request, route, sessions, publicURL, bearer, tracer)
 			if err != nil {
 				return nil, err
 			}
@@ -93,14 +41,13 @@ func strictSessionMiddleware(policies authenticationPolicies, sessions *session.
 	}
 }
 
-func authenticateAPIRequest(ctx context.Context, request *http.Request, operationID string, policies authenticationPolicies, sessions *session.Service, publicURL string, bearer bearerRequestAuthenticator, tracer trace.Tracer) (context.Context, error) {
-	key := operationKey(operationID)
-	policy, ok := policies[key]
-	if !ok {
+func authenticateAPIRequest(ctx context.Context, request *http.Request, route *routers.Route, sessions *session.Service, publicURL string, bearer bearerRequestAuthenticator, tracer trace.Tracer) (context.Context, error) {
+	requirements := routeSecurity(route)
+	if len(requirements) == 0 {
+		if route.Operation.OperationID == "getSystemVersion" {
+			return ctx, nil
+		}
 		return nil, httpserver.ErrAuthenticationRequired
-	}
-	if !policy.bearer && !policy.browserSession {
-		return ctx, nil
 	}
 	if tracer != nil {
 		var span trace.Span
@@ -111,12 +58,19 @@ func authenticateAPIRequest(ctx context.Context, request *http.Request, operatio
 	if marker != nil {
 		marker.authenticationAttempted = true
 	}
-	ctx, err := identifyAPIRequest(request.WithContext(ctx), policy, sessions, bearer)
+	csrf := request.Header.Get(session.CSRFHeaderName)
+	mutation := unsafeMethod(request.Method)
+	sameOrigin := !mutation || httpserver.IsSameOrigin(request, publicURL)
+	var activityCSRF string
+	if route.Operation.OperationID == "recordSessionActivity" && request.Method == http.MethodPost && sameOrigin {
+		activityCSRF = csrf
+	}
+	ctx, principal, err := identifyAPIRequest(request.WithContext(ctx), requirements, sessions, bearer, activityCSRF)
 	if err != nil {
 		return nil, err
 	}
-	principal, _ := requestPrincipal(ctx)
-	observability.SetPrincipal(ctx, string(principal.Kind), principal.ID)
+	ctx = withRequestPrincipal(ctx, principal)
+	observability.SetPrincipal(ctx, string(principal.Kind), principal.ID.String())
 	if marker != nil {
 		marker.actor = principal
 	}
@@ -125,7 +79,7 @@ func authenticateAPIRequest(ctx context.Context, request *http.Request, operatio
 		return ctx, nil
 	}
 	if browser.User.MustChangePassword {
-		switch key {
+		switch route.Operation.OperationID {
 		case "getSession", "recordSessionActivity", "changeMyPassword":
 		default:
 			return nil, identity.ErrPasswordChangeRequired
@@ -134,7 +88,7 @@ func authenticateAPIRequest(ctx context.Context, request *http.Request, operatio
 	// Browser cookie mutations require both the per-session CSRF secret
 	// and an origin derived from configured public URL, never request
 	// forwarding headers.
-	if unsafeMethod(request.Method) && (!session.CheckCSRF(browser, request.Header.Get(session.CSRFHeaderName)) || !httpserver.IsSameOrigin(request, publicURL)) {
+	if mutation && (!sameOrigin || !session.CheckCSRF(browser, csrf)) {
 		if marker != nil {
 			marker.errorCode = "csrf_failed"
 		}
@@ -143,38 +97,59 @@ func authenticateAPIRequest(ctx context.Context, request *http.Request, operatio
 	return ctx, nil
 }
 
-// identifyAPIRequest selects and verifies the operation's credential. Request
-// gates such as CSRF run separately so early validation errors can be attributed.
-func identifyAPIRequest(request *http.Request, policy authenticationPolicy, sessions *session.Service, bearer bearerRequestAuthenticator) (context.Context, error) {
+// identifyAPIRequest verifies the credential. Only the explicit activity
+// operation passes a same-origin CSRF token to let Dex extend its session.
+func identifyAPIRequest(request *http.Request, requirements openapi3.SecurityRequirements, sessions *session.Service, bearer bearerRequestAuthenticator, activityCSRF string) (context.Context, authz.Principal, error) {
 	if len(request.Header.Values("Authorization")) > 0 {
-		if !policy.bearer || bearer == nil {
-			return nil, httpserver.ErrAuthenticationRequired
+		if bearer == nil || !allowsCredential(requirements, "serviceAccountBearer") {
+			return nil, authz.Principal{}, httpserver.ErrAuthenticationRequired
 		}
 		ctx, principal, err := bearer.AuthenticateRequest(request)
 		if errors.Is(err, serviceaccount.ErrBearerUnavailable) {
-			return nil, httpserver.ErrOperationUnavailable
+			return nil, authz.Principal{}, httpserver.ErrOperationUnavailable
 		}
-		if err != nil {
-			return nil, httpserver.ErrAuthenticationRequired
+		if err != nil || principal.ID == uuid.Nil {
+			return nil, authz.Principal{}, httpserver.ErrAuthenticationRequired
 		}
-		return withRequestPrincipal(ctx, principal), nil
+		return ctx, principal, nil
 	}
-	if !policy.browserSession || sessions == nil {
-		return nil, httpserver.ErrAuthenticationRequired
+	if sessions == nil || !allowsCredential(requirements, "browserSession") {
+		return nil, authz.Principal{}, httpserver.ErrAuthenticationRequired
 	}
-	browser, err := sessions.AuthenticateRequest(request)
+	proof := requestCookieValue(request, sessions.CookieName())
+	if proof == "" {
+		return nil, authz.Principal{}, httpserver.ErrAuthenticationRequired
+	}
+	browser, err := sessions.Current(request.Context(), proof, activityCSRF)
+	if errors.Is(err, session.ErrActivityUnavailable) {
+		return nil, authz.Principal{}, err
+	}
 	if errors.Is(err, session.ErrOIDCProvider) {
-		return nil, httpserver.ErrOperationUnavailable
+		return nil, authz.Principal{}, httpserver.ErrOperationUnavailable
 	}
 	if err != nil {
-		return nil, httpserver.ErrAuthenticationRequired
+		return nil, authz.Principal{}, httpserver.ErrAuthenticationRequired
 	}
-	ctx := withRequestPrincipal(request.Context(), authz.User(browser.User.ID.String()))
-	return session.WithBrowserSession(ctx, browser), nil
+	return session.WithBrowserSession(request.Context(), browser), authz.User(browser.User.ID), nil
+}
+
+func allowsCredential(requirements openapi3.SecurityRequirements, scheme string) bool {
+	for _, requirement := range requirements {
+		if _, ok := requirement[scheme]; ok && len(requirement) == 1 {
+			return true
+		}
+	}
+	return false
 }
 
 func unsafeMethod(method string) bool {
 	return method != http.MethodGet && method != http.MethodHead && method != http.MethodOptions
+}
+
+func allowsBrowserPrincipal(ctx context.Context, principal authz.Principal) bool {
+	route, _ := ctx.Value(validatedRouteKey{}).(*routers.Route)
+	user, ok := session.VerifiedBrowserUser(ctx, route == nil || unsafeMethod(route.Method))
+	return ok && authz.User(user.ID) == principal
 }
 
 // browserMutationLocker checks the original session after waiting for account
@@ -194,13 +169,16 @@ func (l browserMutationLocker) Lock(ctx context.Context, mutate func(context.Con
 		return l.locker.Lock(ctx, mutate)
 	}
 	return l.locker.Lock(ctx, func(lockContext context.Context) error {
-		user, err := l.sessions.Revalidate(lockContext, browser)
+		scope, cancel := context.WithCancel(lockContext)
+		defer cancel()
+		browser, err := l.sessions.Revalidate(scope, browser)
 		if err != nil {
 			return mutationSessionError{err}
 		}
-		if user.MustChangePassword {
+		route, _ := scope.Value(validatedRouteKey{}).(*routers.Route)
+		if browser.User.MustChangePassword && (route == nil || route.Operation.OperationID != "changeMyPassword") {
 			return mutationSessionError{identity.ErrPasswordChangeRequired}
 		}
-		return mutate(lockContext)
+		return mutate(session.WithBrowserSession(scope, browser))
 	})
 }

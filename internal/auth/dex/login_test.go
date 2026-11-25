@@ -2,6 +2,9 @@ package dex
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"html"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -9,11 +12,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dexidp/dex/connector"
+	dexconnectors "github.com/dexidp/dex/server/connectors"
+	dextemplates "github.com/dexidp/dex/server/templates"
 	dexstorage "github.com/dexidp/dex/storage"
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/config"
+	"github.com/izenadns/izena/internal/db"
 	directory "github.com/izenadns/izena/internal/identity"
-	"github.com/izenadns/izena/internal/locking"
 )
 
 func newPasswordLoginRequest(t *testing.T, handler http.Handler, connectorID, email, password string) *http.Request {
@@ -32,50 +38,46 @@ func newPasswordLoginRequest(t *testing.T, handler http.Handler, connectorID, em
 	return request
 }
 
-func TestDisabledLocalLoginReadsItsFormBeforeAcquiringResetLock(t *testing.T) {
+func TestDisabledLocalLoginRejectsPendingRequest(t *testing.T) {
 	issuer := newMemoryIssuer(t)
 	issuer.providers = config.IdentityProvidersConfig{Providers: []config.IdentityProvider{testLDAPProvider("directory", "Directory")}, PasswordMethodOrder: []string{"ldap"}}
 	if err := issuer.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = issuer.Close(context.Background()) })
-	store, err := issuer.storage.storeBackend()
-	if err != nil {
-		t.Fatal(err)
-	}
-	// A request created before local sign-in was disabled may still exist in
-	// Dex. Its body must not turn the reset lock into a network read lock.
+	store := issuer.currentIssuer().store
+	// Dex may retain a pending authorization request after local sign-in is disabled.
 	state := uuid.NewString()
 	if err := store.CreateAuthRequest(t.Context(), dexstorage.AuthRequest{ID: state, ClientID: clientID, ConnectorID: "local", Expiry: time.Now().Add(time.Minute), Scopes: []string{"openid"}}); err != nil {
 		t.Fatal(err)
 	}
-	body := strings.NewReader(url.Values{"login": {"local@example.test"}, "password": {uuid.NewString()}}.Encode())
-	locker := &localLoginLocker{before: func() {
-		if body.Len() != 0 {
-			t.Fatal("local sign-in acquired the reset lock before reading its form")
-		}
-	}}
-	issuer.locker = locker
 	handler, err := issuer.Handler()
 	if err != nil {
 		t.Fatal(err)
 	}
-	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/auth/local/login?state="+state, body)
-	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	handler.ServeHTTP(httptest.NewRecorder(), request)
-	if locker.calls != 1 {
-		t.Fatal("persisted local sign-in skipped the reset lock")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/auth/local/login?state="+state, nil))
+	if response.Code != http.StatusForbidden {
+		t.Fatalf("disabled local login returned %d, want forbidden", response.Code)
 	}
 }
 
 type localLoginLocker struct {
+	memoryLocker
 	before, after func()
 	calls         int
+	userReads     int
+}
+
+func (l *localLoginLocker) UserByID(ctx context.Context, id uuid.UUID) (db.UserRecord, error) {
+	l.userReads++
+	return l.memoryLocker.UserByID(ctx, id)
 }
 
 type countingPasswordStorage struct {
 	dexstorage.Storage
-	reads int
+	reads       int
+	authUpdates int
 }
 
 func (s *countingPasswordStorage) GetPassword(ctx context.Context, email string) (dexstorage.Password, error) {
@@ -83,10 +85,12 @@ func (s *countingPasswordStorage) GetPassword(ctx context.Context, email string)
 	return s.Storage.GetPassword(ctx, email)
 }
 
-func (l *localLoginLocker) WithLock(ctx context.Context, key int64, fn func(context.Context) error) error {
-	if key != locking.MembershipMutationLockKey {
-		return ErrInvalidIdentity
-	}
+func (s *countingPasswordStorage) UpdateAuthRequest(ctx context.Context, id string, update func(dexstorage.AuthRequest) (dexstorage.AuthRequest, error)) error {
+	s.authUpdates++
+	return s.Storage.UpdateAuthRequest(ctx, id, update)
+}
+
+func (l *localLoginLocker) Lock(ctx context.Context, fn func(context.Context) error) error {
 	l.calls++
 	if l.before != nil {
 		l.before()
@@ -100,55 +104,67 @@ func (l *localLoginLocker) WithLock(ctx context.Context, key int64, fn func(cont
 
 func TestLocalPasswordVerificationAndSessionPublicationRemainInsideResetLock(t *testing.T) {
 	for _, reset := range []bool{false, true} {
-		name := "session publication"
+		name := "local fallback session publication"
 		if reset {
 			name = "password reset while waiting"
 		}
 		t.Run(name, func(t *testing.T) {
 			issuer := newMemoryIssuer(t)
-			counted := &countingPasswordStorage{Storage: issuer.storage.store}
-			issuer.storage.store = counted
+			locker := &localLoginLocker{}
+			issuer.application = locker
+			issuer.sessionConfig.PasswordMinLength, issuer.sessionConfig.PasswordMaxLength = 12, 72
+			if !reset {
+				issuer.providers.Providers = []config.IdentityProvider{testLDAPProvider("directory", "Directory")}
+				issuer.providers.PasswordMethodOrder = []string{"ldap", "local"}
+			}
+			store, err := issuer.openStorage(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			counted := &countingPasswordStorage{Storage: store}
+			issuer.openStorage = fixedIssuerStore(counted)
 			if err := issuer.Start(t.Context()); err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = issuer.Close(context.Background()) })
-			passwords, err := NewPasswordAdapter(issuer.storage, 12, 72)
-			if err != nil {
-				t.Fatal(err)
+			current := issuer.currentIssuer()
+			if !reset {
+				current.server.Connectors().Set("directory", dexconnectors.Connector{Type: "ldap", Connector: &directoryPassword{}})
 			}
-			identity := directory.LocalIdentity{UserID: uuid.NewString(), Email: "local@example.test"}
+			identity := directory.LocalIdentity{UserID: uuid.New(), Email: "local@example.test"}
 			password := []byte(uuid.NewString())
-			if err := passwords.Create(t.Context(), identity, password); err != nil {
+			if err := issuer.Create(t.Context(), identity, password); err != nil {
 				t.Fatal(err)
 			}
-			store, err := issuer.storage.storeBackend()
-			if err != nil {
-				t.Fatal(err)
-			}
-			locker := &localLoginLocker{after: func() {
-				sessions, err := store.ListAuthSessions(t.Context())
-				if err != nil {
-					t.Fatal(err)
-				}
-				if reset && len(sessions) != 0 || !reset && len(sessions) != 1 {
-					t.Fatal("local verification or session publication escaped the reset lock")
-				}
-			}}
-			if reset {
-				locker.before = func() {
-					if err := passwords.ReplacePassword(t.Context(), identity, []byte(uuid.NewString())); err != nil {
-						t.Fatal(err)
-					}
-				}
-			}
-			issuer.locker = locker
+			store = current.store
 			handler, err := issuer.Handler()
 			if err != nil {
 				t.Fatal(err)
 			}
+			request := newPasswordLoginRequest(t, handler, current.passwordConnectors[0], identity.Email, string(password))
+			locker.after = func() {
+				sessions, err := store.ListAuthSessions(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if reset && len(sessions) != 0 || !reset && (len(sessions) != 1 || sessions[0].ConnectorID != "local") {
+					t.Fatal("local verification or session publication escaped the reset lock")
+				}
+			}
+			locker.before = func() {
+				if request.Form == nil {
+					t.Fatal("local sign-in acquired the reset lock before reading its form")
+				}
+				if reset {
+					if err := issuer.ReplacePassword(t.Context(), identity, []byte(uuid.NewString())); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			locker.calls = 0
 			response := httptest.NewRecorder()
 			counted.reads = 0
-			handler.ServeHTTP(response, newPasswordLoginRequest(t, handler, "local", identity.Email, string(password)))
+			handler.ServeHTTP(response, request)
 			if locker.calls != 1 {
 				t.Fatal("local sign-in did not acquire the password reset lock")
 			}
@@ -156,8 +172,102 @@ func TestLocalPasswordVerificationAndSessionPublicationRemainInsideResetLock(t *
 				t.Fatalf("local password verification returned %d", response.Code)
 			}
 			if !reset && counted.reads != 1 {
-				t.Fatalf("single-source login verified the password %d times, want once", counted.reads)
+				t.Fatalf("shared form verified the local password %d times, want once", counted.reads)
+			}
+			if !reset && locker.userReads != 1 {
+				t.Fatalf("shared form loaded the local account %d times, want once", locker.userReads)
+			}
+			if !reset {
+				replay := httptest.NewRecorder()
+				handler.ServeHTTP(replay, request)
+				if replay.Code != http.StatusBadRequest || replay.Header().Get("Set-Cookie") != "" {
+					t.Fatalf("replayed login returned %d and published a second session", replay.Code)
+				}
 			}
 		})
+	}
+}
+
+type directoryPassword struct {
+	valid bool
+	calls int
+}
+
+func (*directoryPassword) Prompt() string { return "Email" }
+
+func (p *directoryPassword) Login(_ context.Context, _ connector.Scopes, email, _ string) (connector.Identity, bool, error) {
+	p.calls++
+	return connector.Identity{UserID: "directory-user", Email: email, EmailVerified: true}, p.valid, nil
+}
+
+func TestSharedPasswordFormRetriesThroughLDAPOnTheSameAuthorizationRequest(t *testing.T) {
+	issuer := newMemoryIssuer(t)
+	issuer.providers.Providers = []config.IdentityProvider{testLDAPProvider("directory", "LDAP")}
+	store, err := issuer.openStorage(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	counted := &countingPasswordStorage{Storage: store}
+	issuer.openStorage = fixedIssuerStore(counted)
+	if err := issuer.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = issuer.Close(context.Background()) })
+	directory := &directoryPassword{}
+	issuer.currentIssuer().server.Connectors().Set("directory", dexconnectors.Connector{Type: "ldap", Connector: directory})
+	handler, err := issuer.Handler()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const email = "ldap@example.test"
+	password := uuid.NewString()
+	request := newPasswordLoginRequest(t, handler, "local", email, password)
+	rejected := httptest.NewRecorder()
+	handler.ServeHTTP(rejected, request)
+	form := rejected.Body.String()
+	if rejected.Code != http.StatusUnauthorized || directory.calls != 1 || counted.authUpdates != 0 || !strings.Contains(form, `action="`+html.EscapeString(request.URL.RequestURI())+`"`) {
+		t.Fatalf("rejected shared form returned %d after %d LDAP attempts and %d auth request updates", rejected.Code, directory.calls, counted.authUpdates)
+	}
+	_, inlineScript, opened := strings.Cut(form, `<script type="text/javascript">`)
+	inlineScript, _, closed := strings.Cut(inlineScript, "</script>")
+	scriptHash := sha256.Sum256([]byte(inlineScript))
+	policy := rejected.Header().Get("Content-Security-Policy")
+	if !opened || !closed || !strings.Contains(policy, "'sha256-"+base64.StdEncoding.EncodeToString(scriptHash[:])+"'") || strings.Contains(policy, "'unsafe-inline'") {
+		t.Fatal("password form CSP must allow only the fixed inline submit script")
+	}
+	directory.valid = true
+	retry := httptest.NewRequestWithContext(t.Context(), http.MethodPost, request.URL.RequestURI(), strings.NewReader(url.Values{"login": {email}, "password": {password}}.Encode()))
+	retry.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	accepted := httptest.NewRecorder()
+	handler.ServeHTTP(accepted, retry)
+	if accepted.Code != http.StatusSeeOther || directory.calls != 2 || counted.authUpdates != 1 || retry.URL.Path != "/auth/local/login" {
+		t.Fatalf("shared form retry returned %d after %d LDAP attempts and %d auth request updates", accepted.Code, directory.calls, counted.authUpdates)
+	}
+	sessions, err := issuer.currentIssuer().store.ListAuthSessions(t.Context())
+	if err != nil || len(sessions) != 1 || sessions[0].ConnectorID != "directory" {
+		t.Fatal("fallback did not publish a native session for the authenticated connector")
+	}
+}
+
+func TestSharedPasswordFormShowsOnlyCredentialsAndOptionalOIDC(t *testing.T) {
+	_, _, _, pages, err := dextemplates.LoadWebConfig(dextemplates.Config{
+		WebFS: issuerWebAssets{}, Theme: "izena", Extra: map[string]string{"primary_oidc_connector_id": "corporate"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/auth/local/login", nil)
+	response := httptest.NewRecorder()
+	backlink := "/auth?nonce=some-nonce&redirect_uri=https%3A%2F%2Fizena.example.test%2Fauth%2Fcallback&state=login-state"
+	if err := pages.Password(request, response, request.URL.Path, "", "Email", false, backlink, nil); err != nil {
+		t.Fatal(err)
+	}
+	body := response.Body.String()
+	want := `href="/auth/corporate?nonce=some-nonce&amp;redirect_uri=https%3A%2F%2Fizena.example.test%2Fauth%2Fcallback&amp;state=login-state"`
+	if !strings.Contains(body, want) {
+		t.Fatal("OIDC sign-in link is missing or lost the authorization query")
+	}
+	if strings.Count(body, "<form ") != 1 || strings.Count(body, "<input ") != 2 || strings.Contains(body, "Account provider") || strings.Contains(body, "LDAP") {
+		t.Fatal("expected one two-field password form without a provider selector")
 	}
 }

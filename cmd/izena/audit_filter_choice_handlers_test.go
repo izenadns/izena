@@ -18,7 +18,7 @@ import (
 func auditChoiceHandler(t *testing.T, allowed bool) (apiHandler, *auditHTTPStore, context.Context) {
 	t.Helper()
 	store := &auditHTTPStore{}
-	authorizer, err := authz.NewRequestAuthorizer(auditHTTPChecker{allowed: allowed}, auditHTTPChecker{}, unavailableTestCredential, nil)
+	authorizer, err := authz.NewRequestAuthorizer(auditHTTPChecker{allowed: allowed}.ResourceRole, auditHTTPChecker{}.AllowsBrowserPrincipal, unavailableTestCredential, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -26,7 +26,7 @@ func auditChoiceHandler(t *testing.T, allowed bool) (apiHandler, *auditHTTPStore
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx := withRequestPrincipal(t.Context(), authz.User(uuid.NewString()))
+	ctx := withRequestPrincipal(t.Context(), authz.User(uuid.New()))
 	return apiHandler{audits: service}, store, ctx
 }
 
@@ -88,20 +88,14 @@ func TestAuditChoiceHandlersRejectInvalidFiltersBeforeStoreRead(t *testing.T) {
 	}
 }
 
-func TestAuditChoiceHandlersRequireAuthenticationAndAuthorization(t *testing.T) {
+func TestAuditChoiceHandlersRequireAuthorization(t *testing.T) {
 	handler, store, ctx := auditChoiceHandler(t, false)
 	request := api.ListEnvironmentAuditFilterChoicesRequestObject{EnvironmentId: api.EnvironmentId(uuid.New()), Params: api.ListEnvironmentAuditFilterChoicesParams{Dimension: api.AuditFilterChoiceDimensionActor}}
-	_, err := handler.ListEnvironmentAuditFilterChoices(t.Context(), request)
+	_, err := handler.ListEnvironmentAuditFilterChoices(ctx, request)
 	body := handlerProblem(t, err)
-	if body.Status != 401 || store.choiceFilter != nil {
-		t.Fatalf("problem = %+v", body)
-	}
-	_, err = handler.ListEnvironmentAuditFilterChoices(ctx, request)
-	body = handlerProblem(t, err)
 	if body.Status != 403 || store.choiceFilter != nil {
 		t.Fatalf("problem = %+v", body)
 	}
-
 }
 
 func TestExistingAuditListsAcceptActorKindAndSystemServerFilters(t *testing.T) {

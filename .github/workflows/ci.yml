@@ -198,7 +198,7 @@ jobs:
         run: make test-e2e
 
   integration:
-    name: backend integration tests (${{ matrix.db }}, PowerDNS ${{ matrix.pdns }})
+    name: generic integration tests (${{ matrix.db }})
     needs: *unit-tests
     environment: *test-environment
     runs-on: ubuntu-26.04
@@ -207,10 +207,8 @@ jobs:
       fail-fast: false
       matrix:
         db: [postgresql, sqlite]
-        pdns: ['5.0', '5.1']
     env:
       DB_ENGINE: ${{ matrix.db }}
-      PDNS_VERSION: ${{ matrix.pdns }}
     steps:
       - *checkout
       - *setup-go

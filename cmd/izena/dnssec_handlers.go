@@ -12,10 +12,7 @@ import (
 )
 
 func (h apiHandler) GetDNSSEC(ctx context.Context, request api.GetDNSSECRequestObject) (api.GetDNSSECResponseObject, error) {
-	principal, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
-	}
+	principal, _ := requestPrincipal(ctx)
 	value, err := h.zones.GetDNSSEC(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId)
 	if err != nil {
 		return nil, getDNSSECError(err)
@@ -24,10 +21,7 @@ func (h apiHandler) GetDNSSEC(ctx context.Context, request api.GetDNSSECRequestO
 }
 
 func (h apiHandler) UpdateDNSSEC(ctx context.Context, request api.UpdateDNSSECRequestObject) (api.UpdateDNSSECResponseObject, error) {
-	principal, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
-	}
+	principal, _ := requestPrincipal(ctx)
 	if request.Body == nil {
 		return nil, problemError(400, "invalid_dnssec", "The DNSSEC request is invalid")
 	}

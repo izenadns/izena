@@ -82,13 +82,13 @@ func TestHTTPRequestBudgetIncludesActionAndAudit(t *testing.T) {
 				}
 				mutator := &budgetAction{delay: test.action}
 				provider := budgetServerProvider{mutator: mutator}
-				service, err := dns.NewService(provider, dns.Options{Authorizer: provider, ActionTimeout: test.actionTimeout, Audit: writer, Locker: provider, ZoneGrantCleaner: provider})
+				service, err := dns.NewService(provider, dns.Options{ActionTimeout: test.actionTimeout, Audit: writer, Locker: provider, ZoneGrantCleaner: provider})
 				if err != nil {
 					t.Fatal(err)
 				}
 				bearer := deadlineBearer{authenticate: func(*http.Request) (authz.Principal, error) {
 					time.Sleep(test.authentication)
-					return authz.User(uuid.NewString()), nil
+					return authz.User(uuid.New()), nil
 				}}
 				server := newHTTPServer(&config.Config{HTTP: config.HTTPConfig{WriteTimeout: test.writeTimeout}}, context.Background(), httpDependencies{Bearer: bearer, Zones: service})
 				path := "/api/v1/environments/" + uuid.NewString() + "/servers/" + uuid.NewString() + "/zones/example.org./actions/rectify"

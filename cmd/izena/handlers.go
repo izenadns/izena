@@ -9,7 +9,6 @@ import (
 	"github.com/izenadns/izena/internal/access"
 	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/audit"
-	"github.com/izenadns/izena/internal/auth/session"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/dns"
 	"github.com/izenadns/izena/internal/environment"
@@ -34,15 +33,12 @@ type environmentService interface {
 }
 
 type apiHandler struct {
-	sessions       *session.Service
-	passwordChange *identity.PasswordChangeService
 	users          *identity.UserService
 	servers        *server.Service
 	zones          *dns.Service
 	environments   environmentService
 	audits         *audit.Service
 	globalAccounts *serviceaccount.GlobalService
-	globalTokens   *serviceaccount.GlobalTokenService
 	personalTokens *serviceaccount.PersonalTokenService
 	groups         *group.Service
 	access         *access.Service
@@ -65,7 +61,7 @@ func withRequestPrincipal(ctx context.Context, principal authz.Principal) contex
 
 func isForbidden(err error) bool { return errors.Is(err, authz.ErrForbidden) }
 
-func optionalStringPointer(value string) *string {
+func optionalStringPointer[T ~string](value T) *T {
 	if value == "" {
 		return nil
 	}
@@ -74,6 +70,17 @@ func optionalStringPointer(value string) *string {
 
 func problemError(status int, code, detail string) *httpserver.ProblemError {
 	return &httpserver.ProblemError{Status: status, Code: code, Detail: detail}
+}
+
+func retentionRemovalError(err, fallback error) error {
+	switch {
+	case errors.Is(err, authz.ErrLastOwner):
+		return problemError(409, "last_owner", "The last environment owner cannot be removed")
+	case errors.Is(err, authz.ErrLastGlobalAdmin):
+		return problemError(409, "last_global_admin", "The last global administrator cannot be removed")
+	default:
+		return fallback
+	}
 }
 
 // A mutation may fail browser authentication while it waits for its lock.

@@ -12,10 +12,7 @@ import (
 )
 
 func (h apiHandler) CreateRecord(ctx context.Context, request api.CreateRecordRequestObject) (api.CreateRecordResponseObject, error) {
-	principal, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
-	}
+	principal, _ := requestPrincipal(ctx)
 	if request.Body == nil {
 		return nil, recordMutationError(dns.ErrZoneInput)
 	}
@@ -27,10 +24,7 @@ func (h apiHandler) CreateRecord(ctx context.Context, request api.CreateRecordRe
 }
 
 func (h apiHandler) UpdateRecord(ctx context.Context, request api.UpdateRecordRequestObject) (api.UpdateRecordResponseObject, error) {
-	principal, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
-	}
+	principal, _ := requestPrincipal(ctx)
 	if request.Body == nil {
 		return nil, recordMutationError(dns.ErrZoneInput)
 	}
@@ -42,10 +36,7 @@ func (h apiHandler) UpdateRecord(ctx context.Context, request api.UpdateRecordRe
 }
 
 func (h apiHandler) DeleteRecord(ctx context.Context, request api.DeleteRecordRequestObject) (api.DeleteRecordResponseObject, error) {
-	principal, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
-	}
+	principal, _ := requestPrincipal(ctx)
 	if err := h.zones.DeleteRecord(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, request.RecordId); err != nil {
 		return nil, recordMutationError(err)
 	}

@@ -7,7 +7,6 @@ import (
 	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/buildinfo"
-	"github.com/izenadns/izena/internal/httpserver"
 )
 
 func (apiHandler) GetSystemVersion(_ context.Context, _ api.GetSystemVersionRequestObject) (api.GetSystemVersionResponseObject, error) {
@@ -20,10 +19,7 @@ func (apiHandler) GetSystemVersion(_ context.Context, _ api.GetSystemVersionRequ
 }
 
 func (h apiHandler) GetSystemCapabilities(ctx context.Context, _ api.GetSystemCapabilitiesRequestObject) (api.GetSystemCapabilitiesResponseObject, error) {
-	principal, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, httpserver.ErrAuthenticationRequired
-	}
+	principal, _ := requestPrincipal(ctx)
 	err := h.authorizer.RequireGlobalAdministrator(ctx, principal)
 	if err != nil && !errors.Is(err, authz.ErrForbidden) {
 		return nil, err

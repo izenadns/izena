@@ -2,58 +2,50 @@ package session
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"net/url"
-	"strings"
 	"testing"
 	"time"
 
-	"github.com/izenadns/izena/internal/auth/claims"
-
 	"github.com/google/uuid"
+	"github.com/izenadns/izena/internal/auth/claims"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/secrets"
+	"golang.org/x/oauth2"
 )
 
 const testBrowserFlow = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 
 type fakeOIDC struct {
-	state, nonce    string
+	nonce           string
+	verifier        string
 	identity        claims.Identity
-	validationCalls int
 	validationError error
-	now             func() time.Time
 	native          AuthoritySession
 	ended           bool
 }
 
-func (f *fakeOIDC) AuthorizationURL(_ context.Context, state, nonce, _ string) (string, error) {
-	f.state, f.nonce = state, nonce
+func (f *fakeOIDC) AuthorizationURL(_ context.Context, state, nonce, verifier string) (string, error) {
+	f.nonce, f.verifier = nonce, verifier
 	return "https://dex.example.test/auth?state=" + url.QueryEscape(state), nil
 }
 
-func (f *fakeOIDC) Exchange(_ context.Context, _, _, nonce string) (OIDCLogin, error) {
-	if nonce != f.nonce {
-		return OIDCLogin{}, errors.New("nonce mismatch")
+func (f *fakeOIDC) Exchange(_ context.Context, _, verifier, nonce string) (OIDCLogin, error) {
+	if nonce != f.nonce || verifier != f.verifier {
+		return OIDCLogin{}, errors.New("login proof mismatch")
 	}
 	if f.ended {
 		f.validationError = nil
 		f.native = AuthoritySession{}
 		f.ended = false
 	}
-	identity := f.identity
-	if identity.ConnectorID == "local" && identity.UserID != uuid.Nil {
-		identity.Issuer = "https://dex.example.test/auth"
-		identity.Subject = "local-subject:" + identity.UserID.String()
-	}
-	return OIDCLogin{Identity: identity, SessionID: "native-session"}, nil
+	return OIDCLogin{Identity: f.identity, SessionID: "native-session"}, nil
 }
 
-func (f *fakeOIDC) CurrentSession(_ context.Context, proof string, activity bool) (AuthoritySession, error) {
-	f.validationCalls++
+func (f *fakeOIDC) CurrentSession(_ context.Context, proof string, bind func(string) (bool, error)) (AuthoritySession, error) {
 	if f.validationError != nil {
 		return AuthoritySession{}, f.validationError
 	}
@@ -61,17 +53,14 @@ func (f *fakeOIDC) CurrentSession(_ context.Context, proof string, activity bool
 		return AuthoritySession{}, ErrSessionExpired
 	}
 	if f.native.ID == "" {
-		subject := f.identity.Subject
-		if f.identity.ConnectorID == "local" && f.identity.UserID != uuid.Nil {
-			subject = "local-subject:" + f.identity.UserID.String()
+		now := time.Now().UTC()
+		f.native = AuthoritySession{ID: "native-session", ConnectorID: f.identity.ConnectorID, AccountID: f.identity.AccountID,
+			IdleExpiresAt: now.Add(time.Hour), AbsoluteExpiresAt: now.Add(12 * time.Hour)}
+	}
+	if bind != nil {
+		if _, err := bind(f.native.ID); err != nil {
+			return AuthoritySession{}, err
 		}
-		f.native = AuthoritySession{ID: "native-session", Subject: subject, IdleExpiresAt: f.now().Add(time.Hour), AbsoluteExpiresAt: f.now().Add(12 * time.Hour)}
-	}
-	if !f.native.IdleExpiresAt.After(f.now()) || !f.native.AbsoluteExpiresAt.After(f.now()) {
-		return AuthoritySession{}, ErrSessionExpired
-	}
-	if activity {
-		f.native.IdleExpiresAt = f.now().Add(time.Hour)
 	}
 	return f.native, nil
 }
@@ -84,130 +73,145 @@ func (f *fakeOIDC) RevokeBrowserSession(_ context.Context, id string) error {
 	return nil
 }
 
-type fakeStates struct {
-	values     map[string]db.LoginStateRecord
-	generation int64
+type fakeStore struct {
+	states   map[string]db.LoginStateRecord
+	sessions map[string]db.SessionRecord
+	user     db.UserRecord
+	err      error
 }
 
-func (f *fakeStates) EnsureBrowserFlow(context.Context, []byte, time.Time) (int64, error) {
-	return f.generation, nil
-}
-
-func (f *fakeStates) CreateLoginState(_ context.Context, value db.LoginStateRecord) error {
-	f.values[string(value.StateHash)] = value
+func (f *fakeStore) CreateLoginState(_ context.Context, value db.LoginStateRecord) error {
+	f.states[string(value.StateHash)] = value
 	return nil
 }
 
-func (f *fakeStates) ConsumeLoginState(_ context.Context, hash, bindingHash, flowHash []byte, now time.Time) (db.PendingLogin, error) {
-	value, ok := f.values[string(hash)]
-	if !ok || !value.ExpiresAt.After(now) || !bytes.Equal(value.BindingHash, bindingHash) || !bytes.Equal(value.BrowserFlowHash, flowHash) {
-		return db.PendingLogin{}, db.ErrLoginStateNotFound
+func (f *fakeStore) ConsumeLoginState(_ context.Context, hash, flowHash []byte, now time.Time) (string, error) {
+	value, ok := f.states[string(hash)]
+	if !ok || !value.ExpiresAt.After(now) || !bytes.Equal(value.BrowserFlowHash, flowHash) {
+		return "", db.ErrLoginStateNotFound
 	}
-	delete(f.values, string(hash))
-	return db.PendingLogin{
-		Nonce: value.Nonce, PKCEVerifierCiphertext: value.PKCEVerifierCiphertext,
-		PKCEVerifierNonce: value.PKCEVerifierNonce, ReturnPath: value.ReturnPath,
-		FlowGeneration: value.FlowGeneration,
-	}, nil
+	delete(f.states, string(hash))
+	return value.ReturnPath, nil
 }
 
-type fakeSessions struct {
-	user   db.UserRecord
-	err    error
-	values map[string]db.SessionRecord
-	states *fakeStates
-}
-
-func (f *fakeSessions) CreateSessionForBrowserFlow(_ context.Context, value db.SessionRecord, generation int64) error {
-	if f.states == nil || generation != f.states.generation {
-		return db.ErrBrowserFlowChanged
-	}
-	f.values[string(value.TokenHash)] = value
+func (f *fakeStore) CreateSession(_ context.Context, value db.SessionRecord) error {
+	value.CSRFSecret = bytes.Clone(value.CSRFSecret)
+	f.sessions[value.DexSessionID] = value
 	return nil
 }
 
-func (f *fakeSessions) LogoutBrowserFlow(_ context.Context, flowHash []byte, _ time.Time) error {
-	if f.states != nil {
-		f.states.generation++
+func (f *fakeStore) LogoutBrowserFlow(_ context.Context, flowHash []byte) error {
+	for key, value := range f.states {
+		if bytes.Equal(value.BrowserFlowHash, flowHash) {
+			delete(f.states, key)
+		}
 	}
-	for key, value := range f.values {
-		if string(value.BrowserFlowHash) == string(flowHash) {
-			delete(f.values, key)
+	for key, value := range f.sessions {
+		if bytes.Equal(value.BrowserFlowHash, flowHash) {
+			delete(f.sessions, key)
 		}
 	}
 	return nil
 }
 
-func (f *fakeSessions) SessionByTokenHash(_ context.Context, hash []byte) (db.SessionBinding, db.UserRecord, error) {
+func (f *fakeStore) SessionBinding(_ context.Context, id string, flowHash []byte) (db.SessionBinding, db.UserRecord, error) {
 	if f.err != nil {
 		return db.SessionBinding{}, db.UserRecord{}, f.err
 	}
-	value, ok := f.values[string(hash)]
+	value, ok := f.sessions[id]
+	if !ok && flowHash != nil {
+		for _, candidate := range f.sessions {
+			if bytes.Equal(candidate.BrowserFlowHash, flowHash) {
+				value, ok = candidate, true
+				break
+			}
+		}
+	}
 	if !ok || f.user.Status != "active" {
 		return db.SessionBinding{}, db.UserRecord{}, db.ErrSessionNotFound
 	}
 	return db.SessionBinding{CSRFSecret: value.CSRFSecret, DexSessionID: value.DexSessionID, BrowserFlowHash: value.BrowserFlowHash}, f.user, nil
 }
 
-type fakeUsers struct {
-	user db.UserRecord
-}
-
-func setTestUser(service *Service, user db.UserRecord) {
-	service.users = fakeUsers{user: user}
-	service.sessions.(*fakeSessions).user = user
-}
-
-func (f fakeUsers) ResolveIdentity(context.Context, claims.Identity) (db.UserRecord, error) {
+func (f *fakeStore) ResolveIdentity(context.Context, claims.Identity) (db.UserRecord, error) {
 	return f.user, nil
 }
 
-func newTestService(t *testing.T, oidc *fakeOIDC) (*Service, *fakeStates, *fakeSessions) {
+func newTestService(t *testing.T, oidc *fakeOIDC) (*Service, *fakeStore) {
 	t.Helper()
-	key, err := secrets.NewMasterKey([]byte(strings.Repeat("k", secrets.MasterKeySize)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	states := &fakeStates{values: map[string]db.LoginStateRecord{}}
-	sessions := &fakeSessions{values: map[string]db.SessionRecord{}, states: states}
-	user := db.UserRecord{ID: uuid.New(), Email: "admin@example.test", DisplayName: "Admin", Status: "active"}
-	sessions.user = user
+	userID := uuid.New()
 	if oidc.identity.ConnectorID == "" {
-		oidc.identity.ConnectorID = "local"
+		oidc.identity.ConnectorID, oidc.identity.ProviderKind = "local", "local"
+		oidc.identity.Issuer = "https://dex.example.test/auth"
+		oidc.identity.AccountID = cmp.Or(oidc.identity.AccountID, userID.String())
+		userID = uuid.MustParse(oidc.identity.AccountID)
 	}
-	service, err := NewService(states, sessions, fakeUsers{user: user}, key, oidc, Config{AdmissionLocker: &fakeAdmissionLocker{}, Authority: oidc, LoginStateTimeout: time.Minute, CookieName: "izena_session"})
+	store := &fakeStore{
+		states:   map[string]db.LoginStateRecord{},
+		sessions: map[string]db.SessionRecord{},
+		user:     db.UserRecord{ID: userID, Email: "admin@example.test", DisplayName: "Admin", Status: "active"},
+	}
+	service, err := NewService(store, store, oidc, Config{AdmissionLocker: &fakeAdmissionLocker{}, LoginStateTimeout: time.Minute, CookieName: "izena_session"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	service.clock = func() time.Time { return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC) }
-	oidc.now = func() time.Time { return service.now() }
-	return service, states, sessions
+	return service, store
+}
+
+func beginTestLogin(t *testing.T, service *Service, returnPath string) string {
+	t.Helper()
+	location, err := service.BeginLogin(t.Context(), testBrowserFlow, returnPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorization, err := url.Parse(location)
+	if err != nil || authorization.Query().Get("state") == "" {
+		t.Fatal("authorization URL did not contain OAuth state")
+	}
+	return authorization.Query().Get("state")
+}
+
+func signIn(t *testing.T, service *Service) {
+	t.Helper()
+	state := beginTestLogin(t, service, "/")
+	if _, err := service.CompleteLogin(t.Context(), state, "code", testBrowserFlow, "native-session-proof"); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestCompleteLoginUsesProjectedFederatedIdentity(t *testing.T) {
-	oidc := &fakeOIDC{identity: claims.Identity{Issuer: "https://izena.example/auth", Subject: "opaque-dex-subject", ConnectorID: "corporate", ProviderKind: "oidc", UpstreamID: "not-a-uuid"}}
-	service, _, sessions := newTestService(t, oidc)
-	projectedID := uuid.New()
-	setTestUser(service, db.UserRecord{ID: projectedID, Status: "active"})
-	start, err := service.BeginLogin(t.Context(), testBrowserFlow, "/")
-	if err != nil {
-		t.Fatal(err)
+	oidc := &fakeOIDC{identity: claims.Identity{Issuer: "https://izena.example/auth", ConnectorID: "corporate", ProviderKind: "oidc", AccountID: "not-a-uuid"}}
+	service, store := newTestService(t, oidc)
+	signIn(t, service)
+	stored := store.sessions[oidc.native.ID]
+	if stored.UserID != store.user.ID {
+		t.Fatal("session did not use the projected principal")
 	}
-	if _, err := service.CompleteLogin(t.Context(), oidc.state, "code", start.Binding, testBrowserFlow, "native-session-proof"); err != nil {
-		t.Fatalf("verified federated identity could not create a session: %v", err)
-	}
-	for _, stored := range sessions.values {
-		if stored.UserID != projectedID {
-			t.Fatal("session did not use the projected principal")
-		}
-	}
-	if len(sessions.values) != 1 {
+	if len(store.sessions) != 1 {
 		t.Fatal("expected exactly one session")
 	}
 }
 
+func TestCompleteLoginRequiresTheSameConnectorAccount(t *testing.T) {
+	for _, native := range []AuthoritySession{
+		{ID: "another-session", ConnectorID: "corporate", AccountID: "account"},
+		{ID: "native-session", ConnectorID: "directory", AccountID: "account"},
+		{ID: "native-session", ConnectorID: "corporate", AccountID: "other-account"},
+	} {
+		authority := &fakeOIDC{
+			identity: claims.Identity{ConnectorID: "corporate", AccountID: "account"},
+			native:   native,
+		}
+		service, store := newTestService(t, authority)
+		state := beginTestLogin(t, service, "/")
+		if _, err := service.CompleteLogin(t.Context(), state, "code", testBrowserFlow, "native-session-proof"); !errors.Is(err, ErrUnauthenticated) || len(store.sessions) != 0 {
+			t.Fatalf("callback bound a different connector account: %v", err)
+		}
+	}
+}
+
 func TestBeginLoginRejectsExternalReturnPath(t *testing.T) {
-	service, _, _ := newTestService(t, &fakeOIDC{})
+	service, _ := newTestService(t, &fakeOIDC{})
 	if _, err := service.BeginLogin(context.Background(), testBrowserFlow, "https://evil.example/"); !errors.Is(err, ErrInvalidReturnPath) {
 		t.Fatalf("BeginLogin() error = %v, want ErrInvalidReturnPath", err)
 	}
@@ -248,148 +252,107 @@ func TestValidateReturnPathPreservesLocalRouteState(t *testing.T) {
 	}
 }
 
-func TestLoginStateIsEncryptedAndConsumedOnce(t *testing.T) {
+func TestLoginStateBindsPKCEToTheBrowserAndIsConsumedOnce(t *testing.T) {
 	oidc := &fakeOIDC{identity: claims.Identity{}}
-	service, states, sessions := newTestService(t, oidc)
-	start, err := service.BeginLogin(context.Background(), testBrowserFlow, "/zones")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(start.URL, "verifier") || start.Binding == "" || len(states.values) != 1 {
-		t.Fatalf("login state was exposed or not stored: %+v", start)
-	}
-	state := oidc.state
-	stateBinding := sha256.Sum256([]byte(state))
-	if start.Binding == base64.RawURLEncoding.EncodeToString(stateBinding[:]) {
-		t.Fatal("browser binding must be independent from public OIDC state")
-	}
-	bindingHash := sha256.Sum256([]byte(start.Binding))
+	service, store := newTestService(t, oidc)
+	previousState := beginTestLogin(t, service, "/")
+	previousVerifier := oidc.verifier
+	state := beginTestLogin(t, service, "/zones")
 	stateHash := sha256.Sum256([]byte(state))
-	pending := states.values[string(stateHash[:])]
-	if !bytes.Equal(pending.BindingHash, bindingHash[:]) {
-		t.Fatal("stored browser binding hash does not match the returned binding")
+	challenge := sha256.Sum256([]byte(oidc.verifier))
+	if _, stored := store.states[string(stateHash[:])]; !stored || state == previousState || oidc.verifier == previousVerifier ||
+		len(oidc.verifier) != base64.RawURLEncoding.EncodedLen(32) || state == oidc.verifier || state == base64.RawURLEncoding.EncodeToString(challenge[:]) {
+		t.Fatal("each authorization attempt must have its own OAuth state and PKCE verifier")
 	}
-	oidc.identity.UserID = uuid.MustParse("11111111-1111-1111-1111-111111111111")
-	// Use the same user ID as the fake reader.
-	setTestUser(service, db.UserRecord{ID: oidc.identity.UserID, Email: "admin@example.test", DisplayName: "Admin", Status: "active"})
-	result, err := service.CompleteLogin(context.Background(), state, "authorization-code", start.Binding, testBrowserFlow, "native-session-proof")
+	result, err := service.CompleteLogin(t.Context(), state, "authorization-code", testBrowserFlow, "native-session-proof")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.ReturnPath != "/zones" || result.Token == "" || len(sessions.values) != 1 {
-		t.Fatalf("unexpected login result: %+v", result)
+	if result.ReturnPath != "/zones" || len(store.sessions) != 1 {
+		t.Fatal("login did not issue a session at the requested return path")
 	}
-	if _, err := service.CompleteLogin(context.Background(), state, "authorization-code", start.Binding, testBrowserFlow, "native-session-proof"); !errors.Is(err, ErrInvalidState) {
+	if _, err := service.CompleteLogin(t.Context(), state, "authorization-code", testBrowserFlow, "native-session-proof"); !errors.Is(err, ErrInvalidState) {
 		t.Fatalf("replay error = %v, want ErrInvalidState", err)
 	}
 }
 
 func TestCurrentRejectsExpiredAndLogoutRevokes(t *testing.T) {
 	oidc := &fakeOIDC{identity: claims.Identity{}}
-	service, _, sessions := newTestService(t, oidc)
-	service.cfg.CookieName = "session"
-	if _, err := service.Current(context.Background(), "not-a-token", "native-session-proof"); !errors.Is(err, ErrUnauthenticated) {
-		t.Fatalf("Current() error = %v", err)
+	service, store := newTestService(t, oidc)
+	if _, err := service.Current(t.Context(), "native-session-proof", ""); !errors.Is(err, ErrSessionExpired) {
+		t.Fatalf("native session without callback binding was accepted: %v", err)
 	}
-	userID := uuid.MustParse("11111111-1111-1111-1111-111111111111")
-	setTestUser(service, db.UserRecord{ID: userID, Email: "admin@example.test", DisplayName: "Admin", Status: "active"})
-	oidc.identity.UserID = userID
-	start, err := service.BeginLogin(context.Background(), testBrowserFlow, "/")
+	signIn(t, service)
+	principal, err := service.Current(t.Context(), "native-session-proof", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	state := oidc.state
-	result, err := service.CompleteLogin(context.Background(), state, "code", start.Binding, testBrowserFlow, "native-session-proof")
-	if err != nil {
-		t.Fatal(err)
-	}
-	principal, err := service.Current(context.Background(), result.Token, "native-session-proof")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if principal.User.ID != userID || principal.CSRFToken == "" || len(sessions.values) != 1 {
-		t.Fatalf("unexpected principal: %+v", principal)
+	if principal.User.ID != store.user.ID || principal.CSRFToken == "" || len(store.sessions) != 1 {
+		t.Fatal("the browser binding did not return its user and CSRF token")
 	}
 	if !CheckCSRF(principal, principal.CSRFToken) || CheckCSRF(principal, "wrong") {
 		t.Fatal("CSRF comparison did not enforce the session secret")
 	}
-	if _, err := service.Logout(context.Background(), result.Token, principal.CSRFToken); err != nil {
+	if _, err := service.Logout(t.Context(), "native-session-proof", testBrowserFlow, "bad csrf"); !errors.Is(err, ErrCSRF) {
+		t.Fatalf("active flow did not report invalid CSRF: %v", err)
+	}
+	if _, err := service.Logout(t.Context(), "", oauth2.GenerateVerifier(), principal.CSRFToken); !errors.Is(err, ErrSessionExpired) {
+		t.Fatalf("logout accepted a different browser flow: %v", err)
+	}
+	if _, err := service.Logout(t.Context(), "native-session-proof", "", principal.CSRFToken); err != nil {
 		t.Fatal(err)
 	}
 	if !oidc.ended {
 		t.Fatal("logout did not revoke the verified native session")
 	}
-	if _, err := service.Current(context.Background(), result.Token, "native-session-proof"); !errors.Is(err, ErrSessionExpired) {
+	if _, err := service.Current(t.Context(), "native-session-proof", ""); !errors.Is(err, ErrSessionExpired) {
 		t.Fatalf("Current() after logout = %v, want ErrSessionExpired", err)
 	}
 }
 
 func TestLogoutRejectsPendingLoginAndAllowsANewLogin(t *testing.T) {
-	userID := uuid.MustParse("11111111-1111-1111-1111-111111111111")
-	identity := claims.Identity{UserID: userID}
-	service, _, _ := newTestService(t, &fakeOIDC{identity: identity})
-	setTestUser(service, db.UserRecord{ID: userID, Email: "admin@example.test", DisplayName: "Admin", Status: "active"})
-
-	firstStart, err := service.BeginLogin(context.Background(), testBrowserFlow, "/")
-	if err != nil {
-		t.Fatal(err)
-	}
-	firstLogin, err := service.CompleteLogin(context.Background(), service.oidc.(*fakeOIDC).state, "code", firstStart.Binding, testBrowserFlow, "native-session-proof")
-	if err != nil {
-		t.Fatal(err)
-	}
-	principal, err := service.Current(context.Background(), firstLogin.Token, "native-session-proof")
+	service, _ := newTestService(t, &fakeOIDC{})
+	signIn(t, service)
+	principal, err := service.Current(t.Context(), "native-session-proof", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	pendingStart, err := service.BeginLogin(context.Background(), testBrowserFlow, "/")
-	if err != nil {
-		t.Fatal(err)
+	pendingState := beginTestLogin(t, service, "/")
+	locker := &fakeAdmissionLocker{}
+	locker.before = func() {
+		locker.before = nil
+		if _, err := service.Logout(t.Context(), "", testBrowserFlow, principal.CSRFToken); err != nil {
+			t.Fatal(err)
+		}
 	}
-	pendingState := service.oidc.(*fakeOIDC).state
-	if _, err := service.Logout(context.Background(), firstLogin.Token, principal.CSRFToken); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := service.CompleteLogin(context.Background(), pendingState, "code", pendingStart.Binding, testBrowserFlow, "native-session-proof"); !errors.Is(err, ErrInvalidState) {
+	service.cfg.AdmissionLocker = locker
+	if _, err := service.CompleteLogin(t.Context(), pendingState, "code", testBrowserFlow, "native-session-proof"); !errors.Is(err, ErrInvalidState) {
 		t.Fatalf("callback started before logout = %v, want ErrInvalidState", err)
 	}
 
-	nextStart, err := service.BeginLogin(context.Background(), testBrowserFlow, "/")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := service.CompleteLogin(context.Background(), service.oidc.(*fakeOIDC).state, "code", nextStart.Binding, testBrowserFlow, "native-session-proof"); err != nil {
+	nextState := beginTestLogin(t, service, "/")
+	if _, err := service.CompleteLogin(t.Context(), nextState, "code", testBrowserFlow, "native-session-proof"); err != nil {
 		t.Fatalf("login started after logout = %v", err)
 	}
 }
 
 func TestCompleteLoginRequiresBrowserBinding(t *testing.T) {
-	oidc := &fakeOIDC{identity: claims.Identity{UserID: uuid.New()}}
-	service, _, _ := newTestService(t, oidc)
-	start, err := service.BeginLogin(context.Background(), testBrowserFlow, "/")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := service.CompleteLogin(context.Background(), oidc.state, "code", "wrong-binding", testBrowserFlow, "native-session-proof"); !errors.Is(err, ErrInvalidState) {
-		t.Fatalf("CompleteLogin() error = %v, want ErrInvalidState", err)
-	}
-	if len(service.states.(*fakeStates).values) != 1 {
-		t.Fatal("invalid browser binding consumed login state")
-	}
-	if _, err := service.CompleteLogin(context.Background(), oidc.state, "code", start.Binding, randomEncoded(stateBytes), "native-session-proof"); !errors.Is(err, ErrInvalidState) {
+	oidc := &fakeOIDC{identity: claims.Identity{AccountID: uuid.NewString()}}
+	service, store := newTestService(t, oidc)
+	state := beginTestLogin(t, service, "/")
+	if _, err := service.CompleteLogin(t.Context(), state, "code", oauth2.GenerateVerifier(), "native-session-proof"); !errors.Is(err, ErrInvalidState) {
 		t.Fatalf("CompleteLogin() with a different browser flow = %v, want ErrInvalidState", err)
 	}
-	if len(service.states.(*fakeStates).values) != 1 {
+	if len(store.states) != 1 {
 		t.Fatal("invalid browser flow consumed login state")
 	}
-	if _, err := service.CompleteLogin(context.Background(), oidc.state, "code", start.Binding, testBrowserFlow, "native-session-proof"); err != nil {
+	if _, err := service.CompleteLogin(t.Context(), state, "code", testBrowserFlow, "native-session-proof"); err != nil {
 		t.Fatalf("CompleteLogin() with the original binding = %v", err)
 	}
 }
 
-// The hook models a reset that wins the lock after code exchange but before
-// application-session admission.
+// The hook models a competing mutation that wins the lock first.
 type fakeAdmissionLocker struct{ before func() }
 
 func (l *fakeAdmissionLocker) Lock(ctx context.Context, fn func(context.Context) error) error {
@@ -401,42 +364,32 @@ func (l *fakeAdmissionLocker) Lock(ctx context.Context, fn func(context.Context)
 
 func TestCompleteLoginRejectsAuthorityRevokedBeforeAdmission(t *testing.T) {
 	id := uuid.New()
-	oidc := &fakeOIDC{identity: claims.Identity{UserID: id}}
-	service, _, sessions := newTestService(t, oidc)
+	oidc := &fakeOIDC{identity: claims.Identity{AccountID: id.String()}}
+	service, store := newTestService(t, oidc)
 	service.cfg.AdmissionLocker = &fakeAdmissionLocker{before: func() { oidc.validationError = errors.New("native session revoked by reset") }}
-	start, err := service.BeginLogin(t.Context(), testBrowserFlow, "/")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := service.CompleteLogin(t.Context(), oidc.state, "code", start.Binding, testBrowserFlow, "native-session-proof"); !errors.Is(err, ErrUnauthenticated) {
+	state := beginTestLogin(t, service, "/")
+	if _, err := service.CompleteLogin(t.Context(), state, "code", testBrowserFlow, "native-session-proof"); !errors.Is(err, ErrUnauthenticated) {
 		t.Fatalf("revoked callback admitted: %v", err)
 	}
-	if len(sessions.values) != 0 {
+	if len(store.sessions) != 0 {
 		t.Fatal("stale callback published an application session")
 	}
 }
 
 func TestRevalidateRejectsOriginalSessionAfterRevocation(t *testing.T) {
 	id := uuid.New()
-	oidc := &fakeOIDC{identity: claims.Identity{UserID: id}}
-	service, _, sessions := newTestService(t, oidc)
-	start, err := service.BeginLogin(t.Context(), testBrowserFlow, "/")
+	oidc := &fakeOIDC{identity: claims.Identity{AccountID: id.String()}}
+	service, store := newTestService(t, oidc)
+	signIn(t, service)
+	principal, err := service.Current(t.Context(), "native-session-proof", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	login, err := service.CompleteLogin(t.Context(), oidc.state, "code", start.Binding, testBrowserFlow, "native-session-proof")
-	if err != nil {
-		t.Fatal(err)
+	store.user.Email = "updated@example.test"
+	if current, err := service.Revalidate(t.Context(), principal); err != nil || current.User.ID != principal.User.ID || current.User.Email != store.user.Email {
+		t.Fatalf("Revalidate() = %v, %v; want the current bound user", current.User.Email, err)
 	}
-	principal, err := service.Current(t.Context(), login.Token, "native-session-proof")
-	if err != nil {
-		t.Fatal(err)
-	}
-	sessions.user.Email = "updated@example.test"
-	if user, err := service.Revalidate(t.Context(), principal); err != nil || user.ID != principal.User.ID || user.Email != sessions.user.Email {
-		t.Fatalf("Revalidate() = %v, %v; want the current bound user", user.Email, err)
-	}
-	if _, err := service.Logout(t.Context(), login.Token, principal.CSRFToken); err != nil {
+	if _, err := service.Logout(t.Context(), "native-session-proof", testBrowserFlow, principal.CSRFToken); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := service.Revalidate(t.Context(), principal); !errors.Is(err, ErrSessionExpired) {

@@ -24,10 +24,6 @@ func (l *testPasswordLocker) Lock(ctx context.Context, fn func(context.Context) 
 	}
 	return fn(ctx)
 }
-func testSessionFor(user db.UserRecord) func(context.Context) (db.UserRecord, error) {
-	return func(context.Context) (db.UserRecord, error) { return user, nil }
-}
-
 func TestAdministrativeResetRevokesSessionsBeforeReplacingPassword(t *testing.T) {
 	id := uuid.New()
 	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", IdentityProviderKind: "local", ID: id, Email: "person@example.test", Status: "active"}}}
@@ -42,36 +38,14 @@ func TestAdministrativeResetRevokesSessionsBeforeReplacingPassword(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := service.ResetPassword(t.Context(), authz.User(id.String()), id, []byte("replacement password")); !errors.Is(err, authz.ErrForbidden) {
+	if err := service.ResetPassword(t.Context(), authz.User(id), id, []byte("replacement password")); !errors.Is(err, authz.ErrForbidden) {
 		t.Fatalf("administrative self-reset = %v", err)
 	}
-	if err := service.ResetPassword(t.Context(), authz.User("administrator"), id, []byte("replacement password")); err != nil {
+	if err := service.ResetPassword(t.Context(), authz.User(uuid.New()), id, []byte("replacement password")); err != nil {
 		t.Fatal(err)
 	}
 	if revoker.calls != 1 || len(revoker.deleted) != 0 || len(passwords.updated) != 1 || !repository.users[0].MustChangePassword {
 		t.Fatal("reset did not revoke browser access and retain the password-change gate")
-	}
-}
-
-func TestPasswordChangeRejectsSessionRevokedWhileWaitingForResetLock(t *testing.T) {
-	id := uuid.New()
-	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", IdentityProviderKind: "local", ID: id, Email: "person@example.test", Status: "active", MustChangePassword: true}}}
-	passwords := &userPasswordFake{}
-	active := true
-	locker := &testPasswordLocker{before: func() { active = false }}
-	service, err := NewPasswordChangeService(repository, passwords, locker)
-	if err != nil {
-		t.Fatal(err)
-	}
-	denied := errors.New("session revoked")
-	err = service.Change(t.Context(), []byte("replacement password"), func(context.Context) (db.UserRecord, error) {
-		if !active {
-			return db.UserRecord{}, denied
-		}
-		return repository.users[0], nil
-	})
-	if !errors.Is(err, denied) || len(passwords.updated) != 0 || !repository.users[0].MustChangePassword {
-		t.Fatal("stale authenticated request changed the password or cleared the gate")
 	}
 }
 
@@ -84,7 +58,7 @@ func TestAdministrativeResetStopsOnRevocationFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := service.ResetPassword(t.Context(), authz.User("administrator"), id, []byte("replacement password")); !errors.Is(err, failure) {
+	if err := service.ResetPassword(t.Context(), authz.User(uuid.New()), id, []byte("replacement password")); !errors.Is(err, failure) {
 		t.Fatalf("reset without revocation = %v", err)
 	}
 	if repository.users[0].MustChangePassword || len(passwords.updated) != 0 {

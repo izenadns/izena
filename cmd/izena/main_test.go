@@ -6,7 +6,6 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/izenadns/izena/internal/auth/dex"
 	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/identity"
 	"github.com/izenadns/izena/internal/observability"
@@ -19,7 +18,7 @@ func TestStartupCodeClassifiesUnrecognizedFailure(t *testing.T) {
 	}
 }
 
-func TestStartupCodeClassifiesBootstrapAndClientConflicts(t *testing.T) {
+func TestStartupCodeClassifiesBootstrapFailures(t *testing.T) {
 	if got := startupCode(identity.ErrBootstrapFailed); got != observability.StartupBootstrap {
 		t.Fatalf("startupCode(bootstrap failure) = %q, want %q", got, observability.StartupBootstrap)
 	}
@@ -28,8 +27,5 @@ func TestStartupCodeClassifiesBootstrapAndClientConflicts(t *testing.T) {
 	}
 	if got := startupCode(identity.ErrBootstrapCompletion); got != observability.StartupCompletion {
 		t.Fatalf("startupCode(completion inconsistency) = %q, want %q", got, observability.StartupCompletion)
-	}
-	if got := startupCode(dex.ErrClientConflict); got != observability.StartupConflict {
-		t.Fatalf("startupCode(client conflict) = %q, want %q", got, observability.StartupConflict)
 	}
 }

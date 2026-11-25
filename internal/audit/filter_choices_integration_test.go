@@ -58,7 +58,7 @@ func TestAuditFilterChoicesHistoryAndContext(t *testing.T) {
 	if _, err := pool.CreateUser(ctx, db.UserRecord{ID: actorID, Email: actorID.String() + "@example.test", NormalizedEmail: actorID.String() + "@example.test", DisplayName: "Deleted actor", Status: "active", IdentityProvider: "local", IdentityProviderKind: "local"}); err != nil {
 		t.Fatal(err)
 	}
-	authorizer, err := authz.NewRequestAuthorizer(allowEnvironmentChecker{allowed: true}, allowEnvironmentChecker{}, pool.ActiveAPIToken, nil)
+	authorizer, err := authz.NewRequestAuthorizer(allowEnvironmentChecker{allowed: true}.ResourceRole, allowEnvironmentChecker{}.AllowsBrowserPrincipal, pool.ActiveAPIToken, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +101,7 @@ func TestAuditFilterChoicesHistoryAndContext(t *testing.T) {
 	base := Filter{ActorID: &actorID, ActorKind: "user", ServerID: &serverA, Action: "rrset.replace", Status: "succeeded", ZoneID: zoneOne, ResourceType: "rrset", Query: needle, CreatedAfter: &from, CreatedBefore: &to}
 	check := func(dimension ChoiceDimension, filter Filter, want []string) FilterChoicePage {
 		t.Helper()
-		page, err := service.FilterChoices(ctx, authz.User(uuid.NewString()), environmentID, ChoiceFilter{Dimension: dimension, Filter: filter})
+		page, err := service.FilterChoices(ctx, authz.User(uuid.New()), environmentID, ChoiceFilter{Dimension: dimension, Filter: filter})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -152,7 +152,7 @@ func TestAuditFilterChoicesHistoryAndContext(t *testing.T) {
 	} {
 		filter := base
 		filter.ActorKind, filter.Status = test.kind, ""
-		page, err := service.List(ctx, authz.User(uuid.NewString()), environmentID, filter)
+		page, err := service.List(ctx, authz.User(uuid.New()), environmentID, filter)
 		if err != nil || len(page.Items) != 1 {
 			t.Fatalf("actor kind=%q events=%d err=%v", test.kind, len(page.Items), err)
 		}
@@ -174,7 +174,7 @@ func TestAuditFilterChoicesHistoryAndContext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	started, err := service.List(ctx, authz.User(uuid.NewString()), environmentID, Filter{Action: string(ActionServerCreate)})
+	started, err := service.List(ctx, authz.User(uuid.New()), environmentID, Filter{Action: string(ActionServerCreate)})
 	if err != nil || len(started.Items) != 1 || started.Items[0].ServerID != nil || started.Items[0].Details["server_id"] != "" {
 		t.Fatalf("creation before its result = %+v, err=%v; want no server identity yet", started, err)
 	}
@@ -188,7 +188,7 @@ func TestAuditFilterChoicesHistoryAndContext(t *testing.T) {
 	if err := service.Writer().Finalize(ctx, failedHandle, StatusFailed, "operation_failed", Completion{}); err != nil {
 		t.Fatal(err)
 	}
-	failed, err := service.List(ctx, authz.User(uuid.NewString()), environmentID, Filter{Action: string(ActionServerCreate), Status: string(StatusFailed)})
+	failed, err := service.List(ctx, authz.User(uuid.New()), environmentID, Filter{Action: string(ActionServerCreate), Status: string(StatusFailed)})
 	if err != nil || len(failed.Items) != 1 || failed.Items[0].ServerID != nil || failed.Items[0].Details["server_id"] != "" {
 		t.Fatalf("failed creation = %+v, err=%v; want no unknown server identity", failed, err)
 	}
@@ -205,7 +205,7 @@ func TestAuditFilterChoicesHistoryAndContext(t *testing.T) {
 	}
 	resourceID, unrelatedActorID := createdServerID.String(), uuid.New()
 	seed(db.AuditEventRecord{ActorKind: "user", ActorID: &unrelatedActorID, Action: string(ActionUserUpdate), ResourceType: "user", ResourceID: &resourceID, Status: "failed", CreatedAt: now}, map[string]string{"resource_name": creationName})
-	created, err := service.List(ctx, authz.User(uuid.NewString()), environmentID, Filter{ServerID: &createdServerID})
+	created, err := service.List(ctx, authz.User(uuid.New()), environmentID, Filter{ServerID: &createdServerID})
 	if err != nil || len(created.Items) != 1 || created.Items[0].ID != handle.ID {
 		t.Fatalf("created-server filter = %+v, err=%v; want only its creation, not a same-id user resource", created, err)
 	}
@@ -240,7 +240,7 @@ func verifyHistoricalChoiceLabels(t *testing.T, pool *db.Pool, ctx context.Conte
 	if err != nil {
 		t.Fatal(err)
 	}
-	page, err := service.FilterChoices(ctx, authz.User(uuid.NewString()), environmentID, ChoiceFilter{Dimension: ChoiceActor, Filter: Filter{Query: tag}})
+	page, err := service.FilterChoices(ctx, authz.User(uuid.New()), environmentID, ChoiceFilter{Dimension: ChoiceActor, Filter: Filter{Query: tag}})
 	if err != nil || len(page.Items) != 2 {
 		t.Fatalf("historical choices=%+v err=%v", page, err)
 	}
@@ -264,7 +264,7 @@ func verifyHistoricalChoicePagination(t *testing.T, ctx context.Context, service
 	}
 	filter := ChoiceFilter{Dimension: ChoiceActor, Filter: Filter{Query: tag}}
 	for pageIndex := 0; ; pageIndex++ {
-		page, err := service.FilterChoices(ctx, authz.User(uuid.NewString()), environmentID, filter)
+		page, err := service.FilterChoices(ctx, authz.User(uuid.New()), environmentID, filter)
 		if err != nil || len(page.Items) > 100 {
 			t.Fatalf("choice page=%+v err=%v", page, err)
 		}
@@ -308,7 +308,7 @@ func TestAuditChoiceAuthorizationUsesRealCredentialCeiling(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	authorizer, err := authz.NewRequestAuthorizer(authorization, allowEnvironmentChecker{}, pool.ActiveAPIToken, nil)
+	authorizer, err := authz.NewRequestAuthorizer(authorization.ResourceRole, allowEnvironmentChecker{}.AllowsBrowserPrincipal, pool.ActiveAPIToken, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -316,8 +316,8 @@ func TestAuditChoiceAuthorizationUsesRealCredentialCeiling(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	principal := authz.User(uuid.NewString())
-	principal.CredentialID = uuid.NewString()
+	principal := authz.User(uuid.New())
+	principal.CredentialID = uuid.New()
 	environmentID, otherEnvironmentID := uuid.NewString(), uuid.NewString()
 	environmentUUID := uuid.MustParse(environmentID)
 	now := time.Now()
@@ -325,28 +325,21 @@ func TestAuditChoiceAuthorizationUsesRealCredentialCeiling(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = pool.DeleteEnvironment(context.Background(), environmentUUID) })
-	if err := authorization.Ensure(t.Context(), authz.User(principal.ID), authz.RelationViewer, authz.Environment(environmentID)); err != nil {
+	if err := authorization.ChangeEnvironmentGrant(t.Context(), authz.User(principal.ID), "", authz.RelationViewer, environmentUUID, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_ = authorization.Delete(context.Background(), authz.User(principal.ID), authz.RelationViewer, authz.Environment(environmentID))
+		_ = authorization.ChangeEnvironmentGrant(context.Background(), authz.User(principal.ID), authz.RelationViewer, "", environmentUUID, nil, nil)
 	})
-	userID := uuid.MustParse(principal.ID)
-	email := principal.ID + "@example.test"
+	userID := principal.ID
+	email := principal.ID.String() + "@example.test"
 	if _, err := pool.CreateUser(t.Context(), db.UserRecord{ID: userID, Email: email, NormalizedEmail: email, DisplayName: "Scope owner", Status: "active", IdentityProvider: "local", IdentityProviderKind: "local"}); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = pool.DeleteUser(context.Background(), userID) })
-	encodeScope := func(id string) json.RawMessage {
-		t.Helper()
-		value, err := json.Marshal([]authz.CredentialGrant{{EnvironmentID: id, Role: authz.RelationViewer}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return value
-	}
-	tokenID := uuid.MustParse(principal.CredentialID)
-	if _, err := pool.CreateAPIToken(t.Context(), db.APITokenRecord{Status: db.APITokenActive, ID: tokenID, UserID: userID, Name: "scoped", CreatedAt: time.Now(), Grants: encodeScope(otherEnvironmentID)}); err != nil {
+	grants := []db.CredentialGrant{{EnvironmentID: uuid.MustParse(otherEnvironmentID), Role: string(authz.RelationViewer)}}
+	tokenID := principal.CredentialID
+	if err := pool.CreateAPIToken(t.Context(), db.APITokenRecord{Status: db.APITokenActive, ID: tokenID, UserID: userID, Name: "scoped", CreatedAt: time.Now(), Grants: grants}); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = pool.DeleteAPIToken(context.Background(), tokenID) })
@@ -356,7 +349,8 @@ func TestAuditChoiceAuthorizationUsesRealCredentialCeiling(t *testing.T) {
 	if _, err := service.List(t.Context(), principal, uuid.MustParse(environmentID), Filter{}); !errors.Is(err, authz.ErrForbidden) {
 		t.Fatalf("choice/list credential authorization diverged: %v", err)
 	}
-	if _, err := pool.ReplaceAPITokenGrants(t.Context(), tokenID, encodeScope(environmentID)); err != nil {
+	grants[0].EnvironmentID = environmentUUID
+	if _, err := pool.ReplaceAPITokenGrants(t.Context(), tokenID, grants); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := service.FilterChoices(t.Context(), principal, uuid.MustParse(environmentID), ChoiceFilter{Dimension: ChoiceActor}); err != nil {

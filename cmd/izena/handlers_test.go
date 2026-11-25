@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -9,7 +8,6 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
-	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
@@ -28,12 +26,12 @@ func TestIdentityReadAndDeleteErrorMappings(t *testing.T) {
 		notFoundCode string
 		unavailable  string
 	}{
-		{"get group", getGroupError, group.ErrInvalid, "invalid_request", group.ErrNotFound, "group_not_found", "group_service_unavailable"},
-		{"delete group", deleteGroupError, group.ErrInvalid, "invalid_request", group.ErrNotFound, "group_not_found", "group_service_unavailable"},
-		{"list group members", listGroupMembersError, group.ErrInvalid, "invalid_request", group.ErrNotFound, "group_not_found", "identity_service_unavailable"},
-		{"replace group members", replaceGroupMembersError, group.ErrInvalid, "invalid_group_members", group.ErrNotFound, "group_not_found", "identity_service_unavailable"},
+		{"get group", func(err error) error { return groupError(err, "get") }, group.ErrInvalid, "invalid_request", group.ErrNotFound, "group_not_found", "group_service_unavailable"},
+		{"delete group", func(err error) error { return groupError(err, "delete") }, group.ErrInvalid, "invalid_request", group.ErrNotFound, "group_not_found", "group_service_unavailable"},
+		{"list group members", func(err error) error { return groupError(err, "list_members") }, group.ErrInvalid, "invalid_request", group.ErrNotFound, "group_not_found", "identity_service_unavailable"},
+		{"replace group members", func(err error) error { return groupError(err, "replace_members") }, group.ErrInvalid, "invalid_group_members", group.ErrNotFound, "group_not_found", "identity_service_unavailable"},
 		{"get user", getUserError, identity.ErrInvalidUserInput, "invalid_request", identity.ErrUserNotFound, "user_not_found", "user_service_unavailable"},
-		{"list service account tokens", globalTokenListError, serviceaccount.ErrInvalidAPIToken, "invalid_request", db.ErrServiceAccountNotFound, "service_account_not_found", "token_service_unavailable"},
+		{"list service account tokens", func(err error) error { return globalTokenError(err, "list") }, serviceaccount.ErrInvalidAPIToken, "invalid_request", db.ErrServiceAccountNotFound, "service_account_not_found", "token_service_unavailable"},
 	} {
 		t.Run(operation.name, func(t *testing.T) {
 			for _, failure := range []struct {
@@ -61,7 +59,7 @@ func TestIdentityReadAndDeleteErrorMappings(t *testing.T) {
 		err  error
 		code string
 	}{{authz.ErrLastOwner, "last_owner"}, {authz.ErrLastGlobalAdmin, "last_global_admin"}} {
-		body := handlerProblem(t, deleteGroupError(conflict.err))
+		body := handlerProblem(t, groupError(conflict.err, "delete"))
 		if body.Status != 409 || body.Code != conflict.code {
 			t.Fatalf("delete group conflict = %+v, want HTTP 409/%s", body, conflict.code)
 		}
@@ -75,9 +73,9 @@ func TestIdentityReadAndDeleteErrorMappings(t *testing.T) {
 }
 
 func TestNilIdentityIdentifiersReturnBadRequest(t *testing.T) {
-	bearer := securityTestBearer{principal: authz.ServiceAccount(uuid.NewString())}
+	bearer := securityTestBearer{principal: authz.ServiceAccount(uuid.New())}
 	server := newHTTPServer(&config.Config{}, t.Context(), httpDependencies{
-		Groups: &group.Service{}, GlobalTokens: &serviceaccount.GlobalTokenService{}, Bearer: bearer,
+		Groups: &group.Service{}, GlobalAccounts: &serviceaccount.GlobalService{}, Bearer: bearer,
 	})
 	for _, operation := range []struct{ method, path string }{
 		{http.MethodGet, "/api/v1/groups/" + uuid.Nil.String()},
@@ -97,184 +95,29 @@ func TestNilIdentityIdentifiersReturnBadRequest(t *testing.T) {
 	}
 }
 
-func TestIdentityAndAccessHandlersRequireAuthentication(t *testing.T) {
-	handler := apiHandler{}
-	cases := []struct {
-		name string
-		call func() (any, error)
-	}{
-		{
-			name: "list groups",
-			call: func() (any, error) {
-				return handler.ListGroups(context.Background(), api.ListGroupsRequestObject{})
-			},
-		},
-		{
-			name: "create group",
-			call: func() (any, error) {
-				return handler.CreateGroup(context.Background(), api.CreateGroupRequestObject{})
-			},
-		},
-		{
-			name: "get group",
-			call: func() (any, error) {
-				return handler.GetGroup(context.Background(), api.GetGroupRequestObject{})
-			},
-		},
-		{
-			name: "update group",
-			call: func() (any, error) {
-				return handler.UpdateGroup(context.Background(), api.UpdateGroupRequestObject{})
-			},
-		},
-		{
-			name: "delete group",
-			call: func() (any, error) {
-				return handler.DeleteGroup(context.Background(), api.DeleteGroupRequestObject{})
-			},
-		},
-		{
-			name: "list group members",
-			call: func() (any, error) {
-				return handler.ListGroupMembers(context.Background(), api.ListGroupMembersRequestObject{})
-			},
-		},
-		{
-			name: "replace group members",
-			call: func() (any, error) {
-				return handler.ReplaceGroupMembers(context.Background(), api.ReplaceGroupMembersRequestObject{})
-			},
-		},
-		{
-			name: "list global service accounts",
-			call: func() (any, error) {
-				return handler.ListGlobalServiceAccounts(context.Background(), api.ListGlobalServiceAccountsRequestObject{})
-			},
-		},
-		{
-			name: "create global service account",
-			call: func() (any, error) {
-				return handler.CreateGlobalServiceAccount(context.Background(), api.CreateGlobalServiceAccountRequestObject{})
-			},
-		},
-		{
-			name: "get global service account",
-			call: func() (any, error) {
-				return handler.GetGlobalServiceAccount(context.Background(), api.GetGlobalServiceAccountRequestObject{})
-			},
-		},
-		{
-			name: "update global service account",
-			call: func() (any, error) {
-				return handler.UpdateGlobalServiceAccount(context.Background(), api.UpdateGlobalServiceAccountRequestObject{})
-			},
-		},
-		{
-			name: "delete global service account",
-			call: func() (any, error) {
-				return handler.DeleteGlobalServiceAccount(context.Background(), api.DeleteGlobalServiceAccountRequestObject{})
-			},
-		},
-		{
-			name: "enable global service account",
-			call: func() (any, error) {
-				return handler.EnableGlobalServiceAccount(context.Background(), api.EnableGlobalServiceAccountRequestObject{})
-			},
-		},
-		{
-			name: "disable global service account",
-			call: func() (any, error) {
-				return handler.DisableGlobalServiceAccount(context.Background(), api.DisableGlobalServiceAccountRequestObject{})
-			},
-		},
-		{
-			name: "list global service account tokens",
-			call: func() (any, error) {
-				return handler.ListGlobalServiceAccountTokens(context.Background(), api.ListGlobalServiceAccountTokensRequestObject{})
-			},
-		},
-		{
-			name: "create global service account token",
-			call: func() (any, error) {
-				return handler.CreateGlobalServiceAccountToken(context.Background(), api.CreateGlobalServiceAccountTokenRequestObject{})
-			},
-		},
-		{
-			name: "delete global service account token",
-			call: func() (any, error) {
-				return handler.DeleteGlobalServiceAccountToken(context.Background(), api.DeleteGlobalServiceAccountTokenRequestObject{})
-			},
-		},
-		{
-			name: "disable global service account token",
-			call: func() (any, error) {
-				return handler.DisableGlobalServiceAccountToken(context.Background(), api.DisableGlobalServiceAccountTokenRequestObject{})
-			},
-		},
-		{
-			name: "enable global service account token",
-			call: func() (any, error) {
-				return handler.EnableGlobalServiceAccountToken(context.Background(), api.EnableGlobalServiceAccountTokenRequestObject{})
-			},
-		},
-		{
-			name: "list global administrators",
-			call: func() (any, error) {
-				return handler.ListGlobalAdministrators(context.Background(), api.ListGlobalAdministratorsRequestObject{})
-			},
-		},
-		{
-			name: "list environment grants",
-			call: func() (any, error) {
-				return handler.ListEnvironmentGrants(context.Background(), api.ListEnvironmentGrantsRequestObject{})
-			},
-		},
-		{
-			name: "list grantable identities",
-			call: func() (any, error) {
-				return handler.ListGrantableIdentities(context.Background(), api.ListGrantableIdentitiesRequestObject{})
-			},
-		},
-		{
-			name: "grant global administrator",
-			call: func() (any, error) {
-				return handler.GrantGlobalAdministrator(context.Background(), api.GrantGlobalAdministratorRequestObject{})
-			},
-		},
-		{
-			name: "create environment grant",
-			call: func() (any, error) {
-				return handler.CreateEnvironmentGrant(context.Background(), api.CreateEnvironmentGrantRequestObject{})
-			},
-		},
-		{
-			name: "update environment grant",
-			call: func() (any, error) {
-				return handler.UpdateEnvironmentGrant(context.Background(), api.UpdateEnvironmentGrantRequestObject{})
-			},
-		},
-		{
-			name: "delete environment grant",
-			call: func() (any, error) {
-				return handler.DeleteEnvironmentGrant(context.Background(), api.DeleteEnvironmentGrantRequestObject{})
-			},
-		},
-		{
-			name: "revoke global administrator",
-			call: func() (any, error) {
-				return handler.RevokeGlobalAdministrator(context.Background(), api.RevokeGlobalAdministratorRequestObject{})
-			},
-		},
-	}
-
-	for _, testCase := range cases {
-		t.Run(testCase.name, func(t *testing.T) {
-			_, err := testCase.call()
-			body := handlerProblem(t, err)
-			if body.Status != 401 || body.Code != "authentication_required" {
-				t.Fatalf("problem = %+v", body)
-			}
-
+func TestProtectedAPIRequiresAuthentication(t *testing.T) {
+	server := newHTTPServer(&config.Config{}, t.Context(), httpDependencies{})
+	id := uuid.NewString()
+	environment := "/environments/" + id
+	for _, operation := range []struct{ method, path string }{
+		{http.MethodGet, "/environments"},
+		{http.MethodGet, environment + "/grants"},
+		{http.MethodGet, environment + "/servers/" + id + "/zones"},
+		{http.MethodGet, "/users"},
+		{http.MethodGet, "/users/me/tokens"},
+		{http.MethodGet, "/groups/" + id + "/members"},
+		{http.MethodDelete, "/groups/" + id},
+		{http.MethodGet, "/service-accounts"},
+		{http.MethodDelete, "/service-accounts/" + id + "/tokens/" + id},
+		{http.MethodGet, "/system/administrators"},
+		{http.MethodGet, "/audit-events"},
+		{http.MethodGet, environment + "/audit-filter-choices?dimension=actor"},
+	} {
+		t.Run(operation.method+" "+operation.path, func(t *testing.T) {
+			request := httptest.NewRequestWithContext(t.Context(), operation.method, "/api/v1"+operation.path, nil)
+			response := httptest.NewRecorder()
+			server.Handler.ServeHTTP(response, request)
+			assertProblem(t, response, http.StatusUnauthorized, "authentication_required")
 		})
 	}
 }

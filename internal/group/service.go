@@ -4,10 +4,11 @@
 package group
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"math"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -25,19 +26,14 @@ const (
 )
 
 var (
-	ErrInvalid      = errors.New("invalid group")
-	ErrNotFound     = errors.New("group not found")
-	ErrConflict     = errors.New("group already exists")
-	ErrInconsistent = errors.New("group membership is inconsistent")
+	ErrInvalid  = errors.New("invalid group")
+	ErrNotFound = db.ErrGroupNotFound
+	ErrConflict = db.ErrGroupConflict
 )
 
 type Group struct {
-	ID          uuid.UUID
-	Name        string
-	Description string
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
-	MemberIDs   []uuid.UUID
+	db.GroupRecord
+	MemberIDs []uuid.UUID
 }
 
 type Page struct {
@@ -53,13 +49,13 @@ type Repository interface {
 	ListGroups(context.Context, string, int, int) (db.GroupPage, error)
 	UpdateGroup(context.Context, db.GroupRecord) (db.GroupRecord, error)
 	DeleteGroup(context.Context, uuid.UUID) error
-	UsersByIDs(context.Context, []uuid.UUID) (map[uuid.UUID]db.UserRecord, error)
+	UsersByIDs(context.Context, []uuid.UUID) ([]db.UserRecord, error)
 }
 
 type Relationships interface {
-	ListGroupMembers(context.Context, string) ([]authz.Principal, error)
-	ReplaceGroupMembers(context.Context, string, map[authz.Principal]bool) error
-	DeleteGroupRelationships(context.Context, string) error
+	ListGroupMembers(context.Context, uuid.UUID) ([]authz.Principal, error)
+	ReplaceGroupMembers(context.Context, uuid.UUID, map[authz.Principal]bool, bool) error
+	DeleteGroupRelationships(context.Context, uuid.UUID) error
 }
 
 type SystemAuthorizer interface {
@@ -71,13 +67,14 @@ type Service struct {
 	relationships Relationships
 	authorizer    SystemAuthorizer
 	locker        locking.Locker
+	canSignIn     func(db.UserRecord) bool
 }
 
-func NewService(repository Repository, relationships Relationships, authorizer SystemAuthorizer, locker locking.Locker) (*Service, error) {
-	if repository == nil || relationships == nil || authorizer == nil || locker == nil {
+func NewService(repository Repository, relationships Relationships, authorizer SystemAuthorizer, locker locking.Locker, canSignIn func(db.UserRecord) bool) (*Service, error) {
+	if repository == nil || relationships == nil || authorizer == nil || locker == nil || canSignIn == nil {
 		return nil, ErrInvalid
 	}
-	return &Service{repository: repository, relationships: relationships, authorizer: authorizer, locker: locker}, nil
+	return &Service{repository: repository, relationships: relationships, authorizer: authorizer, locker: locker, canSignIn: canSignIn}, nil
 }
 
 func (s *Service) List(ctx context.Context, actor authz.Principal, search string, limit, offset int) (Page, error) {
@@ -119,9 +116,6 @@ func (s *Service) Create(ctx context.Context, actor authz.Principal, name, descr
 		now := time.Now().UTC()
 		record, err := s.repository.CreateGroup(lockContext, db.GroupRecord{ID: uuid.New(), Name: name, Description: description, CreatedAt: now, UpdatedAt: now})
 		if err != nil {
-			if errors.Is(err, db.ErrGroupConflict) {
-				return ErrConflict
-			}
 			return err
 		}
 		result = fromRecord(record, nil)
@@ -134,13 +128,7 @@ func (s *Service) Get(ctx context.Context, actor authz.Principal, id uuid.UUID) 
 	if id == uuid.Nil {
 		return Group{}, ErrInvalid
 	}
-	if err := s.authorizer.RequireGlobalAdministrator(ctx, actor); err != nil {
-		return Group{}, err
-	}
-	record, err := s.repository.GroupByID(ctx, id)
-	if errors.Is(err, db.ErrGroupNotFound) {
-		return Group{}, ErrNotFound
-	}
+	record, err := s.authorizedGroup(ctx, actor, id)
 	if err != nil {
 		return Group{}, err
 	}
@@ -160,15 +148,10 @@ func (s *Service) ListMembers(ctx context.Context, actor authz.Principal, id uui
 	if err != nil {
 		return nil, err
 	}
-	members := make([]db.UserRecord, 0, len(value.MemberIDs))
-	for _, memberID := range value.MemberIDs {
-		member, exists := users[memberID]
-		if !exists {
-			return nil, db.ErrUserNotFound
-		}
-		members = append(members, member)
+	if len(users) != len(value.MemberIDs) {
+		return nil, db.ErrUserNotFound
 	}
-	return members, nil
+	return users, nil
 }
 
 func (s *Service) Update(ctx context.Context, actor authz.Principal, id uuid.UUID, name, description *string) (Group, error) {
@@ -177,13 +160,7 @@ func (s *Service) Update(ctx context.Context, actor authz.Principal, id uuid.UUI
 	}
 	var result Group
 	err := s.locker.Lock(ctx, func(lockContext context.Context) error {
-		if err := s.authorizer.RequireGlobalAdministrator(lockContext, actor); err != nil {
-			return err
-		}
-		current, err := s.repository.GroupByID(lockContext, id)
-		if errors.Is(err, db.ErrGroupNotFound) {
-			return ErrNotFound
-		}
+		current, err := s.authorizedGroup(lockContext, actor, id)
 		if err != nil {
 			return err
 		}
@@ -207,9 +184,6 @@ func (s *Service) Update(ctx context.Context, actor authz.Principal, id uuid.UUI
 		}
 		current.UpdatedAt = time.Now().UTC()
 		updated, err := s.repository.UpdateGroup(lockContext, current)
-		if errors.Is(err, db.ErrGroupConflict) {
-			return ErrConflict
-		}
 		if err != nil {
 			return err
 		}
@@ -220,46 +194,34 @@ func (s *Service) Update(ctx context.Context, actor authz.Principal, id uuid.UUI
 }
 
 func (s *Service) SetMembers(ctx context.Context, actor authz.Principal, id uuid.UUID, userIDs []uuid.UUID) (Group, error) {
-	if id == uuid.Nil || len(userIDs) > 1000 {
+	if id == uuid.Nil || len(userIDs) > authz.MaxGroupMembers {
 		return Group{}, ErrInvalid
 	}
 	var result Group
 	err := s.locker.Lock(ctx, func(lockContext context.Context) error {
-		if err := s.authorizer.RequireGlobalAdministrator(lockContext, actor); err != nil {
-			return err
-		}
-		record, err := s.repository.GroupByID(lockContext, id)
-		if errors.Is(err, db.ErrGroupNotFound) {
-			return ErrNotFound
-		}
+		record, err := s.authorizedGroup(lockContext, actor, id)
 		if err != nil {
 			return err
 		}
-		users, err := s.repository.UsersByIDs(lockContext, userIDs)
+		members := slices.Compact(slices.SortedFunc(slices.Values(userIDs), func(left, right uuid.UUID) int {
+			return bytes.Compare(left[:], right[:])
+		}))
+		users, err := s.repository.UsersByIDs(lockContext, members)
 		if err != nil {
 			return err
 		}
-		desired := make(map[authz.Principal]bool, len(users))
-		members := make([]uuid.UUID, 0, len(userIDs))
-		for _, userID := range userIDs {
-			if userID == uuid.Nil {
-				return ErrInvalid
-			}
-			principal := authz.User(userID.String())
-			if _, exists := desired[principal]; exists {
-				continue
-			}
-			user, exists := users[userID]
-			if !exists {
-				return ErrInvalid
-			}
-			desired[principal] = user.Status == "active"
-			members = append(members, userID)
+		if len(users) != len(members) || slices.Contains(members, uuid.Nil) {
+			return ErrInvalid
 		}
-		if err := s.relationships.ReplaceGroupMembers(lockContext, id.String(), desired); err != nil {
+		desired := make(map[authz.Principal]bool, len(members))
+		hasUsableMember := false
+		for _, user := range users {
+			desired[authz.User(user.ID)] = user.Status == "active"
+			hasUsableMember = hasUsableMember || s.canSignIn(user)
+		}
+		if err := s.relationships.ReplaceGroupMembers(lockContext, id, desired, hasUsableMember); err != nil {
 			return err
 		}
-		sort.Slice(members, func(i, j int) bool { return members[i].String() < members[j].String() })
 		result = fromRecord(record, members)
 		return nil
 	})
@@ -271,34 +233,31 @@ func (s *Service) Delete(ctx context.Context, actor authz.Principal, id uuid.UUI
 		return ErrInvalid
 	}
 	return s.locker.Lock(ctx, func(lockContext context.Context) error {
-		if err := s.authorizer.RequireGlobalAdministrator(lockContext, actor); err != nil {
+		if _, err := s.authorizedGroup(lockContext, actor, id); err != nil {
 			return err
 		}
-		_, err := s.repository.GroupByID(lockContext, id)
-		if errors.Is(err, db.ErrGroupNotFound) {
-			return ErrNotFound
-		} else if err != nil {
-			return err
-		}
-		if err := s.relationships.DeleteGroupRelationships(lockContext, id.String()); err != nil {
+		if err := s.relationships.DeleteGroupRelationships(lockContext, id); err != nil {
 			return err
 		}
 		return s.repository.DeleteGroup(lockContext, id)
 	})
 }
 
+func (s *Service) authorizedGroup(ctx context.Context, actor authz.Principal, id uuid.UUID) (db.GroupRecord, error) {
+	if err := s.authorizer.RequireGlobalAdministrator(ctx, actor); err != nil {
+		return db.GroupRecord{}, err
+	}
+	return s.repository.GroupByID(ctx, id)
+}
+
 func (s *Service) memberIDs(ctx context.Context, id uuid.UUID) ([]uuid.UUID, error) {
-	members, err := s.relationships.ListGroupMembers(ctx, id.String())
+	members, err := s.relationships.ListGroupMembers(ctx, id)
 	if err != nil {
 		return nil, err
 	}
 	ids := make([]uuid.UUID, 0, len(members))
 	for _, member := range members {
-		parsed, err := uuid.Parse(member.ID)
-		if err != nil || member.Kind != authz.PrincipalUser {
-			return nil, ErrInconsistent
-		}
-		ids = append(ids, parsed)
+		ids = append(ids, member.ID)
 	}
 	return ids, nil
 }
@@ -315,7 +274,7 @@ func fromRecord(record db.GroupRecord, memberIDs []uuid.UUID) Group {
 	if memberIDs == nil {
 		memberIDs = []uuid.UUID{}
 	}
-	return Group{ID: record.ID, Name: record.Name, Description: record.Description, CreatedAt: record.CreatedAt, UpdatedAt: record.UpdatedAt, MemberIDs: memberIDs}
+	return Group{GroupRecord: record, MemberIDs: memberIDs}
 }
 
 var _ Repository = (*db.Pool)(nil)

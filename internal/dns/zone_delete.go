@@ -20,27 +20,12 @@ func (s *Service) DeleteZone(ctx context.Context, actor authz.Principal, environ
 }
 
 func (s *Service) deleteZoneLocked(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) error {
-	if err := s.authorizeEnvironmentOwner(ctx, actor, environmentID); err != nil {
-		return err
-	}
 	details := map[string]string{"zone_id": zoneID}
-	handle, err := s.startAudit(ctx, actor, environmentID, serverID, audit.ActionZoneDelete, zoneID, zoneID, "", "", details)
+	handle, lifecycle, err := s.startZoneLifecycle(ctx, actor, environmentID, serverID, audit.ActionZoneDelete, zoneID, zoneID, details)
 	if err != nil {
 		return err
 	}
-	// Resolve and authorize the transport before changing any grants.
-	mutator, err := s.mutationClient(ctx, actor, environmentID, serverID)
-	if err != nil {
-		s.finishAudit(ctx, handle, err, audit.Completion{})
-		return err
-	}
-	registrations, err := s.servers.ZoneRegistrations(ctx, environmentID, serverID)
-	if err != nil {
-		mapped := mapServerError(err)
-		s.finishAudit(ctx, handle, mapped, audit.Completion{})
-		return mapped
-	}
-	metadata, err := mutator.GetZoneMetadata(ctx, zoneID)
+	metadata, err := lifecycle.Client.GetZoneMetadata(ctx, zoneID)
 	if err != nil && !errors.Is(err, connector.ErrNotFound) {
 		mapped := mapReaderError(err)
 		s.finishAudit(ctx, handle, mapped, audit.Completion{})
@@ -48,13 +33,26 @@ func (s *Service) deleteZoneLocked(ctx context.Context, actor authz.Principal, e
 	}
 	if err == nil {
 		details["zone_name"], details["zone_kind"] = metadata.Name, metadata.Kind
+		if !metadata.DeleteZone {
+			err := unavailableZoneMutation(metadata)
+			s.finishAudit(ctx, handle, err, audit.Completion{Details: details})
+			return err
+		}
 	}
-	// A recreated zone must never inherit the deleted zone's access grants.
-	if err := s.zoneGrants.DeleteZoneGrants(ctx, zoneID, registrations...); err != nil {
+	// A recreated zone must never inherit grants from any registration.
+	if err := lifecycle.InvalidateGrantValidation(ctx); err != nil {
 		s.finishAudit(ctx, handle, ErrZoneDependency, audit.Completion{Details: details})
 		return ErrZoneDependency
 	}
-	if err := mutator.DeleteZone(ctx, zoneID); err != nil && !errors.Is(err, connector.ErrNotFound) {
+	resources := make([]authz.Resource, 0, len(lifecycle.Registrations))
+	for _, registration := range lifecycle.Registrations {
+		resources = append(resources, authz.Zone(registration.EnvironmentID, authz.ZoneTarget{ServerID: registration.ID, ZoneID: zoneID}))
+	}
+	if _, err := s.zoneGrants.DeleteResourceGrants(ctx, resources...); err != nil {
+		s.finishAudit(ctx, handle, ErrZoneDependency, audit.Completion{Details: details})
+		return ErrZoneDependency
+	}
+	if err := lifecycle.Client.DeleteZone(ctx, zoneID); err != nil && !errors.Is(err, connector.ErrNotFound) {
 		mapped := mapMutationError(err)
 		s.finishAudit(ctx, handle, mapped, audit.Completion{Details: details})
 		return mapped

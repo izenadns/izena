@@ -18,8 +18,8 @@ import (
 var ErrInvalidUser = errors.New("invalid user")
 
 var (
-	ErrUserNotFound        = errors.New("user not found")
-	ErrUserExists          = errors.New("user already exists")
+	ErrUserNotFound        = db.ErrUserNotFound
+	ErrUserExists          = db.ErrUserConflict
 	ErrInvalidUserInput    = errors.New("invalid user input")
 	ErrUserProvisioning    = errors.New("user provisioning failed")
 	ErrProviderManaged     = errors.New("user is managed by its identity provider")
@@ -29,7 +29,6 @@ var (
 // Users is the project-owned persistence port used by bootstrap and identity
 // services. The database implementation contains all generated SQL.
 type Users interface {
-	CountUsers(context.Context) (int64, error)
 	UserByID(context.Context, uuid.UUID) (db.UserRecord, error)
 	CreateUser(context.Context, db.UserRecord) (db.UserRecord, error)
 	SetUserMustChangePassword(context.Context, uuid.UUID, bool) error
@@ -46,7 +45,7 @@ type Repository interface {
 	DeleteUser(context.Context, uuid.UUID) error
 }
 
-// Directory applies identity projection and principal activity policy.
+// Directory projects verified identities and checks administrator eligibility.
 type Directory struct {
 	pool      *db.Pool
 	providers []Provider
@@ -66,7 +65,11 @@ func (r *Directory) ResolveIdentity(ctx context.Context, verified claims.Identit
 		return db.UserRecord{}, ErrInvalidUser
 	}
 	if verified.ConnectorID == "local" {
-		user, err := r.pool.UserByID(ctx, verified.UserID)
+		id, err := uuid.Parse(verified.AccountID)
+		if err != nil || id == uuid.Nil {
+			return db.UserRecord{}, ErrInvalidUser
+		}
+		user, err := r.pool.UserByID(ctx, id)
 		if err != nil {
 			return db.UserRecord{}, err
 		}
@@ -80,7 +83,7 @@ func (r *Directory) ResolveIdentity(ctx context.Context, verified claims.Identit
 		return db.UserRecord{}, err
 	}
 	return r.pool.ResolveExternalIdentity(ctx, db.ExternalIdentity{
-		UpstreamKey:     claims.UpstreamKey(verified.Issuer, verified.ConnectorID, verified.UpstreamID),
+		UpstreamKey:     claims.UpstreamKey(verified.Issuer, verified.ConnectorID, verified.AccountID),
 		ConnectorID:     verified.ConnectorID,
 		ProviderKind:    verified.ProviderKind,
 		Email:           verified.Email,
@@ -90,45 +93,26 @@ func (r *Directory) ResolveIdentity(ctx context.Context, verified claims.Identit
 	})
 }
 
-func (r *Directory) PrincipalEnabled(ctx context.Context, principal authz.Principal) (bool, error) {
-	if principal.CredentialID != "" || principal.Kind != authz.PrincipalUser && principal.Kind != authz.PrincipalServiceAccount {
-		return false, ErrInvalidUser
-	}
-	id, err := uuid.Parse(principal.ID)
-	if err != nil {
-		return false, ErrInvalidUser
-	}
-	if principal.Kind == authz.PrincipalServiceAccount {
-		account, err := r.pool.GlobalServiceAccountByID(ctx, id)
-		if err != nil {
-			return false, err
-		}
-		return account.Status == "active", nil
-	}
-	user, err := r.pool.UserByID(ctx, id)
-	if err != nil {
-		return false, err
-	}
-	return user.Status == "active", nil
-}
-
 func (r *Directory) PrincipalEligibleForRetention(ctx context.Context, principal authz.Principal) (bool, error) {
-	id, err := uuid.Parse(principal.ID)
-	if err != nil || principal.CredentialID != "" {
+	if principal.ID == uuid.Nil || principal.CredentialID != uuid.Nil {
 		return false, ErrInvalidUser
 	}
 	switch principal.Kind {
 	case authz.PrincipalServiceAccount:
-		return r.pool.ServiceAccountHasUsableCredential(ctx, id, uuid.Nil)
+		return r.pool.ServiceAccountHasUsableCredential(ctx, principal.ID)
 	case authz.PrincipalUser:
-		user, err := r.pool.UserByID(ctx, id)
+		user, err := r.pool.UserByID(ctx, principal.ID)
 		if err != nil {
 			return false, err
 		}
-		return user.Status == "active" && allowsSignIn(r.providers, user), nil
+		return r.CanSignIn(user), nil
 	default:
 		return false, ErrInvalidUser
 	}
+}
+
+func (r *Directory) CanSignIn(user db.UserRecord) bool {
+	return user.Status == "active" && allowsSignIn(r.providers, user)
 }
 
 func allowsSignIn(providers []Provider, user db.UserRecord) bool {
@@ -136,7 +120,9 @@ func allowsSignIn(providers []Provider, user db.UserRecord) bool {
 	if user.IdentityProvider == "" {
 		return providerEnabled(providers, user.IdentityProviderKind)
 	}
-	return slices.Contains(providers, Provider{ID: user.IdentityProvider, Kind: user.IdentityProviderKind})
+	return slices.ContainsFunc(providers, func(provider Provider) bool {
+		return provider.ID == user.IdentityProvider && provider.Kind == user.IdentityProviderKind
+	})
 }
 
 func normalizeEmail(email string) string {

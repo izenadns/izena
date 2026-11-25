@@ -127,7 +127,7 @@ func ClassifyError(err error) (status int, code, title string) {
 	switch {
 	case errors.Is(err, ErrAuthenticationRequired), errors.Is(err, session.ErrUnauthenticated), errors.Is(err, session.ErrSessionExpired):
 		return http.StatusUnauthorized, "authentication_required", "Authentication required"
-	case errors.Is(err, session.ErrOIDCProvider):
+	case errors.Is(err, session.ErrOIDCProvider), errors.Is(err, session.ErrActivityUnavailable):
 		return http.StatusServiceUnavailable, "authentication_unavailable", "Authentication is temporarily unavailable"
 	case errors.Is(err, identity.ErrPasswordChangeRequired):
 		return http.StatusForbidden, "password_change_required", "Password change required"
@@ -148,7 +148,7 @@ func ClassifyError(err error) (status int, code, title string) {
 		errors.Is(err, db.ErrAPITokenNotFound), errors.Is(err, identity.ErrUserNotFound),
 		errors.Is(err, environment.ErrEnvironmentNotFound):
 		return http.StatusNotFound, "not_found", "Resource not found"
-	case errors.Is(err, db.ErrQuery), errors.Is(err, authz.ErrAuthorizationUnavailable), errors.Is(err, authz.ErrAuthorizationStore),
+	case errors.Is(err, db.ErrQuery), errors.Is(err, authz.ErrAuthorizationStore),
 		errors.Is(err, ErrOperationUnavailable), errors.Is(err, audit.ErrAuditUnavailable):
 		return http.StatusServiceUnavailable, "dependency_unavailable", "A required service is temporarily unavailable"
 	default:

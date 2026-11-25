@@ -3,7 +3,9 @@ package environment
 import (
 	"context"
 	"errors"
+	"maps"
 	"math"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -15,10 +17,9 @@ import (
 )
 
 var (
-	ErrEnvironmentNotFound     = errors.New("environment not found")
+	ErrEnvironmentNotFound     = db.ErrEnvironmentNotFound
 	ErrEnvironmentInput        = errors.New("invalid environment input")
-	ErrEnvironmentInconsistent = errors.New("environment authorization is inconsistent")
-	ErrEnvironmentDependencies = errors.New("environment has dependent resources")
+	ErrEnvironmentDependencies = db.ErrEnvironmentDependencies
 )
 
 const MaxEnvironmentSearchLength = 128
@@ -48,11 +49,11 @@ type EnvironmentService struct {
 }
 
 type environmentRelationships interface {
-	Ensure(context.Context, authz.Principal, authz.Relation, authz.Resource) error
-	VisibleEnvironmentIDs(context.Context, authz.Principal) ([]string, error)
-	EnvironmentRoles(context.Context, authz.Principal, []string) (map[string]authz.Relation, error)
-	ListPrincipalScopedGrants(context.Context, authz.Principal, string) ([]authz.ScopedRole, error)
-	DeleteEnvironmentGrants(context.Context, string) (bool, error)
+	ChangeEnvironmentGrant(context.Context, authz.Principal, authz.Relation, authz.Relation, uuid.UUID, []authz.ZoneTarget, []authz.ZoneTarget) error
+	ListEnvironmentPaths(context.Context, authz.Principal, uuid.UUID, ...authz.Relation) (map[authz.Resource]authz.Relation, error)
+	ResourceRoles(context.Context, authz.Principal, []authz.Resource, ...authz.Relation) (map[authz.Resource]authz.Relation, error)
+	ResourceRole(context.Context, authz.Principal, authz.Resource, ...authz.Relation) (authz.Relation, error)
+	DeleteResourceGrants(context.Context, ...authz.Resource) (bool, error)
 }
 
 func NewEnvironmentService(store Store, authorizer *authz.RequestAuthorizer, relationships environmentRelationships, locker locking.Locker) (*EnvironmentService, error) {
@@ -75,7 +76,7 @@ func (s *EnvironmentService) Create(ctx context.Context, actor authz.Principal, 
 		now := time.Now().UTC()
 		requested := db.EnvironmentRecord{ID: uuid.New(), Name: normalizedName, CreatedAt: now, UpdatedAt: now}
 		// Publish only after the owner grant exists.
-		if err := s.relationships.Ensure(ctx, actor, authz.RelationOwner, authz.Environment(requested.ID.String())); err != nil {
+		if err := s.relationships.ChangeEnvironmentGrant(ctx, actor, "", authz.RelationOwner, requested.ID, nil, nil); err != nil {
 			return err
 		}
 		record, err := s.store.CreateEnvironment(ctx, requested)
@@ -100,40 +101,25 @@ func (s *EnvironmentService) List(ctx context.Context, actor authz.Principal, se
 	if err != nil {
 		return EnvironmentPage{}, err
 	}
-	visible, err := s.relationships.VisibleEnvironmentIDs(ctx, actor)
+	allowedIDs, scoped, err := s.environmentVisibility(ctx, actor, uuid.Nil)
 	if err != nil {
 		return EnvironmentPage{}, err
 	}
-	var allowedIDs []uuid.UUID
-	if visible != nil {
-		allowedIDs = make([]uuid.UUID, 0, len(visible))
-		for _, value := range visible {
-			id, err := uuid.Parse(value)
-			if err != nil || id == uuid.Nil {
-				return EnvironmentPage{}, ErrEnvironmentInconsistent
-			}
-			allowedIDs = append(allowedIDs, id)
-		}
-	}
-	records, total, err := s.store.ListEnvironments(ctx, search, allowedIDs, limit, offset)
+	records, total, err := s.store.ListEnvironments(ctx, search, allowedIDs, scoped, limit, offset)
 	if err != nil {
 		return EnvironmentPage{}, err
 	}
-	ids := make([]string, 0, len(records))
-	for _, record := range records {
-		ids = append(ids, record.ID.String())
+	resources := make([]authz.Resource, len(records))
+	for index, record := range records {
+		resources[index] = authz.Environment(record.ID)
 	}
-	roles, err := s.relationships.EnvironmentRoles(ctx, actor, ids)
+	roles, err := s.relationships.ResourceRoles(ctx, actor, resources)
 	if err != nil {
 		return EnvironmentPage{}, err
 	}
 	page := EnvironmentPage{Items: make([]Environment, 0, len(records)), Total: total, Limit: limit, Offset: offset}
-	for _, record := range records {
-		role, exists := roles[record.ID.String()]
-		if exists && authz.EnvironmentRoleRank(role) == 0 {
-			return EnvironmentPage{}, ErrEnvironmentInconsistent
-		}
-		page.Items = append(page.Items, environmentWithRole(record, role))
+	for index, record := range records {
+		page.Items = append(page.Items, environmentWithRole(record, roles[resources[index]]))
 	}
 	return page, nil
 }
@@ -146,39 +132,47 @@ func (s *EnvironmentService) Get(ctx context.Context, actor authz.Principal, id 
 	if err != nil {
 		return Environment{}, err
 	}
-	roles, err := s.relationships.EnvironmentRoles(ctx, actor, []string{id.String()})
+	role, err := s.relationships.ResourceRole(ctx, actor, authz.Environment(id))
 	if err != nil {
 		return Environment{}, err
 	}
-	role, broad := roles[id.String()]
-	if broad {
-		if authz.EnvironmentRoleRank(role) == 0 {
-			return Environment{}, ErrEnvironmentInconsistent
-		}
-	} else {
-		grants, err := s.relationships.ListPrincipalScopedGrants(ctx, actor, id.String())
+	allowedIDs, missing := []uuid.UUID{id}, ErrEnvironmentNotFound
+	var registrations []db.ServerRegistration
+	if role == "" {
+		_, registrations, err = s.environmentVisibility(ctx, actor, id)
 		if err != nil {
 			return Environment{}, err
 		}
-		visible := false
-		for _, grant := range grants {
-			if grant.EnvironmentID == id.String() {
-				visible = true
-				break
-			}
-		}
-		if !visible {
+		if len(registrations) == 0 {
 			return Environment{}, authz.ErrNotFound
 		}
+		allowedIDs, missing = nil, authz.ErrNotFound
 	}
-	record, err := s.store.EnvironmentByID(ctx, id)
-	if errors.Is(err, db.ErrEnvironmentNotFound) {
-		return Environment{}, ErrEnvironmentNotFound
-	}
+	records, _, err := s.store.ListEnvironments(ctx, "", allowedIDs, registrations, 0, 0)
 	if err != nil {
 		return Environment{}, err
 	}
-	return environmentWithRole(record, role), nil
+	if len(records) == 0 || records[0].ID != id {
+		return Environment{}, missing
+	}
+	return environmentWithRole(records[0], role), nil
+}
+
+func (s *EnvironmentService) environmentVisibility(ctx context.Context, actor authz.Principal, environmentID uuid.UUID) ([]uuid.UUID, []db.ServerRegistration, error) {
+	paths, err := s.relationships.ListEnvironmentPaths(ctx, actor, environmentID, authz.RelationViewer)
+	if err != nil || paths == nil {
+		return nil, nil, err
+	}
+	allowed := []uuid.UUID{}
+	unique := make(map[db.ServerRegistration]struct{})
+	for path := range paths {
+		if path.Kind == authz.ResourceEnvironment {
+			allowed = append(allowed, path.EnvironmentID)
+			continue
+		}
+		unique[db.ServerRegistration{ID: path.ServerID, EnvironmentID: path.EnvironmentID}] = struct{}{}
+	}
+	return allowed, slices.Collect(maps.Keys(unique)), nil
 }
 
 func (s *EnvironmentService) Update(ctx context.Context, actor authz.Principal, id uuid.UUID, name string) (Environment, error) {
@@ -188,7 +182,7 @@ func (s *EnvironmentService) Update(ctx context.Context, actor authz.Principal, 
 	var result Environment
 	err := s.locker.Lock(ctx, func(lockContext context.Context) error {
 		// Check authority under the same lock as the write.
-		if err := s.authorizer.AuthorizeHidden(lockContext, actor, authz.PermissionManageEnvironment, authz.Environment(id.String())); err != nil {
+		if err := s.authorizer.AuthorizeHidden(lockContext, actor, authz.RelationAdmin, authz.Environment(id)); err != nil {
 			return err
 		}
 		normalizedName, err := normalizeEnvironmentName(name)
@@ -196,9 +190,6 @@ func (s *EnvironmentService) Update(ctx context.Context, actor authz.Principal, 
 			return err
 		}
 		updated, err := s.store.UpdateEnvironment(lockContext, db.EnvironmentRecord{ID: id, Name: normalizedName, UpdatedAt: time.Now().UTC()})
-		if errors.Is(err, db.ErrEnvironmentNotFound) {
-			return ErrEnvironmentNotFound
-		}
 		if err != nil {
 			return err
 		}
@@ -213,21 +204,14 @@ func (s *EnvironmentService) Delete(ctx context.Context, actor authz.Principal, 
 		return ErrEnvironmentInput
 	}
 	return s.locker.Lock(ctx, func(ctx context.Context) error {
-		if err := s.authorizer.AuthorizeHidden(ctx, actor, authz.PermissionDeleteEnvironment, authz.Environment(id.String())); err != nil {
+		if err := s.authorizer.AuthorizeHidden(ctx, actor, authz.RelationOwner, authz.Environment(id)); err != nil {
 			return err
-		}
-		hasServers, err := s.store.EnvironmentHasServers(ctx, id)
-		if err != nil {
-			return err
-		}
-		if hasServers {
-			return ErrEnvironmentDependencies
 		}
 		deleteErr := s.store.DeleteEnvironment(ctx, id)
 		if deleteErr != nil && !errors.Is(deleteErr, db.ErrEnvironmentNotFound) {
 			return deleteErr
 		}
-		removed, err := s.relationships.DeleteEnvironmentGrants(ctx, id.String())
+		removed, err := s.relationships.DeleteResourceGrants(ctx, authz.Environment(id))
 		if err == nil && !removed && deleteErr != nil {
 			return ErrEnvironmentNotFound
 		}

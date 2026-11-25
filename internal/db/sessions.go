@@ -11,38 +11,21 @@ import (
 )
 
 var (
-	ErrInvalidCleanup     = errors.New("invalid authentication cleanup batch")
 	ErrLoginStateNotFound = errors.New("login state not found")
 	ErrSessionNotFound    = errors.New("session not found")
-	ErrBrowserFlowChanged = errors.New("browser login flow changed")
 )
 
 // LoginStateRecord is the database representation of a pending OIDC login.
-// The state and PKCE verifier are stored only as hashes/ciphertext.
+// The state and browser flow are stored as hashes.
 type LoginStateRecord struct {
-	StateHash              []byte
-	Nonce                  []byte
-	PKCEVerifierCiphertext []byte
-	PKCEVerifierNonce      []byte
-	ReturnPath             string
-	BindingHash            []byte
-	BrowserFlowHash        []byte
-	FlowGeneration         int64
-	ExpiresAt              time.Time
+	StateHash       []byte
+	ReturnPath      string
+	BrowserFlowHash []byte
+	ExpiresAt       time.Time
 }
 
-type PendingLogin struct {
-	Nonce                  []byte
-	PKCEVerifierCiphertext []byte
-	PKCEVerifierNonce      []byte
-	ReturnPath             string
-	FlowGeneration         int64
-}
-
-// SessionRecord is the database representation of a browser session. The
-// plaintext session token is never part of this type; only its hash is stored.
+// SessionRecord binds a Dex session to the application user and CSRF secret.
 type SessionRecord struct {
-	TokenHash       []byte
 	UserID          uuid.UUID
 	CSRFSecret      []byte
 	ExpiresAt       time.Time
@@ -56,97 +39,79 @@ type SessionBinding struct {
 	BrowserFlowHash []byte
 }
 
-func (p *Pool) EnsureBrowserFlow(ctx context.Context, flowHash []byte, now time.Time) (int64, error) {
-	var generation int64
-	err := p.scanBound(ctx, `
-		insert into browser_flows (flow_hash, updated_at) values ($1, $2)
-		on conflict (flow_hash) do update set updated_at = excluded.updated_at
-		returning generation`, []any{flowHash, p.dbTime(now)}, &generation)
-	return generation, queryError("ensure browser flow", err)
-}
-
 func (p *Pool) CreateLoginState(ctx context.Context, state LoginStateRecord) error {
 	err := p.execBound(ctx, `
-		insert into login_states (state_hash, nonce, pkce_verifier_ciphertext, pkce_verifier_nonce,
-			return_path, binding_hash, browser_flow_hash, flow_generation, expires_at)
-		values ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-		state.StateHash, state.Nonce, state.PKCEVerifierCiphertext, state.PKCEVerifierNonce,
-		state.ReturnPath, state.BindingHash, state.BrowserFlowHash, state.FlowGeneration, p.dbTime(state.ExpiresAt))
+		insert into login_states (state_hash, return_path, browser_flow_hash, expires_at)
+		values ($1, $2, $3, $4)`,
+		state.StateHash, state.ReturnPath, state.BrowserFlowHash, p.dbTime(state.ExpiresAt))
 	return queryError("create login state", err)
 }
 
-func (p *Pool) ConsumeLoginState(ctx context.Context, stateHash, bindingHash, flowHash []byte, now time.Time) (PendingLogin, error) {
-	var state PendingLogin
+func (p *Pool) ConsumeLoginState(ctx context.Context, stateHash, flowHash []byte, now time.Time) (string, error) {
+	var returnPath string
 	err := p.scanBound(ctx, `
-		delete from login_states where state_hash = $1 and binding_hash = $2 and browser_flow_hash = $3 and expires_at > $4
-		returning nonce, pkce_verifier_ciphertext, pkce_verifier_nonce, return_path, flow_generation`,
-		[]any{stateHash, bindingHash, flowHash, p.dbTime(now)},
-		&state.Nonce, &state.PKCEVerifierCiphertext, &state.PKCEVerifierNonce, &state.ReturnPath, &state.FlowGeneration)
+		delete from login_states where state_hash = $1 and browser_flow_hash = $2 and expires_at > $3
+		returning return_path`,
+		[]any{stateHash, flowHash, p.dbTime(now)},
+		&returnPath)
 	if errors.Is(err, sql.ErrNoRows) {
-		return PendingLogin{}, ErrLoginStateNotFound
+		return "", ErrLoginStateNotFound
 	}
-	return state, queryError("consume login state", err)
+	return returnPath, queryError("consume login state", err)
 }
 
-// CreateSessionForBrowserFlow and LogoutBrowserFlow serialize callback
-// completion and logout on the same browser-flow row.
-func (p *Pool) CreateSessionForBrowserFlow(ctx context.Context, session SessionRecord, generation int64) error {
+func (p *Pool) CreateSession(ctx context.Context, session SessionRecord) error {
+	query := `insert into sessions (dex_session_id, user_id, csrf_secret, expires_at, browser_flow_hash)
+		select $1, id, $3, $4, $5 from users where id = $2 and status = 'active'`
+	if p.engine == enginePostgres {
+		query += " for share"
+	}
 	return p.inTransaction(ctx, func(ctx context.Context) error {
-		flow := "select generation from browser_flows where flow_hash = $1"
-		owner := "select id from users where id = $1 and status = 'active'"
-		if p.engine == enginePostgres {
-			flow += " for update"
-			owner += " for share"
-		}
-		var current int64
-		if err := p.scanBound(ctx, flow, []any{session.BrowserFlowHash}, &current); err != nil {
-			return queryError("lock browser flow", err)
-		}
-		if current != generation {
-			return ErrBrowserFlowChanged
+		if err := p.execBound(ctx, "delete from sessions where browser_flow_hash = $1 and dex_session_id <> $2", session.BrowserFlowHash, session.DexSessionID); err != nil {
+			return queryError("clear previous browser binding", err)
 		}
 		var ownerID uuid.UUID
-		if err := p.scanBound(ctx, owner, []any{session.UserID}, &ownerID); err != nil {
-			return queryError("load session owner", err)
-		}
-		err := p.execBound(ctx, `
-			insert into sessions (token_hash, user_id, csrf_secret, expires_at, dex_session_id, browser_flow_hash)
-			values ($1, $2, $3, $4, $5, $6)`, session.TokenHash, ownerID, session.CSRFSecret,
-			p.dbTime(session.ExpiresAt), session.DexSessionID, session.BrowserFlowHash)
+		// A repeated callback for the same native session retains its CSRF secret.
+		err := p.scanBound(ctx, query+`
+			on conflict (dex_session_id) do update set browser_flow_hash = excluded.browser_flow_hash
+			where sessions.user_id = excluded.user_id returning user_id`,
+			[]any{session.DexSessionID, session.UserID, session.CSRFSecret, p.dbTime(session.ExpiresAt), session.BrowserFlowHash}, &ownerID)
 		return queryError("create session", err)
 	})
 }
 
-func (p *Pool) LogoutBrowserFlow(ctx context.Context, flowHash []byte, now time.Time) error {
+// LogoutBrowserFlow invalidates bindings and any pending callbacks from the
+// browser. The caller holds the same lock as login completion.
+func (p *Pool) LogoutBrowserFlow(ctx context.Context, flowHash []byte) error {
 	return p.inTransaction(ctx, func(ctx context.Context) error {
-		var generation int64
-		err := p.scanBound(ctx, `
-			update browser_flows set generation = generation + 1, updated_at = $2
-			where flow_hash = $1 returning generation`, []any{flowHash, p.dbTime(now)}, &generation)
-		if err != nil {
-			return queryError("advance browser flow", err)
+		if err := p.execBound(ctx, "delete from login_states where browser_flow_hash = $1", flowHash); err != nil {
+			return queryError("revoke pending logins", err)
 		}
-		// A separate statement sees sessions committed while the update waited for the flow lock.
-		err = p.execBound(ctx, "delete from sessions where browser_flow_hash = $1", flowHash)
+		err := p.execBound(ctx, "delete from sessions where browser_flow_hash = $1", flowHash)
 		return queryError("revoke browser flow sessions", err)
 	})
 }
 
-func (p *Pool) SessionByTokenHash(ctx context.Context, tokenHash []byte) (SessionBinding, UserRecord, error) {
+// SessionBinding returns browser identity fields for the named Dex session.
+// A browser flow hash lets logout fall back to the last completed binding.
+func (p *Pool) SessionBinding(ctx context.Context, id string, flowHash []byte) (SessionBinding, UserRecord, error) {
+	lookup, args := "session.dex_session_id = $1", []any{id}
+	if flowHash != nil {
+		lookup += " or session.browser_flow_hash = $2 order by session.dex_session_id = $1 desc limit 1"
+		args = append(args, flowHash)
+	}
 	var binding SessionBinding
 	var user UserRecord
 	err := p.scanBound(ctx, `
 		select session.csrf_secret, session.dex_session_id, session.browser_flow_hash,
-			owner.id, owner.email, owner.normalized_email, owner.display_name, owner.status,
-			owner.must_change_password, owner.created_at, owner.updated_at, owner.disabled_at,
-			coalesce(owner.identity_provider, ''), owner.identity_provider_kind, owner.upstream_key
+			owner.id, owner.email, owner.display_name, owner.status, owner.must_change_password,
+			coalesce(owner.identity_provider, ''), owner.identity_provider_kind
 		from sessions as session
 		join users as owner on owner.id = session.user_id and owner.status = 'active'
-		where session.token_hash = $1`, []any{tokenHash},
+		where `+lookup, args,
 		&binding.CSRFSecret, &binding.DexSessionID, &binding.BrowserFlowHash,
-		&user.ID, &user.Email, &user.NormalizedEmail, &user.DisplayName, &user.Status,
-		&user.MustChangePassword, &user.CreatedAt, &user.UpdatedAt, &user.DisabledAt,
-		&user.IdentityProvider, &user.IdentityProviderKind, &user.UpstreamKey)
+		&user.ID, &user.Email, &user.DisplayName, &user.Status, &user.MustChangePassword,
+		&user.IdentityProvider, &user.IdentityProviderKind)
 	if errors.Is(err, sql.ErrNoRows) {
 		return SessionBinding{}, UserRecord{}, ErrSessionNotFound
 	}
@@ -165,64 +130,28 @@ func (p *Pool) DeleteUserSessions(ctx context.Context, userID uuid.UUID) error {
 	return queryError("revoke user sessions", err)
 }
 
-func (p *Pool) DeleteExpiredLoginStates(ctx context.Context, now time.Time, limit int) (int64, error) {
+// CleanupAuthenticationMetadata removes a bounded batch of expired app rows.
+func (p *Pool) CleanupAuthenticationMetadata(ctx context.Context, now time.Time) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
 	dbConn, err := p.queries(ctx)
 	if err != nil {
-		return 0, err
+		return err
 	}
-	rows := dbConn.NewSelect().Table("login_states").Column("state_hash").
-		Where("expires_at <= ?", p.dbTime(now)).Order("expires_at")
-	count, err := p.deleteCleanupBatch(ctx, dbConn, "login_states", "state_hash", rows, limit)
-	if err != nil && !errors.Is(err, ErrInvalidCleanup) {
-		return 0, queryError("clean expired login states", err)
-	}
-	return count, err
+	cutoff := p.dbTime(now)
+	return errors.Join(
+		p.deleteExpiredMetadata(ctx, dbConn, "login_states", "state_hash", "expires_at", cutoff),
+		p.deleteExpiredMetadata(ctx, dbConn, "sessions", "dex_session_id", "expires_at", cutoff),
+		p.deleteExpiredMetadata(ctx, dbConn, "authentication_admission", "bucket", "window_end", p.admissionCleanupCutoff()),
+	)
 }
 
-func (p *Pool) DeleteExpiredSessions(ctx context.Context, now time.Time, limit int) (int64, error) {
-	dbConn, err := p.queries(ctx)
-	if err != nil {
-		return 0, err
-	}
-	rows := dbConn.NewSelect().Table("sessions").Column("token_hash").
-		Where("expires_at <= ?", p.dbTime(now)).Order("expires_at")
-	count, err := p.deleteCleanupBatch(ctx, dbConn, "sessions", "token_hash", rows, limit)
-	if err != nil && !errors.Is(err, ErrInvalidCleanup) {
-		return 0, queryError("clean expired sessions", err)
-	}
-	return count, err
-}
-
-func (p *Pool) DeleteUnusedBrowserFlows(ctx context.Context, updatedBefore, now time.Time, limit int) (int64, error) {
-	queries, err := p.queries(ctx)
-	if err != nil {
-		return 0, err
-	}
-	states := queries.NewSelect().Table("login_states").ColumnExpr("1").
-		Where("browser_flow_hash = flow.flow_hash AND expires_at > ?", p.dbTime(now))
-	sessions := queries.NewSelect().Table("sessions").ColumnExpr("1").Where("browser_flow_hash = flow.flow_hash")
-	rows := queries.NewSelect().TableExpr("browser_flows AS flow").Column("flow_hash").
-		Where("updated_at < ?", p.dbTime(updatedBefore)).
-		Where("NOT EXISTS (?)", states).Where("NOT EXISTS (?)", sessions).
-		Order("updated_at")
-	count, err := p.deleteCleanupBatch(ctx, queries, "browser_flows", "flow_hash", rows, limit)
-	if err != nil && !errors.Is(err, ErrInvalidCleanup) {
-		return 0, queryError("clean unused browser flows", err)
-	}
-	return count, err
-}
-
-func (p *Pool) deleteCleanupBatch(ctx context.Context, dbConn bun.IDB, table, key string, rows *bun.SelectQuery, limit int) (int64, error) {
-	if limit <= 0 || limit > 256 {
-		return 0, ErrInvalidCleanup
-	}
-	rows.Limit(int64(limit))
+func (p *Pool) deleteExpiredMetadata(ctx context.Context, dbConn bun.IDB, table, key, expiry string, cutoff any) error {
+	rows := dbConn.NewSelect().Table(table).Column(key).
+		Where("? <= ?", bun.Ident(expiry), cutoff).Order(expiry).Limit(256)
 	if p.engine == enginePostgres {
 		rows.For("UPDATE SKIP LOCKED")
 	}
-	result, err := dbConn.NewDelete().Table(table).Where("? IN (?)", bun.Ident(key), rows).Exec(ctx)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected()
+	_, err := dbConn.NewDelete().Table(table).Where("? IN (?)", bun.Ident(key), rows).Exec(ctx)
+	return queryError("clean expired "+table, err)
 }

@@ -2,7 +2,6 @@ package serviceaccount
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -13,10 +12,11 @@ import (
 )
 
 type globalTokenTestAccounts struct {
+	GlobalRepository
 	account db.ServiceAccountRecord
 }
 
-func unavailableTestCredential(context.Context, uuid.UUID) (db.APITokenRecord, error) {
+func unavailableTestCredential(context.Context, uuid.UUID, bool) (db.APITokenRecord, error) {
 	return db.APITokenRecord{}, authz.ErrAuthorizationStore
 }
 
@@ -28,26 +28,20 @@ func (a globalTokenTestAccounts) GlobalServiceAccountByID(_ context.Context, id 
 }
 
 type globalTokenTestRepository struct {
-	account db.ServiceAccountRecord
-	rows    map[uuid.UUID]db.APITokenRecord
+	account    db.ServiceAccountRecord
+	rows       map[uuid.UUID]db.APITokenRecord
+	lastUsable bool
 }
 
-func (r *globalTokenTestRepository) CreateAPIToken(_ context.Context, value db.APITokenRecord) (db.APITokenRecord, error) {
+func (r *globalTokenTestRepository) CreateAPIToken(_ context.Context, value db.APITokenRecord) error {
 	if r.rows == nil {
 		r.rows = make(map[uuid.UUID]db.APITokenRecord)
 	}
-	r.rows[value.ID] = value
-	return value, nil
-}
-
-func (r *globalTokenTestRepository) PublishAPIToken(_ context.Context, id uuid.UUID) (db.APITokenRecord, error) {
-	value, ok := r.rows[id]
-	if !ok || value.Status != db.APITokenProvisioning {
-		return db.APITokenRecord{}, db.ErrAPITokenNotFound
+	if value.Grants == nil {
+		value.Grants = []db.CredentialGrant{}
 	}
-	value.Status = db.APITokenActive
-	r.rows[id] = value
-	return value, nil
+	r.rows[value.ID] = value
+	return nil
 }
 
 func (r *globalTokenTestRepository) APITokenByID(_ context.Context, id uuid.UUID) (db.APITokenRecord, error) {
@@ -58,12 +52,12 @@ func (r *globalTokenTestRepository) APITokenByID(_ context.Context, id uuid.UUID
 	return value, nil
 }
 
-func (r *globalTokenTestRepository) ServiceAccountTokenState(_ context.Context, accountID, tokenID uuid.UUID) (string, db.APITokenStatus, error) {
+func (r *globalTokenTestRepository) ServiceAccountTokenState(_ context.Context, accountID, tokenID uuid.UUID) (string, db.APITokenStatus, bool, error) {
 	token, ok := r.rows[tokenID]
 	if !ok || accountID != r.account.ID || token.ServiceAccountID != accountID {
-		return "", "", db.ErrAPITokenNotFound
+		return "", "", false, db.ErrAPITokenNotFound
 	}
-	return r.account.Status, token.Status, nil
+	return r.account.Status, token.Status, r.lastUsable, nil
 }
 
 func (r *globalTokenTestRepository) ListAPITokensByServiceAccount(_ context.Context, accountID uuid.UUID) ([]db.APITokenRecord, error) {
@@ -76,53 +70,26 @@ func (r *globalTokenTestRepository) ListAPITokensByServiceAccount(_ context.Cont
 	return result, nil
 }
 
-func (r *globalTokenTestRepository) ServiceAccountHasUsableCredential(_ context.Context, accountID, excludedID uuid.UUID) (bool, error) {
-	for _, value := range r.rows {
-		if value.ServiceAccountID == accountID && value.ID != excludedID && value.Status == db.APITokenActive {
-			return true, nil
-		}
+func (r *globalTokenTestRepository) SetAPITokenStatus(_ context.Context, target db.APITokenRecord, status db.APITokenStatus, now time.Time) (db.APITokenRecord, error) {
+	value, ok := r.rows[target.ID]
+	canUpdate := value.Status.Mutable()
+	if status == db.APITokenActive && target.Status == db.APITokenProvisioning {
+		canUpdate = value.Status == db.APITokenProvisioning
 	}
-	return false, nil
-}
-
-func (r *globalTokenTestRepository) DisableAPIToken(_ context.Context, id uuid.UUID, now time.Time) (db.APITokenRecord, error) {
-	value, ok := r.rows[id]
-	if !ok || !value.Status.Mutable() {
+	if !ok || value.UserID != target.UserID || value.ServiceAccountID != target.ServiceAccountID || status != db.APITokenRevoking && !canUpdate {
 		return db.APITokenRecord{}, db.ErrAPITokenNotFound
 	}
-	if value.DisabledAt == nil {
+	value.Status = status
+	if status == db.APITokenActive {
+		value.DisabledAt = nil
+	} else if value.DisabledAt == nil {
 		value.DisabledAt = &now
 	}
-	value.Status = db.APITokenDisabled
-	r.rows[id] = value
+	r.rows[target.ID] = value
 	return value, nil
 }
 
-func (r *globalTokenTestRepository) EnableAPIToken(_ context.Context, id uuid.UUID) (db.APITokenRecord, error) {
-	value, ok := r.rows[id]
-	if !ok || !value.Status.Mutable() {
-		return db.APITokenRecord{}, db.ErrAPITokenNotFound
-	}
-	value.Status = db.APITokenActive
-	value.DisabledAt = nil
-	r.rows[id] = value
-	return value, nil
-}
-
-func (r *globalTokenTestRepository) BeginAPITokenRevocation(_ context.Context, id uuid.UUID, now time.Time) error {
-	value, ok := r.rows[id]
-	if !ok {
-		return db.ErrAPITokenNotFound
-	}
-	value.Status = db.APITokenRevoking
-	if value.DisabledAt == nil {
-		value.DisabledAt = &now
-	}
-	r.rows[id] = value
-	return nil
-}
-
-func (r *globalTokenTestRepository) ReplaceAPITokenGrants(_ context.Context, id uuid.UUID, grants json.RawMessage) (db.APITokenRecord, error) {
+func (r *globalTokenTestRepository) ReplaceAPITokenGrants(_ context.Context, id uuid.UUID, grants []db.CredentialGrant) (db.APITokenRecord, error) {
 	value, ok := r.rows[id]
 	if !ok || !value.Status.Mutable() {
 		return db.APITokenRecord{}, db.ErrAPITokenNotFound
@@ -146,18 +113,17 @@ func (a globalTokenTestAuthorizer) RequireGlobalAdministrator(context.Context, a
 	return a.err
 }
 
-func (a globalTokenTestAuthorizer) Check(context.Context, authz.Principal, authz.Relation, authz.Resource) (bool, error) {
-	return a.err == nil, a.err
-}
-
-func (a globalTokenTestAuthorizer) CheckZone(context.Context, authz.Principal, authz.Relation, string, authz.ZoneTarget) (bool, error) {
-	return a.err == nil, a.err
+func (a globalTokenTestAuthorizer) ResourceRole(_ context.Context, _ authz.Principal, _ authz.Resource, roles ...authz.Relation) (authz.Relation, error) {
+	if a.err == nil && len(roles) != 0 {
+		return roles[0], nil
+	}
+	return "", a.err
 }
 
 type globalTokenTestStatus struct{ enabled bool }
 
-func (s globalTokenTestStatus) PrincipalEnabled(context.Context, authz.Principal) (bool, error) {
-	return s.enabled, nil
+func (s *globalTokenTestStatus) AllowsBrowserPrincipal(context.Context, authz.Principal) bool {
+	return s.enabled
 }
 
 type globalTokenTestLocker struct{ before func() }
@@ -170,22 +136,22 @@ func (l globalTokenTestLocker) Lock(ctx context.Context, operation func(context.
 }
 
 func TestGlobalTokenChangesRejectActorsDisabledBeforeMutationLock(t *testing.T) {
-	for _, actor := range []authz.Principal{authz.User(uuid.NewString()), authz.ServiceAccount(uuid.NewString())} {
+	for _, actor := range []authz.Principal{authz.User(uuid.New()), authz.ServiceAccount(uuid.New())} {
 		t.Run(string(actor.Kind), func(t *testing.T) {
 			accountID, tokenID := uuid.New(), uuid.New()
 			disabledAt := time.Now().UTC()
 			tokens := &globalTokenTestRepository{rows: map[uuid.UUID]db.APITokenRecord{tokenID: {ID: tokenID, ServiceAccountID: accountID, Status: db.APITokenDisabled, DisabledAt: &disabledAt}}}
 			activity := &globalTokenTestStatus{enabled: true}
 			locker := globalTokenTestLocker{before: func() { activity.enabled = false }}
-			authorizer, err := authz.NewRequestAuthorizer(globalTokenTestAuthorizer{}, activity, unavailableTestCredential, nil)
+			authorizer, err := authz.NewRequestAuthorizer(globalTokenTestAuthorizer{}.ResourceRole, activity.AllowsBrowserPrincipal, unavailableTestCredential, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			service, err := NewGlobalTokenService(globalTokenTestAccounts{account: db.ServiceAccountRecord{ID: accountID, Status: "active"}}, tokens, authorizer, locker, &fakeCredentialAuthority{}, globalTestRelationships{})
+			service, err := NewGlobalService(globalTokenTestAccounts{account: db.ServiceAccountRecord{ID: accountID, Status: "active"}}, tokens, authorizer, locker, globalTestRelationships{}, &fakeCredentialAuthority{})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := service.SetStatus(t.Context(), actor, accountID, tokenID, true); !errors.Is(err, authz.ErrForbidden) {
+			if _, err := service.SetTokenStatus(t.Context(), actor, accountID, tokenID, true); !errors.Is(err, authz.ErrForbidden) {
 				t.Fatalf("token enable after actor disable = %v, want forbidden", err)
 			}
 			if tokens.rows[tokenID].DisabledAt == nil {
@@ -195,16 +161,16 @@ func TestGlobalTokenChangesRejectActorsDisabledBeforeMutationLock(t *testing.T) 
 	}
 }
 
-func newGlobalTokenTestService(t *testing.T, accounts globalTokenTestAccounts, tokens *globalTokenTestRepository, authorizer globalTokenTestAuthorizer, status globalTokenTestStatus) *GlobalTokenService {
+func newGlobalTokenTestService(t *testing.T, accounts globalTokenTestAccounts, tokens *globalTokenTestRepository, authorizer globalTokenTestAuthorizer, status globalTokenTestStatus) *GlobalService {
 	t.Helper()
 	tokens.account = accounts.account
-	requestAuthorizer, err := authz.NewRequestAuthorizer(authorizer, &status, unavailableTestCredential, nil)
+	requestAuthorizer, err := authz.NewRequestAuthorizer(authorizer.ResourceRole, status.AllowsBrowserPrincipal, unavailableTestCredential, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	service, err := NewGlobalTokenService(accounts, tokens, requestAuthorizer, globalTokenTestLocker{}, &fakeCredentialAuthority{tokens: make(map[string]uuid.UUID)}, globalTestRelationships{})
+	service, err := NewGlobalService(accounts, tokens, requestAuthorizer, globalTokenTestLocker{}, globalTestRelationships{}, &fakeCredentialAuthority{tokens: make(map[string]uuid.UUID)})
 	if err != nil {
-		t.Fatalf("NewGlobalTokenService() error = %v", err)
+		t.Fatal(err)
 	}
 	return service
 }
@@ -215,9 +181,9 @@ func TestGlobalTokenServiceCreatesListsAndChangesTokenStatus(t *testing.T) {
 	tokens := &globalTokenTestRepository{rows: make(map[uuid.UUID]db.APITokenRecord)}
 	service := newGlobalTokenTestService(t, accounts, tokens, globalTokenTestAuthorizer{}, globalTokenTestStatus{enabled: true})
 
-	created, err := service.Create(context.Background(), authz.User(uuid.NewString()), accountID, "ci")
+	created, err := service.CreateToken(context.Background(), authz.User(uuid.New()), accountID, "ci")
 	if err != nil {
-		t.Fatalf("Create() error = %v", err)
+		t.Fatal(err)
 	}
 	if created.Credential.AccessToken.IsZero() || created.Credential.ClientID == "" || created.Credential.ClientSecret.IsZero() {
 		t.Fatal("Dex credential was not returned")
@@ -226,31 +192,32 @@ func TestGlobalTokenServiceCreatesListsAndChangesTokenStatus(t *testing.T) {
 		t.Fatal("credential reference was not stored")
 	}
 
-	listed, err := service.List(context.Background(), authz.User(uuid.NewString()), accountID)
+	listed, err := service.ListTokens(context.Background(), authz.User(uuid.New()), accountID)
 	if err != nil {
-		t.Fatalf("List() error = %v", err)
+		t.Fatal(err)
 	}
 	if len(listed) != 1 || listed[0].ID != created.Metadata.ID {
 		t.Fatalf("listed tokens = %+v, want one metadata row", listed)
 	}
 
-	disabled, err := service.SetStatus(context.Background(), authz.User(uuid.NewString()), accountID, created.Metadata.ID, false)
+	disabled, err := service.SetTokenStatus(context.Background(), authz.User(uuid.New()), accountID, created.Metadata.ID, false)
 	if err != nil || disabled.DisabledAt == nil {
 		t.Fatalf("SetStatus(disabled) = %+v, %v; want disabled token", disabled, err)
 	}
-	again, err := service.SetStatus(context.Background(), authz.User(uuid.NewString()), accountID, created.Metadata.ID, true)
+	again, err := service.SetTokenStatus(context.Background(), authz.User(uuid.New()), accountID, created.Metadata.ID, true)
 	if err != nil || again.DisabledAt != nil {
 		t.Fatalf("SetStatus(enabled) = %+v, %v; want enabled token", again, err)
 	}
 }
 
 type testCredentialAccessRetention struct {
+	globalTestRelationships
 	err   error
-	check func(authz.Principal)
+	check func(authz.Principal, bool)
 }
 
-func (r testCredentialAccessRetention) EnsureAdministrationRetainedAfterRemoval(_ context.Context, principal authz.Principal) error {
-	r.check(principal)
+func (r testCredentialAccessRetention) EnsureAdministrationRetainedAfterRemoval(_ context.Context, principal authz.Principal, eligible *bool) error {
+	r.check(principal, eligible != nil && *eligible)
 	return r.err
 }
 
@@ -258,17 +225,17 @@ func TestGlobalTokenRemovalRetainsLastAdministratorAndOwner(t *testing.T) {
 	for _, operation := range []string{"disable", "delete"} {
 		for _, scenario := range []struct {
 			name            string
-			otherEnabled    bool
+			lastUsable      bool
 			alreadyDisabled bool
 			wantErr         error
 		}{
-			{name: "last administrator credential", wantErr: authz.ErrLastGlobalAdmin},
-			{name: "last environment owner credential", wantErr: authz.ErrLastOwner},
-			{name: "another enabled credential", otherEnabled: true},
+			{name: "last administrator credential", lastUsable: true, wantErr: authz.ErrLastGlobalAdmin},
+			{name: "last environment owner credential", lastUsable: true, wantErr: authz.ErrLastOwner},
+			{name: "another enabled credential"},
 			{name: "already disabled credential", alreadyDisabled: true},
 		} {
 			t.Run(operation+"/"+scenario.name, func(t *testing.T) {
-				accountID, tokenID, alternativeID := uuid.New(), uuid.New(), uuid.New()
+				accountID, tokenID := uuid.New(), uuid.New()
 				account := globalTokenTestAccounts{account: db.ServiceAccountRecord{ID: accountID, Status: "active"}}
 				now := time.Now().UTC()
 				token := db.APITokenRecord{ID: tokenID, ServiceAccountID: accountID, Status: db.APITokenActive}
@@ -276,30 +243,28 @@ func TestGlobalTokenRemovalRetainsLastAdministratorAndOwner(t *testing.T) {
 					token.Status = db.APITokenDisabled
 					token.DisabledAt = &now
 				}
-				alternative := db.APITokenRecord{ID: alternativeID, ServiceAccountID: accountID, Status: db.APITokenDisabled, DisabledAt: &now}
-				if scenario.otherEnabled {
-					alternative.Status = db.APITokenActive
-					alternative.DisabledAt = nil
+				tokens := &globalTokenTestRepository{
+					account: account.account, rows: map[uuid.UUID]db.APITokenRecord{tokenID: token},
+					lastUsable: scenario.lastUsable,
 				}
-				tokens := &globalTokenTestRepository{account: account.account, rows: map[uuid.UUID]db.APITokenRecord{tokenID: token, alternativeID: alternative}}
 				var underLock bool
 				locker := globalTokenTestLocker{before: func() { underLock = true }}
-				guard := testCredentialAccessRetention{err: scenario.wantErr, check: func(principal authz.Principal) {
-					if !underLock || principal != authz.ServiceAccount(accountID.String()) {
+				guard := testCredentialAccessRetention{err: scenario.wantErr, check: func(principal authz.Principal, knownUsable bool) {
+					if !scenario.lastUsable || !knownUsable || !underLock || principal != authz.ServiceAccount(accountID) {
 						t.Fatal("retention must check the target account under the mutation lock")
 					}
 				}}
 				credential := uuid.NewString()
 				authority := &fakeCredentialAuthority{tokens: map[string]uuid.UUID{credential: tokenID}}
-				service, err := NewGlobalTokenService(account, tokens, globalTokenTestAuthorizer{}, locker, authority, guard)
+				service, err := NewGlobalService(account, tokens, globalTokenTestAuthorizer{}, locker, guard, authority)
 				if err != nil {
 					t.Fatal(err)
 				}
-				actor := authz.ServiceAccount(accountID.String())
+				actor := authz.ServiceAccount(accountID)
 				if operation == "disable" {
-					_, err = service.SetStatus(t.Context(), actor, accountID, tokenID, false)
+					_, err = service.SetTokenStatus(t.Context(), actor, accountID, tokenID, false)
 				} else {
-					err = service.Delete(t.Context(), actor, accountID, tokenID)
+					err = service.DeleteToken(t.Context(), actor, accountID, tokenID)
 				}
 				row, exists := tokens.rows[tokenID]
 				if scenario.wantErr != nil {
@@ -319,14 +284,14 @@ func TestGlobalTokenServiceRejectsDisabledActorsAndAccounts(t *testing.T) {
 	accounts := globalTokenTestAccounts{account: db.ServiceAccountRecord{ID: accountID, Name: "automation", Status: "active"}}
 	tokens := &globalTokenTestRepository{rows: make(map[uuid.UUID]db.APITokenRecord)}
 	service := newGlobalTokenTestService(t, accounts, tokens, globalTokenTestAuthorizer{}, globalTokenTestStatus{enabled: false})
-	if _, err := service.Create(context.Background(), authz.User(uuid.NewString()), accountID, "ci"); !errors.Is(err, authz.ErrForbidden) {
+	if _, err := service.CreateToken(context.Background(), authz.User(uuid.New()), accountID, "ci"); !errors.Is(err, authz.ErrForbidden) {
 		t.Fatalf("Create() with disabled actor error = %v, want forbidden", err)
 	}
 
 	disabledAccounts := globalTokenTestAccounts{account: accounts.account}
 	disabledAccounts.account.Status = "disabled"
 	service = newGlobalTokenTestService(t, disabledAccounts, tokens, globalTokenTestAuthorizer{}, globalTokenTestStatus{enabled: true})
-	if _, err := service.Create(context.Background(), authz.User(uuid.NewString()), accountID, "ci"); !errors.Is(err, ErrServiceAccountStatusConflict) {
+	if _, err := service.CreateToken(context.Background(), authz.User(uuid.New()), accountID, "ci"); !errors.Is(err, ErrServiceAccountStatusConflict) {
 		t.Fatalf("Create() with disabled account error = %v, want status conflict", err)
 	}
 }
@@ -337,7 +302,7 @@ func TestGlobalTokenServiceRejectsBlankTokenNames(t *testing.T) {
 	tokens := &globalTokenTestRepository{rows: make(map[uuid.UUID]db.APITokenRecord)}
 	service := newGlobalTokenTestService(t, accounts, tokens, globalTokenTestAuthorizer{}, globalTokenTestStatus{enabled: true})
 	for _, name := range []string{"", "   ", "\t\n"} {
-		if _, err := service.Create(t.Context(), authz.User(uuid.NewString()), accountID, name); !errors.Is(err, ErrInvalidAPIToken) {
+		if _, err := service.CreateToken(t.Context(), authz.User(uuid.New()), accountID, name); !errors.Is(err, ErrInvalidAPIToken) {
 			t.Fatalf("Create(%q) = %v, want invalid token input", name, err)
 		}
 	}
@@ -350,11 +315,11 @@ func TestGlobalTokenCreationPreservesIssuerOutages(t *testing.T) {
 	id := uuid.New()
 	tokens := &globalTokenTestRepository{}
 	unavailable := errors.New("credential issuer unavailable")
-	service, err := NewGlobalTokenService(globalTokenTestAccounts{account: db.ServiceAccountRecord{ID: id, Status: "active"}}, tokens, globalTokenTestAuthorizer{}, globalTokenTestLocker{}, &fakeCredentialAuthority{err: unavailable}, globalTestRelationships{})
+	service, err := NewGlobalService(globalTokenTestAccounts{account: db.ServiceAccountRecord{ID: id, Status: "active"}}, tokens, globalTokenTestAuthorizer{}, globalTokenTestLocker{}, globalTestRelationships{}, &fakeCredentialAuthority{err: unavailable})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.Create(t.Context(), authz.User(uuid.NewString()), id, "automation"); !errors.Is(err, unavailable) {
+	if _, err := service.CreateToken(t.Context(), authz.User(uuid.New()), id, "automation"); !errors.Is(err, unavailable) {
 		t.Fatalf("credential issuance failure = %v, want issuer outage", err)
 	}
 	if len(tokens.rows) != 1 {
@@ -375,11 +340,11 @@ func TestGlobalCredentialsHaveNoLifetimeCountCeiling(t *testing.T) {
 		tokens.rows[tokenID] = db.APITokenRecord{ID: tokenID, ServiceAccountID: id}
 	}
 	service := newGlobalTokenTestService(t, globalTokenTestAccounts{account: db.ServiceAccountRecord{ID: id, Status: "active"}}, tokens, globalTokenTestAuthorizer{}, globalTokenTestStatus{enabled: true})
-	actor := authz.User(uuid.NewString())
-	if _, err := service.Create(t.Context(), actor, id, "next credential"); err != nil {
+	actor := authz.User(uuid.New())
+	if _, err := service.CreateToken(t.Context(), actor, id, "next credential"); err != nil {
 		t.Fatal(err)
 	}
-	listed, err := service.List(t.Context(), actor, id)
+	listed, err := service.ListTokens(t.Context(), actor, id)
 	if err != nil || len(listed) != 1001 {
 		t.Fatalf("complete token list = %d, %v, want 1001", len(listed), err)
 	}
@@ -393,17 +358,17 @@ func TestTokenNamesRejectNULBeforeIssuance(t *testing.T) {
 			authority := &fakeCredentialAuthority{tokens: make(map[string]uuid.UUID)}
 			var err error
 			if kind == "personal" {
-				service, setupErr := NewPersonalTokenService(tokens, personalUsers{id: {ID: id, Status: "active"}}, &personalRelationships{}, authority, globalTokenTestLocker{})
+				service, setupErr := NewPersonalTokenService(tokens, &personalRelationships{}, authority, globalTokenTestLocker{})
 				if setupErr != nil {
 					t.Fatal(setupErr)
 				}
-				_, err = service.Create(t.Context(), authz.User(id.String()), "CLI\x00DNS", nil)
+				_, err = service.Create(t.Context(), "CLI\x00DNS", nil)
 			} else {
-				service, setupErr := NewGlobalTokenService(globalTokenTestAccounts{account: db.ServiceAccountRecord{ID: id, Status: "active"}}, tokens, globalTokenTestAuthorizer{}, globalTokenTestLocker{}, authority, globalTestRelationships{})
+				service, setupErr := NewGlobalService(globalTokenTestAccounts{account: db.ServiceAccountRecord{ID: id, Status: "active"}}, tokens, globalTokenTestAuthorizer{}, globalTokenTestLocker{}, globalTestRelationships{}, authority)
 				if setupErr != nil {
 					t.Fatal(setupErr)
 				}
-				_, err = service.Create(t.Context(), authz.User("administrator"), id, "CLI\x00DNS")
+				_, err = service.CreateToken(t.Context(), authz.User(uuid.New()), id, "CLI\x00DNS")
 			}
 			if !errors.Is(err, ErrInvalidAPIToken) {
 				t.Fatalf("token name with NUL = %v, want invalid token input", err)
@@ -413,10 +378,6 @@ func TestTokenNamesRejectNULBeforeIssuance(t *testing.T) {
 			}
 		})
 	}
-}
-
-func (a globalTokenTestAuthorizer) EffectiveZoneRole(context.Context, authz.Principal, string, authz.ZoneTarget) (authz.Relation, error) {
-	return "", nil
 }
 
 type interruptedIssuance struct {
@@ -442,15 +403,15 @@ func TestInterruptedCredentialIssuanceKeepsAReferenceForDeletion(t *testing.T) {
 	native := &fakeCredentialAuthority{tokens: make(map[string]uuid.UUID)}
 	failure := errors.New("credential authority unavailable")
 	authority := interruptedIssuance{fakeCredentialAuthority: native, tokens: tokens, t: t, failure: failure}
-	_, _, err := issueCredential(t.Context(), tokens, authority, db.APITokenRecord{UserID: uuid.New(), Name: "cli"})
+	_, err := issueCredential(t.Context(), tokens, authority, db.APITokenRecord{UserID: uuid.New(), Name: "cli"})
 	if !errors.Is(err, failure) || len(tokens.rows) != 1 || len(native.tokens) != 1 {
 		t.Fatalf("incomplete issuance lost its retry reference: %v", err)
 	}
-	for id, token := range tokens.rows {
+	for _, token := range tokens.rows {
 		if token.Status != db.APITokenProvisioning {
 			t.Fatalf("incomplete issuance left a token in state %q", token.Status)
 		}
-		if err := deleteCredential(t.Context(), tokens, native, id, time.Now()); err != nil {
+		if _, err := changeCredentialStatus(t.Context(), tokens, native, token, db.APITokenRevoking); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -5,21 +5,26 @@ package identity_test
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"os"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/izenadns/izena/internal/access"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
 
 	"github.com/izenadns/izena/internal/environment"
 	"github.com/izenadns/izena/internal/identity"
-	"github.com/izenadns/izena/internal/locking"
 )
+
+type scopeDiscoveryActor authz.Principal
+
+func (actor scopeDiscoveryActor) AllowsBrowserPrincipal(_ context.Context, principal authz.Principal) bool {
+	return authz.Principal(actor) == principal
+}
 
 func TestUserLifecycleUsesDatabaseAndOpenFGA(t *testing.T) {
 	ctx := context.Background()
@@ -56,27 +61,24 @@ func TestUserLifecycleUsesDatabaseAndOpenFGA(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	administration := access.NewAdministration(authorization, projectPool)
 
-	locker, err := locking.NewMutationLocker(projectPool)
-	if err != nil {
-		t.Fatalf("NewMutationLocker() error = %v", err)
-	}
 	credentials := &lifecycleTestCredentials{sessions: projectPool}
-	newService := func(locker locking.Locker, credentials *lifecycleTestCredentials) *identity.UserService {
+	newService := func(credentials *lifecycleTestCredentials) *identity.UserService {
 		t.Helper()
-		service, err := identity.NewUserService(projectPool, credentials, integrationSystemAuthorizer{}, authorization, credentials, providers, locker)
+		service, err := identity.NewUserService(projectPool, credentials, integrationSystemAuthorizer{}, administration, credentials, providers, projectPool)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return service
 	}
-	service := newService(locker, credentials)
-	actor := authz.User(uuid.NewString())
+	service := newService(credentials)
+	actor := authz.User(uuid.New())
 
 	firstUser := uuid.New()
 	secondUser := uuid.New()
-	firstPrincipal := authz.User(firstUser.String())
-	secondPrincipal := authz.User(secondUser.String())
+	firstPrincipal := authz.User(firstUser)
+	secondPrincipal := authz.User(secondUser)
 	for _, user := range []db.UserRecord{
 		{IdentityProvider: "corporate", IdentityProviderKind: "oidc", ID: firstUser, Email: firstUser.String() + "@example.test", NormalizedEmail: firstUser.String() + "@example.test", DisplayName: "First owner", Status: "active"},
 		{IdentityProvider: "corporate", IdentityProviderKind: "oidc", ID: secondUser, Email: secondUser.String() + "@example.test", NormalizedEmail: secondUser.String() + "@example.test", DisplayName: "Second owner", Status: "active"},
@@ -92,26 +94,26 @@ func TestUserLifecycleUsesDatabaseAndOpenFGA(t *testing.T) {
 			t.Fatal(err)
 		}
 		serverID := uuid.New()
-		target := authz.ZoneTarget{ServerID: serverID.String(), ZoneID: "selected.example."}
+		target := authz.ZoneTarget{ServerID: serverID, ZoneID: "selected.example."}
 		if _, err := projectPool.CreateServer(ctx, db.ServerRecord{
 			ID: serverID, EnvironmentID: environmentID, Name: "Primary", ProviderID: "powerdns-authoritative", TargetKey: "fixture", Settings: map[string]string{"base_url": "https://dns.example.test", "server_id": "localhost"},
 			EncryptedSecrets: map[string]db.ServerSecret{"api_key": {Version: 1, Nonce: []byte{1}, Ciphertext: []byte{1}}}, CreatedAt: now, UpdatedAt: now, ConfigurationUpdatedAt: now,
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if err := authorization.EnsureEnvironmentGrant(ctx, firstPrincipal, authz.RelationAdmin, environmentID.String(), []authz.ZoneTarget{target}); err != nil {
+		if err := authorization.ChangeEnvironmentGrant(ctx, firstPrincipal, "", authz.RelationAdmin, environmentID, nil, []authz.ZoneTarget{target}); err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() {
-			_ = authorization.DeleteEnvironmentGrant(ctx, firstPrincipal, authz.RelationAdmin, environmentID.String(), []authz.ZoneTarget{target})
+			_ = authorization.ChangeEnvironmentGrant(ctx, firstPrincipal, authz.RelationAdmin, "", environmentID, []authz.ZoneTarget{target}, nil)
 			_ = projectPool.DeleteServer(ctx, environmentID, serverID)
 			_ = projectPool.DeleteEnvironment(ctx, environmentID)
 		})
-		authorizer, err := authz.NewRequestAuthorizer(authorization, directory, projectPool.ActiveAPIToken, nil)
+		authorizer, err := authz.NewRequestAuthorizer(authorization.ResourceRole, scopeDiscoveryActor(firstPrincipal).AllowsBrowserPrincipal, projectPool.ActiveAPIToken, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		environments, err := environment.NewEnvironmentService(projectPool, authorizer, authorization, locker)
+		environments, err := environment.NewEnvironmentService(projectPool, authorizer, authorization, projectPool)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -131,17 +133,14 @@ func TestUserLifecycleUsesDatabaseAndOpenFGA(t *testing.T) {
 		if !found {
 			t.Fatal("selected-zone environment missing from navigation choices")
 		}
-		if err := authorizer.Authorize(ctx, firstPrincipal, authz.PermissionViewEnvironment, authz.Environment(environmentID.String())); !errors.Is(err, authz.ErrForbidden) {
+		if err := authorizer.Authorize(ctx, firstPrincipal, authz.RelationViewer, authz.Environment(environmentID)); !errors.Is(err, authz.ErrForbidden) {
 			t.Fatalf("scoped discovery widened environment authorization: %v", err)
 		}
 		credential := firstPrincipal
-		credential.CredentialID = uuid.NewString()
-		grants, err := json.Marshal([]authz.CredentialGrant{{EnvironmentID: environmentID.String(), ServerID: target.ServerID, ZoneID: target.ZoneID, Role: authz.RelationViewer}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		tokenID := uuid.MustParse(credential.CredentialID)
-		if _, err := projectPool.CreateAPIToken(ctx, db.APITokenRecord{Status: db.APITokenActive, ID: tokenID, UserID: uuid.MustParse(firstPrincipal.ID), Name: "scoped", CreatedAt: time.Now(), Grants: grants}); err != nil {
+		credential.CredentialID = uuid.New()
+		grants := []db.CredentialGrant{{EnvironmentID: environmentID, ServerID: &serverID, ZoneID: &target.ZoneID, Role: string(authz.RelationViewer)}}
+		tokenID := credential.CredentialID
+		if err := projectPool.CreateAPIToken(ctx, db.APITokenRecord{Status: db.APITokenActive, ID: tokenID, UserID: firstPrincipal.ID, Name: "scoped", CreatedAt: time.Now(), Grants: grants}); err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = projectPool.DeleteAPIToken(ctx, tokenID) })
@@ -159,29 +158,30 @@ func TestUserLifecycleUsesDatabaseAndOpenFGA(t *testing.T) {
 			t.Fatalf("detached zone credential ancestor error = %v, want not found", err)
 		}
 	})
-	environmentUUID := uuid.New()
-	environmentID := environmentUUID.String()
+	environmentID := uuid.New()
 	now := time.Now().UTC()
 	if _, err := projectPool.CreateEnvironment(ctx, db.EnvironmentRecord{
-		ID: environmentUUID, Name: "Owner retention", CreatedAt: now, UpdatedAt: now,
+		ID: environmentID, Name: "Owner retention", CreatedAt: now, UpdatedAt: now,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_ = authorization.Delete(ctx, firstPrincipal, authz.RelationOwner, authz.Environment(environmentID))
-		_ = authorization.Delete(ctx, secondPrincipal, authz.RelationOwner, authz.Environment(environmentID))
-		_ = authorization.Delete(ctx, secondPrincipal, authz.RelationAdmin, authz.System("global"))
+		_ = authorization.DeletePrincipalGrants(ctx, firstPrincipal)
+		_ = authorization.DeletePrincipalGrants(ctx, secondPrincipal)
 		_ = projectPool.DeleteUser(ctx, firstUser)
 		_ = projectPool.DeleteUser(ctx, secondUser)
-		_ = projectPool.DeleteEnvironment(ctx, environmentUUID)
+		_ = projectPool.DeleteEnvironment(ctx, environmentID)
 	})
 
 	// Lifecycle retention checks also require an active global administrator.
 	if err := authorization.EnsureGlobalAdministrator(ctx, secondPrincipal); err != nil {
 		t.Fatalf("EnsureGlobalAdministrator() error = %v", err)
 	}
-	if err := authorization.Ensure(ctx, firstPrincipal, authz.RelationOwner, authz.Environment(environmentID)); err != nil {
-		t.Fatalf("Ensure(first owner) error = %v", err)
+	if err := authorization.ChangeEnvironmentGrant(ctx, firstPrincipal, "", authz.RelationOwner, environmentID, nil, nil); err != nil {
+		t.Fatalf("EnsureEnvironmentGrant(first owner) error = %v", err)
+	}
+	if err := authorization.ChangeEnvironmentGrant(ctx, firstPrincipal, "", authz.RelationOwner, uuid.New(), nil, nil); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := service.Disable(ctx, actor, firstUser); !errors.Is(err, authz.ErrLastOwner) {
 		t.Fatalf("Disable(last owner) error = %v, want authz.ErrLastOwner", err)
@@ -190,16 +190,16 @@ func TestUserLifecycleUsesDatabaseAndOpenFGA(t *testing.T) {
 		t.Fatalf("last-owner rejection changed user status: %+v, %v", current, err)
 	}
 
-	if err := authorization.Ensure(ctx, secondPrincipal, authz.RelationOwner, authz.Environment(environmentID)); err != nil {
-		t.Fatalf("Ensure(second owner) error = %v", err)
+	if err := authorization.ChangeEnvironmentGrant(ctx, secondPrincipal, "", authz.RelationOwner, environmentID, nil, nil); err != nil {
+		t.Fatalf("EnsureEnvironmentGrant(second owner) error = %v", err)
 	}
-	groupID := uuid.NewString()
+	groupID := uuid.New()
 	groupMembers := []authz.Principal{firstPrincipal}
-	if err := authorization.ReplaceGroupMembers(ctx, groupID, map[authz.Principal]bool{firstPrincipal: true}); err != nil {
+	if err := administration.ReplaceGroupMembers(ctx, groupID, map[authz.Principal]bool{firstPrincipal: true}, true); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_ = authorization.ReplaceGroupMembers(ctx, groupID, nil)
+		_ = administration.ReplaceGroupMembers(ctx, groupID, nil, false)
 	})
 	if _, err := service.Disable(ctx, actor, firstUser); err != nil {
 		t.Fatalf("Disable(first owner) error = %v", err)
@@ -207,7 +207,7 @@ func TestUserLifecycleUsesDatabaseAndOpenFGA(t *testing.T) {
 	if current, err := projectPool.UserByID(ctx, firstUser); err != nil || current.Status != "disabled" {
 		t.Fatalf("disabled user state = %+v, %v", current, err)
 	}
-	if memberships, err := authorization.ReadPrincipalEnvironmentGrants(ctx, firstPrincipal, environmentID); err != nil || len(memberships) != 1 {
+	if memberships, err := authorization.ReadEnvironmentGrants(ctx, environmentID, firstPrincipal); err != nil || len(memberships) != 1 {
 		t.Fatalf("disabled user memberships = %+v, %v; disable must retain direct tuples", memberships, err)
 	}
 	if members, err := authorization.ListGroupMembers(ctx, groupID); err != nil || len(members) != 1 || members[0] != firstPrincipal {
@@ -219,28 +219,21 @@ func TestUserLifecycleUsesDatabaseAndOpenFGA(t *testing.T) {
 	if current, err := projectPool.UserByID(ctx, firstUser); err != nil || current.Status != "active" {
 		t.Fatalf("enabled user state = %+v, %v", current, err)
 	}
-	if memberships, err := authorization.ReadPrincipalEnvironmentGrants(ctx, firstPrincipal, environmentID); err != nil || len(memberships) != 1 {
+	if memberships, err := authorization.ReadEnvironmentGrants(ctx, environmentID, firstPrincipal); err != nil || len(memberships) != 1 {
 		t.Fatalf("enabled user memberships = %+v, %v; enable must retain the original tuples", memberships, err)
 	}
 
 	t.Run("cleanup excludes a competing lifecycle request", func(t *testing.T) {
-		secondLocker, err := locking.NewMutationLocker(projectPool)
-		if err != nil {
-			t.Fatal(err)
-		}
 		secondCredentials := &lifecycleTestCredentials{sessions: projectPool}
-		secondService := newService(secondLocker, secondCredentials)
-		sessionHash := sha256.Sum256([]byte(uuid.NewString()))
+		secondService := newService(secondCredentials)
+		nativeID := uuid.NewString()
+		sessionHash := sha256.Sum256([]byte(nativeID))
 		now := time.Now().UTC()
-		generation, err := projectPool.EnsureBrowserFlow(ctx, sessionHash[:], now)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := projectPool.CreateSessionForBrowserFlow(ctx, db.SessionRecord{
-			UserID: firstUser, TokenHash: sessionHash[:], CSRFSecret: []byte(uuid.NewString()),
+		if err := projectPool.CreateSession(ctx, db.SessionRecord{
+			UserID: firstUser, DexSessionID: nativeID, CSRFSecret: []byte(uuid.NewString()),
 			ExpiresAt:       now.Add(time.Hour),
 			BrowserFlowHash: sessionHash[:],
-		}, generation); err != nil {
+		}); err != nil {
 			t.Fatal(err)
 		}
 		entered, release := make(chan struct{}), make(chan struct{}, 1)
@@ -292,18 +285,18 @@ func TestUserLifecycleUsesDatabaseAndOpenFGA(t *testing.T) {
 		if _, err := secondService.Enable(ctx, actor, firstUser); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := projectPool.SessionByTokenHash(ctx, sessionHash[:]); !errors.Is(err, db.ErrSessionNotFound) {
+		if _, _, err := projectPool.SessionBinding(ctx, nativeID, nil); !errors.Is(err, db.ErrSessionNotFound) {
 			t.Fatal("re-enable revived the old session")
 		}
 	})
 
 	t.Run("enable restores retained exact-zone grants", func(t *testing.T) {
-		target := authz.ZoneTarget{ServerID: uuid.NewString(), ZoneID: "opaque-zone-id"}
-		if err := authorization.EnsureEnvironmentGrant(ctx, firstPrincipal, authz.RelationViewer, environmentID, []authz.ZoneTarget{target}); err != nil {
+		target := authz.ZoneTarget{ServerID: uuid.New(), ZoneID: "opaque-zone-id"}
+		if err := authorization.ChangeEnvironmentGrant(ctx, firstPrincipal, "", authz.RelationViewer, environmentID, nil, []authz.ZoneTarget{target}); err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() {
-			_ = authorization.DeleteEnvironmentGrant(ctx, firstPrincipal, authz.RelationViewer, environmentID, []authz.ZoneTarget{target})
+			_ = authorization.ChangeEnvironmentGrant(ctx, firstPrincipal, authz.RelationViewer, "", environmentID, []authz.ZoneTarget{target}, nil)
 		})
 		now := time.Now().UTC()
 		if _, err := projectPool.SetUserStatus(ctx, firstUser, "disabled", &now); err != nil {
@@ -322,12 +315,12 @@ func TestUserLifecycleUsesDatabaseAndOpenFGA(t *testing.T) {
 	})
 	t.Run("failed deletion stays inactive until cleanup is retried", func(t *testing.T) {
 		tokenID := uuid.New()
-		if _, err := projectPool.CreateAPIToken(ctx, db.APITokenRecord{Status: db.APITokenActive,
+		if err := projectPool.CreateAPIToken(ctx, db.APITokenRecord{Status: db.APITokenActive,
 			ID: tokenID, UserID: firstUser, Name: "Active before deletion", CreatedAt: time.Now(),
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := projectPool.ActiveAPIToken(ctx, tokenID); err != nil {
+		if _, err := projectPool.ActiveAPIToken(ctx, tokenID, false); err != nil {
 			t.Fatal(err)
 		}
 		failure := errors.New("credential cleanup unavailable")
@@ -342,7 +335,7 @@ func TestUserLifecycleUsesDatabaseAndOpenFGA(t *testing.T) {
 		if token, err := projectPool.APITokenByID(ctx, tokenID); err != nil || token.DisabledAt != nil {
 			t.Fatalf("pending deletion changed the credential's disabled timestamp: %v, %v", token.DisabledAt, err)
 		}
-		if _, err := projectPool.ActiveAPIToken(ctx, tokenID); !errors.Is(err, db.ErrAPITokenNotFound) {
+		if _, err := projectPool.ActiveAPIToken(ctx, tokenID, false); !errors.Is(err, db.ErrAPITokenNotFound) {
 			t.Fatalf("credential of a deleting user = %v; want not found", err)
 		}
 		if _, err := service.Enable(ctx, actor, firstUser); !errors.Is(err, identity.ErrUserDeleting) {

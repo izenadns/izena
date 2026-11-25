@@ -48,7 +48,7 @@ func TestUserCreationFinishesCredentialsBeforeConcurrentDeletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	actor := authz.User(uuid.NewString())
+	actor := authz.User(uuid.New())
 	creation := make(chan error, 1)
 	go func() {
 		_, err := service.CreateWithProvider(t.Context(), actor, "person@example.test", "Example Person", "local", []byte("a temporary password"))
@@ -61,7 +61,7 @@ func TestUserCreationFinishesCredentialsBeforeConcurrentDeletion(t *testing.T) {
 		t.Fatalf("creation ended before credential provisioning: %v", err)
 	}
 	// The directory record is visible but cannot be assigned access yet.
-	user, err := repository.UserByID(t.Context(), uuid.MustParse(identity.UserID))
+	user, err := repository.UserByID(t.Context(), identity.UserID)
 	if err != nil || user.Status != "disabled" {
 		t.Fatalf("user before credential provisioning = %q, %v; want disabled", user.Status, err)
 	}
@@ -76,7 +76,7 @@ func TestUserCreationFinishesCredentialsBeforeConcurrentDeletion(t *testing.T) {
 	}
 	deletion := make(chan error, 1)
 	go func() {
-		deletion <- service.Delete(t.Context(), actor, uuid.MustParse(identity.UserID))
+		deletion <- service.Delete(t.Context(), actor, identity.UserID)
 	}()
 	close(passwords.resume)
 	if err := <-creation; err != nil {
@@ -85,7 +85,7 @@ func TestUserCreationFinishesCredentialsBeforeConcurrentDeletion(t *testing.T) {
 	if err := <-deletion; err != nil {
 		t.Fatalf("Delete() error = %v", err)
 	}
-	if _, err := repository.UserByID(t.Context(), uuid.MustParse(identity.UserID)); !errors.Is(err, db.ErrUserNotFound) {
+	if _, err := repository.UserByID(t.Context(), identity.UserID); !errors.Is(err, db.ErrUserNotFound) {
 		t.Fatalf("user after concurrent deletion = %v, want not found", err)
 	}
 	if passwords.exists || len(passwords.created) != 1 || len(passwords.deleted) != 1 {
@@ -99,7 +99,7 @@ func TestUserCreationRejectsActorDisabledWhileWaitingForMutationLock(t *testing.
 			repository, passwords := &userRepositoryFake{}, &userPasswordFake{}
 			activity := &userPrincipalActivityFake{enabled: true}
 			locker := &testPasswordLocker{before: func() { activity.enabled = false }}
-			authorizer, err := authz.NewRequestAuthorizer(&userAdministrationChecker{}, activity, unavailableTestCredential, nil)
+			authorizer, err := authz.NewRequestAuthorizer((&userAdministrationChecker{}).ResourceRole, activity.AllowsBrowserPrincipal, unavailableTestCredential, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -112,7 +112,7 @@ func TestUserCreationRejectsActorDisabledWhileWaitingForMutationLock(t *testing.
 			if kind == "local" {
 				password = []byte("a temporary password")
 			}
-			_, err = service.CreateWithProvider(t.Context(), authz.User(uuid.NewString()), "person@example.test", "Example Person", kind, password)
+			_, err = service.CreateWithProvider(t.Context(), authz.User(uuid.New()), "person@example.test", "Example Person", kind, password)
 			if !errors.Is(err, authz.ErrForbidden) {
 				t.Fatalf("creation after actor disable = %v, want forbidden", err)
 			}
@@ -137,11 +137,11 @@ func (p *userCreationPasswords) Create(_ context.Context, identity LocalIdentity
 }
 
 func TestFailedLocalUserCreationPreservesAnotherUsersCredential(t *testing.T) {
-	foreign := LocalIdentity{UserID: uuid.NewString(), Email: "person@example.test"}
+	foreign := LocalIdentity{UserID: uuid.New(), Email: "person@example.test"}
 	repository := &userRepositoryFake{}
 	passwords := &userCreationPasswords{identities: map[string]LocalIdentity{foreign.Email: foreign}}
 	service := newTestUserService(t, repository, passwords, userAuthorizerFake{})
-	_, err := service.CreateWithProvider(t.Context(), authz.User(uuid.NewString()), foreign.Email, "New identity", "local", []byte(uuid.NewString()))
+	_, err := service.CreateWithProvider(t.Context(), authz.User(uuid.New()), foreign.Email, "New identity", "local", []byte(uuid.NewString()))
 	if !errors.Is(err, ErrUserExists) || len(repository.users) != 0 {
 		t.Fatalf("foreign credential conflict = %v; remaining new users=%d", err, len(repository.users))
 	}

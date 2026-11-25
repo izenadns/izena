@@ -5,7 +5,6 @@ import (
 	"errors"
 	"slices"
 	"sort"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -18,23 +17,19 @@ import (
 type userRelationshipsFake struct {
 	mu                   sync.Mutex
 	deleteFailAfterWrite bool
-	values               map[string]bool
+	values               map[authz.Relationship]bool
 	ownerRetentionErr    error
 	zoneGrants           []authz.Relationship
 }
 
 func newUserRelationshipsFake() *userRelationshipsFake {
-	return &userRelationshipsFake{values: make(map[string]bool)}
-}
-
-func (r *userRelationshipsFake) key(principal authz.Principal, relation authz.Relation, resource authz.Resource) string {
-	return principal.String() + "|" + string(relation) + "|" + string(resource.Kind) + ":" + resource.ID
+	return &userRelationshipsFake{values: make(map[authz.Relationship]bool)}
 }
 
 func (r *userRelationshipsFake) Ensure(_ context.Context, principal authz.Principal, relation authz.Relation, resource authz.Resource) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.values[r.key(principal, relation, resource)] = true
+	r.values[authz.Relationship{Principal: principal.Identity(), Relation: relation, Resource: resource}] = true
 	return nil
 }
 
@@ -42,19 +37,15 @@ func (r *userRelationshipsFake) ListMemberships(_ context.Context, principal aut
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	result := make([]authz.Relationship, 0)
-	for key, present := range r.values {
-		if !present || !strings.HasPrefix(key, principal.String()+"|") {
-			continue
+	for grant := range r.values {
+		if grant.Principal == principal.Identity() && grant.Resource.Kind == authz.ResourceEnvironment {
+			grant.Principal = principal
+			result = append(result, grant)
 		}
-		parts := strings.Split(key, "|")
-		if len(parts) != 3 || !strings.HasPrefix(parts[2], "environment:") {
-			continue
-		}
-		result = append(result, authz.Relationship{Principal: principal, Relation: authz.Relation(parts[1]), Resource: authz.Environment(strings.TrimPrefix(parts[2], "environment:"))})
 	}
 	sort.Slice(result, func(i, j int) bool {
-		if result[i].Resource.ID != result[j].Resource.ID {
-			return result[i].Resource.ID < result[j].Resource.ID
+		if result[i].Resource.EnvironmentID != result[j].Resource.EnvironmentID {
+			return result[i].Resource.EnvironmentID.String() < result[j].Resource.EnvironmentID.String()
 		}
 		return result[i].Relation < result[j].Relation
 	})
@@ -64,7 +55,7 @@ func (r *userRelationshipsFake) ListMemberships(_ context.Context, principal aut
 func (r *userRelationshipsFake) has(principal authz.Principal, relation authz.Relation, resource authz.Resource) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.values[r.key(principal, relation, resource)]
+	return r.values[authz.Relationship{Principal: principal.Identity(), Relation: relation, Resource: resource}]
 }
 
 func (r *userRelationshipsFake) readPrincipalGrants(ctx context.Context, principal authz.Principal) ([]authz.Relationship, error) {
@@ -92,12 +83,13 @@ func (r *userRelationshipsFake) deletePrincipalGrants(_ context.Context, princip
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, grant := range grants {
-		delete(r.values, r.key(principal, grant.Relation, grant.Resource))
+		grant.Principal = principal.Identity()
+		delete(r.values, grant)
 	}
 	r.zoneGrants = slices.DeleteFunc(r.zoneGrants, func(grant authz.Relationship) bool {
 		return slices.Contains(grants, grant)
 	})
-	delete(r.values, r.key(principal, authz.RelationAdmin, authz.System("global")))
+	delete(r.values, authz.Relationship{Principal: principal.Identity(), Relation: authz.RelationAdmin, Resource: authz.System()})
 	if r.deleteFailAfterWrite {
 		r.deleteFailAfterWrite = false
 		return errors.New("relationship delete committed before failure")
@@ -116,7 +108,7 @@ type userLifecycleFixture struct {
 
 func newUserLifecycleFixture(t *testing.T) *userLifecycleFixture {
 	t.Helper()
-	f := &userLifecycleFixture{first: uuid.New(), second: uuid.New(), actor: authz.User(uuid.NewString()), credentials: &userSessionRevokerFake{}}
+	f := &userLifecycleFixture{first: uuid.New(), second: uuid.New(), actor: authz.User(uuid.New()), credentials: &userSessionRevokerFake{}}
 	f.users = &userRepositoryFake{users: []db.UserRecord{{ID: f.first, IdentityProvider: "local", Status: "active"}, {ID: f.second, IdentityProvider: "local", Status: "active"}}}
 	f.relationships = newUserRelationshipsFake()
 	var err error
@@ -138,6 +130,6 @@ func (f *userLifecycleFixture) setStatus(t *testing.T, id uuid.UUID, status stri
 	}
 }
 
-func (r *userRelationshipsFake) EnsureAdministrationRetainedAfterRemoval(context.Context, authz.Principal) error {
+func (r *userRelationshipsFake) EnsureAdministrationRetainedAfterRemoval(context.Context, authz.Principal, *bool) error {
 	return r.ownerRetentionErr
 }

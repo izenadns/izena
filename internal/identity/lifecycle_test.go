@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/db"
 )
@@ -12,8 +13,8 @@ import (
 func TestUserLifecycleRetriesCleanupWithoutSubtractingAnInactiveOwner(t *testing.T) {
 	f := newUserLifecycleFixture(t)
 	f.setStatus(t, f.first, "disabled")
-	resource := authz.Environment("production")
-	first, second := authz.User(f.first.String()), authz.User(f.second.String())
+	resource := authz.Environment(uuid.New())
+	first, second := authz.User(f.first), authz.User(f.second)
 	for _, p := range []authz.Principal{first, second} {
 		if err := f.relationships.Ensure(t.Context(), p, authz.RelationOwner, resource); err != nil {
 			t.Fatal(err)
@@ -33,7 +34,7 @@ func TestUserLifecycleEnableRestoresStateWithoutRecreatingMemberships(t *testing
 	if _, err := f.service.Enable(t.Context(), f.actor, f.first); err != nil {
 		t.Fatal(err)
 	}
-	memberships, err := f.relationships.ListMemberships(t.Context(), authz.User(f.first.String()))
+	memberships, err := f.relationships.ListMemberships(t.Context(), authz.User(f.first))
 	if err != nil || len(memberships) != 0 || f.users.users[0].Status != "active" {
 		t.Fatal("enable changed role assignments", memberships, err)
 	}
@@ -54,13 +55,13 @@ func TestUserLifecycleDisableAndEnableRetainAssignments(t *testing.T) {
 		checks++
 		return nil
 	}}
-	user := authz.User(f.first.String())
-	resource := authz.Environment("environment-1")
+	user := authz.User(f.first)
+	resource := authz.Environment(uuid.New())
 	if err := f.relationships.Ensure(t.Context(), user, authz.RelationViewer, resource); err != nil {
 		t.Fatal(err)
 	}
-	target := authz.ZoneTarget{ServerID: "server-1", ZoneID: "zone-1"}
-	f.relationships.zoneGrants = []authz.Relationship{{Principal: user, Relation: authz.RelationViewer, Resource: authz.Zone(resource.ID, target), EnvironmentID: resource.ID, ServerID: target.ServerID, ZoneID: target.ZoneID}}
+	target := authz.ZoneTarget{ServerID: uuid.New(), ZoneID: "zone-1"}
+	f.relationships.zoneGrants = []authz.Relationship{{Principal: user, Relation: authz.RelationViewer, Resource: authz.Zone(resource.EnvironmentID, target)}}
 	if _, err := f.service.Disable(t.Context(), f.actor, f.first); err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +82,7 @@ func TestUserLifecycleDisableAndEnableRetainAssignments(t *testing.T) {
 
 func TestUserLifecycleRetriesPartialDeletionWhileInactive(t *testing.T) {
 	f := newUserLifecycleFixture(t)
-	user, resource := authz.User(f.first.String()), authz.Environment("environment-1")
+	user, resource := authz.User(f.first), authz.Environment(uuid.New())
 	if err := f.relationships.Ensure(t.Context(), user, authz.RelationViewer, resource); err != nil {
 		t.Fatal(err)
 	}

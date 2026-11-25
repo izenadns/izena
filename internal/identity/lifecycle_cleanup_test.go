@@ -24,7 +24,7 @@ func TestUserLifecycleCleanupRunsUnderLockAndFailsClosed(t *testing.T) {
 				f.setStatus(t, f.first, "disabled")
 			}
 			f.service.locker = &lifecycleContextLocker{}
-			user, resource := authz.User(f.first.String()), authz.Environment("environment-1")
+			user, resource := authz.User(f.first), authz.Environment(uuid.New())
 			if err := f.relationships.Ensure(t.Context(), user, authz.RelationViewer, resource); err != nil {
 				t.Fatal(err)
 			}

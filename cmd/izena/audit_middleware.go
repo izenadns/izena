@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/getkin/kin-openapi/routers"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/api"
@@ -17,14 +18,13 @@ import (
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/httpserver"
-	"github.com/izenadns/izena/internal/locking"
 	"github.com/izenadns/izena/internal/observability"
 	"github.com/izenadns/izena/internal/requestcontext"
 	openapi_types "github.com/oapi-codegen/runtime/types"
 )
 
 type auditMiddlewareMarker struct {
-	operationID             string
+	route                   *routers.Route
 	policy                  auditMutationPolicy
 	input                   audit.Input
 	actor                   authz.Principal
@@ -34,19 +34,7 @@ type auditMiddlewareMarker struct {
 
 type auditMiddlewareMarkerKey struct{}
 
-type auditRequestAuthentication func(*http.Request, string) (authz.Principal, bool)
-
-func auditRequestAuthenticator(policies authenticationPolicies, sessions *session.Service, bearer bearerRequestAuthenticator) auditRequestAuthentication {
-	return func(request *http.Request, operationID string) (authz.Principal, bool) {
-		ctx, err := identifyAPIRequest(request, policies[operationKey(operationID)], sessions, bearer)
-		if err != nil {
-			return authz.Principal{}, false
-		}
-		return requestPrincipal(ctx)
-	}
-}
-
-func auditMutationMiddleware(next http.Handler, writer *audit.Writer, authenticate auditRequestAuthentication) http.Handler {
+func auditMutationMiddleware(next http.Handler, writer *audit.Writer, sessions *session.Service, bearer bearerRequestAuthenticator) http.Handler {
 	return http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
 		if !unsafeMethod(request.Method) {
 			next.ServeHTTP(response, request)
@@ -62,18 +50,18 @@ func auditMutationMiddleware(next http.Handler, writer *audit.Writer, authentica
 		}
 
 		actor := marker.actor
-		if actor.ID == "" {
-			if marker.authenticationAttempted || authenticate == nil {
+		if actor.ID == uuid.Nil {
+			if marker.authenticationAttempted || marker.route == nil {
 				return
 			}
 			// Validation can reject the request before the generated handler
 			// authenticates. Resolve the actor once for that audit event.
-			var ok bool
-			actor, ok = authenticate(request, marker.operationID)
-			if !ok {
+			var err error
+			_, actor, err = identifyAPIRequest(request, routeSecurity(marker.route), sessions, bearer, "")
+			if err != nil {
 				return
 			}
-			observability.SetPrincipal(ctx, string(actor.Kind), actor.ID)
+			observability.SetPrincipal(ctx, string(actor.Kind), actor.ID.String())
 		}
 		status := audit.StatusSucceeded
 		if capture.Status() >= http.StatusBadRequest {
@@ -114,13 +102,9 @@ func strictAuditMiddleware(writer *audit.Writer) api.StrictMiddlewareFunc {
 			if marker == nil || marker.input.Action == "" || marker.policy.DomainOwned {
 				return next(ctx, response, request, value)
 			}
-			principal, ok := requestPrincipal(ctx)
-			if !ok {
-				return next(ctx, response, request, value)
-			}
 			policy := marker.policy
 			input := marker.input
-			input.Actor = principal
+			input.Actor = marker.actor
 			input.RequestID = auditRequestID(ctx, response)
 			if request, ok := value.(api.CreateEnvironmentGrantRequestObject); ok && request.Body != nil && request.Body.PrincipalId != uuid.Nil {
 				input.ResourceID = request.Body.PrincipalId.String()
@@ -131,7 +115,7 @@ func strictAuditMiddleware(writer *audit.Writer) api.StrictMiddlewareFunc {
 			if !policy.Transactional {
 				return strictAuditStandalone(writer, next, ctx, response, request, value, input)
 			}
-			tx, err := writer.BeginLockedTransaction(ctx, locking.MembershipMutationLockKey)
+			tx, err := writer.BeginLockedTransaction(ctx)
 			if err != nil {
 				recordAuditFailure(ctx, writer, input, "audit_unavailable")
 				return nil, err
@@ -267,7 +251,7 @@ func auditCompletion(action audit.Action, result any, actor authz.Principal) aud
 	details := make(map[string]string)
 	completion := audit.Completion{Details: details}
 	if action == audit.ActionPasswordChange && actor.Kind == authz.PrincipalUser {
-		details["user_id"] = actor.ID
+		details["user_id"] = actor.ID.String()
 	}
 	switch response := result.(type) {
 	case api.CreateEnvironment201JSONResponse:
@@ -331,8 +315,9 @@ func auditCompletion(action audit.Action, result any, actor authz.Principal) aud
 	case api.UpdateEnvironmentGrant200JSONResponse:
 		addGrantPrincipalDetails(details, response.PrincipalKind, response.PrincipalId, response.PrincipalName, response.PrincipalEmail)
 	case deletedEnvironmentGrant:
-		grant := grantResponse(response.grant)
-		addGrantPrincipalDetails(details, grant.PrincipalKind, grant.PrincipalId, grant.PrincipalName, grant.PrincipalEmail)
+		grant := response.grant
+		addGrantPrincipalDetails(details, api.EnvironmentGrantPrincipalKind(grant.Principal.Kind), grant.Principal.ID,
+			optionalStringPointer(grant.PrincipalName), optionalStringPointer(openapi_types.Email(grant.PrincipalEmail)))
 	case api.TestServer200JSONResponse:
 		details["status"] = string(response.Status)
 		if response.Code != nil && *response.Code != "" {
@@ -343,33 +328,23 @@ func auditCompletion(action audit.Action, result any, actor authz.Principal) aud
 }
 
 func addGrantPrincipalDetails(details map[string]string, kind api.EnvironmentGrantPrincipalKind, id openapi_types.UUID, name *string, email *openapi_types.Email) {
-	idValue := uuid.UUID(id).String()
 	if name != nil && *name != "" {
 		details["resource_name"] = *name
 	}
-	switch kind {
-	case api.EnvironmentGrantPrincipalKind("user"):
-		details["user_id"] = idValue
-		if name != nil {
-			details["user_name"] = *name
-		}
-		if email != nil {
-			details["user_email"] = string(*email)
-		}
-	case api.EnvironmentGrantPrincipalKind("group"):
-		details["group_id"] = idValue
-		if name != nil {
-			details["group_name"] = *name
-		}
-	case api.EnvironmentGrantPrincipalKind("service_account"):
-		details["service_account_id"] = idValue
-		if name != nil {
-			details["service_account_name"] = *name
-		}
+	if !kind.Valid() {
+		return
+	}
+	prefix := string(kind)
+	details[prefix+"_id"] = id.String()
+	if name != nil {
+		details[prefix+"_name"] = *name
+	}
+	if kind == api.EnvironmentGrantPrincipalKindUser && email != nil {
+		details["user_email"] = string(*email)
 	}
 }
 
-func setRequestOperation(ctx context.Context, operationID string, params map[string]string) {
+func setRequestOperation(ctx context.Context, route *routers.Route, params map[string]string) {
 	if state := observability.RequestStateFromContext(ctx); state != nil {
 		environmentID, serverID := "", ""
 		if id := auditPathID(params["environment_id"]); id != nil {
@@ -384,8 +359,8 @@ func setRequestOperation(ctx context.Context, operationID string, params map[str
 	if marker == nil || marker.input.Action != "" {
 		return
 	}
-	if policy, ok := auditPolicyForOperation(operationID); ok {
-		marker.operationID = operationID
+	if policy, ok := auditPolicyForOperation(route.Operation.OperationID); ok {
+		marker.route = route
 		marker.policy = policy
 		marker.input = auditInputForOperation(policy, params)
 	}

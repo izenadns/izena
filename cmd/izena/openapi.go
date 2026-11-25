@@ -9,10 +9,13 @@ import (
 
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/getkin/kin-openapi/openapi3filter"
+	"github.com/getkin/kin-openapi/routers"
+	"github.com/getkin/kin-openapi/routers/gorillamux"
 	"github.com/izenadns/izena/api"
 	"github.com/izenadns/izena/internal/httpserver"
-	nethttpmiddleware "github.com/oapi-codegen/nethttp-middleware"
 )
+
+type validatedRouteKey struct{}
 
 func loadOpenAPIContract() *openapi3.T {
 	spec, err := openapi3.NewLoader().LoadFromData(api.Spec())
@@ -23,37 +26,48 @@ func loadOpenAPIContract() *openapi3.T {
 }
 
 func openAPIValidationMiddlewareWithSpec(next http.Handler, spec *openapi3.T) http.Handler {
-	return nethttpmiddleware.OapiRequestValidatorWithOptions(spec, &nethttpmiddleware.Options{
-		DoNotValidateServers: true,
-		Prefix:               "/api/v1",
-		Options: openapi3filter.Options{
-			// Authentication is owned by strictSessionMiddleware so cookie and
-			// bearer precedence stays identical for generated and ungenerated
-			// operations. The validator still enforces the declared security
-			// schemes structurally without turning an unauthenticated request
-			// into an early 401 before the session middleware can classify it.
-			AuthenticationFunc: func(ctx context.Context, authentication *openapi3filter.AuthenticationInput) error {
-				input := authentication.RequestValidationInput
-				setRequestOperation(ctx, input.Route.Operation.OperationID, input.PathParams)
-				return nil
-			},
-		},
-		Skipper: func(request *http.Request) bool {
-			return request.URL.Path != "/api/v1" && !strings.HasPrefix(request.URL.Path, "/api/v1/")
-		},
-		ErrorHandlerWithOpts: func(ctx context.Context, validationErr error, writer http.ResponseWriter, request *http.Request, options nethttpmiddleware.ErrorHandlerOpts) {
-			if matched := options.MatchedRoute; matched != nil {
-				setRequestOperation(ctx, matched.Route.Operation.OperationID, matched.PathParams)
-			}
-			status := options.StatusCode
+	router, err := gorillamux.NewRouter(spec)
+	if err != nil {
+		panic(fmt.Sprintf("route OpenAPI contract: %v", err))
+	}
+	options := &openapi3filter.Options{
+		// Strict handlers authenticate only after request validation succeeds.
+		AuthenticationFunc: openapi3filter.NoopAuthenticationFunc,
+		KeepValidatedValue: true,
+	}
+	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != "/api/v1" && !strings.HasPrefix(request.URL.Path, "/api/v1/") {
+			next.ServeHTTP(writer, request)
+			return
+		}
+		route, params, err := router.FindRoute(request)
+		if err != nil {
+			httpserver.WriteError(writer, request, problemError(http.StatusNotFound, "invalid_request", "Invalid request"))
+			return
+		}
+		ctx := request.Context()
+		setRequestOperation(ctx, route, params)
+		input := &openapi3filter.RequestValidationInput{Request: request, PathParams: params, Route: route, Options: options}
+		if err := openapi3filter.ValidateRequest(ctx, input); err != nil {
+			status := http.StatusInternalServerError
 			var requestErr *openapi3filter.RequestError
-			if errors.As(validationErr, &requestErr) {
+			var securityErr *openapi3filter.SecurityRequirementsError
+			switch {
+			case errors.As(err, &requestErr):
 				status = http.StatusBadRequest
-			}
-			if status < http.StatusBadRequest {
-				status = http.StatusBadRequest
+			case errors.As(err, &securityErr):
+				status = http.StatusUnauthorized
 			}
 			httpserver.WriteError(writer, request, problemError(status, "invalid_request", "Invalid request"))
-		},
-	})(next)
+			return
+		}
+		next.ServeHTTP(writer, request.WithContext(context.WithValue(ctx, validatedRouteKey{}, route)))
+	})
+}
+
+func routeSecurity(route *routers.Route) openapi3.SecurityRequirements {
+	if requirements := route.Operation.Security; requirements != nil {
+		return *requirements
+	}
+	return route.Spec.Security
 }

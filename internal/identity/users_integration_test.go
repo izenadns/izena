@@ -4,10 +4,10 @@ package identity_test
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -19,51 +19,20 @@ import (
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/auth/claims"
 	"github.com/izenadns/izena/internal/auth/dex"
+	"github.com/izenadns/izena/internal/auth/session"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
 
 	"github.com/izenadns/izena/internal/identity"
-	"github.com/izenadns/izena/internal/locking"
+	"github.com/izenadns/izena/internal/secrets"
 	"golang.org/x/oauth2"
 )
 
 type integrationSystemAuthorizer struct{}
 
-type scheduledPasswordLocker struct {
-	locking.Locker
-	before func()
-}
-
-func (l scheduledPasswordLocker) Lock(ctx context.Context, fn func(context.Context) error) error {
-	return l.Locker.Lock(ctx, func(lockContext context.Context) error {
-		l.before()
-		return fn(lockContext)
-	})
-}
-
-type waitingPasswordLocker struct {
-	locking.Locker
-	waiting chan struct{}
-}
-
-func (l waitingPasswordLocker) Lock(ctx context.Context, fn func(context.Context) error) error {
-	close(l.waiting)
-	return l.Locker.Lock(ctx, fn)
-}
-
 func (integrationSystemAuthorizer) RequireGlobalAdministrator(context.Context, authz.Principal) error {
 	return nil
-}
-
-type integrationUserRevoker struct{ *db.Pool }
-
-func (r integrationUserRevoker) RevokeBrowserSessions(ctx context.Context, user db.UserRecord) error {
-	return r.DeleteUserSessions(ctx, user.ID)
-}
-
-func (integrationUserRevoker) DeleteUserCredentials(context.Context, db.UserRecord) error {
-	return identity.ErrUserProvisioning
 }
 
 func TestUserServiceUsesDatabaseAndDexStorage(t *testing.T) {
@@ -84,11 +53,16 @@ func TestUserServiceUsesDatabaseAndDexStorage(t *testing.T) {
 		t.Fatalf("migrations.Run() error = %v", err)
 	}
 
-	storage, err := dex.NewStorage(databaseURL, 20*time.Second, slog.Default())
+	var key [secrets.MasterKeySize]byte
+	rand.Read(key[:])
+	masterKey, err := secrets.NewMasterKey(key[:])
+	clear(key[:])
 	if err != nil {
-		t.Fatalf("dex.NewStorage() error = %v", err)
+		t.Fatal(err)
 	}
-	issuer, err := dex.NewRuntime(storage, p, "https://izena.example.test", slog.Default(), config.IdentityProvidersConfig{}, config.SessionConfig{IdleTimeout: time.Hour, AbsoluteTimeout: 12 * time.Hour})
+	issuer, err := dex.NewRuntime(databaseURL, 20*time.Second, p, "https://izena.example.test", masterKey, config.IdentityProvidersConfig{}, config.SessionConfig{
+		IdleTimeout: time.Hour, AbsoluteTimeout: 12 * time.Hour, PasswordMinLength: 12, PasswordMaxLength: 72,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,20 +70,16 @@ func TestUserServiceUsesDatabaseAndDexStorage(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = issuer.Close(ctx) })
-	passwords, err := dex.NewPasswordAdapter(storage, 12, 72)
-	if err != nil {
-		t.Fatalf("dex.NewPasswordAdapter() error = %v", err)
-	}
 	providers := issuer.EnabledProviders()
 	directory, err := identity.NewDirectory(p, providers)
 	if err != nil {
 		t.Fatalf("identity.NewDirectory() error = %v", err)
 	}
-	mutationLocker, err := locking.NewMutationLocker(p)
+	credentialRevoker, err := identity.NewCredentialRevoker(p, issuer)
 	if err != nil {
 		t.Fatal(err)
 	}
-	service, err := identity.NewUserService(p, passwords, integrationSystemAuthorizer{}, integrationUserRelationships{}, integrationUserRevoker{p}, providers, mutationLocker)
+	service, err := identity.NewUserService(p, issuer, integrationSystemAuthorizer{}, integrationUserRelationships{}, credentialRevoker, providers, p)
 	if err != nil {
 		t.Fatalf("identity.NewUserService() error = %v", err)
 	}
@@ -129,12 +99,12 @@ func TestUserServiceUsesDatabaseAndDexStorage(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		binding := identity.LocalIdentity{UserID: userID.String(), Email: email}
+		binding := identity.LocalIdentity{UserID: userID, Email: email}
 		t.Cleanup(func() {
-			_ = passwords.Delete(ctx, binding)
+			_ = issuer.Delete(ctx, binding)
 			_ = p.DeleteUser(ctx, userID)
 		})
-		actor := authz.User(uuid.NewString())
+		actor := authz.User(uuid.New())
 		if _, err := service.Enable(t.Context(), actor, userID); !errors.Is(err, identity.ErrUserProvisioning) {
 			t.Fatalf("Enable without password binding = %v, want provisioning error", err)
 		}
@@ -142,7 +112,7 @@ func TestUserServiceUsesDatabaseAndDexStorage(t *testing.T) {
 		if err != nil || retained.Status != "disabled" {
 			t.Fatalf("user without password binding = %q, %v; want disabled", retained.Status, err)
 		}
-		if err := passwords.Create(t.Context(), binding, oldPassword); err != nil {
+		if err := issuer.Create(t.Context(), binding, oldPassword); err != nil {
 			t.Fatal(err)
 		}
 		active, err := service.Enable(t.Context(), actor, userID)
@@ -151,7 +121,7 @@ func TestUserServiceUsesDatabaseAndDexStorage(t *testing.T) {
 		}
 	})
 
-	created, err := service.CreateWithProvider(ctx, authz.User(uuid.New().String()), oldEmail, "Integration user", "local", oldPassword)
+	created, err := service.CreateWithProvider(ctx, authz.User(uuid.New()), oldEmail, "Integration user", "local", oldPassword)
 	if err != nil {
 		t.Fatalf("UserService.CreateWithProvider() error = %v", err)
 	}
@@ -162,118 +132,105 @@ func TestUserServiceUsesDatabaseAndDexStorage(t *testing.T) {
 		_ = p.DeleteUser(ctx, created.ID)
 	})
 	authenticate := nativePasswordAuthentication(t, issuer, created.ID)
-	credentialRevoker, err := identity.NewCredentialRevoker(p, issuer)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !authenticate(oldEmail, oldPassword) {
+	if id, _, _ := authenticate(oldEmail, oldPassword); id == "" {
 		t.Fatal("created password was rejected by native Dex login")
 	}
 
-	updated, err := service.UpdateDisplayName(ctx, authz.User(uuid.New().String()), created.ID, "Updated profile")
+	updated, err := service.UpdateDisplayName(ctx, authz.User(uuid.New()), created.ID, "Updated profile")
 	if err != nil || updated.DisplayName != "Updated profile" || updated.Email != oldEmail {
 		t.Fatalf("display name update changed the login binding or failed: %v", err)
 	}
 	projected, err := directory.ResolveIdentity(ctx, claims.Identity{
-		UserID: created.ID, Issuer: "https://izena.example.test/" + uniqueID.String(),
-		Subject: "local-subject", ConnectorID: "local",
+		AccountID: created.ID.String(), Issuer: "https://izena.example.test/" + uniqueID.String(),
+		ConnectorID: "local", ProviderKind: "local",
 	})
 	if err != nil || projected.DisplayName != updated.DisplayName || projected.Email != oldEmail {
 		t.Fatalf("delayed callback undid a local profile change: %v", err)
 	}
-	if !authenticate(oldEmail, oldPassword) {
+	staleID, staleProof, _ := authenticate(oldEmail, oldPassword)
+	if staleID == "" {
 		t.Fatal("profile change invalidated the native Dex login")
 	}
 
-	// A browser request was authenticated before reset and is waiting to change
-	// the password. It must revalidate its original session after winning the
-	// same database lock, rather than clearing the reset gate.
-	staleHash := sha256.Sum256([]byte(uniqueID.String()))
+	flowHash := sha256.Sum256([]byte(staleID))
 	now := time.Now().UTC()
-	generation, err := p.EnsureBrowserFlow(ctx, staleHash[:], now)
-	if err != nil {
+	if err := p.CreateSession(ctx, db.SessionRecord{DexSessionID: staleID, UserID: created.ID, CSRFSecret: make([]byte, 32), ExpiresAt: now.Add(2 * time.Hour), BrowserFlowHash: flowHash[:]}); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.CreateSessionForBrowserFlow(ctx, db.SessionRecord{TokenHash: staleHash[:], UserID: created.ID, CSRFSecret: make([]byte, 32), ExpiresAt: now.Add(2 * time.Hour), BrowserFlowHash: staleHash[:]}, generation); err != nil {
-		t.Fatal(err)
-	}
-	waiting := make(chan struct{})
-	change, err := identity.NewPasswordChangeService(p, passwords, waitingPasswordLocker{Locker: mutationLocker, waiting: waiting})
-	if err != nil {
-		t.Fatal(err)
-	}
-	changeResult := make(chan error, 1)
-	resetLocker := scheduledPasswordLocker{Locker: mutationLocker, before: func() {
-		go func() {
-			changeResult <- change.Change(ctx, []byte("stale attacker replacement"), func(checkContext context.Context) (db.UserRecord, error) {
-				_, user, err := p.SessionByTokenHash(checkContext, staleHash[:])
-				return user, err
-			})
-		}()
-		<-waiting
-	}}
-	service, err = identity.NewUserService(p, passwords, integrationSystemAuthorizer{}, integrationUserRelationships{}, credentialRevoker, []identity.Provider{{ID: "local", Kind: "local"}}, resetLocker)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if err := service.ResetPassword(ctx, authz.User(uuid.New().String()), created.ID, newPassword); err != nil {
+	if err := service.ResetPassword(ctx, authz.User(uuid.New()), created.ID, newPassword); err != nil {
 		t.Fatalf("UserService.ResetPassword() error = %v", err)
 	}
-	if err := <-changeResult; !errors.Is(err, db.ErrSessionNotFound) {
-		t.Fatalf("stale password request after reset: %v", err)
+	if _, _, err := p.SessionBinding(ctx, staleID, nil); !errors.Is(err, db.ErrSessionNotFound) {
+		t.Fatalf("browser binding after reset = %v, want absent", err)
 	}
-	unchanged, err := p.UserByID(ctx, created.ID)
-	if err != nil || !unchanged.MustChangePassword {
-		t.Fatal("stale request cleared the reset gate")
+	if _, err := issuer.CurrentSession(ctx, staleProof, nil); !errors.Is(err, session.ErrSessionExpired) {
+		t.Fatalf("native session after reset = %v, want expired", err)
 	}
-	if authenticate(oldEmail, oldPassword) {
+	reset, err := p.UserByID(ctx, created.ID)
+	if err != nil || !reset.MustChangePassword {
+		t.Fatal("reset did not require the temporary password to be changed")
+	}
+	if _, _, status := authenticate(oldEmail, oldPassword); status != http.StatusUnauthorized {
 		t.Fatal("old password still authenticates after reset")
 	}
-	if !authenticate(oldEmail, newPassword) {
+	replacementID, replacementProof, _ := authenticate(oldEmail, newPassword)
+	if replacementID == "" {
 		t.Fatal("replacement password was rejected by native Dex login")
 	}
 
-	lifecycleService, err := identity.NewUserService(p, passwords, integrationSystemAuthorizer{}, integrationUserRelationships{}, credentialRevoker, []identity.Provider{{ID: "local", Kind: "local"}}, mutationLocker)
-	if err != nil {
-		t.Fatalf("identity.NewUserService() error = %v", err)
-	}
-	sessionTokenHash := sha256.Sum256([]byte("integration-stale-session"))
+	nativeID := uuid.NewString()
 	sessionTime := time.Now().UTC()
-	if err := p.CreateSessionForBrowserFlow(ctx, db.SessionRecord{
-		TokenHash: sessionTokenHash[:], UserID: created.ID, CSRFSecret: []byte("integration-csrf-secret"),
+	if err := p.CreateSession(ctx, db.SessionRecord{
+		DexSessionID: nativeID, UserID: created.ID, CSRFSecret: []byte("integration-csrf-secret"),
 		ExpiresAt:       sessionTime.Add(2 * time.Hour),
-		BrowserFlowHash: staleHash[:],
-	}, generation); err != nil {
-		t.Fatalf("CreateSessionForBrowserFlow() error = %v", err)
+		BrowserFlowHash: flowHash[:],
+	}); err != nil {
+		t.Fatalf("CreateSession() error = %v", err)
 	}
 	if _, err := p.SetUserStatus(ctx, created.ID, "disabled", &sessionTime); err != nil {
 		t.Fatalf("SetStatus(disabled) error = %v", err)
 	}
-	if _, err := lifecycleService.Enable(ctx, authz.User(uuid.New().String()), created.ID); err != nil {
+	if _, _, status := authenticate(oldEmail, newPassword); status != http.StatusInternalServerError {
+		t.Fatalf("native sign-in for a disabled directory account returned %d", status)
+	}
+	location, err := issuer.AuthorizationURL(t.Context(), uuid.NewString(), uuid.NewString(), oauth2.GenerateVerifier())
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := issuer.Handler()
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, location, nil)
+	request.AddCookie(&http.Cookie{Name: session.BrowserCookieName(location), Value: replacementProof})
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusFound || !strings.HasPrefix(response.Header().Get("Location"), "/auth/local/login?") {
+		t.Fatal("native SSO accepted a session for a disabled directory account")
+	}
+	if _, err := service.Enable(ctx, authz.User(uuid.New()), created.ID); err != nil {
 		t.Fatalf("UserService.Enable() error = %v", err)
 	}
-	if _, _, err := p.SessionByTokenHash(ctx, sessionTokenHash[:]); !errors.Is(err, db.ErrSessionNotFound) {
+	if _, _, err := p.SessionBinding(ctx, nativeID, nil); !errors.Is(err, db.ErrSessionNotFound) {
 		t.Fatalf("stale session lookup after re-enable = %v, want db.ErrSessionNotFound", err)
+	}
+	if id, _, _ := authenticate(oldEmail, newPassword); id == "" {
+		t.Fatal("re-enabled directory account could not sign in")
 	}
 }
 
 // Use the normal Dex HTTP flow and verified code exchange so persistence
 // integration does not require an alternate production password verifier.
-func nativePasswordAuthentication(t *testing.T, runtime *dex.Runtime, userID uuid.UUID) func(string, []byte) bool {
+func nativePasswordAuthentication(t *testing.T, runtime *dex.Runtime, userID uuid.UUID) func(string, []byte) (string, string, int) {
 	t.Helper()
 	handler, err := runtime.Handler()
 	if err != nil {
 		t.Fatal(err)
 	}
-	oidc, err := runtime.OIDCClient()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return func(email string, password []byte) bool {
+	return func(email string, password []byte) (string, string, int) {
 		t.Helper()
 		verifier, nonce := oauth2.GenerateVerifier(), uuid.NewString()
-		location, err := oidc.AuthorizationURL(t.Context(), uuid.NewString(), nonce, verifier)
+		location, err := runtime.AuthorizationURL(t.Context(), uuid.NewString(), nonce, verifier)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -291,8 +248,11 @@ func nativePasswordAuthentication(t *testing.T, runtime *dex.Runtime, userID uui
 		request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		response = httptest.NewRecorder()
 		handler.ServeHTTP(response, request)
-		if response.Code == http.StatusUnauthorized {
-			return false
+		if response.Code != http.StatusSeeOther {
+			if response.Header().Get("Set-Cookie") != "" {
+				t.Fatal("rejected password published a native session cookie")
+			}
+			return "", "", response.Code
 		}
 		cookies := response.Result().Cookies()
 		for redirects := 0; redirects < 4; redirects++ {
@@ -304,11 +264,15 @@ func nativePasswordAuthentication(t *testing.T, runtime *dex.Runtime, userID uui
 				t.Fatal("invalid native login redirect")
 			}
 			if next.Path == "/auth/callback" {
-				login, err := oidc.Exchange(t.Context(), next.Query().Get("code"), verifier, nonce)
-				if err != nil || login.Identity.UserID != userID || login.SessionID == "" {
+				login, err := runtime.Exchange(t.Context(), next.Query().Get("code"), verifier, nonce)
+				if err != nil || login.Identity.AccountID != userID.String() || login.SessionID == "" {
 					t.Fatal("native login did not produce the expected verified identity")
 				}
-				return true
+				cookie, err := request.Cookie(session.BrowserCookieName(location))
+				if err != nil {
+					t.Fatal("native login did not publish session proof")
+				}
+				return login.SessionID, cookie.Value, http.StatusSeeOther
 			}
 			request = httptest.NewRequestWithContext(t.Context(), http.MethodGet, next.String(), nil)
 			for _, cookie := range cookies {
@@ -319,7 +283,7 @@ func nativePasswordAuthentication(t *testing.T, runtime *dex.Runtime, userID uui
 			cookies = append(cookies, response.Result().Cookies()...)
 		}
 		t.Fatal("native login exceeded expected redirects")
-		return false
+		return "", "", 0
 	}
 }
 

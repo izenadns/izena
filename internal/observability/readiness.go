@@ -37,16 +37,12 @@ func LogStartupFailure(logger *slog.Logger, code StartupCode) {
 // handlers. It starts false and becomes true only after all required startup
 // components complete.
 type Readiness struct {
-	ready atomic.Bool
-	check func(context.Context) error
+	ready  atomic.Bool
+	checks []func(context.Context) bool
 }
 
-func NewReadiness(check ...func(context.Context) error) *Readiness {
-	var readinessCheck func(context.Context) error
-	if len(check) > 0 {
-		readinessCheck = check[0]
-	}
-	return &Readiness{check: readinessCheck}
+func NewReadiness(checks ...func(context.Context) bool) *Readiness {
+	return &Readiness{checks: checks}
 }
 
 func (r *Readiness) SetReady() {
@@ -65,12 +61,17 @@ func (r *Readiness) ReadyContext(ctx context.Context) bool {
 	if r == nil || !r.ready.Load() {
 		return false
 	}
-	if r.check == nil {
+	if len(r.checks) == 0 {
 		return true
 	}
 	checkContext, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	return r.check(checkContext) == nil
+	for _, check := range r.checks {
+		if !check(checkContext) {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *Readiness) Handler() http.Handler {

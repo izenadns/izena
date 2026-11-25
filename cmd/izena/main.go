@@ -81,16 +81,10 @@ func startupCode(err error) observability.StartupCode {
 		return observability.StartupConfig
 	case errors.Is(err, db.ErrInvalidURL), errors.Is(err, db.ErrInvalidConfig), errors.Is(err, db.ErrStartup), errors.Is(err, db.ErrClosed), errors.Is(err, db.ErrQuery), errors.Is(err, db.ErrInvalidLock), errors.Is(err, db.ErrDirectoryInUse), errors.Is(err, db.ErrMigration), errors.Is(err, db.ErrFutureSchema):
 		return observability.StartupDatabase
-	case errors.Is(err, dex.ErrClientConflict):
-		return observability.StartupConflict
-	case errors.Is(err, identity.ErrPasswordUnavailable), errors.Is(err, dex.ErrInvalidDatabaseURL), errors.Is(err, dex.ErrStorageUnavailable), errors.Is(err, dex.ErrStorageStartup), errors.Is(err, dex.ErrStorageClosed), errors.Is(err, dex.ErrIssuerUnavailable), errors.Is(err, dex.ErrIssuerStartup):
+	case errors.Is(err, identity.ErrPasswordUnavailable), errors.Is(err, dex.ErrInvalidDatabaseURL), errors.Is(err, dex.ErrStorageStartup), errors.Is(err, dex.ErrStorageClosed), errors.Is(err, dex.ErrIssuerUnavailable), errors.Is(err, dex.ErrIssuerStartup):
 		return observability.StartupDex
-	case errors.Is(err, authz.ErrInvalidDatabaseURL), errors.Is(err, authz.ErrMigration), errors.Is(err, authz.ErrUnavailable), errors.Is(err, authz.ErrBootstrap), errors.Is(err, authz.ErrStateNotFound), errors.Is(err, authz.ErrModelMismatch):
-		if errors.Is(err, authz.ErrStateNotFound) || errors.Is(err, authz.ErrModelMismatch) {
-			return observability.StartupConflict
-		}
+	case errors.Is(err, authz.ErrInvalidDatabaseURL), errors.Is(err, authz.ErrMigration), errors.Is(err, authz.ErrUnavailable), errors.Is(err, authz.ErrBootstrap):
 		return observability.StartupOpenFGA
-
 	case errors.Is(err, identity.ErrBootstrapRequired), errors.Is(err, identity.ErrBootstrapConflict):
 		return observability.StartupConflict
 	case errors.Is(err, identity.ErrBootstrapFailed):

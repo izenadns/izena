@@ -9,6 +9,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/getkin/kin-openapi/routers/gorillamux"
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/authz"
@@ -37,8 +38,12 @@ func TestAuthenticationSpanEndsBeforeApplicationWork(t *testing.T) {
 			state, ctx := observability.EnsureRequestState(ctx)
 			marker := &auditMiddlewareMarker{}
 			ctx = context.WithValue(ctx, auditMiddlewareMarkerKey{}, marker)
-			request := httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
-			principal := authz.ServiceAccount(uuid.NewString())
+			path, operation := "/api/v1/system/version", "GetSystemVersion"
+			if authenticated {
+				path, operation = "/api/v1/environments", "ListEnvironments"
+			}
+			request := matchedTestRequest(t, httptest.NewRequestWithContext(ctx, http.MethodGet, path, nil))
+			principal := authz.ServiceAccount(uuid.New())
 			var authentication trace.SpanContext
 			bearer := deadlineBearer{authenticate: func(request *http.Request) (authz.Principal, error) {
 				authentication = trace.SpanContextFromContext(request.Context())
@@ -74,9 +79,8 @@ func TestAuthenticationSpanEndsBeforeApplicationWork(t *testing.T) {
 				}
 				return nil, nil
 			}
-			policies := authenticationPolicies{"test": {bearer: authenticated}}
-			handler := strictSessionMiddleware(policies, nil, "https://izena.example.test", bearer, tracer)(next, "Test")
-			if _, err := handler(ctx, httptest.NewRecorder(), request, nil); err != nil {
+			handler := strictSessionMiddleware(nil, "https://izena.example.test", bearer, tracer)(next, operation)
+			if _, err := handler(request.Context(), httptest.NewRecorder(), request, nil); err != nil {
 				t.Fatal(err)
 			}
 			if !called {
@@ -84,6 +88,19 @@ func TestAuthenticationSpanEndsBeforeApplicationWork(t *testing.T) {
 			}
 		})
 	}
+}
+
+func matchedTestRequest(t *testing.T, request *http.Request) *http.Request {
+	t.Helper()
+	router, err := gorillamux.NewRouter(loadOpenAPIContract())
+	if err != nil {
+		t.Fatal(err)
+	}
+	route, _, err := router.FindRoute(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return request.WithContext(context.WithValue(request.Context(), validatedRouteKey{}, route))
 }
 
 func TestHTTPBudgetIncludesAuthentication(t *testing.T) {
@@ -115,7 +132,11 @@ func TestBearerAuthenticationIsAppliedByGeneratedHTTPHandler(t *testing.T) {
 	accountID, tokenID := uuid.New(), uuid.New()
 	plaintext := uuid.NewString()
 	tokens := &httpBearerTokens{token: db.APITokenRecord{ID: tokenID, ServiceAccountID: accountID}}
-	bearer, err := serviceaccount.NewBearerAuthenticator(tokens, httpCredentialAuthority{id: tokenID})
+	authorizer, err := authz.NewRequestAuthorizer(capabilityChecker{}.ResourceRole, allowsBrowserPrincipal, tokens.ActiveAPIToken, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bearer, err := serviceaccount.NewBearerAuthenticator(authorizer, httpCredentialAuthority{id: tokenID})
 	if err != nil {
 		t.Fatalf("NewBearerAuthenticator() error = %v", err)
 	}

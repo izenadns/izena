@@ -6,10 +6,9 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/izenadns/izena/internal/db"
 	openfgav1 "github.com/openfga/api/proto/openfga/v1"
 	"github.com/openfga/language/pkg/go/transformer"
-	openfgaserver "github.com/openfga/openfga/pkg/server"
+	"github.com/openfga/openfga/pkg/storage"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -21,171 +20,77 @@ const (
 	stateStoreID = "openfga_store_id"
 )
 
-var (
-	ErrStateNotFound = errors.New("authorization state is incomplete")
-	ErrModelMismatch = errors.New("authorization model has changed")
-	ErrBootstrap     = errors.New("authorization bootstrap failed")
-)
+var ErrBootstrap = errors.New("authorization bootstrap failed")
 
-// StateStore anchors the OpenFGA store across restarts. Missing keys return
-// db.ErrSystemStateNotFound.
-type StateStore interface {
-	LoadState(context.Context, string) ([]byte, error)
+// stateStore anchors the OpenFGA store across restarts.
+type stateStore interface {
+	LoadStates(context.Context, ...string) (map[string][]byte, error)
 	SaveState(context.Context, string, []byte) error
 }
 
-// ModelState identifies the durable OpenFGA resources used by Izena.
-type ModelState struct {
-	StoreID string
-	ModelID string
+type modelState struct {
+	storeID string
+	modelID string
 }
 
 // bootstrap creates or reuses the OpenFGA store and policy model while
 // Runtime.Start holds the shared startup lock.
-func bootstrap(ctx context.Context, runtime *Storage, state StateStore) (ModelState, error) {
-	if runtime == nil || runtime.server == nil || state == nil {
-		return ModelState{}, ErrBootstrap
-	}
-	definition, err := loadModelDefinition()
+func bootstrap(ctx context.Context, adapter *RelationshipAdapter, state stateStore) (modelState, error) {
+	definition, err := transformer.TransformDSLToProto(modelSource)
 	if err != nil {
-		return ModelState{}, err
+		return modelState{}, fmt.Errorf("%w: parse model", ErrBootstrap)
 	}
-	return bootstrapLocked(ctx, runtime, state, definition)
-}
 
-func loadModelDefinition() (*openfgav1.AuthorizationModel, error) {
-	model, err := transformer.TransformDSLToProto(modelSource)
+	values, err := state.LoadStates(ctx, stateStoreID)
+	anchor, anchored := values[stateStoreID]
+	result := modelState{storeID: string(anchor)}
+	server := adapter.server
+	fresh := false
+	switch {
+	case err == nil && anchored:
+		_, err = server.GetStore(ctx, &openfgav1.GetStoreRequest{StoreId: result.storeID})
+	case err == nil:
+		var response *openfgav1.ListStoresResponse
+		response, err = server.ListStores(ctx, &openfgav1.ListStoresRequest{Name: storeName})
+		switch stores := response.GetStores(); {
+		case len(stores) > 1:
+			return modelState{}, fmt.Errorf("%w: multiple stores named %q", ErrBootstrap, storeName)
+		case len(stores) == 1:
+			result.storeID = stores[0].GetId()
+		case err == nil:
+			created, createErr := server.CreateStore(ctx, &openfgav1.CreateStoreRequest{Name: storeName})
+			result.storeID, err, fresh = created.GetId(), createErr, true
+		}
+	}
 	if err != nil {
-		return nil, fmt.Errorf("%w: parse model", ErrBootstrap)
-	}
-	return model, nil
-}
-
-func bootstrapLocked(ctx context.Context, runtime *Storage, state StateStore, definition *openfgav1.AuthorizationModel) (ModelState, error) {
-	server := runtime.server
-	anchor, err := state.LoadState(ctx, stateStoreID)
-	anchored := err == nil
-	if err != nil && !errors.Is(err, db.ErrSystemStateNotFound) {
-		return ModelState{}, fmt.Errorf("%w: load store", ErrBootstrap)
+		return modelState{}, fmt.Errorf("%w: resolve store", ErrBootstrap)
 	}
 
-	storeID := string(anchor)
-	if anchored {
-		if storeID == "" {
-			return ModelState{}, ErrStateNotFound
+	if !fresh {
+		latest, err := adapter.datastore.FindLatestAuthorizationModel(ctx, result.storeID)
+		if err != nil && !errors.Is(err, storage.ErrNotFound) {
+			return modelState{}, fmt.Errorf("%w: read latest model", ErrBootstrap)
 		}
-		if _, err := server.GetStore(ctx, &openfgav1.GetStoreRequest{StoreId: storeID}); err != nil {
-			return ModelState{}, fmt.Errorf("%w: read anchored store", ErrBootstrap)
+		// Reuse the installed ID when the embedded model is already current.
+		definition.Id = latest.GetId()
+		if proto.Equal(definition, latest) {
+			result.modelID = definition.Id
 		}
-	} else {
-		storeID, err = findStore(ctx, server)
+	}
+	if result.modelID == "" {
+		created, err := server.WriteAuthorizationModel(ctx, &openfgav1.WriteAuthorizationModelRequest{
+			StoreId:         result.storeID,
+			SchemaVersion:   definition.GetSchemaVersion(),
+			TypeDefinitions: definition.GetTypeDefinitions(),
+			Conditions:      definition.GetConditions(),
+		})
 		if err != nil {
-			return ModelState{}, fmt.Errorf("%w: find store", ErrBootstrap)
+			return modelState{}, fmt.Errorf("%w: write model", ErrBootstrap)
 		}
-		if storeID == "" {
-			created, err := server.CreateStore(ctx, &openfgav1.CreateStoreRequest{Name: storeName})
-			if err != nil {
-				return ModelState{}, fmt.Errorf("%w: create store", ErrBootstrap)
-			}
-			storeID = created.GetId()
-			if storeID == "" {
-				return ModelState{}, fmt.Errorf("%w: OpenFGA returned an empty store ID", ErrBootstrap)
-			}
-		}
+		result.modelID = created.GetAuthorizationModelId()
 	}
-
-	modelID, err := findModel(ctx, server, storeID, definition)
-	if err != nil {
-		return ModelState{}, err
+	if !anchored && state.SaveState(ctx, stateStoreID, []byte(result.storeID)) != nil {
+		return modelState{}, fmt.Errorf("%w: persist store", ErrBootstrap)
 	}
-	if modelID == "" {
-		if anchored {
-			return ModelState{}, ErrModelMismatch
-		}
-		modelID, err = installModel(ctx, server, storeID, definition)
-		if err != nil {
-			return ModelState{}, err
-		}
-	}
-	if !anchored {
-		if err := state.SaveState(ctx, stateStoreID, []byte(storeID)); err != nil {
-			return ModelState{}, fmt.Errorf("%w: persist store", ErrBootstrap)
-		}
-	}
-	return ModelState{StoreID: storeID, ModelID: modelID}, nil
-}
-
-func findStore(ctx context.Context, server *openfgaserver.Server) (string, error) {
-	var stores []*openfgav1.Store
-	token := ""
-	for {
-		response, err := server.ListStores(ctx, &openfgav1.ListStoresRequest{Name: storeName, ContinuationToken: token})
-		if err != nil {
-			return "", err
-		}
-		stores = append(stores, response.GetStores()...)
-		token = response.GetContinuationToken()
-		if token == "" {
-			break
-		}
-	}
-	if len(stores) > 1 {
-		return "", fmt.Errorf("multiple stores named %q", storeName)
-	}
-	if len(stores) == 0 {
-		return "", nil
-	}
-	return stores[0].GetId(), nil
-}
-
-func findModel(ctx context.Context, server *openfgaserver.Server, storeID string, definition *openfgav1.AuthorizationModel) (string, error) {
-	hasModels := false
-	token := ""
-	for {
-		response, err := server.ReadAuthorizationModels(ctx, &openfgav1.ReadAuthorizationModelsRequest{StoreId: storeID, ContinuationToken: token})
-		if err != nil {
-			return "", fmt.Errorf("%w: list models", ErrBootstrap)
-		}
-		for _, model := range response.GetAuthorizationModels() {
-			hasModels = true
-			if model.GetId() != "" && modelMatches(model, definition) {
-				return model.GetId(), nil
-			}
-		}
-		token = response.GetContinuationToken()
-		if token == "" {
-			break
-		}
-	}
-	if hasModels {
-		return "", ErrModelMismatch
-	}
-	return "", nil
-}
-
-func installModel(ctx context.Context, server *openfgaserver.Server, storeID string, definition *openfgav1.AuthorizationModel) (string, error) {
-	created, err := server.WriteAuthorizationModel(ctx, &openfgav1.WriteAuthorizationModelRequest{
-		StoreId:         storeID,
-		SchemaVersion:   definition.GetSchemaVersion(),
-		TypeDefinitions: definition.GetTypeDefinitions(),
-		Conditions:      definition.GetConditions(),
-	})
-	if err != nil {
-		return "", fmt.Errorf("%w: write model", ErrBootstrap)
-	}
-	modelID := created.GetAuthorizationModelId()
-	if modelID == "" {
-		return "", fmt.Errorf("%w: OpenFGA returned an empty model ID", ErrBootstrap)
-	}
-	return modelID, nil
-}
-
-func modelMatches(stored, definition *openfgav1.AuthorizationModel) bool {
-	if stored == nil || definition == nil {
-		return false
-	}
-	return proto.Equal(
-		&openfgav1.AuthorizationModel{SchemaVersion: stored.GetSchemaVersion(), TypeDefinitions: stored.GetTypeDefinitions(), Conditions: stored.GetConditions()},
-		&openfgav1.AuthorizationModel{SchemaVersion: definition.GetSchemaVersion(), TypeDefinitions: definition.GetTypeDefinitions(), Conditions: definition.GetConditions()},
-	)
+	return result, nil
 }

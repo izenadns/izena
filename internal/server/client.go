@@ -10,28 +10,45 @@ import (
 	"github.com/izenadns/izena/internal/db"
 )
 
-// ClientForMutation authorizes the server's operate permission before loading
-// its encrypted credential or creating a network client.
-func (s *Service) ClientForMutation(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID) (connector.ZoneMutator, error) {
+type ZoneLifecycle struct {
+	Client                    connector.ZoneMutator
+	Registrations             []db.ServerRegistration
+	InvalidateGrantValidation func(context.Context) error
+}
+
+// PrepareZoneLifecycle checks environment ownership under the caller's mutation
+// lock. The caller records audit intent and invokes the resolver under the same lock.
+func (s *Service) PrepareZoneLifecycle(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID) (func(bool) (ZoneLifecycle, error), error) {
 	if environmentID == uuid.Nil || serverID == uuid.Nil {
 		return nil, ErrServerInput
 	}
-	if err := s.authorizer.AuthorizeHidden(ctx, actor, authz.PermissionOperateServer, authz.Server(serverID.String())); err != nil {
+	if err := s.authorizer.Authorize(ctx, actor, authz.RelationOwner, authz.Environment(environmentID)); err != nil {
 		return nil, err
 	}
-	return s.clientForRecord(ctx, environmentID, serverID)
+	return func(includeRegistrations bool) (ZoneLifecycle, error) {
+		record, err := s.serverRecord(ctx, environmentID, serverID)
+		if err != nil {
+			return ZoneLifecycle{}, err
+		}
+		client, err := s.clientFromRecord(record)
+		result := ZoneLifecycle{Client: client}
+		if err == nil && includeRegistrations {
+			key := zoneGrantRevisionKey(record.ProviderID, record.TargetKey)
+			result.InvalidateGrantValidation = func(ctx context.Context) error {
+				return s.invalidateZoneGrantValidation(ctx, key)
+			}
+			result.Registrations, err = s.store.ServerRegistrationsByTarget(ctx, record.ProviderID, record.TargetKey)
+			if err == nil && len(result.Registrations) == 0 {
+				err = ErrServerNotFound
+			}
+		}
+		return result, err
+	}, nil
 }
 
 // GetZone binds the upstream read to the same path and role that authorized it.
 func (s *Service) GetZone(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (Zone, error) {
-	if environmentID == uuid.Nil || serverID == uuid.Nil {
-		return Zone{}, ErrServerInput
-	}
-	role, err := s.authorizer.AuthorizeZoneRead(ctx, actor, environmentID.String(), authz.ZoneTarget{ServerID: serverID.String(), ZoneID: zoneID})
-	if err != nil {
-		return Zone{}, err
-	}
-	client, err := s.clientForRecord(ctx, environmentID, serverID)
+	client, role, err := s.zoneReadClient(ctx, actor, environmentID, serverID, zoneID)
 	if err != nil {
 		return Zone{}, err
 	}
@@ -63,14 +80,7 @@ func (s *Service) GetZone(ctx context.Context, actor authz.Principal, environmen
 }
 
 func (s *Service) GetZoneMetadata(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (Zone, error) {
-	if environmentID == uuid.Nil || serverID == uuid.Nil {
-		return Zone{}, ErrServerInput
-	}
-	role, err := s.authorizer.AuthorizeZoneRead(ctx, actor, environmentID.String(), authz.ZoneTarget{ServerID: serverID.String(), ZoneID: zoneID})
-	if err != nil {
-		return Zone{}, err
-	}
-	client, err := s.clientForRecord(ctx, environmentID, serverID)
+	client, role, err := s.zoneReadClient(ctx, actor, environmentID, serverID, zoneID)
 	if err != nil {
 		return Zone{}, err
 	}
@@ -84,19 +94,32 @@ func (s *Service) GetZoneMetadata(ctx context.Context, actor authz.Principal, en
 	return inventoryZone(metadata, role), nil
 }
 
+func (s *Service) zoneReadClient(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (connector.ZoneReader, authz.Relation, error) {
+	if environmentID == uuid.Nil || serverID == uuid.Nil {
+		return nil, "", ErrServerInput
+	}
+	role, err := s.authorizer.AuthorizeZoneRead(ctx, actor, environmentID, authz.ZoneTarget{ServerID: serverID, ZoneID: zoneID})
+	if err != nil {
+		return nil, "", err
+	}
+	record, err := s.serverRecord(ctx, environmentID, serverID)
+	if err != nil {
+		return nil, "", err
+	}
+	client, err := s.clientFromRecord(record)
+	return client, role, err
+}
+
 // GetCapabilities requires a whole-server role before contacting the upstream.
 func (s *Service) GetCapabilities(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID) (connector.ServerCapabilities, error) {
 	if environmentID == uuid.Nil || serverID == uuid.Nil {
 		return connector.ServerCapabilities{}, ErrServerInput
 	}
-	scope, err := s.readScope(ctx, actor, environmentID)
+	record, err := s.authorizedRecord(ctx, actor, authz.RelationViewer, environmentID, serverID)
 	if err != nil {
 		return connector.ServerCapabilities{}, err
 	}
-	if scope.serverRole(serverID.String()) == "" {
-		return connector.ServerCapabilities{}, authz.ErrNotFound
-	}
-	client, err := s.clientForRecord(ctx, environmentID, serverID)
+	client, err := s.clientFromRecord(record)
 	if err != nil {
 		return connector.ServerCapabilities{}, err
 	}
@@ -104,64 +127,68 @@ func (s *Service) GetCapabilities(ctx context.Context, actor authz.Principal, en
 }
 
 func (s *Service) GetDNSSEC(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (connector.DNSSEC, error) {
-	if err := s.authorizer.AuthorizeZone(ctx, actor, authz.PermissionViewZone, environmentID.String(), authz.ZoneTarget{ServerID: serverID.String(), ZoneID: zoneID}); err != nil {
-		return connector.DNSSEC{}, err
-	}
-	client, err := s.clientForRecord(ctx, environmentID, serverID)
+	client, err := s.authorizedZoneClient(ctx, actor, authz.RelationViewer, environmentID, serverID, zoneID)
 	if err != nil {
 		return connector.DNSSEC{}, err
 	}
 	return client.GetDNSSEC(ctx, zoneID)
 }
 
-func (s *Service) ClientForZoneMutation(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (connector.ZoneMutator, error) {
-	if err := s.authorizer.AuthorizeZone(ctx, actor, authz.PermissionOperateZone, environmentID.String(), authz.ZoneTarget{ServerID: serverID.String(), ZoneID: zoneID}); err != nil {
-		return nil, err
+func (s *Service) GetZoneSettings(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (connector.ZoneSettings, error) {
+	client, err := s.authorizedZoneClient(ctx, actor, authz.RelationViewer, environmentID, serverID, zoneID)
+	if err != nil {
+		return connector.ZoneSettings{}, err
 	}
-	return s.clientForRecord(ctx, environmentID, serverID)
+	settings, ok := client.(connector.ZoneSettingsOperations)
+	if !ok {
+		return connector.ZoneSettings{}, connector.ErrUnsupported
+	}
+	return settings.GetZoneSettings(ctx, zoneID)
+}
+
+func (s *Service) ClientForZoneMutation(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (connector.ZoneMutator, error) {
+	return s.authorizedZoneClient(ctx, actor, authz.RelationOperator, environmentID, serverID, zoneID)
 }
 
 func (s *Service) ClientForZoneAdministration(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (connector.ZoneMutator, error) {
-	if err := s.authorizer.AuthorizeZone(ctx, actor, authz.PermissionManageZone, environmentID.String(), authz.ZoneTarget{ServerID: serverID.String(), ZoneID: zoneID}); err != nil {
-		return nil, err
-	}
-	return s.clientForRecord(ctx, environmentID, serverID)
+	return s.authorizedZoneClient(ctx, actor, authz.RelationAdmin, environmentID, serverID, zoneID)
 }
 
-// ZoneRegistrations resolves the known registrations of one upstream server.
-// The zone deletion caller has already authorized and resolved its client.
-func (s *Service) ZoneRegistrations(ctx context.Context, environmentID, serverID uuid.UUID) ([]authz.ServerRegistration, error) {
-	rows, err := s.store.ServerRegistrations(ctx, environmentID, serverID)
-	if err != nil {
-		return nil, err
-	}
-	if len(rows) == 0 {
-		return nil, ErrServerNotFound
-	}
-	result := make([]authz.ServerRegistration, 0, len(rows))
-	for _, row := range rows {
-		result = append(result, authz.ServerRegistration{
-			EnvironmentID: row.EnvironmentID.String(), ServerID: row.ID.String(),
-		})
-	}
-	return result, nil
-}
-
-func (s *Service) clientForRecord(ctx context.Context, environmentID, serverID uuid.UUID) (connector.Client, error) {
+func (s *Service) authorizedZoneClient(ctx context.Context, actor authz.Principal, relation authz.Relation, environmentID, serverID uuid.UUID, zoneID string) (connector.Client, error) {
 	if environmentID == uuid.Nil || serverID == uuid.Nil {
 		return nil, ErrServerInput
 	}
-	record, err := s.store.ServerByID(ctx, serverID)
-	if errors.Is(err, db.ErrServerNotFound) {
-		return nil, ErrServerNotFound
+	resource := authz.Zone(environmentID, authz.ZoneTarget{ServerID: serverID, ZoneID: zoneID})
+	if err := s.authorizer.Authorize(ctx, actor, relation, resource); err != nil {
+		return nil, err
 	}
+	record, err := s.serverRecord(ctx, environmentID, serverID)
 	if err != nil {
 		return nil, err
 	}
-	if record.EnvironmentID != environmentID {
-		return nil, ErrServerNotFound
-	}
 	return s.clientFromRecord(record)
+}
+
+func (s *Service) serverRecord(ctx context.Context, environmentID, serverID uuid.UUID) (db.ServerRecord, error) {
+	record, err := s.store.ServerByID(ctx, serverID)
+	if err != nil {
+		return db.ServerRecord{}, err
+	}
+	if record.EnvironmentID != environmentID {
+		return db.ServerRecord{}, ErrServerNotFound
+	}
+	return record, nil
+}
+
+func (s *Service) authorizedRecord(ctx context.Context, actor authz.Principal, relation authz.Relation, environmentID, serverID uuid.UUID) (db.ServerRecord, error) {
+	record, err := s.serverRecord(ctx, environmentID, serverID)
+	if err != nil {
+		return db.ServerRecord{}, err
+	}
+	if err := s.authorizer.AuthorizeHidden(ctx, actor, relation, authz.Server(record.EnvironmentID, record.ID)); err != nil {
+		return db.ServerRecord{}, err
+	}
+	return record, nil
 }
 
 func (s *Service) clientFromRecord(record db.ServerRecord) (connector.Client, error) {
@@ -173,6 +200,9 @@ func (s *Service) clientFromRecord(record db.ServerRecord) (connector.Client, er
 }
 
 func (s *Service) connect(record db.ServerRecord, credentials map[string]string) (connector.Client, error) {
+	if record.TargetKey == "" {
+		return nil, errors.Join(ErrServerCredential, connector.ErrInvalidServerURL)
+	}
 	provider := s.registry.provider(record.ProviderID)
 	if provider == nil {
 		return nil, ErrServerCredential
@@ -184,19 +214,4 @@ func (s *Service) connect(record db.ServerRecord, credentials map[string]string)
 		return nil, errors.Join(ErrServerCredential, err)
 	}
 	return client, nil
-}
-
-func (s *Service) GetZoneSettings(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (connector.ZoneSettings, error) {
-	if err := s.authorizer.AuthorizeZone(ctx, actor, authz.PermissionViewZone, environmentID.String(), authz.ZoneTarget{ServerID: serverID.String(), ZoneID: zoneID}); err != nil {
-		return connector.ZoneSettings{}, err
-	}
-	client, err := s.clientForRecord(ctx, environmentID, serverID)
-	if err != nil {
-		return connector.ZoneSettings{}, err
-	}
-	settings, ok := client.(connector.ZoneSettingsOperations)
-	if !ok {
-		return connector.ZoneSettings{}, connector.ErrUnsupported
-	}
-	return settings.GetZoneSettings(ctx, zoneID)
 }

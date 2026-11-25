@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"maps"
@@ -31,23 +32,17 @@ func (s *Service) ListZones(ctx context.Context, actor authz.Principal, environm
 		return ZonePage{}, ErrServerInput
 	}
 
-	if environmentID == uuid.Nil || serverID == uuid.Nil {
-		return ZonePage{}, ErrServerInput
-	}
-	scope, err := s.readScope(ctx, actor, environmentID)
+	record, scope, err := s.readServer(ctx, actor, environmentID, serverID, true)
 	if err != nil {
 		return ZonePage{}, err
 	}
-	serverKey := serverID.String()
-	if !scope.serverVisible(serverKey) {
-		return ZonePage{}, authz.ErrNotFound
-	}
-	client, err := s.clientForRecord(ctx, environmentID, serverID)
+	client, err := s.clientFromRecord(record)
 	if err != nil {
 		return ZonePage{}, err
 	}
-	if scope.serverRole(serverKey) == "" {
-		return scope.listGrantedZones(ctx, client, serverKey, input)
+	inheritedRole := scope.serverRole(serverID)
+	if inheritedRole == "" {
+		return scope.listGrantedZones(ctx, client, serverID, input)
 	}
 
 	if input.Cursor != "" {
@@ -67,11 +62,11 @@ func (s *Service) ListZones(ctx context.Context, actor authz.Principal, environm
 
 	result := ZonePage{Items: make([]Zone, 0, len(page.Items))}
 	for _, metadata := range page.Items {
-		target := authz.ZoneTarget{ServerID: serverKey, ZoneID: metadata.ID}
+		target := authz.ZoneTarget{ServerID: serverID, ZoneID: metadata.ID}
 		if !target.Valid() {
 			return ZonePage{}, connector.ErrMalformed
 		}
-		role := scope.zoneRole(serverKey, metadata.ID)
+		role := cmp.Or(scope.roles[authz.Zone(scope.environmentID, target)], inheritedRole)
 		result.Items = append(result.Items, inventoryZone(metadata, role))
 	}
 	if page.NextCursor != "" {
@@ -83,7 +78,7 @@ func (s *Service) ListZones(ctx context.Context, actor authz.Principal, environm
 	return result, nil
 }
 
-func (scope readScope) listGrantedZones(ctx context.Context, client connector.ZoneReader, serverID string, input connector.PageInput) (ZonePage, error) {
+func (scope readScope) listGrantedZones(ctx context.Context, client connector.ZoneReader, serverID uuid.UUID, input connector.PageInput) (ZonePage, error) {
 	after := ""
 	if input.Cursor != "" {
 		var ok bool
@@ -94,9 +89,9 @@ func (scope readScope) listGrantedZones(ctx context.Context, client connector.Zo
 	}
 
 	roles := make(map[string]authz.Relation)
-	for id, role := range scope.servers[serverID].zones {
-		if id > after && role != "" {
-			roles[id] = role
+	for resource, role := range scope.roles {
+		if resource.Kind == authz.ResourceZone && resource.ServerID == serverID && resource.ZoneID > after && role != "" {
+			roles[resource.ZoneID] = role
 		}
 	}
 	ids := slices.Sorted(maps.Keys(roles))

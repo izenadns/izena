@@ -13,7 +13,11 @@ import (
 	openapi_types "github.com/oapi-codegen/runtime/types"
 )
 
-func apiTokenResponse(value serviceaccount.APIToken) api.APIToken {
+func apiTokenResponse(value db.APITokenRecord) api.APIToken {
+	if value.DisabledAt != nil {
+		disabledAt := value.DisabledAt.UTC()
+		value.DisabledAt = &disabledAt
+	}
 	return api.APIToken{
 		Id: openapi_types.UUID(value.ID), ServiceAccountId: openapi_types.UUID(value.ServiceAccountID), Name: value.Name,
 		CreatedAt: value.CreatedAt, Status: api.APITokenStatus(value.Status), DisabledAt: value.DisabledAt,
@@ -30,13 +34,10 @@ func apiTokenCreationResponse(value serviceaccount.APITokenCreation) api.APIToke
 }
 
 func (h apiHandler) ListGlobalServiceAccountTokens(ctx context.Context, request api.ListGlobalServiceAccountTokensRequestObject) (api.ListGlobalServiceAccountTokensResponseObject, error) {
-	actor, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
-	}
-	values, err := h.globalTokens.List(ctx, actor, uuid.UUID(request.ServiceAccountId))
+	actor, _ := requestPrincipal(ctx)
+	values, err := h.globalAccounts.ListTokens(ctx, actor, uuid.UUID(request.ServiceAccountId))
 	if err != nil {
-		return nil, globalTokenListError(err)
+		return nil, globalTokenError(err, "list")
 	}
 	items := make([]api.APIToken, 0, len(values))
 	for _, value := range values {
@@ -46,27 +47,21 @@ func (h apiHandler) ListGlobalServiceAccountTokens(ctx context.Context, request 
 }
 
 func (h apiHandler) CreateGlobalServiceAccountToken(ctx context.Context, request api.CreateGlobalServiceAccountTokenRequestObject) (api.CreateGlobalServiceAccountTokenResponseObject, error) {
-	actor, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
-	}
+	actor, _ := requestPrincipal(ctx)
 	if request.Body == nil {
 		return nil, problemError(400, "invalid_api_token", "The token request is invalid")
 	}
-	value, err := h.globalTokens.Create(ctx, actor, uuid.UUID(request.ServiceAccountId), request.Body.Name)
+	value, err := h.globalAccounts.CreateToken(ctx, actor, uuid.UUID(request.ServiceAccountId), request.Body.Name)
 	if err != nil {
-		return nil, globalTokenCreateError(err)
+		return nil, globalTokenError(err, "create")
 	}
 	return api.CreateGlobalServiceAccountToken201JSONResponse(apiTokenCreationResponse(value)), nil
 }
 
 func (h apiHandler) DeleteGlobalServiceAccountToken(ctx context.Context, request api.DeleteGlobalServiceAccountTokenRequestObject) (api.DeleteGlobalServiceAccountTokenResponseObject, error) {
-	actor, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
-	}
-	if err := h.globalTokens.Delete(ctx, actor, uuid.UUID(request.ServiceAccountId), uuid.UUID(request.TokenId)); err != nil {
-		return nil, globalTokenLifecycleError(err)
+	actor, _ := requestPrincipal(ctx)
+	if err := h.globalAccounts.DeleteToken(ctx, actor, uuid.UUID(request.ServiceAccountId), uuid.UUID(request.TokenId)); err != nil {
+		return nil, globalTokenError(err, "change")
 	}
 	return api.DeleteGlobalServiceAccountToken204Response{}, nil
 }
@@ -74,7 +69,7 @@ func (h apiHandler) DeleteGlobalServiceAccountToken(ctx context.Context, request
 func (h apiHandler) DisableGlobalServiceAccountToken(ctx context.Context, request api.DisableGlobalServiceAccountTokenRequestObject) (api.DisableGlobalServiceAccountTokenResponseObject, error) {
 	value, err := h.setGlobalServiceAccountTokenStatus(ctx, request.ServiceAccountId, request.TokenId, false)
 	if err != nil {
-		return nil, globalTokenLifecycleError(err)
+		return nil, globalTokenError(err, "change")
 	}
 	return api.DisableGlobalServiceAccountToken200JSONResponse(value), nil
 }
@@ -82,74 +77,49 @@ func (h apiHandler) DisableGlobalServiceAccountToken(ctx context.Context, reques
 func (h apiHandler) EnableGlobalServiceAccountToken(ctx context.Context, request api.EnableGlobalServiceAccountTokenRequestObject) (api.EnableGlobalServiceAccountTokenResponseObject, error) {
 	value, err := h.setGlobalServiceAccountTokenStatus(ctx, request.ServiceAccountId, request.TokenId, true)
 	if err != nil {
-		return nil, globalTokenLifecycleError(err)
+		return nil, globalTokenError(err, "change")
 	}
 	return api.EnableGlobalServiceAccountToken200JSONResponse(value), nil
 }
 
 func (h apiHandler) setGlobalServiceAccountTokenStatus(ctx context.Context, serviceAccountID, tokenID openapi_types.UUID, enabled bool) (api.APIToken, error) {
-	actor, ok := requestPrincipal(ctx)
-	if !ok {
-		return api.APIToken{}, httpserver.ErrAuthenticationRequired
-	}
-	value, err := h.globalTokens.SetStatus(ctx, actor, uuid.UUID(serviceAccountID), uuid.UUID(tokenID), enabled)
+	actor, _ := requestPrincipal(ctx)
+	value, err := h.globalAccounts.SetTokenStatus(ctx, actor, uuid.UUID(serviceAccountID), uuid.UUID(tokenID), enabled)
 	if err != nil {
 		return api.APIToken{}, err
 	}
 	return apiTokenResponse(value), nil
 }
 
-func globalTokenListError(err error) error {
-	if errors.Is(err, authz.ErrForbidden) {
-		return problemError(403, "forbidden", "You are not allowed to manage identities")
-	}
-	if errors.Is(err, db.ErrServiceAccountNotFound) {
-		return problemError(404, "service_account_not_found", "Service account not found")
-	}
-	return operationFallbackError(err, "token_service_unavailable", "Token service is temporarily unavailable")
-}
-
-func globalTokenCreateError(err error) error {
-	if errors.Is(err, authz.ErrForbidden) {
-		return problemError(403, "forbidden", "You are not allowed to manage identities")
-	}
-	if errors.Is(err, serviceaccount.ErrInvalidAPIToken) {
-		return problemError(400, "invalid_api_token", "The token request is invalid")
-	}
-	if errors.Is(err, serviceaccount.ErrServiceAccountStatusConflict) {
-		return problemError(409, "token_conflict", "The service account cannot issue this token")
-	}
-	if errors.Is(err, db.ErrServiceAccountNotFound) {
-		return problemError(404, "service_account_not_found", "Service account not found")
-	}
-	return preserveSessionError(err, problemError(503, "token_service_unavailable", "Token service is temporarily unavailable"))
-}
-
 func tokenLifecycleConflict() error {
 	return problemError(409, "token_lifecycle_conflict", "This token can only be deleted")
 }
 
-func globalTokenLifecycleError(err error) error {
-	if errors.Is(err, serviceaccount.ErrTokenLifecycleConflict) {
+func globalTokenError(err error, operation string) error {
+	switch {
+	case operation == "change" && errors.Is(err, serviceaccount.ErrTokenLifecycleConflict):
 		return tokenLifecycleConflict()
-	}
-	if errors.Is(err, httpserver.ErrAuthenticationRequired) {
+	case operation == "change" && errors.Is(err, httpserver.ErrAuthenticationRequired):
 		return problemError(401, "authentication_required", "Authentication required")
-	}
-	if errors.Is(err, authz.ErrForbidden) {
+	case errors.Is(err, authz.ErrForbidden):
 		return problemError(403, "forbidden", "You are not allowed to manage identities")
-	}
-	if errors.Is(err, db.ErrAPITokenNotFound) {
+	case operation == "create" && errors.Is(err, serviceaccount.ErrInvalidAPIToken):
+		return problemError(400, "invalid_api_token", "The token request is invalid")
+	case operation == "create" && errors.Is(err, serviceaccount.ErrServiceAccountStatusConflict):
+		return problemError(409, "token_conflict", "The service account cannot issue this token")
+	case operation != "change" && errors.Is(err, db.ErrServiceAccountNotFound):
+		return problemError(404, "service_account_not_found", "Service account not found")
+	case operation == "change" && errors.Is(err, db.ErrAPITokenNotFound):
 		return problemError(404, "token_not_found", "Token not found")
-	}
-	if errors.Is(err, serviceaccount.ErrServiceAccountStatusConflict) {
+	case operation == "change" && errors.Is(err, serviceaccount.ErrServiceAccountStatusConflict):
 		return problemError(409, "service_account_disabled", "Enable the service account before enabling its token")
-	}
-	if errors.Is(err, authz.ErrLastGlobalAdmin) {
+	case operation == "change" && errors.Is(err, authz.ErrLastGlobalAdmin):
 		return problemError(409, "last_global_admin", "The last usable global administrator credential cannot be removed")
-	}
-	if errors.Is(err, authz.ErrLastOwner) {
+	case operation == "change" && errors.Is(err, authz.ErrLastOwner):
 		return problemError(409, "last_owner", "The last usable environment owner credential cannot be removed")
+	}
+	if operation == "list" {
+		return operationFallbackError(err, "token_service_unavailable", "Token service is temporarily unavailable")
 	}
 	return preserveSessionError(err, problemError(503, "token_service_unavailable", "Token service is temporarily unavailable"))
 }

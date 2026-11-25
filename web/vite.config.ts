@@ -91,7 +91,6 @@ export default defineConfig({
       '/logout': backendServer,
       '/callback': backendServer,
       '/approval': backendServer,
-      '/healthz': backendServer,
       '/static': backendServer,
       '/theme': backendServer,
       '/robots.txt': backendServer,
@@ -104,5 +103,15 @@ export default defineConfig({
   build: {
     outDir: '../internal/webassets/assets/build',
     emptyOutDir: true,
+    rolldownOptions: {
+      input: ['index.html', 'fonts.css'],
+      output: {
+        // The SPA and the server-rendered Dex pages share this URL.
+        assetFileNames: ({ names }) =>
+          names.includes('fonts.css')
+            ? 'fonts.css'
+            : 'assets/[name]-[hash][extname]',
+      },
+    },
   },
 })

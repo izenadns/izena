@@ -2,7 +2,6 @@ package authz
 
 import (
 	"context"
-	"fmt"
 
 	"github.com/izenadns/izena/internal/db/connection"
 
@@ -12,10 +11,10 @@ import (
 	"github.com/pressly/goose/v3"
 )
 
-func openSQLiteStorage(ctx, runtimeContext context.Context, directory string) (*Storage, error) {
+func openSQLiteStorage(ctx context.Context, directory string) (*RelationshipAdapter, error) {
 	database, err := connection.Open(ctx, directory, connection.OpenFGAFile)
 	if err != nil {
-		return nil, fmt.Errorf("%w: open SQLite datastore", ErrUnavailable)
+		return nil, ErrUnavailable
 	}
 	if err := applyMigrations(ctx, database, goose.DialectSQLite3, assets.SqliteMigrationDir); err != nil {
 		_ = database.Close()
@@ -24,17 +23,11 @@ func openSQLiteStorage(ctx, runtimeContext context.Context, directory string) (*
 	// OpenFGA can traverse relationships concurrently while an iterator is
 	// still holding its connection. WAL permits concurrent readers.
 	database.SetMaxOpenConns(10)
-	datastore, err := fgasqlite.NewWithDB(database, sqlcommon.NewConfig(
-		sqlcommon.WithMaxTuplesPerWrite(maxAtomicRelationshipWrites),
-	))
+	config := sqlcommon.NewConfig(sqlcommon.WithMaxTuplesPerWrite(maxEmbeddedRequestItems))
+	datastore, err := fgasqlite.NewWithDB(database, config)
 	if err != nil {
 		_ = database.Close()
-		return nil, fmt.Errorf("%w: initialize datastore", ErrUnavailable)
+		return nil, ErrUnavailable
 	}
-	result, err := newStorage(datastore, runtimeContext)
-	if err != nil {
-		datastore.Close()
-		return nil, err
-	}
-	return result, nil
+	return newStorage(datastore)
 }

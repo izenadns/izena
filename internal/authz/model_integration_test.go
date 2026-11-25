@@ -13,37 +13,38 @@ import (
 )
 
 func TestBootstrapPersistsAndReusesModelState(t *testing.T) {
+	ctx := t.Context()
 	databaseURL := os.Getenv("IZENA_TEST_DATABASE_URL")
 	projectPool := integrationPool(t, databaseURL)
 
-	if err := projectPool.Migrate(context.Background()); err != nil {
+	if err := projectPool.Migrate(ctx); err != nil {
 		t.Fatalf("project migrations error = %v", err)
 	}
-	firstRuntime, err := NewRuntime(projectPool, databaseURL, 20*time.Second, activeTestPrincipals{})
+	runtime, err := NewRuntime(projectPool, databaseURL, 20*time.Second, activeTestPrincipals{})
 	if err != nil {
-		t.Fatalf("first NewRuntime() error = %v", err)
+		t.Fatal(err)
 	}
-	if err := firstRuntime.Start(t.Context()); err != nil {
+	t.Cleanup(func() { _ = runtime.Close(context.Background()) })
+	if err := runtime.Start(ctx); err != nil {
 		t.Fatalf("first Runtime.Start() error = %v", err)
 	}
-	first, err := firstRuntime.Adapter()
+	first, err := runtime.Adapter()
 	if err != nil {
-		_ = firstRuntime.Close(t.Context())
-		t.Fatalf("first Runtime.Adapter() error = %v", err)
+		t.Fatal(err)
 	}
-	if err := firstRuntime.Close(t.Context()); err != nil {
-		t.Fatalf("first Runtime.Close() error = %v", err)
+	if err := runtime.Close(ctx); err != nil {
+		t.Fatal(err)
 	}
-
-	secondRuntime, err := NewRuntime(projectPool, databaseURL, 20*time.Second, activeTestPrincipals{})
-	if err != nil {
-		t.Fatalf("second NewRuntime() error = %v", err)
+	if runtime.Ready(ctx) {
+		t.Fatal("closed runtime reported ready")
 	}
-	t.Cleanup(func() { _ = secondRuntime.Close(context.Background()) })
-	if err := secondRuntime.Start(t.Context()); err != nil {
+	if err := runtime.Start(ctx); err != nil {
 		t.Fatalf("second Runtime.Start() error = %v", err)
 	}
-	second, err := secondRuntime.Adapter()
+	if !runtime.Ready(ctx) {
+		t.Fatal("restarted runtime did not report ready")
+	}
+	second, err := runtime.Adapter()
 	if err != nil {
 		t.Fatalf("second Runtime.Adapter() error = %v", err)
 	}

@@ -7,7 +7,7 @@ import (
 )
 
 func TestInvalidGlobalTokenInputReturnsBadRequest(t *testing.T) {
-	body := handlerProblem(t, globalTokenCreateError(serviceaccount.ErrInvalidAPIToken))
+	body := handlerProblem(t, globalTokenError(serviceaccount.ErrInvalidAPIToken, "create"))
 	if body.Status != 400 || body.Code != "invalid_api_token" {
 		t.Fatalf("problem = %+v", body)
 	}

@@ -3,6 +3,7 @@ package identity
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
+	"github.com/izenadns/izena/internal/locking"
 )
 
 type bootstrapState struct {
@@ -18,15 +20,17 @@ type bootstrapState struct {
 	loadErrors map[string]error
 }
 
-func (s *bootstrapState) LoadState(_ context.Context, key string) ([]byte, error) {
-	if err := s.loadErrors[key]; err != nil {
-		return nil, err
+func (s *bootstrapState) LoadStates(_ context.Context, keys ...string) (map[string][]byte, error) {
+	values := make(map[string][]byte)
+	for _, key := range keys {
+		if err := s.loadErrors[key]; err != nil {
+			return nil, err
+		}
+		if value, ok := s.values[key]; ok {
+			values[key] = slices.Clone(value)
+		}
 	}
-	value, ok := s.values[key]
-	if !ok {
-		return nil, db.ErrSystemStateNotFound
-	}
-	return append([]byte(nil), value...), nil
+	return values, nil
 }
 
 func (s *bootstrapState) SaveState(_ context.Context, key string, value []byte) error {
@@ -37,8 +41,6 @@ func (s *bootstrapState) SaveState(_ context.Context, key string, value []byte) 
 type bootstrapUsers struct {
 	users []db.UserRecord
 }
-
-func (u *bootstrapUsers) CountUsers(context.Context) (int64, error) { return int64(len(u.users)), nil }
 
 func (u *bootstrapUsers) UserByID(_ context.Context, id uuid.UUID) (db.UserRecord, error) {
 	for _, user := range u.users {
@@ -79,10 +81,6 @@ type bootstrapEnvironments struct {
 	environments []db.EnvironmentRecord
 }
 
-func (t *bootstrapEnvironments) CountEnvironments(context.Context) (int64, error) {
-	return int64(len(t.environments)), nil
-}
-
 func (t *bootstrapEnvironments) EnvironmentByID(_ context.Context, id uuid.UUID) (db.EnvironmentRecord, error) {
 	for _, environment := range t.environments {
 		if environment.ID == id {
@@ -100,7 +98,6 @@ func (t *bootstrapEnvironments) CreateEnvironment(_ context.Context, environment
 type bootstrapPasswords struct {
 	identities []LocalIdentity
 	fail       bool
-	updates    []LocalIdentity
 }
 
 func (p *bootstrapPasswords) Exists(_ context.Context, identity LocalIdentity) (bool, error) {
@@ -112,17 +109,6 @@ func (p *bootstrapPasswords) Exists(_ context.Context, identity LocalIdentity) (
 	return false, nil
 }
 
-func (p *bootstrapPasswords) SetEnabled(ctx context.Context, identity LocalIdentity, _ bool) error {
-	exists, err := p.Exists(ctx, identity)
-	if err != nil {
-		return err
-	}
-	if !exists {
-		return ErrIdentityMissing
-	}
-	return nil
-}
-
 func (p *bootstrapPasswords) Create(_ context.Context, identity LocalIdentity, _ []byte) error {
 	if p.fail {
 		p.fail = false
@@ -132,20 +118,17 @@ func (p *bootstrapPasswords) Create(_ context.Context, identity LocalIdentity, _
 	return nil
 }
 
-func (p *bootstrapPasswords) ReplacePassword(_ context.Context, identity LocalIdentity, _ []byte) error {
-	if p.fail {
-		return errors.New("identity dependency failed")
-	}
-	p.updates = append(p.updates, identity)
-	return nil
-}
-
 type bootstrapRelationships struct {
 	relationships []authz.Relationship
 }
 
-func (r *bootstrapRelationships) Ensure(_ context.Context, principal authz.Principal, relation authz.Relation, resource authz.Resource) error {
-	r.relationships = append(r.relationships, authz.Relationship{Principal: principal, Relation: relation, Resource: resource})
+func (r *bootstrapRelationships) GrantInitialAccess(_ context.Context, environmentID uuid.UUID, principals []authz.Principal) error {
+	for _, principal := range principals {
+		r.relationships = append(r.relationships,
+			authz.Relationship{Principal: principal, Relation: authz.RelationAdmin, Resource: authz.System()},
+			authz.Relationship{Principal: principal, Relation: authz.RelationOwner, Resource: authz.Environment(environmentID)},
+		)
+	}
 	return nil
 }
 
@@ -160,33 +143,68 @@ func (r *bootstrapRelationships) Check(_ context.Context, principal authz.Princi
 
 type bootstrapLocker struct{}
 
-func (bootstrapLocker) WithLock(ctx context.Context, _ int64, fn func(context.Context) error) error {
+func (bootstrapLocker) Lock(ctx context.Context, fn func(context.Context) error) error {
 	return fn(ctx)
+}
+
+type bootstrapTestStore struct {
+	*bootstrapUsers
+	*bootstrapEnvironments
+	*bootstrapMachines
+	*bootstrapState
+	locking.Locker
+}
+
+func (s bootstrapTestStore) BootstrapConflicts(_ context.Context, userID, accountID, environmentID uuid.UUID) (bool, bool, error) {
+	otherIdentities := slices.ContainsFunc(s.users, func(user db.UserRecord) bool { return userID == uuid.Nil || user.ID != userID })
+	for other := range s.accounts {
+		otherIdentities = otherIdentities || accountID == uuid.Nil || other != accountID
+	}
+	otherEnvironments := slices.ContainsFunc(s.environments, func(environment db.EnvironmentRecord) bool {
+		return environmentID == uuid.Nil || environment.ID != environmentID
+	})
+	return otherIdentities, otherEnvironments, nil
+}
+
+type bootstrapTestAuthority struct {
+	*bootstrapPasswords
+	*bootstrapMachines
 }
 
 type blockingBootstrapLocker struct{}
 
-func (blockingBootstrapLocker) WithLock(ctx context.Context, _ int64, _ func(context.Context) error) error {
+func (blockingBootstrapLocker) Lock(ctx context.Context, _ func(context.Context) error) error {
 	<-ctx.Done()
 	return ctx.Err()
 }
 
 type lateBootstrapLocker struct{}
 
-func (lateBootstrapLocker) WithLock(_ context.Context, _ int64, _ func(context.Context) error) error {
+func (lateBootstrapLocker) Lock(_ context.Context, _ func(context.Context) error) error {
 	time.Sleep(20 * time.Millisecond)
 	return nil
 }
 
 func newBootstrapper(t *testing.T, users *bootstrapUsers, environments *bootstrapEnvironments, passwords *bootstrapPasswords, relationships *bootstrapRelationships, state *bootstrapState) *Bootstrapper {
 	t.Helper()
-	bootstrap, err := NewBootstrapperWithTimeout(users, environments, passwords, relationships, state, bootstrapLocker{}, config.BootstrapConfig{
+	machines := &bootstrapMachines{}
+	store := bootstrapTestStore{users, environments, machines, state, bootstrapLocker{}}
+	bootstrap, err := NewBootstrapper(store, bootstrapTestAuthority{passwords, machines}, relationships, config.BootstrapConfig{
 		AdminEmail:       "Admin@Example.Test",
 		AdminDisplayName: "Administrator",
 		EnvironmentName:  "Default",
-	}, []byte("correct horse battery staple"), time.Minute, emptyBootstrapServiceAccount(), []Provider{{ID: "local", Kind: "local"}})
+	}, []byte("correct horse battery staple"), nil, time.Minute, []Provider{{ID: "local", Kind: "local"}})
 	if err != nil {
-		t.Fatalf("NewBootstrapperWithTimeout() error = %v", err)
+		t.Fatal(err)
+	}
+	return bootstrap
+}
+
+func restartBootstrapper(t *testing.T, initial *Bootstrapper, cfg config.BootstrapConfig, password, secret []byte) *Bootstrapper {
+	t.Helper()
+	bootstrap, err := NewBootstrapper(initial.store, initial.authority, initial.relationships, cfg, password, secret, initial.startupTimeout, initial.providers)
+	if err != nil {
+		t.Fatal(err)
 	}
 	return bootstrap
 }
@@ -220,32 +238,11 @@ func TestBootstrapperCreatesInitialIdentityEnvironmentAndRelationships(t *testin
 	if err := bootstrap.Start(context.Background()); err != nil {
 		t.Fatalf("second Start() error = %v", err)
 	}
-	restarted, err := NewBootstrapperWithTimeout(
-		users,
-		environments,
-		passwords,
-		relationships,
-		state,
-		bootstrapLocker{},
-		config.BootstrapConfig{
-			AdminEmail:       "Admin@Example.Test",
-			AdminDisplayName: "Administrator",
-			EnvironmentName:  "Default",
-		},
-		[]byte("a changed bootstrap password"),
-		time.Minute, emptyBootstrapServiceAccount(),
-		[]Provider{{ID: "local", Kind: "local"}},
-	)
-	if err != nil {
-		t.Fatalf("NewBootstrapperWithTimeout() restart error = %v", err)
-	}
+	restarted := restartBootstrapper(t, bootstrap, bootstrap.config, []byte("a changed bootstrap password"), nil)
 	if err := restarted.Start(context.Background()); err != nil {
 		t.Fatalf("restart Start() error = %v", err)
 	}
-	withoutBootstrapConfig, err := NewBootstrapperWithTimeout(users, environments, passwords, relationships, state, bootstrapLocker{}, config.BootstrapConfig{}, nil, time.Minute, emptyBootstrapServiceAccount(), []Provider{{ID: "local", Kind: "local"}})
-	if err != nil {
-		t.Fatalf("NewBootstrapperWithTimeout() without bootstrap config error = %v", err)
-	}
+	withoutBootstrapConfig := restartBootstrapper(t, bootstrap, config.BootstrapConfig{}, nil, nil)
 	if err := withoutBootstrapConfig.Start(context.Background()); err != nil {
 		t.Fatalf("restart without bootstrap config error = %v", err)
 	}
@@ -285,6 +282,8 @@ func TestBootstrapperValidatesIdentityMetadataBeforeProvisioning(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			bootstrap, machines := newMachineBootstrapper(t, true)
+			store := bootstrap.store.(bootstrapTestStore)
+			authority := bootstrap.authority.(bootstrapTestAuthority)
 			bootstrap.config.AdminDisplayName = test.displayName
 			bootstrap.config.ServiceAccountName = test.accountName
 			err := bootstrap.Start(t.Context())
@@ -292,7 +291,7 @@ func TestBootstrapperValidatesIdentityMetadataBeforeProvisioning(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if bootstrap.users.(*bootstrapUsers).users[0].DisplayName != test.displayName {
+				if store.users[0].DisplayName != test.displayName {
 					t.Fatal("bootstrap changed the administrator display name")
 				}
 				for _, account := range machines.accounts {
@@ -305,7 +304,7 @@ func TestBootstrapperValidatesIdentityMetadataBeforeProvisioning(t *testing.T) {
 			if !errors.Is(err, ErrBootstrapFailed) {
 				t.Fatalf("invalid metadata: Start() = %v, want bootstrap failure", err)
 			}
-			if len(bootstrap.state.(*bootstrapState).values) != 0 || len(bootstrap.users.(*bootstrapUsers).users) != 0 || len(bootstrap.environments.(*bootstrapEnvironments).environments) != 0 || len(bootstrap.passwords.(*bootstrapPasswords).identities) != 0 || len(machines.accounts) != 0 || len(machines.tokens) != 0 || len(bootstrap.relationships.(*bootstrapRelationships).relationships) != 0 {
+			if len(store.values) != 0 || len(store.users) != 0 || len(store.environments) != 0 || len(authority.identities) != 0 || len(machines.accounts) != 0 || len(machines.tokens) != 0 || len(bootstrap.relationships.(*bootstrapRelationships).relationships) != 0 {
 				t.Fatal("invalid metadata left partially provisioned bootstrap state")
 			}
 			bootstrap.config.AdminDisplayName = "Operator"
@@ -325,36 +324,28 @@ func TestCompletedBootstrapDoesNotRevalidateInitialMetadata(t *testing.T) {
 	configuration := bootstrap.config
 	configuration.AdminDisplayName = strings.Repeat("a", 201)
 	configuration.ServiceAccountName = strings.Repeat("a", 129)
-	restarted, err := NewBootstrapperWithTimeout(bootstrap.users, bootstrap.environments, bootstrap.passwords, bootstrap.relationships, bootstrap.state, bootstrap.locker, configuration, nil, time.Minute, BootstrapServiceAccount{Store: machines, Authority: machines}, []Provider{{ID: "local", Kind: "local"}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	restarted := restartBootstrapper(t, bootstrap, configuration, nil, nil)
 	if err := restarted.Start(t.Context()); err != nil {
 		t.Fatalf("completed bootstrap with unused initial metadata: %v", err)
 	}
-	if machines.provisions != 1 || len(bootstrap.passwords.(*bootstrapPasswords).identities) != 1 {
+	if machines.provisions != 1 || len(bootstrap.authority.(bootstrapTestAuthority).identities) != 1 {
 		t.Fatal("restart reprovisioned completed identities")
 	}
 }
 
 func TestBootstrapperBoundsAdvisoryLockStartup(t *testing.T) {
-	users := &bootstrapUsers{}
-	state := &bootstrapState{values: make(map[string][]byte)}
-	bootstrap, err := NewBootstrapperWithTimeout(
-		users,
-		&bootstrapEnvironments{},
-		&bootstrapPasswords{},
+	machines := &bootstrapMachines{}
+	bootstrap, err := NewBootstrapper(
+		bootstrapTestStore{&bootstrapUsers{}, &bootstrapEnvironments{}, machines, &bootstrapState{}, blockingBootstrapLocker{}},
+		bootstrapTestAuthority{&bootstrapPasswords{}, machines},
 		&bootstrapRelationships{},
-		state,
-		blockingBootstrapLocker{},
 		config.BootstrapConfig{AdminEmail: "admin@example.test", EnvironmentName: "Default"},
-		[]byte("password"),
+		[]byte("password"), nil,
 		10*time.Millisecond,
-		emptyBootstrapServiceAccount(),
 		[]Provider{{ID: "local", Kind: "local"}},
 	)
 	if err != nil {
-		t.Fatalf("NewBootstrapperWithTimeout() error = %v", err)
+		t.Fatal(err)
 	}
 	started := time.Now()
 	err = bootstrap.Start(context.Background())
@@ -367,21 +358,17 @@ func TestBootstrapperBoundsAdvisoryLockStartup(t *testing.T) {
 }
 
 func TestBootstrapperDoesNotMarkLateStartupReady(t *testing.T) {
-	bootstrap, err := NewBootstrapperWithTimeout(
-		&bootstrapUsers{},
-		&bootstrapEnvironments{},
-		&bootstrapPasswords{},
+	machines := &bootstrapMachines{}
+	bootstrap, err := NewBootstrapper(
+		bootstrapTestStore{&bootstrapUsers{}, &bootstrapEnvironments{}, machines, &bootstrapState{}, lateBootstrapLocker{}},
+		bootstrapTestAuthority{&bootstrapPasswords{}, machines},
 		&bootstrapRelationships{},
-		&bootstrapState{values: make(map[string][]byte)},
-		lateBootstrapLocker{},
-		config.BootstrapConfig{},
-		nil,
+		config.BootstrapConfig{}, nil, nil,
 		5*time.Millisecond,
-		emptyBootstrapServiceAccount(),
 		[]Provider{{ID: "local", Kind: "local"}},
 	)
 	if err != nil {
-		t.Fatalf("NewBootstrapperWithTimeout() error = %v", err)
+		t.Fatal(err)
 	}
 	if err := bootstrap.Start(context.Background()); !errors.Is(err, ErrBootstrapFailed) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Start() error = %v, want bootstrap failure with deadline", err)
@@ -431,7 +418,8 @@ func TestBootstrapperRejectsUnconfiguredInitialState(t *testing.T) {
 				machines.accounts[id] = db.ServiceAccountRecord{ID: id, Name: "existing", Status: "active"}
 			}
 			state := &bootstrapState{values: make(map[string][]byte)}
-			bootstrap, err := NewBootstrapperWithTimeout(users, &bootstrapEnvironments{}, &bootstrapPasswords{}, &bootstrapRelationships{}, state, bootstrapLocker{}, config.BootstrapConfig{}, nil, time.Minute, BootstrapServiceAccount{Store: machines, Authority: machines}, []Provider{{ID: "local", Kind: "local"}})
+			store := bootstrapTestStore{users, &bootstrapEnvironments{}, machines, state, bootstrapLocker{}}
+			bootstrap, err := NewBootstrapper(store, bootstrapTestAuthority{&bootstrapPasswords{}, machines}, &bootstrapRelationships{}, config.BootstrapConfig{}, nil, nil, time.Minute, []Provider{{ID: "local", Kind: "local"}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -449,9 +437,11 @@ func TestBootstrapperDoesNotCompletePartialBootstrapWithoutConfiguration(t *test
 	userID := uuid.New()
 	users := &bootstrapUsers{users: []db.UserRecord{{IdentityProvider: "local", IdentityProviderKind: "local", ID: userID, Email: "admin@example.test", NormalizedEmail: "admin@example.test", Status: "active"}}}
 	state := &bootstrapState{values: map[string][]byte{bootstrapUserStateKey: []byte(userID.String())}}
-	bootstrap, err := NewBootstrapperWithTimeout(users, &bootstrapEnvironments{}, &bootstrapPasswords{}, &bootstrapRelationships{}, state, bootstrapLocker{}, config.BootstrapConfig{}, nil, time.Minute, emptyBootstrapServiceAccount(), []Provider{{ID: "local", Kind: "local"}})
+	machines := &bootstrapMachines{}
+	store := bootstrapTestStore{users, &bootstrapEnvironments{}, machines, state, bootstrapLocker{}}
+	bootstrap, err := NewBootstrapper(store, bootstrapTestAuthority{&bootstrapPasswords{}, machines}, &bootstrapRelationships{}, config.BootstrapConfig{}, nil, nil, time.Minute, []Provider{{ID: "local", Kind: "local"}})
 	if err != nil {
-		t.Fatalf("NewBootstrapperWithTimeout() error = %v", err)
+		t.Fatal(err)
 	}
 	if err := bootstrap.Start(context.Background()); !errors.Is(err, ErrBootstrapConflict) {
 		t.Fatalf("Start() error = %v, want ErrBootstrapConflict", err)
@@ -487,46 +477,35 @@ func TestBootstrapperRejectsExistingUserWithoutPartialBootstrapMarker(t *testing
 	}
 }
 
-func TestBootstrapperRejectsPartialMarkerWithAdditionalUserBeforeMutation(t *testing.T) {
+func TestBootstrapperRejectsInconsistentPartialUserBeforeMutation(t *testing.T) {
 	markerID := uuid.New()
 	users := &bootstrapUsers{users: []db.UserRecord{
-		{IdentityProvider: "local", IdentityProviderKind: "local", ID: markerID, Email: "admin@example.test", NormalizedEmail: "admin@example.test", DisplayName: "Administrator", Status: "active"},
+		{IdentityProvider: "local", IdentityProviderKind: "local", ID: markerID, Email: "admin@example.test", NormalizedEmail: "admin@example.test", DisplayName: "Administrator", Status: "active", MustChangePassword: true},
 		{IdentityProvider: "local", IdentityProviderKind: "local", ID: uuid.New(), Email: "other@example.test", NormalizedEmail: "other@example.test", DisplayName: "Other", Status: "active"},
 	}}
 	state := &bootstrapState{values: map[string][]byte{bootstrapUserStateKey: []byte(markerID.String())}}
 	passwords := &bootstrapPasswords{}
 	bootstrap := newBootstrapper(t, users, &bootstrapEnvironments{}, passwords, &bootstrapRelationships{}, state)
 	if err := bootstrap.Start(context.Background()); !errors.Is(err, ErrBootstrapConflict) {
-		t.Fatalf("Start() error = %v, want ErrBootstrapConflict", err)
+		t.Fatalf("Start() with an extra user = %v, want ErrBootstrapConflict", err)
+	}
+	users.users = users.users[:1]
+	users.users[0].MustChangePassword = false
+	if err := bootstrap.Start(t.Context()); !errors.Is(err, ErrBootstrapConflict) {
+		t.Fatalf("Start() without a required password change = %v, want ErrBootstrapConflict", err)
 	}
 	if len(passwords.identities) != 0 {
-		t.Fatal("bootstrap mutated the marked identity before rejecting extra users")
+		t.Fatal("bootstrap provisioned credentials for an inconsistent partial user")
 	}
 }
 
-func TestBootstrapperRejectsInconsistentCompletionState(t *testing.T) {
-	userID := uuid.New()
-	users := &bootstrapUsers{users: []db.UserRecord{{IdentityProvider: "local", IdentityProviderKind: "local",
-		ID:              userID,
-		Email:           "admin@example.test",
-		NormalizedEmail: "admin@example.test",
-		Status:          "active",
-	}}}
-	environmentID := uuid.New()
-	state := &bootstrapState{values: map[string][]byte{
-		bootstrapCompletedStateKey:   []byte("true"),
-		bootstrapUserStateKey:        []byte(userID.String()),
-		bootstrapEnvironmentStateKey: []byte("default"),
-	}}
-	bootstrap := newBootstrapper(t, users, &bootstrapEnvironments{environments: []db.EnvironmentRecord{{ID: environmentID, Name: "Default"}}}, &bootstrapPasswords{}, &bootstrapRelationships{}, state)
-	if err := bootstrap.Start(context.Background()); !errors.Is(err, ErrBootstrapCompletion) {
-		t.Fatalf("Start() error = %v, want ErrBootstrapCompletion", err)
-	}
-}
-
-func TestCompletedBootstrapRejectsZeroHistoryIdentifiers(t *testing.T) {
-	for _, key := range []string{bootstrapUserStateKey, bootstrapEnvironmentStateKey} {
-		t.Run(key, func(t *testing.T) {
+func TestCompletedBootstrapRejectsInvalidHistoryIdentifiers(t *testing.T) {
+	for _, test := range []struct{ name, key, value string }{
+		{"zero user ID", bootstrapUserStateKey, uuid.Nil.String()},
+		{"zero environment ID", bootstrapEnvironmentStateKey, uuid.Nil.String()},
+		{"malformed environment ID", bootstrapEnvironmentStateKey, "default"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			userID := uuid.New()
 			users := &bootstrapUsers{users: []db.UserRecord{{ID: userID, Status: "disabled"}}}
 			state := &bootstrapState{values: map[string][]byte{
@@ -534,7 +513,7 @@ func TestCompletedBootstrapRejectsZeroHistoryIdentifiers(t *testing.T) {
 				bootstrapUserStateKey:        []byte(userID.String()),
 				bootstrapEnvironmentStateKey: []byte(uuid.NewString()),
 			}}
-			state.values[key] = []byte(uuid.Nil.String())
+			state.values[test.key] = []byte(test.value)
 			bootstrap := newBootstrapper(t, users, &bootstrapEnvironments{}, &bootstrapPasswords{}, &bootstrapRelationships{}, state)
 			if err := bootstrap.Start(t.Context()); !errors.Is(err, ErrBootstrapCompletion) {
 				t.Fatalf("Start() = %v, want invalid completion history", err)
@@ -580,8 +559,8 @@ func TestBootstrapperRejectsCompletedActiveUserWithoutDexIdentity(t *testing.T) 
 		bootstrapEnvironmentStateKey: []byte(environmentID.String()),
 	}}
 	relationships := &bootstrapRelationships{relationships: []authz.Relationship{
-		{Principal: authz.User(userID.String()), Relation: authz.RelationAdmin, Resource: authz.System("global")},
-		{Principal: authz.User(userID.String()), Relation: authz.RelationOwner, Resource: authz.Environment(environmentID.String())},
+		{Principal: authz.User(userID), Relation: authz.RelationAdmin, Resource: authz.System()},
+		{Principal: authz.User(userID), Relation: authz.RelationOwner, Resource: authz.Environment(environmentID)},
 	}}
 	bootstrap := newBootstrapper(t, users, &bootstrapEnvironments{environments: []db.EnvironmentRecord{{ID: environmentID, Name: "Default"}}}, &bootstrapPasswords{}, relationships, state)
 	if err := bootstrap.Start(context.Background()); !errors.Is(err, ErrBootstrapCompletion) {
@@ -605,8 +584,8 @@ func TestBootstrapperAllowsCompletedDisabledMarker(t *testing.T) {
 	}}
 	environments := &bootstrapEnvironments{environments: []db.EnvironmentRecord{{ID: environmentID, Name: "Default"}}}
 	relationships := &bootstrapRelationships{relationships: []authz.Relationship{
-		{Principal: authz.User(userID.String()), Relation: authz.RelationAdmin, Resource: authz.System("global")},
-		{Principal: authz.User(userID.String()), Relation: authz.RelationOwner, Resource: authz.Environment(environmentID.String())},
+		{Principal: authz.User(userID), Relation: authz.RelationAdmin, Resource: authz.System()},
+		{Principal: authz.User(userID), Relation: authz.RelationOwner, Resource: authz.Environment(environmentID)},
 	}}
 	bootstrap := newBootstrapper(t, users, environments, &bootstrapPasswords{}, relationships, state)
 	if err := bootstrap.Start(context.Background()); err != nil {
@@ -627,23 +606,17 @@ func TestCompletedBootstrapAllowsEnvironmentDeletionAndAdministratorTransfer(t *
 	// Both are supported post-bootstrap lifecycle actions. Completion must not
 	// recreate the deleted environment or restore the original administrator.
 	environments.environments = nil
-	relationships.relationships = []authz.Relationship{{Principal: authz.User("replacement"), Relation: authz.RelationAdmin, Resource: authz.System("global")}}
-	restarted, err := NewBootstrapperWithTimeout(users, environments, passwords, relationships, state, bootstrapLocker{}, config.BootstrapConfig{}, nil, time.Minute, emptyBootstrapServiceAccount(), []Provider{{ID: "local", Kind: "local"}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	replacementID := uuid.New()
+	relationships.relationships = []authz.Relationship{{Principal: authz.User(replacementID), Relation: authz.RelationAdmin, Resource: authz.System()}}
+	restarted := restartBootstrapper(t, initial, config.BootstrapConfig{}, nil, nil)
 	if err := restarted.Start(t.Context()); err != nil {
 		t.Fatalf("restart after lifecycle actions: %v", err)
 	}
-	if len(environments.environments) != 0 || len(relationships.relationships) != 1 || relationships.relationships[0].Principal.ID != "replacement" {
+	if len(environments.environments) != 0 || len(relationships.relationships) != 1 || relationships.relationships[0].Principal.ID != replacementID {
 		t.Fatal("restart re-applied bootstrap authorization")
 	}
 	delete(state.values, bootstrapEnvironmentStateKey)
-	inconsistent, err := NewBootstrapperWithTimeout(users, environments, passwords, relationships, state, bootstrapLocker{}, config.BootstrapConfig{}, nil, time.Minute, emptyBootstrapServiceAccount(), []Provider{{ID: "local", Kind: "local"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := inconsistent.Start(t.Context()); !errors.Is(err, ErrBootstrapCompletion) {
+	if err := restarted.Start(t.Context()); !errors.Is(err, ErrBootstrapCompletion) {
 		t.Fatalf("restart without environment history: %v, want ErrBootstrapCompletion", err)
 	}
 }
@@ -660,14 +633,12 @@ func TestCompletedBootstrapPreservesAdministratorProfileChanges(t *testing.T) {
 	}
 	id := users.users[0].ID
 	users.users[0].DisplayName = "Renamed administrator"
-	restarted, err := NewBootstrapperWithTimeout(users, environments, passwords, relationships, state, bootstrapLocker{}, initial.config, nil, time.Minute, emptyBootstrapServiceAccount(), []Provider{{ID: "local", Kind: "local"}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	users.users[0].MustChangePassword = false
+	restarted := restartBootstrapper(t, initial, initial.config, nil, nil)
 	if err := restarted.Start(t.Context()); err != nil {
 		t.Fatalf("restart with original bootstrap configuration after profile update: %v", err)
 	}
-	if len(users.users) != 1 || users.users[0].ID != id || users.users[0].Email != initial.config.AdminEmail || users.users[0].DisplayName != "Renamed administrator" {
+	if len(users.users) != 1 || users.users[0].ID != id || users.users[0].Email != initial.config.AdminEmail || users.users[0].DisplayName != "Renamed administrator" || users.users[0].MustChangePassword {
 		t.Fatal("restart restored the original bootstrap profile")
 	}
 	if len(passwords.identities) != 1 || passwords.identities[0].Email != initial.config.AdminEmail || len(relationships.relationships) != 2 {
@@ -697,33 +668,30 @@ func TestCompletedBootstrapAllowsAdministratorDeletion(t *testing.T) {
 				DisplayName: "Replacement administrator", Status: "active",
 			}
 			users.users = []db.UserRecord{replacement}
-			passwords.identities = []LocalIdentity{{UserID: replacement.ID.String(), Email: replacement.Email}}
+			passwords.identities = []LocalIdentity{{UserID: replacement.ID, Email: replacement.Email}}
 			relationships.relationships = []authz.Relationship{
-				{Principal: authz.User(replacement.ID.String()), Relation: authz.RelationAdmin, Resource: authz.System("global")},
-				{Principal: authz.User(replacement.ID.String()), Relation: authz.RelationOwner, Resource: authz.Environment(environments.environments[0].ID.String())},
+				{Principal: authz.User(replacement.ID), Relation: authz.RelationAdmin, Resource: authz.System()},
+				{Principal: authz.User(replacement.ID), Relation: authz.RelationOwner, Resource: authz.Environment(environments.environments[0].ID)},
 			}
 			bootstrapConfig := config.BootstrapConfig{}
 			if retainConfiguration {
 				bootstrapConfig = initial.config
 			}
-			restarted, err := NewBootstrapperWithTimeout(users, environments, passwords, relationships, state, bootstrapLocker{}, bootstrapConfig, nil, time.Minute, emptyBootstrapServiceAccount(), []Provider{{ID: "local", Kind: "local"}})
-			if err != nil {
-				t.Fatal(err)
-			}
+			restarted := restartBootstrapper(t, initial, bootstrapConfig, nil, nil)
 			if err := restarted.Start(t.Context()); err != nil {
 				t.Fatalf("restart after deleting original administrator: %v", err)
 			}
 			if len(users.users) != 1 || users.users[0].ID != replacement.ID {
 				t.Fatal("restart did not preserve the replacement administrator")
 			}
-			if len(passwords.identities) != 1 || passwords.identities[0].UserID != replacement.ID.String() {
+			if len(passwords.identities) != 1 || passwords.identities[0].UserID != replacement.ID {
 				t.Fatal("restart recreated the deleted administrator's credential")
 			}
 			if len(relationships.relationships) != 2 {
 				t.Fatal("restart re-applied bootstrap authorization")
 			}
 			for _, relationship := range relationships.relationships {
-				if relationship.Principal.ID != replacement.ID.String() {
+				if relationship.Principal.ID != replacement.ID {
 					t.Fatal("restart restored access to the deleted administrator")
 				}
 			}
@@ -731,10 +699,7 @@ func TestCompletedBootstrapAllowsAdministratorDeletion(t *testing.T) {
 				t.Fatal("restart rewrote completed bootstrap history")
 			}
 			state.values[bootstrapEnvironmentStateKey] = []byte("invalid")
-			invalid, err := NewBootstrapperWithTimeout(users, environments, passwords, relationships, state, bootstrapLocker{}, bootstrapConfig, nil, time.Minute, emptyBootstrapServiceAccount(), []Provider{{ID: "local", Kind: "local"}})
-			if err != nil {
-				t.Fatal(err)
-			}
+			invalid := restartBootstrapper(t, initial, bootstrapConfig, nil, nil)
 			if err := invalid.Start(t.Context()); !errors.Is(err, ErrBootstrapCompletion) {
 				t.Fatalf("restart with malformed environment history: %v, want ErrBootstrapCompletion", err)
 			}
@@ -742,16 +707,35 @@ func TestCompletedBootstrapAllowsAdministratorDeletion(t *testing.T) {
 	}
 }
 
-func TestBootstrapperRejectsExistingEnvironmentWithoutPartialMarker(t *testing.T) {
-	users := &bootstrapUsers{}
-	environments := &bootstrapEnvironments{environments: []db.EnvironmentRecord{{ID: uuid.New(), Name: "Existing"}}}
-	state := &bootstrapState{values: make(map[string][]byte)}
-	bootstrap := newBootstrapper(t, users, environments, &bootstrapPasswords{}, &bootstrapRelationships{}, state)
-	if err := bootstrap.Start(context.Background()); !errors.Is(err, ErrBootstrapConflict) {
-		t.Fatalf("Start() error = %v, want ErrBootstrapConflict", err)
-	}
-	if len(users.users) != 0 || len(state.values) != 0 {
-		t.Fatal("bootstrap mutated identity state while rejecting existing environment")
+func TestBootstrapperOnlyResumesIntoTheMarkedEnvironment(t *testing.T) {
+	existingID := uuid.New()
+	for _, scenario := range []struct {
+		name   string
+		marker uuid.UUID
+		want   error
+	}{
+		{"missing marker", uuid.Nil, ErrBootstrapConflict},
+		{"other environment", uuid.New(), ErrBootstrapConflict},
+		{"matching marker", existingID, nil},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			users := &bootstrapUsers{}
+			environments := &bootstrapEnvironments{environments: []db.EnvironmentRecord{{ID: existingID, Name: "Existing"}}}
+			state := &bootstrapState{values: make(map[string][]byte)}
+			if scenario.marker != uuid.Nil {
+				state.values[bootstrapEnvironmentStateKey] = []byte(scenario.marker.String())
+			}
+			bootstrap := newBootstrapper(t, users, environments, &bootstrapPasswords{}, &bootstrapRelationships{}, state)
+			if err := bootstrap.Start(t.Context()); !errors.Is(err, scenario.want) {
+				t.Fatalf("Start() error = %v, want %v", err, scenario.want)
+			}
+			if len(environments.environments) != 1 || environments.environments[0].ID != existingID {
+				t.Fatal("bootstrap replaced or duplicated the existing environment")
+			}
+			if scenario.want != nil && (len(users.users) != 0 || state.values[bootstrapCompletedStateKey] != nil) {
+				t.Fatal("bootstrap provisioned an identity for an unmarked environment")
+			}
+		})
 	}
 }
 
@@ -774,11 +758,4 @@ func TestBootstrapFailurePreservesCauseDeadline(t *testing.T) {
 	if !errors.Is(err, ErrBootstrapFailed) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("error = %v, want bootstrap and deadline classifications", err)
 	}
-}
-
-func (*bootstrapPasswords) ValidatePassword(password []byte) error {
-	if len(password) < 12 {
-		return ErrInvalidPassword
-	}
-	return nil
 }

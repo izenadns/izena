@@ -13,14 +13,20 @@
     return
   }
 
+  const login = new URL(window.location.href)
+  if (login.searchParams.has('browser_flow_initialized')) {
+    login.searchParams.delete('browser_flow_initialized')
+    window.history.replaceState(null, '', login)
+    fail('Cookies required', 'Allow cookies to sign in.')
+    return
+  }
+
   async function initialize() {
     // No browser-flow cookie is set by the document response. Creating it
     // inside this origin-wide lock prevents simultaneous cold tabs from
     // replacing each other's cookie after authorization state is bound.
     await navigator.locks.request('izena-browser-flow-initialization', async () => {
-      const endpoint = new URL('/auth/login', window.location.origin)
-      endpoint.searchParams.set('initialize_browser_flow', 'create')
-      const created = await fetch(endpoint, {
+      const created = await fetch('/auth/login', {
         method: 'POST',
         credentials: 'same-origin',
         redirect: 'error',
@@ -28,20 +34,9 @@
       })
       if (created.status !== 204) throw new Error('initialization unavailable')
 
-      // A successful Set-Cookie response does not prove the browser accepted
-      // it. Detect blocked cookies instead of repeatedly reloading this page.
-      endpoint.searchParams.set('initialize_browser_flow', 'check')
-      const checked = await fetch(endpoint, {
-        credentials: 'same-origin',
-        redirect: 'error',
-        cache: 'no-store',
-      })
-      if (checked.status === 409) {
-        fail('Cookies required', 'Allow cookies to sign in.')
-        return
-      }
-      if (checked.status !== 204) throw new Error('initialization unavailable')
-      window.location.replace(window.location.href)
+      // If the cookie is blocked, the login request renders this page again.
+      login.searchParams.set('browser_flow_initialized', '1')
+      window.location.replace(login)
     })
   }
 

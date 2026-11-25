@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io/fs"
 
-	"github.com/izenadns/izena/internal/locking"
 	"github.com/uptrace/bun"
 	"github.com/uptrace/bun/migrate"
 )
@@ -24,7 +23,7 @@ func (p *Pool) Migrate(ctx context.Context) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, p.startupTimeout)
 	defer cancel()
-	return p.WithLock(ctx, locking.MembershipMutationLockKey, func(ctx context.Context) error {
+	return p.Lock(ctx, func(ctx context.Context) error {
 		err := p.migrate(ctx)
 		if errors.Is(err, ErrFutureSchema) {
 			return NewError("inspect schema version", ErrFutureSchema, nil)

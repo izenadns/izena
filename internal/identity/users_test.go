@@ -35,7 +35,7 @@ func TestExternalUserReservationCoversEveryConnectorOfSelectedKind(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	user, err := service.CreateWithProvider(t.Context(), authz.User(uuid.NewString()), "person@example.test", "Example Person", "oidc", nil)
+	user, err := service.CreateWithProvider(t.Context(), authz.User(uuid.New()), "person@example.test", "Example Person", "oidc", nil)
 	if err != nil {
 		t.Fatalf("CreateWithProvider() error = %v", err)
 	}
@@ -61,17 +61,13 @@ func TestUserCreationRequiresExplicitProviderKind(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = service.CreateWithProvider(t.Context(), authz.User(uuid.NewString()), "person@example.test", "Example Person", "", []byte(strings.Repeat("p", 16)))
+	_, err = service.CreateWithProvider(t.Context(), authz.User(uuid.New()), "person@example.test", "Example Person", "", []byte(strings.Repeat("p", 16)))
 	if !errors.Is(err, ErrInvalidUserInput) {
 		t.Fatalf("creation without a provider = %v, want invalid user input", err)
 	}
 	if len(repository.users) != 0 {
 		t.Fatal("created a user without an explicit provider")
 	}
-}
-
-func (r *userRepositoryFake) CountUsers(context.Context) (int64, error) {
-	return int64(len(r.users)), nil
 }
 
 func (r *userRepositoryFake) UserByID(_ context.Context, id uuid.UUID) (db.UserRecord, error) {
@@ -183,7 +179,7 @@ func TestProviderOwnedProfilesCannotBeChangedThroughLocalFacade(t *testing.T) {
 		t.Fatal(err)
 	}
 	name := "Local override"
-	actor := authz.User(uuid.NewString())
+	actor := authz.User(uuid.New())
 	operations := map[string]func() error{
 		"profile": func() error { _, err := service.UpdateDisplayName(t.Context(), actor, id, name); return err },
 		"password reset": func() error {
@@ -208,11 +204,7 @@ func TestProviderOwnedProfilesCannotBeChangedThroughLocalFacade(t *testing.T) {
 	if len(passwords.created) != 0 {
 		t.Fatal("external user lifecycle provisioned local credentials")
 	}
-	change, err := NewPasswordChangeService(repository, passwords, &testPasswordLocker{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := change.Change(t.Context(), []byte("a replacement password"), testSessionFor(repository.users[0])); !errors.Is(err, ErrProviderManaged) {
+	if err := service.changeLocalPassword(t.Context(), repository.users[0], []byte("a replacement password")); !errors.Is(err, ErrProviderManaged) {
 		t.Fatalf("self-service password change = %v, want provider ownership rejection", err)
 	}
 	if len(passwords.updated) != 0 || repository.users[0].DisplayName != "Federated user" || repository.users[0].MustChangePassword {
@@ -220,7 +212,7 @@ func TestProviderOwnedProfilesCannotBeChangedThroughLocalFacade(t *testing.T) {
 	}
 }
 
-func (p *userPasswordFake) SetEnabled(context.Context, LocalIdentity, bool) error { return nil }
+func (*userPasswordFake) Exists(context.Context, LocalIdentity) (bool, error) { return true, nil }
 
 func (p *userPasswordFake) ValidatePassword(password []byte) error {
 	if len(password) < 12 || len(password) > 72 {
@@ -259,33 +251,32 @@ func (a userAuthorizerFake) RequireGlobalAdministrator(ctx context.Context, _ au
 
 type userPrincipalActivityFake struct{ enabled bool }
 
-func (s *userPrincipalActivityFake) PrincipalEnabled(context.Context, authz.Principal) (bool, error) {
-	return s.enabled, nil
+func (s *userPrincipalActivityFake) AllowsBrowserPrincipal(context.Context, authz.Principal) bool {
+	return s.enabled
 }
 
 type userAdministrationChecker struct{}
 
-func (*userAdministrationChecker) Check(context.Context, authz.Principal, authz.Relation, authz.Resource) (bool, error) {
-	return true, nil
+func (*userAdministrationChecker) ResourceRole(_ context.Context, _ authz.Principal, _ authz.Resource, roles ...authz.Relation) (authz.Relation, error) {
+	if len(roles) != 0 {
+		return roles[0], nil
+	}
+	return "", nil
 }
 
-func (*userAdministrationChecker) CheckZone(context.Context, authz.Principal, authz.Relation, string, authz.ZoneTarget) (bool, error) {
-	return true, nil
-}
-
-func unavailableTestCredential(context.Context, uuid.UUID) (db.APITokenRecord, error) {
+func unavailableTestCredential(context.Context, uuid.UUID, bool) (db.APITokenRecord, error) {
 	return db.APITokenRecord{}, authz.ErrAuthorizationStore
 }
 
 func TestUserAdministrationRejectsActorsDisabledBeforeMutationLock(t *testing.T) {
-	for _, actor := range []authz.Principal{authz.User(uuid.NewString()), authz.ServiceAccount(uuid.NewString())} {
+	for _, actor := range []authz.Principal{authz.User(uuid.New()), authz.ServiceAccount(uuid.New())} {
 		t.Run(string(actor.Kind), func(t *testing.T) {
 			id := uuid.New()
 			repository := &userRepositoryFake{users: []db.UserRecord{{ID: id, Email: "person@example.test", Status: "active", IdentityProvider: "local"}}}
 			passwords := &userPasswordFake{}
 			activity := &userPrincipalActivityFake{enabled: true}
 			locker := &testPasswordLocker{before: func() { activity.enabled = false }}
-			authorizer, err := authz.NewRequestAuthorizer(&userAdministrationChecker{}, activity, unavailableTestCredential, nil)
+			authorizer, err := authz.NewRequestAuthorizer((&userAdministrationChecker{}).ResourceRole, activity.AllowsBrowserPrincipal, unavailableTestCredential, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -343,7 +334,7 @@ func TestUserDeletionCleansCredentialsBeforeRemovingTheDirectoryRecord(t *testin
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := service.Delete(t.Context(), authz.User(uuid.NewString()), id); err != nil {
+			if err := service.Delete(t.Context(), authz.User(uuid.New()), id); err != nil {
 				t.Fatal(err)
 			}
 			if checks != 1 {
@@ -375,7 +366,7 @@ func TestUserDeletionFailsClosedAndCanBeRetried(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	actor := authz.User(uuid.NewString())
+	actor := authz.User(uuid.New())
 	if err := service.Delete(t.Context(), actor, id); !errors.Is(err, failure) {
 		t.Fatal("cleanup failure was hidden", err)
 	}
@@ -412,7 +403,7 @@ func TestUserServiceCreateListAndGetUsesSanitizedRepositoryRecords(t *testing.T)
 	repository := &userRepositoryFake{}
 	passwords := &userPasswordFake{}
 	service := newTestUserService(t, repository, passwords, userAuthorizerFake{})
-	actor := authz.User("admin")
+	actor := authz.User(uuid.New())
 	created, err := service.CreateWithProvider(context.Background(), actor, "admin@example.test", "Administrator", "local", []byte("correct horse battery staple"))
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
@@ -420,7 +411,7 @@ func TestUserServiceCreateListAndGetUsesSanitizedRepositoryRecords(t *testing.T)
 	if created.Email != "admin@example.test" || created.Status != "active" || !created.MustChangePassword || created.ID == uuid.Nil {
 		t.Fatalf("created user = %+v", created)
 	}
-	if len(passwords.created) != 1 || passwords.created[0].UserID != created.ID.String() {
+	if len(passwords.created) != 1 || passwords.created[0].UserID != created.ID {
 		t.Fatalf("created identities = %+v", passwords.created)
 	}
 	page, err := service.List(context.Background(), actor, "ADMIN", "", 0, 0)
@@ -440,22 +431,22 @@ func TestUserServiceListValidatesAndFiltersStatus(t *testing.T) {
 		{IdentityProvider: "local", IdentityProviderKind: "local", ID: uuid.New(), Email: "deleting@example.test", DisplayName: "Deleting", Status: db.IdentityStatusDeleting},
 	}}
 	service := newTestUserService(t, repository, &userPasswordFake{}, userAuthorizerFake{})
-	page, err := service.List(context.Background(), authz.User("admin"), "", "disabled", 0, 0)
+	page, err := service.List(context.Background(), authz.User(uuid.New()), "", "disabled", 0, 0)
 	if err != nil || page.Total != 1 || len(page.Items) != 1 || page.Items[0].Status != "disabled" {
 		t.Fatalf("List(disabled) = %+v, %v", page, err)
 	}
-	page, err = service.List(t.Context(), authz.User("admin"), "", db.IdentityStatusDeleting, 0, 0)
+	page, err = service.List(t.Context(), authz.User(uuid.New()), "", db.IdentityStatusDeleting, 0, 0)
 	if err != nil || page.Total != 1 || len(page.Items) != 1 || page.Items[0].Status != db.IdentityStatusDeleting {
 		t.Fatalf("List(deleting) = %+v, %v", page, err)
 	}
-	if _, err := service.List(context.Background(), authz.User("admin"), "", "pending", 0, 0); !errors.Is(err, ErrInvalidUserInput) {
+	if _, err := service.List(context.Background(), authz.User(uuid.New()), "", "pending", 0, 0); !errors.Is(err, ErrInvalidUserInput) {
 		t.Fatalf("List(invalid status) error = %v, want ErrInvalidUserInput", err)
 	}
 }
 
 func TestUserServiceListUsesUnicodeSearchLength(t *testing.T) {
 	service := newTestUserService(t, &userRepositoryFake{}, &userPasswordFake{}, userAuthorizerFake{})
-	actor := authz.User("admin")
+	actor := authz.User(uuid.New())
 	if _, err := service.List(context.Background(), actor, strings.Repeat("界", MaxUserSearchLength), "", 0, 0); err != nil {
 		t.Fatalf("List(multibyte search at limit) error = %v, want nil", err)
 	}
@@ -466,7 +457,7 @@ func TestUserServiceListUsesUnicodeSearchLength(t *testing.T) {
 
 func TestUserServiceListRejectsOffsetsThatOverflowDatabasePagination(t *testing.T) {
 	service := newTestUserService(t, &userRepositoryFake{}, &userPasswordFake{}, userAuthorizerFake{})
-	if _, err := service.List(context.Background(), authz.User("admin"), "", "", 0, math.MaxInt32+1); !errors.Is(err, ErrInvalidUserInput) {
+	if _, err := service.List(context.Background(), authz.User(uuid.New()), "", "", 0, math.MaxInt32+1); !errors.Is(err, ErrInvalidUserInput) {
 		t.Fatalf("List(overflowing offset) error = %v, want ErrInvalidUserInput", err)
 	}
 }
@@ -474,7 +465,7 @@ func TestUserServiceListRejectsOffsetsThatOverflowDatabasePagination(t *testing.
 func TestUserServiceCreateLeavesUserDisabledWhenDexFails(t *testing.T) {
 	repository := &userRepositoryFake{}
 	service := newTestUserService(t, repository, &userPasswordFake{fail: ErrPasswordUnavailable}, userAuthorizerFake{})
-	_, err := service.CreateWithProvider(t.Context(), authz.User("admin"), "admin@example.test", "Administrator", "local", []byte("correct horse battery staple"))
+	_, err := service.CreateWithProvider(t.Context(), authz.User(uuid.New()), "admin@example.test", "Administrator", "local", []byte("correct horse battery staple"))
 	if !errors.Is(err, ErrUserProvisioning) || len(repository.users) != 1 || repository.users[0].Status != "disabled" {
 		t.Fatalf("failed Dex creation did not retain a disabled user: %v", err)
 	}
@@ -484,7 +475,7 @@ func TestUserServiceCreateRejectsNormalizedEmailDuplicate(t *testing.T) {
 	id := uuid.New()
 	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", IdentityProviderKind: "local", ID: id, NormalizedEmail: "admin@example.test"}}}
 	service := newTestUserService(t, repository, &userPasswordFake{}, userAuthorizerFake{})
-	if _, err := service.CreateWithProvider(context.Background(), authz.User("admin"), "ADMIN@example.test", "Other", "local", []byte("correct horse battery staple")); !errors.Is(err, ErrUserExists) {
+	if _, err := service.CreateWithProvider(context.Background(), authz.User(uuid.New()), "ADMIN@example.test", "Other", "local", []byte("correct horse battery staple")); !errors.Is(err, ErrUserExists) {
 		t.Fatalf("Create() error = %v, want ErrUserExists", err)
 	}
 }
@@ -492,10 +483,10 @@ func TestUserServiceCreateRejectsNormalizedEmailDuplicate(t *testing.T) {
 func TestUserServiceRequiresSystemAuthorization(t *testing.T) {
 	repository := &userRepositoryFake{}
 	service := newTestUserService(t, repository, &userPasswordFake{}, userAuthorizerFake{err: authz.ErrForbidden})
-	if _, err := service.List(context.Background(), authz.User("viewer"), "", "", 0, 0); !errors.Is(err, authz.ErrForbidden) {
+	if _, err := service.List(context.Background(), authz.User(uuid.New()), "", "", 0, 0); !errors.Is(err, authz.ErrForbidden) {
 		t.Fatalf("List() error = %v, want ErrForbidden", err)
 	}
-	if _, err := service.CreateWithProvider(context.Background(), authz.User("viewer"), "user@example.test", "User", "local", []byte("correct horse battery staple")); !errors.Is(err, authz.ErrForbidden) {
+	if _, err := service.CreateWithProvider(context.Background(), authz.User(uuid.New()), "user@example.test", "User", "local", []byte("correct horse battery staple")); !errors.Is(err, authz.ErrForbidden) {
 		t.Fatalf("Create() error = %v, want ErrForbidden", err)
 	}
 }
@@ -505,7 +496,7 @@ func TestUserServiceDisplayNameUpdateDoesNotNeedDex(t *testing.T) {
 	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", IdentityProviderKind: "local", ID: id, Email: "old@example.test", NormalizedEmail: "old@example.test", DisplayName: "Old"}}}
 	service := newTestUserService(t, repository, &userPasswordFake{fail: ErrPasswordUnavailable}, userAuthorizerFake{})
 	display := "New"
-	updated, err := service.UpdateDisplayName(t.Context(), authz.User("admin"), id, display)
+	updated, err := service.UpdateDisplayName(t.Context(), authz.User(uuid.New()), id, display)
 	if err != nil || updated.DisplayName != display || updated.Email != "old@example.test" {
 		t.Fatalf("UpdateDisplayName() = %+v, %v; want updated display name while Dex is unavailable", updated, err)
 	}
@@ -516,7 +507,7 @@ func TestUserServiceResetPasswordKeepsChangeRequiredOnReplacementFailure(t *test
 	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", IdentityProviderKind: "local", ID: id, Email: "user@example.test", NormalizedEmail: "user@example.test", DisplayName: "User"}}}
 	passwords := &userPasswordFake{}
 	service := newTestUserService(t, repository, passwords, userAuthorizerFake{})
-	err := service.ResetPassword(context.Background(), authz.User("admin"), id, []byte("correct horse battery staple"))
+	err := service.ResetPassword(context.Background(), authz.User(uuid.New()), id, []byte("correct horse battery staple"))
 	if err != nil || !repository.users[0].MustChangePassword {
 		t.Fatalf("ResetPassword() error = %v, must-change gate = %t", err, repository.users[0].MustChangePassword)
 	}
@@ -524,7 +515,7 @@ func TestUserServiceResetPasswordKeepsChangeRequiredOnReplacementFailure(t *test
 	failingPasswords := &userPasswordFake{fail: errors.New("dex unavailable")}
 	secondRepository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", IdentityProviderKind: "local", ID: id, Email: "user@example.test", NormalizedEmail: "user@example.test", DisplayName: "User"}}}
 	secondService := newTestUserService(t, secondRepository, failingPasswords, userAuthorizerFake{})
-	if err := secondService.ResetPassword(context.Background(), authz.User("admin"), id, []byte("correct horse battery staple")); !errors.Is(err, ErrUserProvisioning) {
+	if err := secondService.ResetPassword(context.Background(), authz.User(uuid.New()), id, []byte("correct horse battery staple")); !errors.Is(err, ErrUserProvisioning) {
 		t.Fatalf("failed ResetPassword() error = %v, want ErrUserProvisioning", err)
 	}
 	if !secondRepository.users[0].MustChangePassword {
@@ -547,11 +538,11 @@ func TestUserServiceDisableRevokesSessionsAndIsIdempotent(t *testing.T) {
 	relationships := newUserRelationshipsFake()
 	revoker := &userSessionRevokerFake{}
 	service := newLifecycleUserService(t, repository, relationships, revoker)
-	user, err := service.Disable(context.Background(), authz.User("admin"), id)
+	user, err := service.Disable(context.Background(), authz.User(uuid.New()), id)
 	if err != nil || user.Status != "disabled" || revoker.calls != 1 {
 		t.Fatalf("Disable() = %+v, %v; revocations=%d", user, err, revoker.calls)
 	}
-	if _, err := service.Disable(context.Background(), authz.User("admin"), id); err != nil {
+	if _, err := service.Disable(context.Background(), authz.User(uuid.New()), id); err != nil {
 		t.Fatalf("idempotent Disable() error = %v", err)
 	}
 	if revoker.calls != 2 {
@@ -565,11 +556,11 @@ func TestUserServiceEnableRevokesSessionsBeforeReenabling(t *testing.T) {
 	relationships := newUserRelationshipsFake()
 	revoker := &userSessionRevokerFake{}
 	service := newLifecycleUserService(t, repository, relationships, revoker)
-	user, err := service.Enable(context.Background(), authz.User("admin"), id)
+	user, err := service.Enable(context.Background(), authz.User(uuid.New()), id)
 	if err != nil || user.Status != "active" || revoker.calls != 1 {
 		t.Fatalf("Enable() = %+v, %v; revocations=%d", user, err, revoker.calls)
 	}
-	if _, err := service.Enable(context.Background(), authz.User("admin"), id); err != nil {
+	if _, err := service.Enable(context.Background(), authz.User(uuid.New()), id); err != nil {
 		t.Fatalf("idempotent Enable() error = %v", err)
 	}
 	if revoker.calls != 1 {
@@ -583,17 +574,17 @@ func TestUserServiceRejectsChangesWhileDeletionIsInProgress(t *testing.T) {
 	relationships := newUserRelationshipsFake()
 	revoker := &userSessionRevokerFake{}
 	service := newLifecycleUserService(t, repository, relationships, revoker)
-	if _, err := service.Enable(t.Context(), authz.User("admin"), id); !errors.Is(err, ErrUserDeleting) {
+	if _, err := service.Enable(t.Context(), authz.User(uuid.New()), id); !errors.Is(err, ErrUserDeleting) {
 		t.Fatalf("Enable() = %v, want deletion conflict", err)
 	}
 	name := "Updated"
-	if _, err := service.UpdateDisplayName(t.Context(), authz.User("admin"), id, name); !errors.Is(err, ErrUserDeleting) {
+	if _, err := service.UpdateDisplayName(t.Context(), authz.User(uuid.New()), id, name); !errors.Is(err, ErrUserDeleting) {
 		t.Errorf("profile update during deletion = %v, want conflict", err)
 	}
-	if err := service.ResetPassword(t.Context(), authz.User("admin"), id, []byte(uuid.NewString())); !errors.Is(err, ErrUserDeleting) {
+	if err := service.ResetPassword(t.Context(), authz.User(uuid.New()), id, []byte(uuid.NewString())); !errors.Is(err, ErrUserDeleting) {
 		t.Errorf("password reset during deletion = %v, want conflict", err)
 	}
-	if _, err := service.Disable(t.Context(), authz.User("admin"), id); !errors.Is(err, ErrUserDeleting) {
+	if _, err := service.Disable(t.Context(), authz.User(uuid.New()), id); !errors.Is(err, ErrUserDeleting) {
 		t.Errorf("disable during deletion = %v, want conflict", err)
 	}
 	if repository.users[0].Status != db.IdentityStatusDeleting || revoker.calls != 0 {
@@ -607,7 +598,7 @@ func TestUserServiceEnableLeavesUserDisabledWhenSessionRevocationFails(t *testin
 	relationships := newUserRelationshipsFake()
 	revoker := &userSessionRevokerFake{err: db.ErrQuery}
 	service := newLifecycleUserService(t, repository, relationships, revoker)
-	if _, err := service.Enable(context.Background(), authz.User("admin"), id); !errors.Is(err, db.ErrQuery) {
+	if _, err := service.Enable(context.Background(), authz.User(uuid.New()), id); !errors.Is(err, db.ErrQuery) {
 		t.Fatalf("Enable() error = %v, want db.ErrQuery", err)
 	}
 	if repository.users[0].Status != "disabled" {
@@ -621,7 +612,7 @@ func TestUserServiceDisableLeavesUserDisabledWhenSessionRevocationFails(t *testi
 	relationships := newUserRelationshipsFake()
 	revoker := &userSessionRevokerFake{err: db.ErrQuery}
 	service := newLifecycleUserService(t, repository, relationships, revoker)
-	if _, err := service.Disable(context.Background(), authz.User("admin"), id); !errors.Is(err, db.ErrQuery) {
+	if _, err := service.Disable(context.Background(), authz.User(uuid.New()), id); !errors.Is(err, db.ErrQuery) {
 		t.Fatalf("Disable() error = %v, want db.ErrQuery", err)
 	}
 	if repository.users[0].Status != "disabled" {
@@ -635,26 +626,17 @@ func TestUserServiceDisableRetriesFailedRevocation(t *testing.T) {
 	relationships := newUserRelationshipsFake()
 	revoker := &userSessionRevokerFake{err: db.ErrQuery}
 	service := newLifecycleUserService(t, repository, relationships, revoker)
-	if _, err := service.Disable(t.Context(), authz.User("admin"), id); !errors.Is(err, db.ErrQuery) {
+	if _, err := service.Disable(t.Context(), authz.User(uuid.New()), id); !errors.Is(err, db.ErrQuery) {
 		t.Fatal("initial disable must report failed session cleanup")
 	}
 	revoker.err = nil
-	user, err := service.Disable(t.Context(), authz.User("admin"), id)
+	user, err := service.Disable(t.Context(), authz.User(uuid.New()), id)
 	if err != nil || user.Status != "disabled" {
 		t.Fatal("retry did not preserve the disabled identity")
 	}
 	if revoker.calls != 2 {
 		t.Fatalf("retry revocation calls = %d, want 2", revoker.calls)
 	}
-}
-
-func (r *userRepositoryFake) PrincipalEnabled(ctx context.Context, principal authz.Principal) (bool, error) {
-	id, err := uuid.Parse(principal.ID)
-	if err != nil {
-		return false, err
-	}
-	user, err := r.UserByID(ctx, id)
-	return user.Status == "active", err
 }
 
 func TestUserTextRejectsInvalidInput(t *testing.T) {
@@ -669,7 +651,7 @@ func TestUserTextRejectsInvalidInput(t *testing.T) {
 			repository := &userRepositoryFake{users: []db.UserRecord{{ID: id, Email: "person@example.test", NormalizedEmail: "person@example.test", DisplayName: "Person", IdentityProvider: "local", Status: "active"}}}
 			passwords := &userPasswordFake{}
 			service := newTestUserService(t, repository, passwords, userAuthorizerFake{})
-			actor, text := authz.User("administrator"), input.text
+			actor, text := authz.User(uuid.New()), input.text
 			var err error
 			switch input.operation {
 			case "create":
@@ -708,8 +690,4 @@ func TestAdministratorSignInRespectsConnectorBinding(t *testing.T) {
 			t.Errorf("sign-in availability for provider %q of kind %q = %v, want %v", test.connector, test.kind, got, test.want)
 		}
 	}
-}
-
-func (c *userAdministrationChecker) EffectiveZoneRole(context.Context, authz.Principal, string, authz.ZoneTarget) (authz.Relation, error) {
-	return "", nil
 }

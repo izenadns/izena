@@ -12,10 +12,7 @@ import (
 )
 
 func (h apiHandler) ListZones(ctx context.Context, request api.ListZonesRequestObject) (api.ListZonesResponseObject, error) {
-	principal, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
-	}
+	principal, _ := requestPrincipal(ctx)
 	var input connector.PageInput
 	if request.Params.Limit != nil {
 		input.Limit = *request.Params.Limit
@@ -35,19 +32,13 @@ func (h apiHandler) ListZones(ctx context.Context, request api.ListZonesRequestO
 	}
 	items := make([]api.Zone, 0, len(page.Items))
 	for _, value := range page.Items {
-		items = append(items, zoneResponse(dns.Zone{
-			ID: value.ID, Name: value.Name, Kind: value.Kind, Serial: value.Serial, Role: value.Role,
-			DNSSEC: value.DNSSEC, DNSSECUnavailable: value.DNSSECUnavailable,
-		}))
+		items = append(items, zoneResponse(value))
 	}
 	return api.ListZones200JSONResponse{Items: items, NextCursor: optionalStringPointer(page.NextCursor)}, nil
 }
 
 func (h apiHandler) CreateZone(ctx context.Context, request api.CreateZoneRequestObject) (api.CreateZoneResponseObject, error) {
-	principal, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
-	}
+	principal, _ := requestPrincipal(ctx)
 	if request.Body == nil {
 		return nil, problemError(400, "invalid_zone", "The zone request is invalid")
 	}
@@ -65,10 +56,7 @@ func (h apiHandler) CreateZone(ctx context.Context, request api.CreateZoneReques
 }
 
 func (h apiHandler) GetZone(ctx context.Context, request api.GetZoneRequestObject) (api.GetZoneResponseObject, error) {
-	principal, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
-	}
+	principal, _ := requestPrincipal(ctx)
 	value, err := h.zones.GetZone(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId)
 	if err != nil {
 		return nil, getZoneError(err)
@@ -77,10 +65,7 @@ func (h apiHandler) GetZone(ctx context.Context, request api.GetZoneRequestObjec
 }
 
 func (h apiHandler) GetZoneMetadata(ctx context.Context, request api.GetZoneMetadataRequestObject) (api.GetZoneMetadataResponseObject, error) {
-	principal, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
-	}
+	principal, _ := requestPrincipal(ctx)
 	zone, err := h.zones.GetZoneMetadata(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId)
 	if err != nil {
 		return nil, getZoneError(err)
@@ -96,10 +81,7 @@ func (h apiHandler) GetZoneMetadata(ctx context.Context, request api.GetZoneMeta
 }
 
 func (h apiHandler) UpdateZone(ctx context.Context, request api.UpdateZoneRequestObject) (api.UpdateZoneResponseObject, error) {
-	principal, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
-	}
+	principal, _ := requestPrincipal(ctx)
 	if request.Body == nil {
 		return nil, problemError(400, "invalid_zone", "The zone request is invalid")
 	}
@@ -113,10 +95,7 @@ func (h apiHandler) UpdateZone(ctx context.Context, request api.UpdateZoneReques
 }
 
 func (h apiHandler) DeleteZone(ctx context.Context, request api.DeleteZoneRequestObject) (api.DeleteZoneResponseObject, error) {
-	principal, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
-	}
+	principal, _ := requestPrincipal(ctx)
 	if err := h.zones.DeleteZone(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId); err != nil {
 		return nil, deleteZoneError(err)
 	}

@@ -1,126 +1,63 @@
 package dex
 
 import (
-	"encoding/json"
+	"context"
 	"errors"
+	"net/url"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
-	"github.com/dexidp/dex/server/tokens"
+	dexstorage "github.com/dexidp/dex/storage"
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/auth/session"
+	"golang.org/x/oauth2"
 )
 
-const claimsIssuer = "https://izena.example.test"
-
-func dexSubject(t *testing.T, userID, connectorID string) string {
-	t.Helper()
-	subject, err := tokens.GenSubject(userID, connectorID)
+func TestOIDCClientBindsCallbackToLoginNonce(t *testing.T) {
+	issuer := newMemoryIssuer(t)
+	if err := issuer.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = issuer.Close(context.Background()) })
+	grants := issuer.currentIssuer().server.Discovery().Construct(t.Context()).GrantTypes
+	if len(grants) != 2 || !slices.Contains(grants, "authorization_code") || !slices.Contains(grants, "client_credentials") {
+		t.Fatalf("unsupported grant configuration: %v", grants)
+	}
+	verifier := oauth2.GenerateVerifier()
+	loginURL, err := issuer.AuthorizationURL(t.Context(), "request-state", "request-nonce", verifier)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return subject
-}
-
-func TestExternalUpstreamUUIDIsNotALocalUserID(t *testing.T) {
-	var claims dexIdentityClaims
-	if err := json.Unmarshal([]byte(`{"email":"admin@example.test","federated_claims":{"connector_id":"corporate","user_id":"11111111-1111-1111-1111-111111111111"}}`), &claims); err != nil {
-		t.Fatal(err)
-	}
-	subject := dexSubject(t, claims.FederatedClaims.UserID, claims.FederatedClaims.ConnectorID)
-	identity, err := oidcIdentityFromClaims(claimsIssuer, subject, claims, map[string]string{"corporate": "oidc"})
+	login, err := url.Parse(loginURL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if identity.UserID != uuid.Nil {
-		t.Fatal("an external connector's UUID was interpreted as a pre-existing local user ID")
+	query := login.Query()
+	if login.Path != "/auth/local" || query.Get("nonce") != "request-nonce" || query.Get("code_challenge") != oauth2.S256ChallengeFromVerifier(verifier) {
+		t.Fatal("authorization request omitted the preferred provider, nonce, or PKCE challenge")
 	}
-	if identity.Issuer != claimsIssuer || identity.Subject != subject || identity.ConnectorID != "corporate" || identity.ProviderKind != "oidc" || identity.UpstreamID != "11111111-1111-1111-1111-111111111111" {
-		t.Fatal("verified issuer, subject or connector namespace was discarded")
-	}
-}
-
-func TestOIDCIdentityFromClaimsUsesFederatedUserID(t *testing.T) {
-	userID := uuid.New()
-	identity, err := oidcIdentityFromClaims(claimsIssuer, dexSubject(t, userID.String(), "local"), dexIdentityClaims{
-		Email:           "admin@example.test",
-		Name:            "Izena Admin",
-		FederatedClaims: &tokens.FederatedIDClaims{ConnectorID: "local", UserID: userID.String()},
-	}, nil)
-	if err != nil {
-		t.Fatalf("oidcIdentityFromClaims() error = %v", err)
-	}
-	if !identity.Valid() || identity.UserID != userID || identity.Email != "admin@example.test" || identity.DisplayName != "Izena Admin" {
-		t.Fatalf("identity = %+v, want user ID, email, and name from claims", identity)
-	}
-}
-
-func TestOIDCIdentityFromClaimsFallsBackToPreferredUsername(t *testing.T) {
-	userID := uuid.NewString()
-	identity, err := oidcIdentityFromClaims(claimsIssuer, dexSubject(t, userID, "local"), dexIdentityClaims{
-		DisplayName:     "admin@example.test",
-		FederatedClaims: &tokens.FederatedIDClaims{ConnectorID: "local", UserID: userID},
-	}, nil)
-	if err != nil {
-		t.Fatalf("oidcIdentityFromClaims() error = %v", err)
-	}
-	if identity.DisplayName != "admin@example.test" {
-		t.Fatalf("display name = %q, want preferred username", identity.DisplayName)
-	}
-}
-
-func TestOIDCIdentityFromClaimsRejectsMissingOrInvalidIdentityKeys(t *testing.T) {
-	tests := []struct {
-		issuer, subject string
-		federated       *tokens.FederatedIDClaims
-	}{
-		{},
-		{federated: &tokens.FederatedIDClaims{}},
-		{claimsIssuer, dexSubject(t, uuid.Nil.String(), "local"), &tokens.FederatedIDClaims{ConnectorID: "local", UserID: uuid.Nil.String()}},
-		{claimsIssuer, dexSubject(t, "not-a-uuid", "local"), &tokens.FederatedIDClaims{ConnectorID: "local", UserID: "not-a-uuid"}},
-		{claimsIssuer, "subject", &tokens.FederatedIDClaims{UserID: uuid.NewString()}},
-		{issuer: claimsIssuer, federated: &tokens.FederatedIDClaims{ConnectorID: "corporate", UserID: "upstream"}},
-		{subject: "subject", federated: &tokens.FederatedIDClaims{ConnectorID: "corporate", UserID: "upstream"}},
-		{claimsIssuer, "different-subject", &tokens.FederatedIDClaims{ConnectorID: "corporate", UserID: "upstream"}},
-		{claimsIssuer, dexSubject(t, "upstream", "unknown"), &tokens.FederatedIDClaims{ConnectorID: "unknown", UserID: "upstream"}},
-	}
-	for _, test := range tests {
-		value := dexIdentityClaims{FederatedClaims: test.federated}
-		if _, err := oidcIdentityFromClaims(test.issuer, test.subject, value, map[string]string{"corporate": "oidc"}); !errors.Is(err, session.ErrOIDCIdentity) {
-			t.Fatalf("oidcIdentityFromClaims(%+v) error = %v, want session.ErrOIDCIdentity", test, err)
+	store := issuer.currentIssuer().store
+	for _, nonce := range []string{"request-nonce", "another-login"} {
+		code, sessionID, userID := uuid.NewString(), uuid.NewString(), uuid.New()
+		if err := store.CreateAuthCode(t.Context(), dexstorage.AuthCode{
+			ID: code, SessionID: sessionID, ClientID: clientID, RedirectURI: issuer.issuerURL + "/auth/callback",
+			Nonce: query.Get("nonce"), Scopes: strings.Fields(query.Get("scope")), ConnectorID: "local",
+			Claims: dexstorage.Claims{UserID: userID.String(), Email: "user@example.test", EmailVerified: true},
+			Expiry: time.Now().Add(time.Minute), PKCE: dexstorage.PKCE{CodeChallenge: query.Get("code_challenge"), CodeChallengeMethod: query.Get("code_challenge_method")},
+		}); err != nil {
+			t.Fatal(err)
 		}
-	}
-}
-
-func TestExternalUpstreamSubjectsRemainOpaque(t *testing.T) {
-	for _, upstream := range []string{"directory:alice/123", " same subject ", "用戶", strings.Repeat("x", 1400)} {
-		for _, connector := range []string{"corporate", "directory"} {
-			subject := dexSubject(t, upstream, connector)
-			identity, err := oidcIdentityFromClaims(claimsIssuer, subject, dexIdentityClaims{
-				FederatedClaims: &tokens.FederatedIDClaims{ConnectorID: connector, UserID: upstream},
-			}, map[string]string{"corporate": "oidc", "directory": "ldap"})
-			if err != nil || identity.UserID != uuid.Nil || identity.UpstreamID != upstream || identity.ConnectorID != connector || identity.Subject != subject {
-				t.Fatal("external identity keys were rejected, conflated or normalized")
+		result, err := issuer.Exchange(t.Context(), code, verifier, nonce)
+		if nonce != query.Get("nonce") {
+			if !errors.Is(err, session.ErrLoginFailed) {
+				t.Fatal("callback accepted the wrong login nonce", err)
 			}
+			continue
 		}
-	}
-	for _, invalid := range []string{"", "line\nbreak", "null\x00byte", string([]byte{0xff}), strings.Repeat("x", 2049)} {
-		for field := range 4 {
-			issuer, subject := claimsIssuer, dexSubject(t, "upstream", "corporate")
-			claims := dexIdentityClaims{FederatedClaims: &tokens.FederatedIDClaims{ConnectorID: "corporate", UserID: "upstream"}}
-			switch field {
-			case 0:
-				issuer = invalid
-			case 1:
-				subject = invalid
-			case 2:
-				claims.FederatedClaims.ConnectorID = invalid
-			case 3:
-				claims.FederatedClaims.UserID = invalid
-			}
-			if _, err := oidcIdentityFromClaims(issuer, subject, claims, map[string]string{"corporate": "oidc"}); !errors.Is(err, session.ErrOIDCIdentity) {
-				t.Fatal("an invalid identity key was accepted")
-			}
+		if err != nil || result.SessionID != sessionID || result.Identity.AccountID != userID.String() || result.Identity.ProviderKind != "local" || !result.Identity.EmailVerified {
+			t.Fatal("callback did not map the verified Dex session and user", err)
 		}
 	}
 }

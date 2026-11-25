@@ -45,7 +45,7 @@ func TestConnectionDispatchesToItsStoredProvider(t *testing.T) {
 	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{})
 	service.registry = registry
 	ctx := t.Context()
-	actor, environment := authz.User(uuid.NewString()), uuid.New()
+	actor, environment := authz.User(uuid.New()), uuid.New()
 	created, err := service.Create(ctx, actor, environment, CreateInput{
 		Name: "Alternate",
 		Connection: ProviderConfiguration{

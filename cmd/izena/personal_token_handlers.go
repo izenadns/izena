@@ -4,21 +4,16 @@ import (
 	"context"
 	"errors"
 
-	"github.com/izenadns/izena/internal/db"
-
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/authz"
+	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/httpserver"
 	"github.com/izenadns/izena/internal/serviceaccount"
 )
 
 func (h apiHandler) ListPersonalTokens(ctx context.Context, _ api.ListPersonalTokensRequestObject) (api.ListPersonalTokensResponseObject, error) {
-	actor, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, httpserver.ErrAuthenticationRequired
-	}
-	values, err := h.personalTokens.List(ctx, actor)
+	values, err := h.personalTokens.List(ctx)
 	if err != nil {
 		return nil, personalTokenError(err)
 	}
@@ -34,35 +29,23 @@ func (h apiHandler) ListPersonalTokens(ctx context.Context, _ api.ListPersonalTo
 }
 
 func (h apiHandler) CreatePersonalToken(ctx context.Context, request api.CreatePersonalTokenRequestObject) (api.CreatePersonalTokenResponseObject, error) {
-	actor, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, httpserver.ErrAuthenticationRequired
-	}
 	if request.Body == nil {
 		return nil, serviceaccount.ErrInvalidAPIToken
 	}
-	grants := personalTokenGrants(request.Body.Grants)
-	value, err := h.personalTokens.Create(ctx, actor, request.Body.Name, grants)
+	value, err := h.personalTokens.Create(ctx, request.Body.Name, personalTokenGrants(request.Body.Grants))
 	if err != nil {
 		return nil, personalTokenError(err)
 	}
-	metadata, err := personalTokenResponse(value.PersonalToken)
-	if err != nil {
-		return nil, err
-	}
 	token, secret := string(value.Credential.AccessToken.Bytes()), string(value.Credential.ClientSecret.Bytes())
 	return api.CreatePersonalToken201JSONResponse{
-		Id: metadata.Id, UserId: metadata.UserId, Name: metadata.Name, CreatedAt: metadata.CreatedAt, Grants: metadata.Grants,
-		Token: &token, ClientId: value.Credential.ClientID, ClientSecret: &secret, TokenEndpoint: value.Credential.TokenEndpoint,
+		Id: value.Metadata.ID, UserId: value.Metadata.UserID, Name: value.Metadata.Name, CreatedAt: value.Metadata.CreatedAt,
+		Grants: append([]api.PersonalTokenGrant{}, request.Body.Grants...),
+		Token:  &token, ClientId: value.Credential.ClientID, ClientSecret: &secret, TokenEndpoint: value.Credential.TokenEndpoint,
 	}, nil
 }
 
 func (h apiHandler) DeletePersonalToken(ctx context.Context, request api.DeletePersonalTokenRequestObject) (api.DeletePersonalTokenResponseObject, error) {
-	actor, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, httpserver.ErrAuthenticationRequired
-	}
-	if err := h.personalTokens.Delete(ctx, actor, request.TokenId); err != nil {
+	if err := h.personalTokens.Delete(ctx, request.TokenId); err != nil {
 		return nil, personalTokenError(err)
 	}
 	return api.DeletePersonalToken204Response{}, nil
@@ -85,11 +68,7 @@ func (h apiHandler) EnablePersonalToken(ctx context.Context, request api.EnableP
 }
 
 func (h apiHandler) setPersonalTokenStatus(ctx context.Context, id uuid.UUID, enabled bool) (api.PersonalToken, error) {
-	actor, ok := requestPrincipal(ctx)
-	if !ok {
-		return api.PersonalToken{}, httpserver.ErrAuthenticationRequired
-	}
-	value, err := h.personalTokens.SetStatus(ctx, actor, id, enabled)
+	value, err := h.personalTokens.SetStatus(ctx, id, enabled)
 	if err != nil {
 		return api.PersonalToken{}, personalTokenError(err)
 	}
@@ -97,15 +76,11 @@ func (h apiHandler) setPersonalTokenStatus(ctx context.Context, id uuid.UUID, en
 }
 
 func (h apiHandler) ReplacePersonalTokenGrants(ctx context.Context, request api.ReplacePersonalTokenGrantsRequestObject) (api.ReplacePersonalTokenGrantsResponseObject, error) {
-	actor, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, httpserver.ErrAuthenticationRequired
-	}
 	if request.Body == nil {
 		return nil, serviceaccount.ErrInvalidAPIToken
 	}
 	grants := personalTokenGrants(request.Body.Grants)
-	value, err := h.personalTokens.ReplaceGrants(ctx, actor, request.TokenId, grants)
+	value, err := h.personalTokens.ReplaceGrants(ctx, request.TokenId, grants)
 	if err != nil {
 		return nil, personalTokenError(err)
 	}
@@ -116,43 +91,27 @@ func (h apiHandler) ReplacePersonalTokenGrants(ctx context.Context, request api.
 	return api.ReplacePersonalTokenGrants200JSONResponse(metadata), nil
 }
 
-func personalTokenGrants(values []api.PersonalTokenGrant) []authz.CredentialGrant {
-	grants := make([]authz.CredentialGrant, 0, len(values))
-	for _, grant := range values {
-		value := authz.CredentialGrant{EnvironmentID: grant.EnvironmentId.String(), Role: authz.Relation(grant.Role)}
-		if grant.ServerId != nil {
-			value.ServerID = grant.ServerId.String()
-		}
-		if grant.ZoneId != nil {
-			value.ZoneID = *grant.ZoneId
-		}
-		grants = append(grants, value)
+func personalTokenGrants(values []api.PersonalTokenGrant) []db.CredentialGrant {
+	grants := make([]db.CredentialGrant, len(values))
+	for i, grant := range values {
+		grants[i] = db.CredentialGrant{EnvironmentID: grant.EnvironmentId, ServerID: grant.ServerId, ZoneID: grant.ZoneId, Role: string(grant.Role)}
 	}
 	return grants
 }
 
-func personalTokenResponse(value serviceaccount.PersonalToken) (api.PersonalToken, error) {
-	grants := make([]api.PersonalTokenGrant, 0, len(value.Grants))
-	for _, grant := range value.Grants {
-		environment, err := uuid.Parse(grant.EnvironmentID)
-		if err != nil {
+func personalTokenResponse(record db.APITokenRecord) (api.PersonalToken, error) {
+	if record.Grants == nil {
+		return api.PersonalToken{}, httpserver.ErrOperationUnavailable
+	}
+	grants := make([]api.PersonalTokenGrant, len(record.Grants))
+	for i, grant := range record.Grants {
+		if grant.EnvironmentID == uuid.Nil || grant.ZoneID != nil && grant.ServerID == nil {
 			return api.PersonalToken{}, httpserver.ErrOperationUnavailable
 		}
-		item := api.PersonalTokenGrant{EnvironmentId: environment, Role: api.PersonalTokenGrantRole(grant.Role)}
-		if grant.ServerID != "" {
-			server, err := uuid.Parse(grant.ServerID)
-			if err != nil {
-				return api.PersonalToken{}, httpserver.ErrOperationUnavailable
-			}
-			item.ServerId = &server
-			if grant.ZoneID != "" {
-				item.ZoneId = &grant.ZoneID
-			}
-		}
-		grants = append(grants, item)
+		grants[i] = api.PersonalTokenGrant{EnvironmentId: grant.EnvironmentID, ServerId: grant.ServerID, ZoneId: grant.ZoneID, Role: api.PersonalTokenGrantRole(grant.Role)}
 	}
-	return api.PersonalToken{Id: value.Record.ID, UserId: value.Record.UserID, Name: value.Record.Name,
-		CreatedAt: value.Record.CreatedAt, Status: api.APITokenStatus(value.Record.Status), DisabledAt: value.Record.DisabledAt, Grants: grants}, nil
+	return api.PersonalToken{Id: record.ID, UserId: record.UserID, Name: record.Name,
+		CreatedAt: record.CreatedAt, Status: api.APITokenStatus(record.Status), DisabledAt: record.DisabledAt, Grants: grants}, nil
 }
 
 func personalTokenError(err error) error {

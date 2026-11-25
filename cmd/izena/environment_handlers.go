@@ -7,16 +7,12 @@ import (
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/authz"
-	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/environment"
 	openapi_types "github.com/oapi-codegen/runtime/types"
 )
 
 func (h apiHandler) ListEnvironments(ctx context.Context, request api.ListEnvironmentsRequestObject) (api.ListEnvironmentsResponseObject, error) {
-	principal, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
-	}
+	principal, _ := requestPrincipal(ctx)
 	search := ""
 	if request.Params.Search != nil {
 		search = *request.Params.Search
@@ -40,10 +36,7 @@ func (h apiHandler) ListEnvironments(ctx context.Context, request api.ListEnviro
 }
 
 func (h apiHandler) CreateEnvironment(ctx context.Context, request api.CreateEnvironmentRequestObject) (api.CreateEnvironmentResponseObject, error) {
-	principal, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
-	}
+	principal, _ := requestPrincipal(ctx)
 	if request.Body == nil {
 		return nil, problemError(400, "invalid_environment", "The environment request is invalid")
 	}
@@ -55,10 +48,7 @@ func (h apiHandler) CreateEnvironment(ctx context.Context, request api.CreateEnv
 }
 
 func (h apiHandler) GetEnvironment(ctx context.Context, request api.GetEnvironmentRequestObject) (api.GetEnvironmentResponseObject, error) {
-	principal, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
-	}
+	principal, _ := requestPrincipal(ctx)
 	value, err := h.environments.Get(ctx, principal, uuid.UUID(request.EnvironmentId))
 	if err != nil {
 		return nil, getEnvironmentError(err)
@@ -67,10 +57,7 @@ func (h apiHandler) GetEnvironment(ctx context.Context, request api.GetEnvironme
 }
 
 func (h apiHandler) UpdateEnvironment(ctx context.Context, request api.UpdateEnvironmentRequestObject) (api.UpdateEnvironmentResponseObject, error) {
-	principal, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
-	}
+	principal, _ := requestPrincipal(ctx)
 	if request.Body == nil {
 		return nil, problemError(400, "invalid_environment", "The environment request is invalid")
 	}
@@ -82,10 +69,7 @@ func (h apiHandler) UpdateEnvironment(ctx context.Context, request api.UpdateEnv
 }
 
 func (h apiHandler) DeleteEnvironment(ctx context.Context, request api.DeleteEnvironmentRequestObject) (api.DeleteEnvironmentResponseObject, error) {
-	principal, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
-	}
+	principal, _ := requestPrincipal(ctx)
 	if err := h.environments.Delete(ctx, principal, uuid.UUID(request.EnvironmentId)); err != nil {
 		return nil, deleteEnvironmentError(err)
 	}
@@ -153,7 +137,7 @@ func deleteEnvironmentError(err error) error {
 	switch {
 	case errors.Is(err, environment.ErrEnvironmentInput):
 		return problemError(404, "environment_not_found", "Environment not found")
-	case errors.Is(err, environment.ErrEnvironmentNotFound), errors.Is(err, db.ErrEnvironmentNotFound), errors.Is(err, authz.ErrNotFound):
+	case errors.Is(err, environment.ErrEnvironmentNotFound), errors.Is(err, authz.ErrNotFound):
 		return problemError(404, "environment_not_found", "Environment not found")
 	case errors.Is(err, environment.ErrEnvironmentDependencies):
 		return problemError(409, "environment_dependencies", "Remove dependent resources before deleting the environment")

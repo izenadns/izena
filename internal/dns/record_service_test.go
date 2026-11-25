@@ -14,7 +14,7 @@ import (
 
 func TestUpdateRecordUsesAuthorizedZoneAndAuditsOpaqueID(t *testing.T) {
 	const zoneID, recordID = "zone%2Fid", "record%2Fid"
-	actor, environmentID, serverID := authz.User(uuid.NewString()), uuid.New(), uuid.New()
+	actor, environmentID, serverID := authz.User(uuid.New()), uuid.New(), uuid.New()
 	input := connector.IndividualRecordInput{Name: "www.example.test.", Type: "a", TTL: 300, Content: "192.0.2.2"}
 	mutator := &recordUpdateFixture{update: func(zone, record string, value connector.IndividualRecordInput) connector.IndividualRecord {
 		if zone != zoneID || record != recordID || value.Type != "A" || value.Content != input.Content {
@@ -27,7 +27,7 @@ func TestUpdateRecordUsesAuthorizedZoneAndAuditsOpaqueID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	blocked, err := newTestService(fakeServerReader{mutator: mutator, err: authz.ErrForbidden}, Options{Audit: writer, Authorizer: allowDNSAuthorizer{}})
+	blocked, err := newTestService(fakeServerReader{mutator: mutator, err: authz.ErrForbidden}, Options{Audit: writer})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +35,7 @@ func TestUpdateRecordUsesAuthorizedZoneAndAuditsOpaqueID(t *testing.T) {
 		t.Fatalf("denied UpdateRecord() = %v, upstream calls = %d", err, mutator.calls)
 	}
 
-	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{Audit: writer, Authorizer: allowDNSAuthorizer{}})
+	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{Audit: writer})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -180,12 +180,18 @@ func (b sqliteBrowser) request(method, path string, payload any, csrf string, wa
 
 func (b sqliteBrowser) login(email, password string) {
 	b.t.Helper()
-	b.request(http.MethodPost, "/auth/login?initialize_browser_flow=create", nil, "", http.StatusNoContent)
+	b.request(http.MethodPost, "/auth/login", nil, "", http.StatusNoContent)
 	path := "/auth/login"
 	for range 12 {
+		if strings.HasPrefix(path, "/auth/callback?") {
+			b.request(http.MethodGet, "/api/v1/session", nil, "", http.StatusUnauthorized)
+		}
 		response := b.do(http.MethodGet, path, "", "", nil)
 		_ = response.Body.Close()
 		if response.StatusCode == http.StatusOK && strings.Contains(path, "/auth/local/login?") {
+			if policies := response.Header.Values("Content-Security-Policy"); len(policies) != 1 || !strings.Contains(policies[0], "base-uri 'none'") {
+				b.t.Fatal("password form did not receive Dex's content security policy")
+			}
 			form := url.Values{"login": {email}, "password": {password}}
 			response = b.do(http.MethodPost, path, "application/x-www-form-urlencoded", "", strings.NewReader(form.Encode()))
 			_ = response.Body.Close()

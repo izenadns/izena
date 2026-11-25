@@ -16,12 +16,15 @@ type allowEnvironmentChecker struct {
 	allowed bool
 }
 
-func (allowEnvironmentChecker) PrincipalEnabled(context.Context, authz.Principal) (bool, error) {
-	return true, nil
+func (allowEnvironmentChecker) AllowsBrowserPrincipal(context.Context, authz.Principal) bool {
+	return true
 }
 
-func (c allowEnvironmentChecker) Check(context.Context, authz.Principal, authz.Relation, authz.Resource) (bool, error) {
-	return c.allowed, nil
+func (c allowEnvironmentChecker) ResourceRole(_ context.Context, _ authz.Principal, _ authz.Resource, roles ...authz.Relation) (authz.Relation, error) {
+	if c.allowed && len(roles) != 0 {
+		return roles[0], nil
+	}
+	return "", nil
 }
 
 func TestListUsesStableCursorWithoutDuplicates(t *testing.T) {
@@ -32,7 +35,7 @@ func TestListUsesStableCursorWithoutDuplicates(t *testing.T) {
 		{ID: uuid.New(), EnvironmentID: &environmentID, ActorKind: "user", Action: string(ActionEnvironmentUpdate), ResourceType: "environment", Status: "succeeded", RequestID: uuid.NewString(), CreatedAt: now.Add(-time.Second)},
 	}}
 	store.environment = map[uuid.UUID]db.EnvironmentRecord{environmentID: {ID: environmentID}}
-	authorizer, err := authz.NewRequestAuthorizer(allowEnvironmentChecker{allowed: true}, allowEnvironmentChecker{}, unavailableTestCredential, nil)
+	authorizer, err := authz.NewRequestAuthorizer(allowEnvironmentChecker{allowed: true}.ResourceRole, allowEnvironmentChecker{}.AllowsBrowserPrincipal, unavailableTestCredential, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,11 +43,11 @@ func TestListUsesStableCursorWithoutDuplicates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	first, err := service.List(context.Background(), authz.User(uuid.NewString()), environmentID, Filter{Limit: 1})
+	first, err := service.List(context.Background(), authz.User(uuid.New()), environmentID, Filter{Limit: 1})
 	if err != nil || len(first.Items) != 1 || first.NextCursor == "" {
 		t.Fatalf("first page = %#v, %v", first, err)
 	}
-	second, err := service.List(context.Background(), authz.User(uuid.NewString()), environmentID, Filter{Limit: 1, Cursor: first.NextCursor})
+	second, err := service.List(context.Background(), authz.User(uuid.New()), environmentID, Filter{Limit: 1, Cursor: first.NextCursor})
 	if err != nil || len(second.Items) != 1 || second.Items[0].ID == first.Items[0].ID || second.NextCursor != "" {
 		t.Fatalf("second page = %#v, %v", second, err)
 	}
@@ -54,7 +57,7 @@ func TestListPassesBoundedSearchToStore(t *testing.T) {
 	environmentID := uuid.New()
 	store := &orderedAuditStore{}
 	store.environment = map[uuid.UUID]db.EnvironmentRecord{environmentID: {ID: environmentID}}
-	authorizer, err := authz.NewRequestAuthorizer(allowEnvironmentChecker{allowed: true}, allowEnvironmentChecker{}, unavailableTestCredential, nil)
+	authorizer, err := authz.NewRequestAuthorizer(allowEnvironmentChecker{allowed: true}.ResourceRole, allowEnvironmentChecker{}.AllowsBrowserPrincipal, unavailableTestCredential, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +65,7 @@ func TestListPassesBoundedSearchToStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.List(context.Background(), authz.User(uuid.NewString()), environmentID, Filter{Limit: 10, Query: strings.Repeat("界", 200), ZoneID: strings.Repeat("界", 255)}); err != nil {
+	if _, err := service.List(context.Background(), authz.User(uuid.New()), environmentID, Filter{Limit: 10, Query: strings.Repeat("界", 200), ZoneID: strings.Repeat("界", 255)}); err != nil {
 		t.Fatal(err)
 	}
 	if store.lastFilter == nil || store.lastFilter.Query != strings.Repeat("界", 200) || store.lastFilter.ZoneID != strings.Repeat("界", 255) {
@@ -72,7 +75,7 @@ func TestListPassesBoundedSearchToStore(t *testing.T) {
 
 func TestListDeniesCrossEnvironmentBeforeReadingEvents(t *testing.T) {
 	store := &orderedAuditStore{events: []db.AuditEventRecord{{ID: uuid.New()}}}
-	authorizer, err := authz.NewRequestAuthorizer(allowEnvironmentChecker{allowed: false}, allowEnvironmentChecker{}, unavailableTestCredential, nil)
+	authorizer, err := authz.NewRequestAuthorizer(allowEnvironmentChecker{allowed: false}.ResourceRole, allowEnvironmentChecker{}.AllowsBrowserPrincipal, unavailableTestCredential, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +83,7 @@ func TestListDeniesCrossEnvironmentBeforeReadingEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = service.List(context.Background(), authz.User(uuid.NewString()), uuid.New(), Filter{Limit: 10})
+	_, err = service.List(context.Background(), authz.User(uuid.New()), uuid.New(), Filter{Limit: 10})
 	if !errors.Is(err, authz.ErrForbidden) || store.reads != 0 {
 		t.Fatalf("cross-environment list = %v, store reads = %d", err, store.reads)
 	}
@@ -88,7 +91,7 @@ func TestListDeniesCrossEnvironmentBeforeReadingEvents(t *testing.T) {
 
 func TestListSystemRequiresSystemAuthorizationAndUsesGlobalFilter(t *testing.T) {
 	store := &orderedAuditStore{events: []db.AuditEventRecord{{ID: uuid.New()}, {ID: uuid.New()}}}
-	authorizer, err := authz.NewRequestAuthorizer(allowEnvironmentChecker{allowed: true}, allowEnvironmentChecker{}, unavailableTestCredential, nil)
+	authorizer, err := authz.NewRequestAuthorizer(allowEnvironmentChecker{allowed: true}.ResourceRole, allowEnvironmentChecker{}.AllowsBrowserPrincipal, unavailableTestCredential, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +99,7 @@ func TestListSystemRequiresSystemAuthorizationAndUsesGlobalFilter(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	page, err := service.ListSystem(context.Background(), authz.User(uuid.NewString()), Filter{Limit: 10})
+	page, err := service.ListSystem(context.Background(), authz.User(uuid.New()), Filter{Limit: 10})
 	if err != nil || len(page.Items) != 2 {
 		t.Fatalf("system page = %#v, %v; want both events", page, err)
 	}
@@ -105,7 +108,7 @@ func TestListSystemRequiresSystemAuthorizationAndUsesGlobalFilter(t *testing.T) 
 	}
 
 	deniedStore := &orderedAuditStore{events: store.events}
-	deniedAuthorizer, err := authz.NewRequestAuthorizer(allowEnvironmentChecker{allowed: false}, allowEnvironmentChecker{}, unavailableTestCredential, nil)
+	deniedAuthorizer, err := authz.NewRequestAuthorizer(allowEnvironmentChecker{allowed: false}.ResourceRole, allowEnvironmentChecker{}.AllowsBrowserPrincipal, unavailableTestCredential, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,14 +116,14 @@ func TestListSystemRequiresSystemAuthorizationAndUsesGlobalFilter(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := deniedService.ListSystem(context.Background(), authz.User(uuid.NewString()), Filter{Limit: 10}); !errors.Is(err, authz.ErrForbidden) || deniedStore.reads != 0 {
+	if _, err := deniedService.ListSystem(context.Background(), authz.User(uuid.New()), Filter{Limit: 10}); !errors.Is(err, authz.ErrForbidden) || deniedStore.reads != 0 {
 		t.Fatalf("denied system list = %v, store reads = %d; want forbidden before read", err, deniedStore.reads)
 	}
 }
 
 func TestListRejectsInvalidFiltersBeforeReadingStore(t *testing.T) {
 	store := &orderedAuditStore{}
-	authorizer, err := authz.NewRequestAuthorizer(allowEnvironmentChecker{allowed: true}, allowEnvironmentChecker{}, unavailableTestCredential, nil)
+	authorizer, err := authz.NewRequestAuthorizer(allowEnvironmentChecker{allowed: true}.ResourceRole, allowEnvironmentChecker{}.AllowsBrowserPrincipal, unavailableTestCredential, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +140,7 @@ func TestListRejectsInvalidFiltersBeforeReadingStore(t *testing.T) {
 		"invalid utf8":  {ZoneID: string([]byte{0xff})},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, err := service.ListSystem(context.Background(), authz.User(uuid.NewString()), filter)
+			_, err := service.ListSystem(context.Background(), authz.User(uuid.New()), filter)
 			if !errors.Is(err, ErrInvalidEvent) {
 				t.Fatalf("ListSystem() error = %v, want ErrInvalidEvent", err)
 			}
@@ -157,7 +160,7 @@ func TestListSuppressesMalformedErrorCode(t *testing.T) {
 		ErrorCode: &malformed, CreatedAt: time.Now().UTC(),
 	}}}
 	store.environment = map[uuid.UUID]db.EnvironmentRecord{environmentID: {ID: environmentID}}
-	authorizer, err := authz.NewRequestAuthorizer(allowEnvironmentChecker{allowed: true}, allowEnvironmentChecker{}, unavailableTestCredential, nil)
+	authorizer, err := authz.NewRequestAuthorizer(allowEnvironmentChecker{allowed: true}.ResourceRole, allowEnvironmentChecker{}.AllowsBrowserPrincipal, unavailableTestCredential, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,7 +168,7 @@ func TestListSuppressesMalformedErrorCode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	page, err := service.List(context.Background(), authz.User(uuid.NewString()), environmentID, Filter{Limit: 1})
+	page, err := service.List(context.Background(), authz.User(uuid.New()), environmentID, Filter{Limit: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,18 +225,10 @@ func (s *orderedAuditStore) ListAuditEvents(_ context.Context, filter db.AuditEv
 	return result, nil
 }
 
-func (c allowEnvironmentChecker) CheckZone(context.Context, authz.Principal, authz.Relation, string, authz.ZoneTarget) (bool, error) {
-	return c.allowed, nil
-}
-
-func unavailableTestCredential(context.Context, uuid.UUID) (db.APITokenRecord, error) {
+func unavailableTestCredential(context.Context, uuid.UUID, bool) (db.APITokenRecord, error) {
 	return db.APITokenRecord{}, authz.ErrAuthorizationStore
 }
 
 func (c allowEnvironmentChecker) PrincipalEligibleForRetention(ctx context.Context, p authz.Principal) (bool, error) {
-	return c.PrincipalEnabled(ctx, p)
-}
-
-func (c allowEnvironmentChecker) EffectiveZoneRole(context.Context, authz.Principal, string, authz.ZoneTarget) (authz.Relation, error) {
-	return "", nil
+	return c.AllowsBrowserPrincipal(ctx, p), nil
 }

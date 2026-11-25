@@ -8,7 +8,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/authz"
-	"github.com/izenadns/izena/internal/db"
 )
 
 var (
@@ -16,46 +15,21 @@ var (
 	ErrBearerUnavailable    = errors.New("bearer authentication unavailable")
 )
 
-type bearerStore interface {
-	ActiveAPIToken(context.Context, uuid.UUID) (db.APITokenRecord, error)
-}
-
 type bearerAuthority interface {
 	// MachineTokenID distinguishes rejected credentials from authority failures.
 	MachineTokenID(context.Context, string) (uuid.UUID, error)
 }
 
 type BearerAuthenticator struct {
-	store     bearerStore
-	authority bearerAuthority
+	authorizer *authz.RequestAuthorizer
+	authority  bearerAuthority
 }
 
-func NewBearerAuthenticator(store bearerStore, authority bearerAuthority) (*BearerAuthenticator, error) {
-	if store == nil || authority == nil {
+func NewBearerAuthenticator(authorizer *authz.RequestAuthorizer, authority bearerAuthority) (*BearerAuthenticator, error) {
+	if authorizer == nil || authority == nil {
 		return nil, ErrBearerAuthentication
 	}
-	return &BearerAuthenticator{store: store, authority: authority}, nil
-}
-
-// authenticate resolves a validated machine or personal credential.
-// Known credential rejections collapse to ErrBearerAuthentication; dependency
-// failures return ErrBearerUnavailable without exposing their diagnostics.
-func (a *BearerAuthenticator) authenticate(ctx context.Context, raw string) (db.APITokenRecord, error) {
-	tokenID, err := a.authority.MachineTokenID(ctx, raw)
-	if err != nil {
-		if errors.Is(err, ErrBearerAuthentication) {
-			return db.APITokenRecord{}, ErrBearerAuthentication
-		}
-		return db.APITokenRecord{}, ErrBearerUnavailable
-	}
-	token, err := a.store.ActiveAPIToken(ctx, tokenID)
-	if err != nil {
-		if errors.Is(err, db.ErrAPITokenNotFound) {
-			return db.APITokenRecord{}, ErrBearerAuthentication
-		}
-		return db.APITokenRecord{}, ErrBearerUnavailable
-	}
-	return token, nil
+	return &BearerAuthenticator{authorizer: authorizer, authority: authority}, nil
 }
 
 func (a *BearerAuthenticator) AuthenticateRequest(r *http.Request) (context.Context, authz.Principal, error) {
@@ -71,16 +45,19 @@ func (a *BearerAuthenticator) AuthenticateRequest(r *http.Request) (context.Cont
 		return nil, authz.Principal{}, ErrBearerAuthentication
 	}
 	ctx := r.Context()
-	token, err := a.authenticate(ctx, fields[1])
-	if err != nil {
-		return nil, authz.Principal{}, err
+	id, err := a.authority.MachineTokenID(ctx, fields[1])
+	switch {
+	case errors.Is(err, ErrBearerAuthentication):
+		return nil, authz.Principal{}, ErrBearerAuthentication
+	case err != nil:
+		return nil, authz.Principal{}, ErrBearerUnavailable
 	}
-	if r.Method == http.MethodGet || r.Method == http.MethodHead {
-		ctx, principal, err := authz.WithReadCredential(ctx, token)
-		if err != nil {
-			return nil, authz.Principal{}, ErrBearerUnavailable
-		}
-		return ctx, principal, nil
+	ctx, principal, err := a.authorizer.ResolveBearerCredential(ctx, id, r.Method == http.MethodGet || r.Method == http.MethodHead)
+	switch {
+	case errors.Is(err, authz.ErrForbidden):
+		return nil, authz.Principal{}, ErrBearerAuthentication
+	case err != nil:
+		return nil, authz.Principal{}, ErrBearerUnavailable
 	}
-	return ctx, authz.CredentialPrincipal(token), nil
+	return ctx, principal, nil
 }

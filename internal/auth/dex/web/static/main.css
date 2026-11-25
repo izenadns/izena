@@ -50,21 +50,29 @@ button:disabled {
 
 .dex-btn {
   display: inline-flex;
-  min-height: 2.75rem;
+  height: 30px;
+  flex-shrink: 0;
   align-items: center;
   justify-content: center;
-  border: 0;
+  border: 1px solid transparent;
   border-radius: 0;
-  padding: 0.65rem 1rem;
-  font-size: 0.8125rem;
+  padding: 0 0.7rem;
+  font-size: 11px;
   font-weight: 600;
-  line-height: 1.2;
-  letter-spacing: 0.01em;
+  line-height: 1.5;
+  letter-spacing: 0.08em;
   text-align: center;
+  text-decoration: none;
+  text-transform: uppercase;
+  white-space: nowrap;
   transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 
-.dex-btn:focus-visible,
+.dex-btn:focus-visible {
+  outline: 2px solid var(--primary-deep);
+  outline-offset: 2px;
+}
+
 a:focus-visible,
 input:focus-visible {
   outline: 2px solid var(--chrome-accent);
@@ -72,6 +80,8 @@ input:focus-visible {
 }
 
 .dex-btn:disabled {
+  pointer-events: none;
+  cursor: wait;
   opacity: 0.55;
 }
 

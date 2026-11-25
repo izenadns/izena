@@ -1,10 +1,12 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"maps"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,11 +19,11 @@ import (
 )
 
 var (
-	ErrServerNotFound   = errors.New("DNS server not found")
-	ErrServerConflict   = errors.New("DNS server conflicts with existing state")
+	ErrServerNotFound   = db.ErrServerNotFound
+	ErrServerConflict   = db.ErrServerConflict
 	ErrServerInput      = errors.New("invalid DNS server input")
 	ErrServerCredential = errors.New("DNS server credential is unavailable")
-	ErrServerChanged    = errors.New("DNS server changed while update was running")
+	ErrServerChanged    = db.ErrServerChanged
 )
 
 const (
@@ -63,9 +65,9 @@ type ServerPage struct {
 // Zone pairs live DNS state with the authority used to include it in a
 // server's zone collection.
 type Zone struct {
-	Records []connector.IndividualRecord
 	connector.Zone
-	Role authz.Relation
+	Role    authz.Relation
+	Records []connector.IndividualRecord
 }
 
 type CreateInput struct {
@@ -87,17 +89,16 @@ type TestResult struct {
 }
 
 type serverRelationships interface {
-	DeleteServerZoneGrants(context.Context, string, string) (bool, error)
-	ListPrincipalScopedGrants(context.Context, authz.Principal, string) ([]authz.ScopedRole, error)
-	EnvironmentRoles(context.Context, authz.Principal, []string) (map[string]authz.Relation, error)
+	DeleteResourceGrants(context.Context, ...authz.Resource) (bool, error)
+	ListEnvironmentPaths(context.Context, authz.Principal, uuid.UUID, ...authz.Relation) (map[authz.Resource]authz.Relation, error)
+	ResourceRole(context.Context, authz.Principal, authz.Resource, ...authz.Relation) (authz.Relation, error)
 }
 
 type authorizer interface {
 	Admit(context.Context, authz.Principal) (context.Context, error)
-	Authorize(context.Context, authz.Principal, authz.Permission, authz.Resource) error
-	AuthorizeHidden(context.Context, authz.Principal, authz.Permission, authz.Resource) error
-	AuthorizeZone(context.Context, authz.Principal, authz.Permission, string, authz.ZoneTarget) error
-	AuthorizeZoneRead(context.Context, authz.Principal, string, authz.ZoneTarget) (authz.Relation, error)
+	Authorize(context.Context, authz.Principal, authz.Relation, authz.Resource) error
+	AuthorizeHidden(context.Context, authz.Principal, authz.Relation, authz.Resource) error
+	AuthorizeZoneRead(context.Context, authz.Principal, uuid.UUID, authz.ZoneTarget) (authz.Relation, error)
 }
 
 type Service struct {
@@ -119,51 +120,6 @@ func NewService(store Store, authorizer authorizer, relationships serverRelation
 	}, nil
 }
 
-// ZoneTargetsExist validates selected-zone grants against live DNS on only
-// the submitted servers. The caller holds the shared membership mutation lock.
-func (s *Service) ZoneTargetsExist(ctx context.Context, environmentID uuid.UUID, targets []authz.ZoneTarget) (bool, error) {
-	if environmentID == uuid.Nil || len(targets) == 0 || len(targets) > 100 {
-		return false, ErrServerInput
-	}
-	byServer := make(map[uuid.UUID]map[string]struct{})
-	serverIDs := make([]uuid.UUID, 0)
-	for _, target := range targets {
-		serverID, err := uuid.Parse(target.ServerID)
-		if err != nil || serverID == uuid.Nil || !target.Valid() {
-			return false, ErrServerInput
-		}
-		if byServer[serverID] == nil {
-			byServer[serverID] = make(map[string]struct{})
-			serverIDs = append(serverIDs, serverID)
-		}
-		byServer[serverID][target.ZoneID] = struct{}{}
-	}
-	for _, serverID := range serverIDs {
-		record, err := s.store.ServerByID(ctx, serverID)
-		if errors.Is(err, db.ErrServerNotFound) {
-			return false, nil
-		}
-		if err != nil {
-			return false, err
-		}
-		if record.EnvironmentID != environmentID {
-			return false, nil
-		}
-		client, err := s.clientFromRecord(record)
-		if err != nil {
-			return false, err
-		}
-		for zoneID := range byServer[serverID] {
-			if err := client.CheckZoneExists(ctx, zoneID); errors.Is(err, connector.ErrNotFound) {
-				return false, nil
-			} else if err != nil {
-				return false, err
-			}
-		}
-	}
-	return true, nil
-}
-
 func (s *Service) Create(ctx context.Context, actor authz.Principal, environmentID uuid.UUID, input CreateInput) (Server, error) {
 	if environmentID == uuid.Nil {
 		return Server{}, ErrServerInput
@@ -172,7 +128,9 @@ func (s *Service) Create(ctx context.Context, actor authz.Principal, environment
 	if !validConnectionName(name) {
 		return Server{}, ErrServerInput
 	}
-	if err := s.authorizeCreate(ctx, actor, environmentID); err != nil {
+	if err := s.locker.Lock(ctx, func(ctx context.Context) error {
+		return s.authorizeCreate(ctx, actor, environmentID)
+	}); err != nil {
 		return Server{}, err
 	}
 	provider := s.registry.provider(input.Connection.Provider)
@@ -211,7 +169,7 @@ func (s *Service) Create(ctx context.Context, actor authz.Principal, environment
 }
 
 func (s *Service) authorizeCreate(ctx context.Context, actor authz.Principal, environmentID uuid.UUID) error {
-	if err := s.authorizer.Authorize(ctx, actor, authz.PermissionManageEnvironment, authz.Environment(environmentID.String())); err != nil {
+	if err := s.authorizer.Authorize(ctx, actor, authz.RelationAdmin, authz.Environment(environmentID)); err != nil {
 		return err
 	}
 	_, err := s.store.EnvironmentByID(ctx, environmentID)
@@ -220,9 +178,6 @@ func (s *Service) authorizeCreate(ctx context.Context, actor authz.Principal, en
 
 func (s *Service) insert(ctx context.Context, record db.ServerRecord) (Server, error) {
 	record, err := s.store.CreateServer(ctx, record)
-	if errors.Is(err, db.ErrServerConflict) {
-		return Server{}, ErrServerConflict
-	}
 	if err != nil {
 		return Server{}, err
 	}
@@ -239,67 +194,39 @@ func (s *Service) List(ctx context.Context, actor authz.Principal, environmentID
 	if limit < 1 || limit > maxServerPageSize || offset < 0 || offset > math.MaxInt32 {
 		return ServerPage{}, ErrServerInput
 	}
-	scope, err := s.readScope(ctx, actor, environmentID)
+	scope, err := s.readScope(ctx, actor, authz.Environment(environmentID), false)
 	if err != nil {
 		return ServerPage{}, err
 	}
-	if !scope.environmentVisible() {
+	allowedIDs := slices.Collect(maps.Keys(scope.servers))
+	if scope.role == "" && len(allowedIDs) == 0 {
 		return ServerPage{}, authz.ErrNotFound
 	}
-	if _, err := s.store.EnvironmentByID(ctx, environmentID); err != nil {
-		return ServerPage{}, err
-	}
-	var allowedIDs []uuid.UUID
-	if scope.environmentRole == "" {
-		allowedIDs = make([]uuid.UUID, 0, len(scope.servers))
-		for serverID := range scope.servers {
-			id, err := uuid.Parse(serverID)
-			if err != nil || id == uuid.Nil || id.String() != serverID {
-				return ServerPage{}, authz.ErrAuthorizationStore
-			}
-			allowedIDs = append(allowedIDs, id)
-		}
-	}
 	records, total, err := s.store.ListServersByEnvironment(ctx, environmentID, allowedIDs, limit, offset)
-	if err != nil {
-		return ServerPage{}, err
+	// A nonempty collection proves a live parent through the server foreign key.
+	if allowedIDs == nil && (total == 0 || err != nil) {
+		_, parentErr := s.store.EnvironmentByID(ctx, environmentID)
+		err = cmp.Or(parentErr, err)
+	}
+	if err != nil || allowedIDs != nil && total == 0 {
+		return ServerPage{}, cmp.Or(err, authz.ErrNotFound)
 	}
 	page := ServerPage{Items: make([]Server, 0, len(records)), Total: total, Limit: limit, Offset: offset}
 	for _, record := range records {
-		id := record.ID.String()
-		if record.EnvironmentID != environmentID || !scope.serverVisible(id) {
-			return ServerPage{}, authz.ErrAuthorizationStore
-		}
 		value := s.serverFromRecord(record)
-		value.Role = scope.serverRole(id)
+		value.Role = scope.serverRole(record.ID)
 		page.Items = append(page.Items, value)
 	}
 	return page, nil
 }
 
 func (s *Service) Get(ctx context.Context, actor authz.Principal, environmentID, id uuid.UUID) (Server, error) {
-	if environmentID == uuid.Nil || id == uuid.Nil {
-		return Server{}, ErrServerInput
-	}
-	scope, err := s.readScope(ctx, actor, environmentID)
+	record, scope, err := s.readServer(ctx, actor, environmentID, id, false)
 	if err != nil {
 		return Server{}, err
-	}
-	if !scope.serverVisible(id.String()) {
-		return Server{}, authz.ErrNotFound
-	}
-	record, err := s.store.ServerByID(ctx, id)
-	if errors.Is(err, db.ErrServerNotFound) {
-		return Server{}, ErrServerNotFound
-	}
-	if err != nil {
-		return Server{}, err
-	}
-	if record.EnvironmentID != environmentID {
-		return Server{}, ErrServerNotFound
 	}
 	value := s.serverFromRecord(record)
-	value.Role = scope.serverRole(id.String())
+	value.Role = scope.serverRole(record.ID)
 	return value, nil
 }
 
@@ -317,18 +244,9 @@ func (s *Service) Update(ctx context.Context, actor authz.Principal, environment
 }
 
 func (s *Service) updateLocked(ctx context.Context, actor authz.Principal, environmentID, id uuid.UUID, input UpdateInput) (Server, error) {
-	if err := s.authorizer.AuthorizeHidden(ctx, actor, authz.PermissionManageServer, authz.Server(id.String())); err != nil {
-		return Server{}, err
-	}
-	record, err := s.store.ServerByID(ctx, id)
-	if errors.Is(err, db.ErrServerNotFound) {
-		return Server{}, ErrServerNotFound
-	}
+	record, err := s.authorizedRecord(ctx, actor, authz.RelationAdmin, environmentID, id)
 	if err != nil {
 		return Server{}, err
-	}
-	if record.EnvironmentID != environmentID {
-		return Server{}, ErrServerNotFound
 	}
 	expectedConfigurationUpdatedAt := record.ConfigurationUpdatedAt
 	expectedUpdatedAt := record.UpdatedAt
@@ -352,15 +270,6 @@ func (s *Service) updateLocked(ctx context.Context, actor authz.Principal, envir
 		updated, err = s.store.UpdateServerName(ctx, record)
 	default:
 		return s.serverFromRecord(record), nil
-	}
-	if errors.Is(err, db.ErrServerConflict) {
-		return Server{}, ErrServerConflict
-	}
-	if errors.Is(err, db.ErrServerNotFound) {
-		return Server{}, ErrServerNotFound
-	}
-	if errors.Is(err, db.ErrServerChanged) {
-		return Server{}, ErrServerChanged
 	}
 	if err != nil {
 		return Server{}, err
@@ -409,18 +318,13 @@ func (s *Service) Test(ctx context.Context, actor authz.Principal, environmentID
 	if environmentID == uuid.Nil || id == uuid.Nil {
 		return TestResult{}, ErrServerInput
 	}
-	if err := s.authorizer.AuthorizeHidden(ctx, actor, authz.PermissionManageServer, authz.Server(id.String())); err != nil {
+	var record db.ServerRecord
+	if err := s.locker.Lock(ctx, func(ctx context.Context) error {
+		var err error
+		record, err = s.authorizedRecord(ctx, actor, authz.RelationAdmin, environmentID, id)
+		return err
+	}); err != nil {
 		return TestResult{}, err
-	}
-	record, err := s.store.ServerByID(ctx, id)
-	if errors.Is(err, db.ErrServerNotFound) {
-		return TestResult{}, ErrServerNotFound
-	}
-	if err != nil {
-		return TestResult{}, err
-	}
-	if record.EnvironmentID != environmentID {
-		return TestResult{}, ErrServerNotFound
 	}
 	credentials, err := s.decryptConnectionSecrets(record)
 	if err != nil {
@@ -472,19 +376,18 @@ func (s *Service) detach(ctx context.Context, actor authz.Principal, environment
 	if err != nil && !missing {
 		return err
 	}
+	if !missing && (record.EnvironmentID != environmentID || record.ID != id) {
+		return ErrServerNotFound
+	}
+	resource := authz.Server(environmentID, id)
+	authorize := resource
 	if missing {
 		// Server permissions require a live registration. An environment
 		// administrator can finish cleanup scoped to this environment and ID.
-		if err := s.authorizer.AuthorizeHidden(ctx, actor, authz.PermissionManageEnvironment, authz.Environment(environmentID.String())); err != nil {
-			return err
-		}
-	} else {
-		if record.EnvironmentID != environmentID {
-			return ErrServerNotFound
-		}
-		if err := s.authorizer.AuthorizeHidden(ctx, actor, authz.PermissionManageServer, authz.Server(id.String())); err != nil {
-			return err
-		}
+		authorize = authz.Environment(resource.EnvironmentID)
+	}
+	if err := s.authorizer.AuthorizeHidden(ctx, actor, authz.RelationAdmin, authorize); err != nil {
+		return err
 	}
 	if !missing {
 		deleteErr := s.store.DeleteServer(ctx, environmentID, id)
@@ -492,7 +395,7 @@ func (s *Service) detach(ctx context.Context, actor authz.Principal, environment
 			return deleteErr
 		}
 	}
-	removed, err := s.relationships.DeleteServerZoneGrants(ctx, environmentID.String(), id.String())
+	removed, err := s.relationships.DeleteResourceGrants(ctx, resource)
 	if err == nil && missing && !removed {
 		return ErrServerNotFound
 	}
@@ -515,18 +418,12 @@ func (s *Service) persistTestResultAt(ctx context.Context, record db.ServerRecor
 			return TestResult{}, nil
 		}
 		current, loadErr := s.store.ServerByID(ctx, record.ID)
-		if errors.Is(loadErr, db.ErrServerNotFound) {
-			return TestResult{}, ErrServerNotFound
-		}
 		if loadErr != nil {
 			return TestResult{}, loadErr
 		}
 		code := "configuration_changed"
 		detail := "The server configuration changed while the connection test was running"
 		return TestResult{Status: "failed", Code: &code, Detail: &detail, DaemonType: cloneString(current.DiscoveredDaemonType), Version: cloneString(current.DiscoveredVersion)}, nil
-	}
-	if errors.Is(err, db.ErrServerNotFound) {
-		return TestResult{}, ErrServerNotFound
 	}
 	if err != nil {
 		return TestResult{}, err
@@ -629,83 +526,63 @@ func cloneTime(value *time.Time) *time.Time {
 // readScope resolves effective model decisions for hierarchy visibility and
 // zone collection reads. Mutations authorize their resource separately.
 type readScope struct {
-	environmentRole authz.Relation
-	servers         map[string]serverReadScope
+	environmentID uuid.UUID
+	role          authz.Relation
+	servers       map[uuid.UUID]struct{}
+	roles         map[authz.Resource]authz.Relation
 }
 
-type serverReadScope struct {
-	role  authz.Relation
-	zones map[string]authz.Relation
+func (s *Service) readServer(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, listZones bool) (db.ServerRecord, readScope, error) {
+	if environmentID == uuid.Nil || serverID == uuid.Nil {
+		return db.ServerRecord{}, readScope{}, ErrServerInput
+	}
+	scope, err := s.readScope(ctx, actor, authz.Server(environmentID, serverID), listZones)
+	if err != nil {
+		return db.ServerRecord{}, readScope{}, err
+	}
+	if !scope.serverVisible(serverID) {
+		return db.ServerRecord{}, readScope{}, authz.ErrNotFound
+	}
+	record, err := s.serverRecord(ctx, environmentID, serverID)
+	return record, scope, err
 }
 
-func (s *Service) readScope(ctx context.Context, actor authz.Principal, environmentID uuid.UUID) (readScope, error) {
+func (s *Service) readScope(ctx context.Context, actor authz.Principal, resource authz.Resource, listZones bool) (readScope, error) {
 	ctx, err := s.authorizer.Admit(ctx, actor)
 	if err != nil {
 		return readScope{}, err
 	}
-	roles, err := s.relationships.EnvironmentRoles(ctx, actor, []string{environmentID.String()})
+	role, err := s.relationships.ResourceRole(ctx, actor, resource)
 	if err != nil {
 		return readScope{}, err
 	}
-	scope := readScope{
-		environmentRole: roles[environmentID.String()],
-		servers:         make(map[string]serverReadScope),
-	}
-	if scope.environmentRole != "" && authz.EnvironmentRoleRank(scope.environmentRole) == 0 {
-		return readScope{}, authz.ErrAuthorizationStore
-	}
-	if scope.environmentRole == authz.RelationOwner {
+	scope := readScope{environmentID: resource.EnvironmentID, role: role}
+	// OpenFGA resolves the credential ceiling on the requested server.
+	// Discover narrower roles when they can add visibility or raise a role.
+	needsServerRoles := resource.Kind == authz.ResourceEnvironment && actor.UsesPersonalCredential()
+	needsZoneRoles := listZones && role != authz.RelationAdmin
+	if role == authz.RelationOwner || role != "" && !needsServerRoles && !needsZoneRoles {
 		return scope, nil
 	}
-	grants, err := s.relationships.ListPrincipalScopedGrants(ctx, actor, environmentID.String())
+	scope.roles, err = s.relationships.ListEnvironmentPaths(ctx, actor, resource.EnvironmentID)
 	if err != nil {
 		return readScope{}, err
 	}
-	for _, grant := range grants {
-		if grant.EnvironmentID != environmentID.String() {
-			continue
-		}
-		if grant.ServerID == "" || authz.EnvironmentRoleRank(grant.Relation) == 0 {
-			return readScope{}, authz.ErrAuthorizationStore
-		}
-		server := scope.servers[grant.ServerID]
-		if grant.ZoneID == "" {
-			server.role = grant.Relation
-		} else {
-			target := authz.ZoneTarget{ServerID: grant.ServerID, ZoneID: grant.ZoneID}
-			if !target.Valid() {
-				return readScope{}, authz.ErrAuthorizationStore
-			}
-			if server.zones == nil {
-				server.zones = make(map[string]authz.Relation)
-			}
-			server.zones[grant.ZoneID] = grant.Relation
-		}
-		scope.servers[grant.ServerID] = server
+	if role != "" {
+		return scope, nil
+	}
+	scope.servers = make(map[uuid.UUID]struct{})
+	for path := range scope.roles {
+		scope.servers[path.ServerID] = struct{}{}
 	}
 	return scope, nil
 }
 
-func (scope readScope) environmentVisible() bool {
-	return scope.environmentRole != "" || len(scope.servers) > 0
-}
-
-func (scope readScope) serverVisible(serverID string) bool {
+func (scope readScope) serverVisible(serverID uuid.UUID) bool {
 	_, scoped := scope.servers[serverID]
-	return scope.environmentRole != "" || scoped
+	return scope.role != "" || scoped
 }
 
-func (scope readScope) serverRole(serverID string) authz.Relation {
-	return strongerRole(scope.environmentRole, scope.servers[serverID].role)
-}
-
-func (scope readScope) zoneRole(serverID, zoneID string) authz.Relation {
-	return strongerRole(scope.serverRole(serverID), scope.servers[serverID].zones[zoneID])
-}
-
-func strongerRole(left, right authz.Relation) authz.Relation {
-	if authz.EnvironmentRoleRank(right) > authz.EnvironmentRoleRank(left) {
-		return right
-	}
-	return left
+func (scope readScope) serverRole(serverID uuid.UUID) authz.Relation {
+	return cmp.Or(scope.roles[authz.Server(scope.environmentID, serverID)], scope.role)
 }

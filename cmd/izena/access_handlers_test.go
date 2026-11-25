@@ -13,18 +13,18 @@ import (
 func TestGrantTargetsRoundTripWithoutCollapsingServers(t *testing.T) {
 	firstServer, secondServer := uuid.New(), uuid.New()
 	values := []api.ZoneGrantTarget{{ServerId: firstServer, ZoneId: "opaque/zone?one,two"}, {ServerId: secondServer, ZoneId: "opaque/zone?one,two"}}
-	targets := zoneGrantTargets(values)
+	targets := zoneGrantTargets(&values)
 	if len(targets) != 2 || targets[0] == targets[1] || targets[0].ZoneID != values[0].ZoneId {
 		t.Fatalf("targets = %+v", targets)
 	}
-	response := grantResponse(access.Grant{Principal: authz.User(uuid.NewString()), ZoneTargets: targets})
+	response := grantResponse(access.Grant{Principal: authz.User(uuid.New()), ZoneTargets: targets})
 	if len(response.ZoneTargets) != 2 || response.ZoneTargets[0] != values[0] || response.ZoneTargets[1] != values[1] {
 		t.Fatalf("round trip = %+v", response.ZoneTargets)
 	}
 }
 
 func TestDisableSoleOwnerServiceAccountReturnsConflict(t *testing.T) {
-	body := handlerProblem(t, disableGlobalServiceAccountStatusError(fmt.Errorf("disable account: %w", authz.ErrLastOwner)))
+	body := handlerProblem(t, globalServiceAccountError(fmt.Errorf("disable account: %w", authz.ErrLastOwner), "disable"))
 	if body.Status != 409 || body.Code != "last_owner" {
 		t.Fatalf("problem = %+v", body)
 	}

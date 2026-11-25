@@ -47,7 +47,7 @@ func (s *Service) ReplaceRRset(ctx context.Context, actor authz.Principal, envir
 			return RRset{}, mapped
 		}
 		s.finishAudit(ctx, auditHandle, nil, audit.Completion{Details: map[string]string{"rrset_name": value.Name, "rrset_type": value.Type, "zone_id": zoneID}})
-		return mapRRset(value), nil
+		return value, nil
 	})
 }
 
@@ -96,16 +96,4 @@ func connectorComments(values []Comment) []connector.Comment {
 		result = append(result, connector.Comment{Content: value.Content, Account: value.Account, ModifiedAt: value.ModifiedAt})
 	}
 	return result
-}
-
-func mapRRset(value connector.RRset) RRset {
-	records := make([]Record, 0, len(value.Records))
-	for _, record := range value.Records {
-		records = append(records, Record{Content: record.Content, Disabled: record.Disabled})
-	}
-	comments := make([]Comment, 0, len(value.Comments))
-	for _, comment := range value.Comments {
-		comments = append(comments, Comment{Content: comment.Content, Account: comment.Account, ModifiedAt: comment.ModifiedAt})
-	}
-	return RRset{Name: value.Name, Type: value.Type, TTL: value.TTL, AutomaticTTL: value.AutomaticTTL, Records: records, Comments: comments}
 }

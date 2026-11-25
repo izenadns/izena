@@ -29,11 +29,11 @@ func TestZoneUpdateDistinguishesProviderPreflightAndUnchangedReadback(t *testing
 				updateErr:      test.preflight,
 				fakeZoneReader: fakeZoneReader{zone: test.readback, err: test.readError},
 			}
-			service, err := newTestService(fakeServerReader{mutator: mutator}, Options{Authorizer: allowDNSAuthorizer{}})
+			service, err := newTestService(fakeServerReader{mutator: mutator}, Options{})
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = service.UpdateZone(t.Context(), authz.User(uuid.NewString()), uuid.New(), uuid.New(), "opaque/zone?one#two", ZoneUpdateInput{Kind: "managed"})
+			_, err = service.UpdateZone(t.Context(), authz.User(uuid.New()), uuid.New(), uuid.New(), "opaque/zone?one#two", ZoneUpdateInput{Kind: "managed"})
 			if !errors.Is(err, test.want) || errors.Is(err, ErrZoneMutationUncertain) || mutator.updates != 0 {
 				t.Fatalf("error = %v, writes = %d; want %v without a write", err, mutator.updates, test.want)
 			}

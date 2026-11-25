@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -26,24 +27,8 @@ var (
 	ErrServiceAccountStatusConflict    = errors.New("service account status conflicts with current state")
 )
 
-// ServiceAccount is a global machine identity. Environment roles are kept in
-// OpenFGA and are intentionally not part of this directory record.
-type ServiceAccount struct {
-	ID          uuid.UUID
-	Name        string
-	Description string
-	Status      string
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
-	DisabledAt  *time.Time
-}
-
-type AccountReader interface {
-	GlobalServiceAccountByID(context.Context, uuid.UUID) (db.ServiceAccountRecord, error)
-}
-
 type GlobalServiceAccountPage struct {
-	Items  []ServiceAccount
+	Items  []db.ServiceAccountRecord
 	Total  int64
 	Limit  int
 	Offset int
@@ -67,26 +52,20 @@ type GlobalSystemAuthorizer interface {
 
 type Relationships interface {
 	DeletePrincipalGrants(context.Context, authz.Principal) error
-	EnsureAdministrationRetainedAfterRemoval(context.Context, authz.Principal) error
+	EnsureAdministrationRetainedAfterRemoval(context.Context, authz.Principal, *bool) error
 }
 
-type accountCredentials interface {
-	ListAPITokensByServiceAccount(context.Context, uuid.UUID) ([]db.APITokenRecord, error)
-}
-
-// GlobalService owns directory-level service-account lifecycle. A service
-// account has no environment role here; all environment authorization is an
-// OpenFGA grant managed by the access service.
+// GlobalService manages directory service accounts and their Dex credentials.
 type GlobalService struct {
 	repository    GlobalRepository
-	tokens        accountCredentials
+	tokens        globalTokenRepository
 	authorizer    GlobalSystemAuthorizer
 	relationships Relationships
 	locker        locking.Locker
-	credentials   CredentialRevoker
+	credentials   CredentialAuthority
 }
 
-func NewGlobalService(repository GlobalRepository, tokens accountCredentials, authorizer GlobalSystemAuthorizer, locker locking.Locker, relationships Relationships, credentials CredentialRevoker) (*GlobalService, error) {
+func NewGlobalService(repository GlobalRepository, tokens globalTokenRepository, authorizer GlobalSystemAuthorizer, locker locking.Locker, relationships Relationships, credentials CredentialAuthority) (*GlobalService, error) {
 	if repository == nil || tokens == nil || authorizer == nil || locker == nil || relationships == nil || credentials == nil {
 		return nil, ErrGlobalServiceAccountUnavailable
 	}
@@ -108,23 +87,22 @@ func (s *GlobalService) List(ctx context.Context, actor authz.Principal, search 
 	if err != nil {
 		return GlobalServiceAccountPage{}, err
 	}
-	page := GlobalServiceAccountPage{Items: make([]ServiceAccount, 0, len(items)), Total: total, Limit: limit, Offset: offset}
-	for _, item := range items {
-		page.Items = append(page.Items, accountFromRecord(item))
+	if items == nil {
+		items = []db.ServiceAccountRecord{}
 	}
-	return page, nil
+	return GlobalServiceAccountPage{Items: items, Total: total, Limit: limit, Offset: offset}, nil
 }
 
-func (s *GlobalService) Create(ctx context.Context, actor authz.Principal, name, description string) (ServiceAccount, error) {
+func (s *GlobalService) Create(ctx context.Context, actor authz.Principal, name, description string) (db.ServiceAccountRecord, error) {
 	name, err := NormalizeName(name)
 	if err != nil {
-		return ServiceAccount{}, ErrInvalidGlobalServiceAccount
+		return db.ServiceAccountRecord{}, ErrInvalidGlobalServiceAccount
 	}
 	description = strings.TrimSpace(description)
 	if strings.ContainsRune(description, '\x00') || utf8.RuneCountInString(description) > 1000 {
-		return ServiceAccount{}, ErrInvalidGlobalServiceAccount
+		return db.ServiceAccountRecord{}, ErrInvalidGlobalServiceAccount
 	}
-	var result ServiceAccount
+	var result db.ServiceAccountRecord
 	err = s.locker.Lock(ctx, func(lockContext context.Context) error {
 		if err := s.authorizer.RequireGlobalAdministrator(lockContext, actor); err != nil {
 			return err
@@ -134,36 +112,33 @@ func (s *GlobalService) Create(ctx context.Context, actor authz.Principal, name,
 		if err != nil {
 			return err
 		}
-		result = accountFromRecord(record)
+		result = record
 		return nil
 	})
 	return result, err
 }
 
-func (s *GlobalService) Get(ctx context.Context, actor authz.Principal, id uuid.UUID) (ServiceAccount, error) {
+func (s *GlobalService) Get(ctx context.Context, actor authz.Principal, id uuid.UUID) (db.ServiceAccountRecord, error) {
 	if id == uuid.Nil {
-		return ServiceAccount{}, ErrInvalidGlobalServiceAccount
+		return db.ServiceAccountRecord{}, ErrInvalidGlobalServiceAccount
 	}
 	if err := s.authorizer.RequireGlobalAdministrator(ctx, actor); err != nil {
-		return ServiceAccount{}, err
+		return db.ServiceAccountRecord{}, err
 	}
 	record, err := s.repository.GlobalServiceAccountByID(ctx, id)
 	if err != nil {
-		return ServiceAccount{}, err
+		return db.ServiceAccountRecord{}, err
 	}
-	return accountFromRecord(record), nil
+	return record, nil
 }
 
-func (s *GlobalService) Update(ctx context.Context, actor authz.Principal, id uuid.UUID, name, description *string) (ServiceAccount, error) {
+func (s *GlobalService) Update(ctx context.Context, actor authz.Principal, id uuid.UUID, name, description *string) (db.ServiceAccountRecord, error) {
 	if id == uuid.Nil || name == nil && description == nil {
-		return ServiceAccount{}, ErrInvalidGlobalServiceAccount
+		return db.ServiceAccountRecord{}, ErrInvalidGlobalServiceAccount
 	}
-	var result ServiceAccount
+	var result db.ServiceAccountRecord
 	err := s.locker.Lock(ctx, func(lockContext context.Context) error {
-		if err := s.authorizer.RequireGlobalAdministrator(lockContext, actor); err != nil {
-			return err
-		}
-		current, err := s.accountForUpdate(lockContext, id)
+		current, err := s.accountForUpdate(lockContext, actor, id)
 		if err != nil {
 			return err
 		}
@@ -184,25 +159,22 @@ func (s *GlobalService) Update(ctx context.Context, actor authz.Principal, id uu
 		if err != nil {
 			return err
 		}
-		result = accountFromRecord(updated)
+		result = updated
 		return nil
 	})
 	return result, err
 }
 
-func (s *GlobalService) SetStatus(ctx context.Context, actor authz.Principal, id uuid.UUID, enabled bool) (ServiceAccount, error) {
+func (s *GlobalService) SetStatus(ctx context.Context, actor authz.Principal, id uuid.UUID, enabled bool) (db.ServiceAccountRecord, error) {
 	if id == uuid.Nil {
-		return ServiceAccount{}, ErrInvalidGlobalServiceAccount
+		return db.ServiceAccountRecord{}, ErrInvalidGlobalServiceAccount
 	}
-	if !enabled && actor.Identity() == authz.ServiceAccount(id.String()) {
-		return ServiceAccount{}, authz.ErrForbidden
+	if !enabled && actor.Identity() == authz.ServiceAccount(id) {
+		return db.ServiceAccountRecord{}, authz.ErrForbidden
 	}
-	var result ServiceAccount
+	var result db.ServiceAccountRecord
 	err := s.locker.Lock(ctx, func(lockContext context.Context) error {
-		if err := s.authorizer.RequireGlobalAdministrator(lockContext, actor); err != nil {
-			return err
-		}
-		current, err := s.accountForUpdate(lockContext, id)
+		current, err := s.accountForUpdate(lockContext, actor, id)
 		if err != nil {
 			return err
 		}
@@ -211,16 +183,14 @@ func (s *GlobalService) SetStatus(ctx context.Context, actor authz.Principal, id
 			status = "active"
 		}
 		if current.Status == status {
-			result = accountFromRecord(current)
+			result = current
 			return nil
-		}
-		if !enabled {
-			if err := s.relationships.EnsureAdministrationRetainedAfterRemoval(lockContext, authz.ServiceAccount(id.String())); err != nil {
-				return err
-			}
 		}
 		var disabledAt *time.Time
 		if !enabled {
+			if err := s.relationships.EnsureAdministrationRetainedAfterRemoval(lockContext, authz.ServiceAccount(id), nil); err != nil {
+				return err
+			}
 			now := time.Now().UTC()
 			disabledAt = &now
 		}
@@ -228,14 +198,14 @@ func (s *GlobalService) SetStatus(ctx context.Context, actor authz.Principal, id
 		if err != nil {
 			return err
 		}
-		result = accountFromRecord(updated)
+		result = updated
 		return nil
 	})
 	return result, err
 }
 
-func (s *GlobalService) accountForUpdate(ctx context.Context, id uuid.UUID) (db.ServiceAccountRecord, error) {
-	account, err := s.repository.GlobalServiceAccountByID(ctx, id)
+func (s *GlobalService) accountForUpdate(ctx context.Context, actor authz.Principal, id uuid.UUID) (db.ServiceAccountRecord, error) {
+	account, err := s.Get(ctx, actor, id)
 	if err != nil {
 		return db.ServiceAccountRecord{}, err
 	}
@@ -243,10 +213,6 @@ func (s *GlobalService) accountForUpdate(ctx context.Context, id uuid.UUID) (db.
 		return db.ServiceAccountRecord{}, ErrServiceAccountStatusConflict
 	}
 	return account, nil
-}
-
-func accountFromRecord(record db.ServiceAccountRecord) ServiceAccount {
-	return ServiceAccount{ID: record.ID, Name: record.Name, Description: record.Description, Status: record.Status, CreatedAt: record.CreatedAt, UpdatedAt: record.UpdatedAt, DisabledAt: record.DisabledAt}
 }
 
 // NormalizeName applies the name rules shared by directory and bootstrap identities.
@@ -262,22 +228,23 @@ func (s *GlobalService) Delete(ctx context.Context, actor authz.Principal, id uu
 	if id == uuid.Nil {
 		return ErrInvalidGlobalServiceAccount
 	}
-	if actor.Identity() == authz.ServiceAccount(id.String()) {
+	principal := authz.ServiceAccount(id)
+	if actor.Identity() == principal {
 		return authz.ErrForbidden
 	}
 	return s.locker.Lock(ctx, func(lockContext context.Context) error {
-		if err := s.authorizer.RequireGlobalAdministrator(lockContext, actor); err != nil {
-			return err
-		}
-		if _, err := s.repository.GlobalServiceAccountByID(lockContext, id); err != nil {
+		account, err := s.Get(lockContext, actor, id)
+		if err != nil {
 			return err
 		}
 		tokens, err := s.tokens.ListAPITokensByServiceAccount(lockContext, id)
 		if err != nil {
 			return err
 		}
-		principal := authz.ServiceAccount(id.String())
-		if err := s.relationships.EnsureAdministrationRetainedAfterRemoval(lockContext, principal); err != nil {
+		eligible := account.Status == "active" && slices.ContainsFunc(tokens, func(token db.APITokenRecord) bool {
+			return token.Status == db.APITokenActive
+		})
+		if err := s.relationships.EnsureAdministrationRetainedAfterRemoval(lockContext, principal, &eligible); err != nil {
 			return err
 		}
 		now := time.Now().UTC()

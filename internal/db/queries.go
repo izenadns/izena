@@ -119,3 +119,19 @@ func queryError(operation string, err error) error {
 	}
 	return NewError(operation, ErrQuery, err)
 }
+
+// recordResult classifies a failed row scan and discards any partial result.
+func recordResult[T any](operation string, record T, err, notFound, conflict error) (T, error) {
+	if err == nil {
+		return record, nil
+	}
+	var zero T
+	if errors.Is(err, sql.ErrNoRows) {
+		return zero, notFound
+	}
+	err = queryError(operation, err)
+	if conflict != nil && isUniqueViolation(err) {
+		err = NewError(operation, conflict, err)
+	}
+	return zero, err
+}

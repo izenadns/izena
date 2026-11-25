@@ -14,10 +14,12 @@ var ErrInvalidServer = errors.New("invalid DNS connection")
 // Store is the persistence boundary for server lifecycle operations. It
 // exposes encrypted credential columns only to the server service.
 type Store interface {
+	LoadStates(context.Context, ...string) (map[string][]byte, error)
+	SaveState(context.Context, string, []byte) error
 	EnvironmentByID(context.Context, uuid.UUID) (db.EnvironmentRecord, error)
 	CreateServer(context.Context, db.ServerRecord) (db.ServerRecord, error)
 	ServerByID(context.Context, uuid.UUID) (db.ServerRecord, error)
-	ServerRegistrations(context.Context, uuid.UUID, uuid.UUID) ([]db.ServerRegistration, error)
+	ServerRegistrationsByTarget(context.Context, string, string) ([]db.ServerRegistration, error)
 	ListServersByEnvironment(context.Context, uuid.UUID, []uuid.UUID, int, int) ([]db.ServerRecord, int64, error)
 	DeleteServer(context.Context, uuid.UUID, uuid.UUID) error
 	UpdateServer(context.Context, db.ServerRecord, time.Time, time.Time, bool) (db.ServerRecord, error)

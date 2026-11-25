@@ -5,21 +5,22 @@ package identity_test
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"os"
-	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/auth/claims"
+	"github.com/izenadns/izena/internal/auth/dex"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
 
 	"github.com/izenadns/izena/internal/identity"
-	"github.com/izenadns/izena/internal/locking"
+	"github.com/izenadns/izena/internal/secrets"
 )
 
 func TestVerifiedIdentityProjectionIsAtomicAndNeverLinksEmails(t *testing.T) {
@@ -40,12 +41,33 @@ func TestVerifiedIdentityProjectionIsAtomicAndNeverLinksEmails(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Run("retired connector IDs remain reserved to their original kind", func(t *testing.T) {
-		provider := db.IdentityProviderConnector{ID: "projection-test-retired-connector", Kind: "oidc"}
-		if err := pool.RegisterIdentityProviderConnectors(ctx, []db.IdentityProviderConnector{provider}); err != nil {
+		var key [secrets.MasterKeySize]byte
+		rand.Read(key[:])
+		masterKey, err := secrets.NewMasterKey(key[:])
+		clear(key[:])
+		if err != nil {
 			t.Fatal(err)
 		}
-		provider.Kind = "ldap"
-		if err := pool.RegisterIdentityProviderConnectors(ctx, []db.IdentityProviderConnector{provider}); !errors.Is(err, db.ErrUserConflict) {
+		start := func(providers ...config.IdentityProvider) error {
+			issuer, err := dex.NewRuntime(databaseURL, 20*time.Second, pool, "https://izena.example.test", masterKey, config.IdentityProvidersConfig{Providers: providers}, config.SessionConfig{IdleTimeout: time.Hour, AbsoluteTimeout: 12 * time.Hour})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := issuer.Start(t.Context()); err != nil {
+				return err
+			}
+			return issuer.Close(t.Context())
+		}
+		provider := config.IdentityProvider{ID: "retired-" + uuid.NewString(), Name: "Directory", Type: "ldap", LDAP: &config.LDAPProvider{
+			Host: "ldap.example.test:636", UserSearch: config.LDAPUserSearch{BaseDN: "dc=example,dc=test", EmailAttr: "mail"},
+		}}
+		for _, providers := range [][]config.IdentityProvider{{provider}, nil, {provider}} {
+			if err := start(providers...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		provider.Type, provider.LDAP, provider.OIDC = "oidc", nil, &config.OIDCProvider{}
+		if err := start(provider); !errors.Is(err, dex.ErrProviderConfiguration) {
 			t.Fatalf("retired connector ID accepted a different kind: %v", err)
 		}
 	})
@@ -87,7 +109,7 @@ func TestVerifiedIdentityProjectionIsAtomicAndNeverLinksEmails(t *testing.T) {
 		}
 		created[ldapID] = true
 		login := claims.Identity{
-			Issuer: "https://izena.example.test/auth", Subject: uuid.NewString(), UpstreamID: id.String(),
+			Issuer: "https://izena.example.test/auth", AccountID: id.String(),
 			ConnectorID: "corporate-alt", ProviderKind: "oidc", Email: id.String() + "@Example.test", DisplayName: "Verified profile",
 		}
 		if _, err := directory.ResolveIdentity(ctx, login); !errors.Is(err, db.ErrUserConflict) {
@@ -106,21 +128,17 @@ func TestVerifiedIdentityProjectionIsAtomicAndNeverLinksEmails(t *testing.T) {
 		}
 	})
 	verified := claims.Identity{
-		Issuer:  "https://izena.example.test/auth/" + uuid.NewString(),
-		Subject: strings.Repeat("opaque", 300), ConnectorID: "corporate", ProviderKind: "oidc", UpstreamID: localID.String(),
+		Issuer:      "https://izena.example.test/auth/" + uuid.NewString(),
+		ConnectorID: "corporate", ProviderKind: "oidc", AccountID: localID.String(),
 		Email: email, DisplayName: "Corporate profile",
 	}
-	federatedWithLocalID := verified
-	federatedWithLocalID.UserID = localID
-	if _, err := directory.ResolveIdentity(ctx, federatedWithLocalID); !errors.Is(err, identity.ErrInvalidUser) {
-		t.Fatalf("federated identity using a local UUID = %v; want invalid user", err)
+	federatedAsLocal := verified
+	federatedAsLocal.ConnectorID = "local"
+	if _, err := directory.ResolveIdentity(ctx, federatedAsLocal); !errors.Is(err, identity.ErrInvalidUser) {
+		t.Fatalf("federated identity using the local connector = %v; want invalid user", err)
 	}
 	// A UUID-shaped external subject and identical email must not choose the
 	// bootstrap principal. Long opaque subjects must fit the bounded hash index.
-	locker, err := locking.NewMutationLocker(pool)
-	if err != nil {
-		t.Fatal(err)
-	}
 	const callers = 12
 	results := make(chan db.UserRecord, callers)
 	failures := make(chan error, callers)
@@ -128,7 +146,7 @@ func TestVerifiedIdentityProjectionIsAtomicAndNeverLinksEmails(t *testing.T) {
 	for range callers {
 		workers.Go(func() {
 			var user db.UserRecord
-			err := locker.Lock(ctx, func(lockContext context.Context) error {
+			err := pool.Lock(ctx, func(lockContext context.Context) error {
 				var err error
 				user, err = directory.ResolveIdentity(lockContext, verified)
 				return err
@@ -173,19 +191,15 @@ func TestVerifiedIdentityProjectionIsAtomicAndNeverLinksEmails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	authorizer, err := authz.NewRequestAuthorizer(authorization, directory, pool.ActiveAPIToken, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := authorizer.RequireGlobalAdministrator(ctx, authz.User(projected.ID.String())); !errors.Is(err, authz.ErrForbidden) {
-		t.Fatalf("first login received implicit administrator permissions: %v", err)
+	if role, err := authorization.ResourceRole(ctx, authz.User(projected.ID), authz.System(), authz.RelationAdmin); err != nil || role != "" {
+		t.Fatalf("first login administrator role = %q, %v; want no grant", role, err)
 	}
 	if found, err := pool.UserByID(ctx, localID); err != nil || found.Email != local.Email || found.IdentityProvider != "local" {
 		t.Fatalf("external sign-in modified the local user: %+v, %v", found, err)
 	}
 	// Another connector with the same upstream ID/email remains independent.
 	other := verified
-	other.ConnectorID, other.ProviderKind, other.Subject = "directory", "ldap", "second-opaque-subject"
+	other.ConnectorID, other.ProviderKind = "directory", "ldap"
 	second, err := directory.ResolveIdentity(ctx, other)
 	if err != nil {
 		t.Fatal(err)
@@ -200,7 +214,7 @@ func TestVerifiedIdentityProjectionIsAtomicAndNeverLinksEmails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := claims.UpstreamKey(verified.Issuer, verified.ConnectorID, verified.UpstreamID)
+	key := claims.UpstreamKey(verified.Issuer, verified.ConnectorID, verified.AccountID)
 	if !bytes.Equal(disabled.UpstreamKey, key[:]) {
 		t.Fatal("status change lost the external identity binding needed for revocation")
 	}
@@ -214,7 +228,7 @@ func TestVerifiedIdentityProjectionIsAtomicAndNeverLinksEmails(t *testing.T) {
 	}
 	// Another account in the same connector cannot claim a bound profile by email.
 	for _, mutate := range []func(*claims.Identity){
-		func(i *claims.Identity) { i.UpstreamID = "different-upstream" },
+		func(i *claims.Identity) { i.AccountID = "different-upstream" },
 		func(i *claims.Identity) { i.ProviderKind = "ldap" },
 		func(i *claims.Identity) { i.Issuer = "https://other.example.test/auth" },
 	} {
@@ -225,7 +239,12 @@ func TestVerifiedIdentityProjectionIsAtomicAndNeverLinksEmails(t *testing.T) {
 		}
 	}
 	// The first local binding preserves its provisioned UUID and password gate.
-	localClaims := claims.Identity{UserID: localID, Issuer: verified.Issuer, Subject: "reserved-local-subject", ConnectorID: "local", Email: email, DisplayName: "Local administrator"}
+	localClaims := claims.Identity{AccountID: localID.String(), Issuer: verified.Issuer, ConnectorID: "local", ProviderKind: "local", Email: email, DisplayName: "Local administrator"}
+	invalidLocal := localClaims
+	invalidLocal.AccountID = uuid.Nil.String()
+	if _, err := directory.ResolveIdentity(ctx, invalidLocal); !errors.Is(err, identity.ErrInvalidUser) {
+		t.Fatalf("zero local account ID = %v; want invalid user", err)
+	}
 	bound, err := directory.ResolveIdentity(ctx, localClaims)
 	if err != nil || bound.ID != local.ID || !bound.MustChangePassword {
 		t.Fatalf("local identity binding: %+v, %v", bound, err)
@@ -238,9 +257,9 @@ func TestVerifiedIdentityProjectionIsAtomicAndNeverLinksEmails(t *testing.T) {
 	missingLocalID := uuid.New()
 	created[missingLocalID] = true
 	missingLocal := claims.Identity{
-		UserID: missingLocalID, Issuer: verified.Issuer, Subject: "unprovisioned-local-subject",
-		ConnectorID: "local",
-		Email:       missingLocalID.String() + "@example.test", DisplayName: "Unprovisioned local user",
+		AccountID: missingLocalID.String(), Issuer: verified.Issuer,
+		ConnectorID: "local", ProviderKind: "local",
+		Email: missingLocalID.String() + "@example.test", DisplayName: "Unprovisioned local user",
 	}
 	if _, err := directory.ResolveIdentity(ctx, missingLocal); !errors.Is(err, db.ErrUserNotFound) {
 		t.Fatalf("unprovisioned local identity = %v, want not found", err)

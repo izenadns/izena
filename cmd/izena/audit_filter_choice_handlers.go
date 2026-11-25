@@ -29,10 +29,7 @@ func (h apiHandler) ListSystemAuditFilterChoices(ctx context.Context, request ap
 
 // readAuditFilterChoices shares event reads' principal and scope checks.
 func (h apiHandler) readAuditFilterChoices(ctx context.Context, environmentID *uuid.UUID, params api.ListEnvironmentAuditFilterChoicesParams) (audit.FilterChoicePage, error) {
-	principal, ok := requestPrincipal(ctx)
-	if !ok {
-		return audit.FilterChoicePage{}, session.ErrUnauthenticated
-	}
+	principal, _ := requestPrincipal(ctx)
 	var serverID *uuid.UUID
 	if params.ServerId != nil {
 		value := uuid.UUID(*params.ServerId)

@@ -11,10 +11,7 @@ import (
 )
 
 func (h apiHandler) RectifyZone(ctx context.Context, request api.RectifyZoneRequestObject) (api.RectifyZoneResponseObject, error) {
-	principal, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
-	}
+	principal, _ := requestPrincipal(ctx)
 	result, err := h.zones.RectifyZone(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId)
 	if err != nil {
 		return nil, actionError(err)
@@ -23,10 +20,7 @@ func (h apiHandler) RectifyZone(ctx context.Context, request api.RectifyZoneRequ
 }
 
 func (h apiHandler) NotifyZone(ctx context.Context, request api.NotifyZoneRequestObject) (api.NotifyZoneResponseObject, error) {
-	principal, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
-	}
+	principal, _ := requestPrincipal(ctx)
 	result, err := h.zones.NotifyZone(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId)
 	if err != nil {
 		return nil, actionError(err)
@@ -35,10 +29,7 @@ func (h apiHandler) NotifyZone(ctx context.Context, request api.NotifyZoneReques
 }
 
 func (h apiHandler) AxfrZone(ctx context.Context, request api.AxfrZoneRequestObject) (api.AxfrZoneResponseObject, error) {
-	principal, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
-	}
+	principal, _ := requestPrincipal(ctx)
 	result, err := h.zones.AxfrZone(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId)
 	if err != nil {
 		return nil, actionError(err)

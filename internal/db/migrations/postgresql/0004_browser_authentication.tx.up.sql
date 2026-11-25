@@ -1,30 +1,18 @@
-create table browser_flows (
-    flow_hash bytea primary key check (octet_length(flow_hash) = 32),
-    generation bigint not null default 0 check (generation >= 0),
-    updated_at timestamptz not null
-);
-
 create table sessions (
-    token_hash bytea primary key,
+    dex_session_id text primary key check (dex_session_id <> ''),
     user_id uuid not null,
     csrf_secret bytea not null,
     expires_at timestamptz not null,
-    dex_session_id text not null,
-    browser_flow_hash bytea not null references browser_flows(flow_hash),
+    browser_flow_hash bytea not null unique check (octet_length(browser_flow_hash) = 32),
     constraint sessions_user_id_fkey foreign key (user_id)
         references users (id) on delete cascade
 );
 
 create table login_states (
     state_hash bytea primary key,
-    nonce bytea not null,
-    pkce_verifier_ciphertext bytea not null,
-    pkce_verifier_nonce bytea not null,
     return_path text not null,
     expires_at timestamptz not null,
-    binding_hash bytea not null check (octet_length(binding_hash) = 32),
-    browser_flow_hash bytea not null,
-    flow_generation bigint not null check (flow_generation >= 0)
+    browser_flow_hash bytea not null check (octet_length(browser_flow_hash) = 32)
 );
 
 create index sessions_user_idx
@@ -36,8 +24,8 @@ create index sessions_expiry_idx
 create index login_states_expiry_idx
     on login_states (expires_at);
 
-create index sessions_browser_flow_idx
-    on sessions (browser_flow_hash);
+create index login_states_browser_flow_idx
+    on login_states (browser_flow_hash);
 
 create table authentication_admission (
     bucket bytea primary key check (octet_length(bucket) = 32),

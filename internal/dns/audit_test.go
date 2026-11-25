@@ -107,12 +107,12 @@ func TestAuditFinalizationFailureKeepsPowerDNSSuccessAndIncrementsCounter(t *tes
 		t.Fatal(err)
 	}
 	mutator := &fakeZoneMutator{created: connector.Zone{ID: "zone-id", Name: "example.org.", Kind: "primary"}}
-	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{Authorizer: allowDNSAuthorizer{}, Audit: writer})
+	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{Audit: writer})
 	if err != nil {
 		t.Fatal(err)
 	}
 	before := audit.FinalizationFailureCount()
-	if _, err := service.CreateZone(context.Background(), authz.User(uuid.NewString()), uuid.New(), uuid.New(), ZoneCreateInput{Name: "example.org.", Kind: "primary"}); err != nil {
+	if _, err := service.CreateZone(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), ZoneCreateInput{Name: "example.org.", Kind: "primary"}); err != nil {
 		t.Fatalf("CreateZone() error = %v, want upstream success despite finalization failure", err)
 	}
 	if got := audit.FinalizationFailureCount(); got != before+1 {
@@ -136,12 +136,12 @@ func TestZoneMutationAuditsStartedAndFinalizedEvents(t *testing.T) {
 				t.Fatal(err)
 			}
 			mutator := &fakeZoneMutator{created: connector.Zone{ID: test.zoneID, Name: "example.org.", Kind: "primary"}}
-			service, err := newTestService(fakeServerReader{mutator: mutator}, Options{Authorizer: allowDNSAuthorizer{}, Audit: writer})
+			service, err := newTestService(fakeServerReader{mutator: mutator}, Options{Audit: writer})
 			if err != nil {
 				t.Fatal(err)
 			}
 			environmentID, serverID := uuid.New(), uuid.New()
-			if _, err := service.CreateZone(context.Background(), authz.User(uuid.NewString()), environmentID, serverID, ZoneCreateInput{Name: "example.org.", Kind: "primary"}); err != nil {
+			if _, err := service.CreateZone(context.Background(), authz.User(uuid.New()), environmentID, serverID, ZoneCreateInput{Name: "example.org.", Kind: "primary"}); err != nil {
 				t.Fatalf("CreateZone() error = %v", err)
 			}
 			if mutator.lastCreate.Name != "example.org." || len(store.events) != 1 {
@@ -178,11 +178,11 @@ func TestZoneAuditFinalizationRetainsHumanSnapshots(t *testing.T) {
 		delete(store.servers, serverID)
 		mutator.zone = connector.Zone{}
 	}
-	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{Authorizer: allowDNSAuthorizer{}, Audit: writer})
+	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{Audit: writer})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := service.DeleteZone(t.Context(), authz.User(uuid.NewString()), environmentID, serverID, zoneID); err != nil {
+	if err := service.DeleteZone(t.Context(), authz.User(uuid.New()), environmentID, serverID, zoneID); err != nil {
 		t.Fatal(err)
 	}
 	if len(store.events) != 1 || mutator.deletes != 1 || mutator.metadataCalls != 1 {
@@ -204,7 +204,7 @@ func TestZoneAuditFinalizationRetainsHumanSnapshots(t *testing.T) {
 func TestFailedZoneOperationsRetainKnownMetadata(t *testing.T) {
 	const zoneID = "opaque-zone-id"
 	zone := connector.Zone{ID: zoneID, Name: "example.test.", Kind: "primary"}
-	actor, environmentID, serverID := authz.User(uuid.NewString()), uuid.New(), uuid.New()
+	actor, environmentID, serverID := authz.User(uuid.New()), uuid.New(), uuid.New()
 	secondary := "secondary"
 	for _, test := range []struct {
 		name    string
@@ -251,7 +251,7 @@ func TestFailedZoneOperationsRetainKnownMetadata(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			service, err := newTestService(fakeServerReader{mutator: test.mutator}, Options{Authorizer: allowDNSAuthorizer{}, Audit: writer})
+			service, err := newTestService(fakeServerReader{mutator: test.mutator}, Options{Audit: writer})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -280,13 +280,14 @@ func TestAuditFailurePreventsPowerDNSMutation(t *testing.T) {
 		t.Fatal(err)
 	}
 	mutator := &fakeZoneMutator{created: connector.Zone{ID: "zone-id", Name: "example.org.", Kind: "primary"}}
-	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{Authorizer: allowDNSAuthorizer{}, Audit: writer})
+	var clientResolutions int
+	service, err := newTestService(fakeServerReader{mutator: mutator, mutationCalls: &clientResolutions}, Options{Audit: writer})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = service.CreateZone(context.Background(), authz.User(uuid.NewString()), uuid.New(), uuid.New(), ZoneCreateInput{Name: "example.org.", Kind: "primary"})
-	if err == nil || mutator.lastCreate.Name != "" {
-		t.Fatalf("CreateZone() = %v, mutation input = %#v; audit failure must gate outbound call", err, mutator.lastCreate)
+	_, err = service.CreateZone(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), ZoneCreateInput{Name: "example.org.", Kind: "primary"})
+	if err == nil || clientResolutions != 0 || mutator.lastCreate.Name != "" {
+		t.Fatalf("CreateZone() = %v, client resolutions = %d, mutation input = %#v; audit failure must gate server resolution", err, clientResolutions, mutator.lastCreate)
 	}
 }
 
@@ -296,13 +297,13 @@ func TestMissingServerAuditPreservesRequestedIdentifiers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	service, err := newTestService(fakeServerReader{err: server.ErrServerNotFound}, Options{Authorizer: allowDNSAuthorizer{}, Audit: writer})
+	service, err := newTestService(fakeServerReader{err: server.ErrServerNotFound}, Options{Audit: writer})
 	if err != nil {
 		t.Fatal(err)
 	}
 	environmentID, serverID := uuid.New(), uuid.New()
-	if _, err := service.RectifyZone(context.Background(), authz.User(uuid.NewString()), environmentID, serverID, "example.org."); !errors.Is(err, ErrServerNotFound) {
-		t.Fatalf("rectify missing server = %v", err)
+	if err := service.DeleteZone(t.Context(), authz.User(uuid.New()), environmentID, serverID, "example.org."); !errors.Is(err, ErrServerNotFound) {
+		t.Fatalf("delete zone on missing server = %v", err)
 	}
 	if len(store.events) != 1 || store.events[0].EnvironmentID == nil || *store.events[0].EnvironmentID != environmentID || store.events[0].ServerID == nil || *store.events[0].ServerID != serverID {
 		t.Fatalf("audit event = %#v; want requested environment and server IDs retained", store.events)
@@ -312,24 +313,24 @@ func TestMissingServerAuditPreservesRequestedIdentifiers(t *testing.T) {
 	}
 }
 
-func TestPowerDNSAuthorizationDenialIsAuditedBeforeMutation(t *testing.T) {
+func TestZoneLifecycleOwnerDenialPrecedesAuditAndServerResolution(t *testing.T) {
 	store := &auditMemoryStore{}
 	writer, err := audit.NewWriter(store)
 	if err != nil {
 		t.Fatal(err)
 	}
-	mutationCalls := 0
+	var clientResolutions int
 	mutator := &fakeZoneMutator{}
-	service, err := newTestService(fakeServerReader{err: authz.ErrForbidden, mutator: mutator, mutationCalls: &mutationCalls}, Options{Authorizer: allowDNSAuthorizer{}, Audit: writer})
+	service, err := newTestService(fakeServerReader{ownerErr: authz.ErrForbidden, mutator: mutator, mutationCalls: &clientResolutions}, Options{Audit: writer})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = service.CreateZone(context.Background(), authz.User(uuid.NewString()), uuid.New(), uuid.New(), ZoneCreateInput{Name: "example.org.", Kind: "primary"})
-	if !errors.Is(err, authz.ErrForbidden) || mutationCalls != 1 || mutator.lastCreate.Name != "" {
-		t.Fatalf("CreateZone() error = %v, server client calls = %d, upstream input = %#v; want forbidden before any upstream mutation", err, mutationCalls, mutator.lastCreate)
+	_, err = service.CreateZone(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), ZoneCreateInput{Name: "example.org.", Kind: "primary"})
+	if !errors.Is(err, authz.ErrForbidden) || clientResolutions != 0 || mutator.lastCreate.Name != "" {
+		t.Fatalf("CreateZone() = %v, client resolutions = %d, mutation input = %#v; want forbidden before server resolution", err, clientResolutions, mutator.lastCreate)
 	}
-	if len(store.events) != 1 || store.events[0].Status != string(audit.StatusFailed) || store.events[0].ErrorCode == nil || *store.events[0].ErrorCode != "forbidden" {
-		t.Fatalf("audit events = %#v; want one forbidden failure", store.events)
+	if len(store.events) != 0 {
+		t.Fatalf("audit events = %#v; want no mutation intent", store.events)
 	}
 }
 
@@ -340,11 +341,11 @@ func TestPowerDNSTimeoutIsRecordedAsOutcomeUnknown(t *testing.T) {
 		t.Fatal(err)
 	}
 	mutator := &fakeZoneMutator{createErr: &connector.Error{Kind: connector.ErrTimeout}}
-	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{Authorizer: allowDNSAuthorizer{}, Audit: writer})
+	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{Audit: writer})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = service.CreateZone(context.Background(), authz.User(uuid.NewString()), uuid.New(), uuid.New(), ZoneCreateInput{Name: "example.org.", Kind: "primary"})
+	_, err = service.CreateZone(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), ZoneCreateInput{Name: "example.org.", Kind: "primary"})
 	if !errors.Is(err, ErrZoneMutationUncertain) || len(store.events) != 1 || store.events[0].Status != string(audit.StatusFailed) || store.events[0].ErrorCode == nil || *store.events[0].ErrorCode != "dns_provider_outcome_unknown" {
 		t.Fatalf("timeout result/event = %v / %#v", err, store.events)
 	}
@@ -387,11 +388,11 @@ func TestCreateZoneUnreadableResponseIsOutcomeUnknown(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			service, err := newTestService(fakeServerReader{mutator: client}, Options{Authorizer: allowDNSAuthorizer{}, Audit: writer})
+			service, err := newTestService(fakeServerReader{mutator: client}, Options{Audit: writer})
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = service.CreateZone(t.Context(), authz.User(uuid.NewString()), uuid.New(), uuid.New(), ZoneCreateInput{Name: "example.org.", Kind: "native"})
+			_, err = service.CreateZone(t.Context(), authz.User(uuid.New()), uuid.New(), uuid.New(), ZoneCreateInput{Name: "example.org.", Kind: "native"})
 			if posts.Load() != 1 {
 				t.Fatalf("fixture POST count = %d, want one mutation", posts.Load())
 			}
@@ -415,11 +416,11 @@ func TestPowerDNSValidationDiagnosticIsRecordedInAudit(t *testing.T) {
 		t.Fatal(err)
 	}
 	mutator := &fakeZoneMutator{createErr: &connector.Error{Kind: connector.ErrValidation, StatusCode: 422, Code: "validation_failed", Detail: "rrset content is invalid"}}
-	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{Authorizer: allowDNSAuthorizer{}, Audit: writer})
+	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{Audit: writer})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = service.CreateZone(context.Background(), authz.User(uuid.NewString()), uuid.New(), uuid.New(), ZoneCreateInput{Name: "example.org.", Kind: "primary"})
+	_, err = service.CreateZone(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), ZoneCreateInput{Name: "example.org.", Kind: "primary"})
 	if !errors.Is(err, ErrZoneValidation) || len(store.events) != 1 {
 		t.Fatalf("CreateZone() = %v, events = %#v", err, store.events)
 	}
@@ -451,11 +452,11 @@ func TestRRsetAuditResourceIDFallsBackToBoundedFields(t *testing.T) {
 			mutator := &fakeRRsetMutator{fakeZoneMutator: &fakeZoneMutator{fakeZoneReader: fakeZoneReader{zone: connector.Zone{
 				RRsets: []connector.RRset{{Name: longName, Type: "A", TTL: 300, Records: []connector.Record{{Content: "192.0.2.1"}}}},
 			}}}}
-			service, err := newTestService(fakeServerReader{mutator: mutator}, Options{Authorizer: allowDNSAuthorizer{}, Audit: writer})
+			service, err := newTestService(fakeServerReader{mutator: mutator}, Options{Audit: writer})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := service.ReplaceRRset(context.Background(), authz.User(uuid.NewString()), uuid.New(), uuid.New(), "example.org.", RRsetReplaceInput{
+			if _, err := service.ReplaceRRset(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", RRsetReplaceInput{
 				Name: longName, Type: "A", TTL: 300, Records: []Record{{Content: "192.0.2.1"}},
 			}); err != nil {
 				t.Fatalf("ReplaceRRset() error = %v", err)
@@ -477,6 +478,6 @@ func TestRRsetAuditResourceIDFallsBackToBoundedFields(t *testing.T) {
 func (*auditMemoryStore) GroupByID(context.Context, uuid.UUID) (db.GroupRecord, error) {
 	return db.GroupRecord{}, db.ErrGroupNotFound
 }
-func (*auditMemoryStore) BeginLocked(context.Context, int64) (*db.Transaction, error) {
+func (*auditMemoryStore) BeginLocked(context.Context) (*db.Transaction, error) {
 	return nil, audit.ErrAuditUnavailable
 }

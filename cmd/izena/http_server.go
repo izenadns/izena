@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -12,7 +11,6 @@ import (
 	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/audit"
 	"github.com/izenadns/izena/internal/auth/admission"
-	"github.com/izenadns/izena/internal/auth/dex"
 	"github.com/izenadns/izena/internal/auth/session"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/config"
@@ -29,10 +27,9 @@ import (
 type httpDependencies struct {
 	Metrics          *observability.Metrics
 	Tracing          *observability.Tracing
-	Authentication   *dex.Runtime
+	Authentication   http.Handler
 	Readiness        *observability.Readiness
 	Sessions         *session.Service
-	PasswordChange   *identity.PasswordChangeService
 	Users            *identity.UserService
 	Environments     environmentService
 	Servers          *server.Service
@@ -40,7 +37,6 @@ type httpDependencies struct {
 	Audits           *audit.Service
 	Groups           *group.Service
 	GlobalAccounts   *serviceaccount.GlobalService
-	GlobalTokens     *serviceaccount.GlobalTokenService
 	PersonalTokens   *serviceaccount.PersonalTokenService
 	Access           *access.Service
 	Authorizer       *authz.RequestAuthorizer
@@ -51,15 +47,9 @@ type httpDependencies struct {
 
 func newHTTPServer(cfg *config.Config, ctx context.Context, dependencies httpDependencies) *http.Server {
 	spec := loadOpenAPIContract()
-	authenticationPolicies, err := buildAuthenticationPolicies(spec)
-	if err != nil {
-		panic(fmt.Sprintf("build OpenAPI authentication policies: %v", err))
-	}
 	router := chi.NewRouter()
 	router.Use(observability.RouteScope)
 	strictHandler := apiHandler{
-		sessions:       dependencies.Sessions,
-		passwordChange: dependencies.PasswordChange,
 		users:          dependencies.Users,
 		servers:        dependencies.Servers,
 		zones:          dependencies.Zones,
@@ -67,13 +57,12 @@ func newHTTPServer(cfg *config.Config, ctx context.Context, dependencies httpDep
 		audits:         dependencies.Audits,
 		groups:         dependencies.Groups,
 		globalAccounts: dependencies.GlobalAccounts,
-		globalTokens:   dependencies.GlobalTokens,
 		personalTokens: dependencies.PersonalTokens,
 		access:         dependencies.Access,
 		authorizer:     dependencies.Authorizer,
 		passwordPolicy: dependencies.PasswordPolicy,
 	}
-	strictMiddlewares := []api.StrictMiddlewareFunc{strictSessionMiddleware(authenticationPolicies, dependencies.Sessions, cfg.PublicURL, dependencies.Bearer, dependencies.Tracing.Tracer())}
+	strictMiddlewares := []api.StrictMiddlewareFunc{strictSessionMiddleware(dependencies.Sessions, cfg.PublicURL, dependencies.Bearer, dependencies.Tracing.Tracer())}
 	if dependencies.Audits != nil {
 		strictMiddlewares = []api.StrictMiddlewareFunc{strictAuditMiddleware(dependencies.Audits.Writer()), strictMiddlewares[0]}
 	}
@@ -100,19 +89,12 @@ func newHTTPServer(cfg *config.Config, ctx context.Context, dependencies httpDep
 		router.Handle("/metrics", metrics.Handler())
 	}
 	if dependencies.Authentication != nil {
-		dexHandler := http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-			handler, err := dependencies.Authentication.Handler()
-			if err != nil {
-				http.Error(writer, "not ready", http.StatusServiceUnavailable)
-				return
-			}
-			handler.ServeHTTP(writer, request)
-		})
-		mountDexRoutes(router, dexHandler)
+		mountDexRoutes(router, dependencies.Authentication)
 	}
 	if dependencies.Sessions != nil {
-		router.Get("/auth/login", loginHandler(cfg, dependencies.Sessions))
-		router.Post("/auth/login", loginHandler(cfg, dependencies.Sessions))
+		login := loginHandler(cfg, dependencies.Sessions, dependencies.Authentication)
+		router.Get("/auth/login", login)
+		router.Post("/auth/login", login)
 		router.Get("/auth/callback", callbackHandler(cfg, dependencies.Sessions))
 		router.Post("/auth/logout", logoutHandler(cfg, dependencies.Sessions))
 	}
@@ -121,7 +103,7 @@ func newHTTPServer(cfg *config.Config, ctx context.Context, dependencies httpDep
 	handler := http.Handler(router)
 	handler = openAPIValidationMiddlewareWithSpec(handler, spec)
 	if dependencies.Audits != nil {
-		handler = auditMutationMiddleware(handler, dependencies.Audits.Writer(), auditRequestAuthenticator(authenticationPolicies, dependencies.Sessions, dependencies.Bearer))
+		handler = auditMutationMiddleware(handler, dependencies.Audits.Writer(), dependencies.Sessions, dependencies.Bearer)
 	}
 	if cfg.HTTP.MaxRequestBodyBytes > 0 {
 		downstream := handler
@@ -137,7 +119,7 @@ func newHTTPServer(cfg *config.Config, ctx context.Context, dependencies httpDep
 	}
 	handler = observability.RequestLogger(slog.Default(), metrics)(handler)
 	handler = httpserver.RequestBudget(handler, cfg.HTTP.WriteTimeout)
-	handler = httpserver.SecurityHeaders(spa.ContentSecurityPolicy(), cfg.PublicURL, isBrowserCSPPath)(handler)
+	handler = httpserver.SecurityHeaders(spa.ContentSecurityPolicy(), cfg.PublicURL)(handler)
 	return &http.Server{
 		Addr:    cfg.HTTP.Addr,
 		Handler: handler,

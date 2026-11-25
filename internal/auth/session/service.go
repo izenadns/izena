@@ -4,32 +4,36 @@ package session
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"errors"
-	"net/http"
 	"net/url"
 	"path"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/auth/claims"
 	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/locking"
 	"github.com/izenadns/izena/internal/secrets"
+	"golang.org/x/oauth2"
 )
 
 const (
-	stateBytes        = 32
-	sessionBytes      = 32
-	csrfBytes         = 32
-	pkceVerifierBytes = 32
-	stateAAD          = "izena:oidc:pkce-verifier:v1"
-	CSRFHeaderName    = "X-CSRF-Token"
-	DexCookieName     = "izena_dex"
+	secretBytes    = 32
+	CSRFHeaderName = "X-CSRF-Token"
 )
+
+func BrowserCookieName(publicURL string) string {
+	if strings.HasPrefix(strings.ToLower(publicURL), "https://") {
+		return "__Host-izena_session"
+	}
+	return "izena_session"
+}
 
 var (
 	ErrInvalidReturnPath = errors.New("invalid login return path")
@@ -41,40 +45,13 @@ var (
 	ErrDexRevocation     = errors.New("dex session revocation failed")
 )
 
-type loginFailure struct {
-	stage string
-	cause error
-}
-
-func (e *loginFailure) Error() string { return e.cause.Error() }
-func (e *loginFailure) Unwrap() error { return e.cause }
-
-// LoginFailureStage returns a safe diagnostic category without exposing state,
-// authorization codes, tokens, identity claims, or provider error details.
-func LoginFailureStage(err error) string {
-	var failure *loginFailure
-	if errors.As(err, &failure) {
-		return failure.stage
-	}
-	return ""
-}
-
-func failLogin(stage string, cause error) error {
-	return &loginFailure{stage: stage, cause: cause}
-}
-
-// LoginStateStore persists one-time OIDC state.
-type LoginStateStore interface {
-	EnsureBrowserFlow(context.Context, []byte, time.Time) (int64, error)
+// Store persists one-time OIDC state and the application's browser bindings.
+type Store interface {
 	CreateLoginState(context.Context, db.LoginStateRecord) error
-	ConsumeLoginState(ctx context.Context, stateHash, bindingHash, flowHash []byte, now time.Time) (db.PendingLogin, error)
-}
-
-// SessionStore persists only hashes and server-side session metadata.
-type SessionStore interface {
-	SessionByTokenHash(context.Context, []byte) (db.SessionBinding, db.UserRecord, error)
-	CreateSessionForBrowserFlow(context.Context, db.SessionRecord, int64) error
-	LogoutBrowserFlow(context.Context, []byte, time.Time) error
+	ConsumeLoginState(ctx context.Context, stateHash, flowHash []byte, now time.Time) (string, error)
+	SessionBinding(ctx context.Context, id string, flowHash []byte) (db.SessionBinding, db.UserRecord, error)
+	CreateSession(context.Context, db.SessionRecord) error
+	LogoutBrowserFlow(context.Context, []byte) error
 }
 
 // IdentityResolver maps a verified identity to its application user.
@@ -84,172 +61,116 @@ type IdentityResolver interface {
 
 type Config struct {
 	AdmissionLocker   locking.Locker
-	Authority         BrowserAuthority
 	LoginStateTimeout time.Duration
 	CookieName        string
 }
 
 type Service struct {
-	states   LoginStateStore
-	sessions SessionStore
-	users    IdentityResolver
-	key      secrets.MasterKey
-	oidc     OIDCClient
-	cfg      Config
-	clock    func() time.Time
+	store     Store
+	users     IdentityResolver
+	authority BrowserAuthority
+	cfg       Config
 }
 
-func NewService(states LoginStateStore, sessions SessionStore, users IdentityResolver, key secrets.MasterKey, oidc OIDCClient, cfg Config) (*Service, error) {
-	if states == nil || sessions == nil || users == nil || oidc == nil || cfg.Authority == nil || cfg.AdmissionLocker == nil || cfg.LoginStateTimeout <= 0 || cfg.CookieName == "" {
+func NewService(store Store, users IdentityResolver, authority BrowserAuthority, cfg Config) (*Service, error) {
+	if store == nil || users == nil || authority == nil || cfg.AdmissionLocker == nil || cfg.LoginStateTimeout <= 0 || cfg.CookieName == "" {
 		return nil, errors.New("invalid session service")
 	}
-	return &Service{states: states, sessions: sessions, users: users, key: key, oidc: oidc, cfg: cfg, clock: func() time.Time { return time.Now().UTC() }}, nil
-}
-
-// LoginStart contains the authorization URL and a browser-only binding for
-// the callback. The binding is an independent random value and must be kept
-// in an HttpOnly cookie by the transport.
-type LoginStart struct {
-	URL     string
-	Binding string
+	return &Service{store: store, users: users, authority: authority, cfg: cfg}, nil
 }
 
 // BeginLogin creates durable, one-time OIDC state and returns the Dex
-// authorization URL plus a browser binding. Only a local return URL is
-// accepted; its query and fragment are preserved for browser route state.
-func (s *Service) BeginLogin(ctx context.Context, browserFlow, returnPath string) (LoginStart, error) {
-	flowHash, ok := browserFlowHash(browserFlow)
-	if !ok {
-		return LoginStart{}, ErrLoginFailed
+// authorization URL. The browser flow supplies the secret for PKCE.
+func (s *Service) BeginLogin(ctx context.Context, browserFlow, returnPath string) (string, error) {
+	flow := decodeBrowserFlow(browserFlow)
+	if flow == nil {
+		return "", ErrInvalidState
 	}
+	defer clear(flow)
 	returnPath, err := ValidateReturnPath(returnPath)
 	if err != nil {
-		return LoginStart{}, err
+		return "", err
 	}
-	state := randomEncoded(stateBytes)
-	nonceBytes := randomBytes(stateBytes)
-	verifier := randomEncoded(pkceVerifierBytes)
-	envelope, err := s.key.Encrypt([]byte(verifier), []byte(stateAAD))
+	state := oauth2.GenerateVerifier()
+	flowHash := sha256.Sum256(flow)
+	stateHash := sha256.Sum256([]byte(state))
+	location, err := s.authority.AuthorizationURL(ctx, state, base64.RawURLEncoding.EncodeToString(stateHash[:]), loginVerifier(flow, state))
 	if err != nil {
-		return LoginStart{}, ErrLoginFailed
+		return "", ErrLoginFailed
 	}
-	now := s.now()
-	generation, err := s.states.EnsureBrowserFlow(ctx, flowHash, now)
-	if err != nil {
-		return LoginStart{}, ErrLoginFailed
-	}
-	hash := sha256.Sum256([]byte(state))
-	binding := randomEncoded(stateBytes)
-	bindingHash := sha256.Sum256([]byte(binding))
-	if err := s.states.CreateLoginState(ctx, db.LoginStateRecord{
-		StateHash: hash[:], Nonce: nonceBytes, PKCEVerifierCiphertext: envelope.Ciphertext,
-		PKCEVerifierNonce: envelope.Nonce, ReturnPath: returnPath,
-		BindingHash:     bindingHash[:],
-		BrowserFlowHash: flowHash, FlowGeneration: generation,
-		ExpiresAt: now.Add(s.cfg.LoginStateTimeout),
+	if err := s.store.CreateLoginState(ctx, db.LoginStateRecord{
+		StateHash: stateHash[:], ReturnPath: returnPath,
+		BrowserFlowHash: flowHash[:], ExpiresAt: time.Now().UTC().Add(s.cfg.LoginStateTimeout),
 	}); err != nil {
-		return LoginStart{}, ErrLoginFailed
+		return "", ErrLoginFailed
 	}
-	nonce := base64.RawURLEncoding.EncodeToString(nonceBytes)
-	location, err := s.oidc.AuthorizationURL(ctx, state, nonce, verifier)
-	if err != nil {
-		return LoginStart{}, ErrLoginFailed
-	}
-	return LoginStart{URL: location, Binding: binding}, nil
+	return location, nil
 }
 
-// CompleteLogin atomically consumes state before exchanging the code. A
-// replay therefore cannot create a second session even if the provider call
-// is retried. The browser binding must match the state initiated in the same
-// browser; this prevents an attacker from forwarding their callback to a
-// victim and planting the attacker's session.
-func (s *Service) CompleteLogin(ctx context.Context, rawState, code, binding, browserFlow, nativeCookie string) (LoginResult, error) {
-	if rawState == "" || code == "" || binding == "" {
-		return LoginResult{}, failLogin("invalid_callback", ErrLoginFailed)
+// CompleteLogin consumes state for the initiating browser before exchanging
+// the code with the same per-attempt PKCE verifier.
+func (s *Service) CompleteLogin(ctx context.Context, state, code, browserFlow, nativeCookie string) (LoginResult, error) {
+	if state == "" || code == "" {
+		return LoginResult{}, ErrLoginFailed
 	}
-	flowHash, ok := browserFlowHash(browserFlow)
-	if !ok {
-		return LoginResult{}, failLogin("browser_flow", ErrInvalidState)
+	flow := decodeBrowserFlow(browserFlow)
+	defer clear(flow)
+	if flow == nil || len(state) != base64.RawURLEncoding.EncodedLen(secretBytes) {
+		return LoginResult{}, ErrInvalidState
 	}
-	if _, err := decodeEncoded(rawState, stateBytes); err != nil {
-		return LoginResult{}, failLogin("invalid_state", ErrInvalidState)
-	}
-	hash := sha256.Sum256([]byte(rawState))
-	bindingHash := sha256.Sum256([]byte(binding))
-	pending, err := s.states.ConsumeLoginState(ctx, hash[:], bindingHash[:], flowHash, s.now())
-	if err != nil {
-		if errors.Is(err, db.ErrLoginStateNotFound) {
-			return LoginResult{}, failLogin("state_rejected", ErrInvalidState)
-		}
-		return LoginResult{}, failLogin("state_storage", ErrLoginFailed)
-	}
-	verifierBytes, err := s.key.Decrypt(secrets.Envelope{Version: secrets.CurrentEnvelopeVersion, Nonce: pending.PKCEVerifierNonce, Ciphertext: pending.PKCEVerifierCiphertext}, []byte(stateAAD))
-	if err != nil {
-		return LoginResult{}, failLogin("proof_decryption", ErrLoginFailed)
-	}
-	login, err := s.oidc.Exchange(ctx, code, string(verifierBytes), base64.RawURLEncoding.EncodeToString(pending.Nonce))
-	clear(verifierBytes)
-	if err != nil || login.SessionID == "" {
-		return LoginResult{}, failLogin("provider_exchange_or_claims", ErrLoginFailed)
-	}
+	flowHash := sha256.Sum256(flow)
+	stateHash := sha256.Sum256([]byte(state))
 	var result LoginResult
-	finish := func(lockContext context.Context) error {
-		var err error
-		result, err = s.completeIdentityLogin(lockContext, pending, flowHash, login, nativeCookie)
-		return err
-	}
-	err = s.cfg.AdmissionLocker.Lock(ctx, finish)
+	// Consume the callback under the same lock as logout and credential resets.
+	err := s.cfg.AdmissionLocker.Lock(ctx, func(ctx context.Context) error {
+		returnPath, err := s.store.ConsumeLoginState(ctx, stateHash[:], flowHash[:], time.Now().UTC())
+		if errors.Is(err, db.ErrLoginStateNotFound) {
+			return ErrInvalidState
+		}
+		if err != nil {
+			return ErrLoginFailed
+		}
+		login, err := s.authority.Exchange(ctx, code, loginVerifier(flow, state), base64.RawURLEncoding.EncodeToString(stateHash[:]))
+		if err != nil || login.Identity.AccountID == "" {
+			return ErrLoginFailed
+		}
+		identity := login.Identity
+		// Bind the verified OIDC identity to this browser's live native session.
+		native, err := s.authority.CurrentSession(ctx, nativeCookie, nil)
+		if err != nil || native.ID != login.SessionID || native.ConnectorID != identity.ConnectorID || native.AccountID != identity.AccountID {
+			return ErrUnauthenticated
+		}
+		user, err := s.users.ResolveIdentity(ctx, identity)
+		if err != nil || user.Status != "active" {
+			return ErrUnauthenticated
+		}
+		csrf := make([]byte, secretBytes)
+		rand.Read(csrf)
+		defer clear(csrf)
+		if err := s.store.CreateSession(ctx, db.SessionRecord{
+			UserID: user.ID, CSRFSecret: csrf, DexSessionID: native.ID,
+			ExpiresAt: native.AbsoluteExpiresAt, BrowserFlowHash: flowHash[:],
+		}); err != nil {
+			return ErrLoginFailed
+		}
+		result = LoginResult{ReturnPath: returnPath, MustChangePassword: user.MustChangePassword}
+		return nil
+	})
 	return result, err
 }
 
-func (s *Service) completeIdentityLogin(ctx context.Context, pending db.PendingLogin, flowHash []byte, login OIDCLogin, nativeCookie string) (LoginResult, error) {
-	identity := login.Identity
-	// Bind the verified OIDC identity to this browser's live native session.
-	// Recheck under the reset lock before admitting an application binding.
-	native, err := s.cfg.Authority.CurrentSession(ctx, nativeCookie, false)
-	if err != nil || native.ID != login.SessionID || native.Subject != identity.Subject {
-		return LoginResult{}, failLogin("session_authority", ErrUnauthenticated)
-	}
-	user, err := s.users.ResolveIdentity(ctx, identity)
-	if err != nil || user.Status != "active" {
-		return LoginResult{}, failLogin("identity_rejected", ErrUnauthenticated)
-	}
-	token := randomBytes(sessionBytes)
-	csrf := randomBytes(csrfBytes)
-	tokenHash := sha256.Sum256(token)
-	err = s.sessions.CreateSessionForBrowserFlow(ctx, db.SessionRecord{
-		TokenHash: tokenHash[:], UserID: user.ID, CSRFSecret: csrf,
-		ExpiresAt:       native.AbsoluteExpiresAt,
-		DexSessionID:    native.ID,
-		BrowserFlowHash: flowHash,
-	}, pending.FlowGeneration)
-	if err != nil {
-		clear(token)
-		clear(csrf)
-		if errors.Is(err, db.ErrBrowserFlowChanged) {
-			return LoginResult{}, failLogin("browser_flow_changed", ErrInvalidState)
-		}
-		return LoginResult{}, failLogin("session_storage", ErrLoginFailed)
-	}
-	return LoginResult{
-		Token: base64.RawURLEncoding.EncodeToString(token), ReturnPath: pending.ReturnPath,
-		ExpiresAt: native.AbsoluteExpiresAt, MustChangePassword: user.MustChangePassword,
-	}, nil
-}
-
 type LoginResult struct {
-	ExpiresAt          time.Time
-	Token              string
 	ReturnPath         string
 	MustChangePassword bool
 }
 
 type BrowserSession struct {
-	nativeProof      secrets.Secret
-	sessionTokenHash secrets.Secret
-	User             db.UserRecord
-	CSRFToken        string
-	Lifetime         AuthoritySession
+	nativeProof       secrets.Secret
+	revalidation      context.Context
+	User              db.UserRecord
+	CSRFToken         string
+	IdleExpiresAt     time.Time
+	AbsoluteExpiresAt time.Time
 }
 
 type browserSessionContextKey struct{}
@@ -263,164 +184,121 @@ func WithBrowserSession(ctx context.Context, browser BrowserSession) context.Con
 	return context.WithValue(ctx, browserSessionContextKey{}, browser)
 }
 
-func (s *Service) Current(ctx context.Context, token, nativeCookie string) (BrowserSession, error) {
-	hash, err := hashSessionToken(token)
-	if err != nil {
-		return BrowserSession{}, err
+// VerifiedBrowserUser returns the active user bound to a verified browser request.
+// Mutations require a verified binding inside the active lock scope.
+func VerifiedBrowserUser(ctx context.Context, requireRevalidation bool) (db.UserRecord, bool) {
+	browser, ok := BrowserSessionFromContext(ctx)
+	if !ok || browser.nativeProof.IsZero() || browser.User.ID == uuid.Nil || browser.User.Status != "active" || ctx.Err() != nil ||
+		requireRevalidation && (browser.revalidation == nil || browser.revalidation.Err() != nil) {
+		return db.UserRecord{}, false
 	}
-	verified, err := s.verifyBinding(ctx, hash[:], nativeCookie, false)
-	if err != nil {
-		return BrowserSession{}, err
-	}
-	return BrowserSession{
-		nativeProof:      secrets.NewSecret([]byte(nativeCookie)),
-		sessionTokenHash: secrets.NewSecret(hash[:]),
-		User:             verified.user,
-		CSRFToken:        base64.RawURLEncoding.EncodeToString(verified.binding.CSRFSecret),
-		Lifetime:         verified.lifetime,
-	}, nil
+	return browser.User, true
 }
 
-// Revalidate returns the current user bound to the original browser session.
+// Current validates the browser binding. Only the explicit, same-origin
+// activity operation supplies a CSRF token for renewal.
+func (s *Service) Current(ctx context.Context, nativeCookie, activityCSRF string) (BrowserSession, error) {
+	var browser BrowserSession
+	native, err := s.authority.CurrentSession(ctx, nativeCookie, func(id string) (bool, error) {
+		binding, user, err := s.store.SessionBinding(ctx, id, nil)
+		if errors.Is(err, db.ErrSessionNotFound) {
+			return false, ErrSessionExpired
+		}
+		if err != nil {
+			return false, ErrOIDCProvider
+		}
+		browser.User = user
+		browser.CSRFToken = base64.RawURLEncoding.EncodeToString(binding.CSRFSecret)
+		return validCSRF(browser.CSRFToken, activityCSRF), nil
+	})
+	if err != nil {
+		return BrowserSession{}, err
+	}
+	browser.nativeProof = secrets.NewSecret([]byte(nativeCookie))
+	browser.IdleExpiresAt, browser.AbsoluteExpiresAt = native.IdleExpiresAt, native.AbsoluteExpiresAt
+	return browser, nil
+}
+
+// Revalidate refreshes the browser binding and Dex's native session.
 // The caller holds the identity-mutation lock to exclude concurrent resets.
-func (s *Service) Revalidate(ctx context.Context, browser BrowserSession) (db.UserRecord, error) {
-	current, err := s.verifyBrowser(ctx, browser, false)
-	if err != nil {
-		return db.UserRecord{}, err
+func (s *Service) Revalidate(ctx context.Context, browser BrowserSession) (BrowserSession, error) {
+	if browser.nativeProof.IsZero() {
+		return BrowserSession{}, ErrUnauthenticated
 	}
-	if current.lifetime.ID != browser.Lifetime.ID || current.user.ID != browser.User.ID {
+	proof := browser.nativeProof.Bytes()
+	defer clear(proof)
+	current, err := s.Current(ctx, string(proof), "")
+	if err != nil {
+		return BrowserSession{}, err
+	}
+	if current.User.ID != browser.User.ID {
+		return BrowserSession{}, ErrUnauthenticated
+	}
+	current.revalidation = ctx
+	return current, nil
+}
+
+// Logout uses the browser flow when another tab replaced the Dex cookie with
+// one from a pending login. Either lookup still requires the binding's CSRF secret.
+func (s *Service) Logout(ctx context.Context, nativeCookie, browserFlow, csrf string) (db.UserRecord, error) {
+	flowHash := hashEncoded(browserFlow)
+	if flowHash == nil && nativeCookie == "" {
 		return db.UserRecord{}, ErrUnauthenticated
 	}
-	return current.user, nil
-}
-
-type verifiedBinding struct {
-	binding  db.SessionBinding
-	user     db.UserRecord
-	lifetime AuthoritySession
-}
-
-func (s *Service) verifyBrowser(ctx context.Context, browser BrowserSession, activity bool) (verifiedBinding, error) {
-	hash := browser.sessionTokenHash.Bytes()
-	defer clear(hash)
-	if len(hash) != sha256.Size {
-		return verifiedBinding{}, ErrUnauthenticated
-	}
-	return s.verifyBinding(ctx, hash, string(browser.nativeProof.Bytes()), activity)
-}
-
-func (s *Service) verifyBinding(ctx context.Context, hash []byte, nativeCookie string, activity bool) (verifiedBinding, error) {
-	binding, user, err := s.loadBinding(ctx, hash)
-	if err != nil {
-		return verifiedBinding{}, err
-	}
-	native, err := s.cfg.Authority.CurrentSession(ctx, nativeCookie, activity)
-	if err != nil {
-		return verifiedBinding{}, err
-	}
-	if native.ID != binding.DexSessionID {
-		return verifiedBinding{}, ErrUnauthenticated
-	}
-	return verifiedBinding{binding: binding, user: user, lifetime: native}, nil
-}
-
-func (s *Service) loadBinding(ctx context.Context, hash []byte) (db.SessionBinding, db.UserRecord, error) {
-	binding, user, err := s.sessions.SessionByTokenHash(ctx, hash)
-	if errors.Is(err, db.ErrSessionNotFound) {
-		return db.SessionBinding{}, db.UserRecord{}, ErrSessionExpired
-	}
-	if err != nil {
-		return db.SessionBinding{}, db.UserRecord{}, ErrOIDCProvider
-	}
-	return binding, user, nil
-}
-
-// RecordActivity extends only the canonical Dex idle deadline. Authentication
-// checks and background reads never imply user activity.
-func (s *Service) RecordActivity(ctx context.Context, browser BrowserSession) (AuthoritySession, error) {
-	current, err := s.verifyBrowser(ctx, browser, true)
-	return current.lifetime, err
-}
-
-// Logout accepts a CSRF-verified local binding to invalidate the browser flow.
-// The binding already records the native session that this browser can revoke.
-func (s *Service) Logout(ctx context.Context, token, csrf string) (db.UserRecord, error) {
-	hash, err := hashSessionToken(token)
-	if err != nil {
-		return db.UserRecord{}, err
-	}
-	binding, user, err := s.loadBinding(ctx, hash[:])
-	if err != nil {
-		return db.UserRecord{}, err
-	}
-	if !validCSRF(base64.RawURLEncoding.EncodeToString(binding.CSRFSecret), csrf) {
-		return db.UserRecord{}, ErrCSRF
-	}
-	if binding.DexSessionID == "" || len(binding.BrowserFlowHash) != sha256.Size {
-		return db.UserRecord{}, ErrUnauthenticated
-	}
-	if err := s.sessions.LogoutBrowserFlow(ctx, binding.BrowserFlowHash, s.now()); err != nil {
-		return user, err
-	}
-	if err := s.cfg.Authority.RevokeBrowserSession(ctx, binding.DexSessionID); err != nil {
-		return user, ErrDexRevocation
-	}
-	return user, nil
-}
-
-func (s *Service) LogoutRequest(r *http.Request) (db.UserRecord, error) {
-	if r == nil {
-		return db.UserRecord{}, ErrUnauthenticated
-	}
-	return s.Logout(r.Context(), s.bindingCookie(r), r.Header.Get(CSRFHeaderName))
+	var user db.UserRecord
+	err := s.cfg.AdmissionLocker.Lock(ctx, func(ctx context.Context) error {
+		native, err := s.authority.CurrentSession(ctx, nativeCookie, nil)
+		if flowHash == nil && errors.Is(err, ErrOIDCProvider) {
+			return err
+		}
+		binding, owner, err := s.store.SessionBinding(ctx, native.ID, flowHash)
+		if errors.Is(err, db.ErrSessionNotFound) {
+			return ErrSessionExpired
+		}
+		if err != nil {
+			return ErrOIDCProvider
+		}
+		if !validCSRF(base64.RawURLEncoding.EncodeToString(binding.CSRFSecret), csrf) {
+			return ErrCSRF
+		}
+		user = owner
+		if err := s.store.LogoutBrowserFlow(ctx, binding.BrowserFlowHash); err != nil {
+			return err
+		}
+		if err := s.authority.RevokeBrowserSession(ctx, binding.DexSessionID); err != nil {
+			return ErrDexRevocation
+		}
+		return nil
+	})
+	return user, err
 }
 
 func (s *Service) CookieName() string {
 	return s.cfg.CookieName
 }
 
-// LoginStateTimeout is the server-side lifetime of the browser binding.
-func (s *Service) LoginStateTimeout() time.Duration {
-	return s.cfg.LoginStateTimeout
-}
-
-func browserFlowHash(value string) ([]byte, bool) {
-	decoded, err := decodeEncoded(value, stateBytes)
-	if err != nil {
-		return nil, false
+func hashEncoded(value string) []byte {
+	decoded := decodeBrowserFlow(value)
+	if decoded == nil {
+		return nil
 	}
 	hash := sha256.Sum256(decoded)
 	clear(decoded)
-	return hash[:], true
+	return hash[:]
 }
 
-func hashSessionToken(token string) ([sha256.Size]byte, error) {
-	decoded, err := decodeEncoded(token, sessionBytes)
-	if err != nil {
-		return [sha256.Size]byte{}, ErrUnauthenticated
+func decodeBrowserFlow(value string) []byte {
+	decoded, err := base64.RawURLEncoding.DecodeString(value)
+	if err != nil || len(decoded) != secretBytes {
+		return nil
 	}
-	defer clear(decoded)
-	return sha256.Sum256(decoded), nil
+	return decoded
 }
 
-func (s *Service) bindingCookie(r *http.Request) string {
-	cookie, err := r.Cookie(s.cfg.CookieName)
-	if err != nil {
-		return ""
-	}
-	return cookie.Value
-}
-
-// AuthenticateRequest loads the browser session from its cookies.
-func (s *Service) AuthenticateRequest(r *http.Request) (BrowserSession, error) {
-	if r == nil {
-		return BrowserSession{}, ErrUnauthenticated
-	}
-	nativeCookie, err := r.Cookie(DexCookieName)
-	if err != nil {
-		return BrowserSession{}, ErrUnauthenticated
-	}
-	return s.Current(r.Context(), s.bindingCookie(r), nativeCookie.Value)
+func ValidBrowserFlow(value string) bool {
+	flow := decodeBrowserFlow(value)
+	clear(flow)
+	return flow != nil
 }
 
 func CheckCSRF(browser BrowserSession, supplied string) bool {
@@ -447,43 +325,16 @@ func ValidateReturnPath(value string) (string, error) {
 			return "/", nil
 		}
 	}
-	returnPath := parsed.EscapedPath()
-	if parsed.RawQuery != "" {
-		returnPath += "?" + parsed.RawQuery
-	}
-	if parsed.Fragment != "" {
-		returnPath += "#" + parsed.EscapedFragment()
-	}
-	return returnPath, nil
+	parsed.ForceQuery = false
+	return parsed.String(), nil
 }
 
-func randomEncoded(size int) string {
-	value := randomBytes(size)
-	defer clear(value)
-	return base64.RawURLEncoding.EncodeToString(value)
-}
-
-func randomBytes(size int) []byte {
-	value := make([]byte, size)
-	rand.Read(value)
-	return value
-}
-
-func (s *Service) now() time.Time {
-	return s.clock().UTC()
-}
-
-func decodeEncoded(value string, size int) ([]byte, error) {
-	decoded, err := base64.RawURLEncoding.DecodeString(value)
-	if err != nil || len(decoded) != size {
-		return nil, ErrInvalidState
-	}
-	return decoded, nil
+func loginVerifier(flow []byte, state string) string {
+	mac := hmac.New(sha256.New, flow)
+	_, _ = mac.Write([]byte("izena:oidc:pkce:" + state))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
 func validCSRF(expected, supplied string) bool {
-	if expected == "" || supplied == "" {
-		return false
-	}
-	return subtle.ConstantTimeCompare([]byte(expected), []byte(supplied)) == 1
+	return expected != "" && subtle.ConstantTimeCompare([]byte(expected), []byte(supplied)) == 1
 }

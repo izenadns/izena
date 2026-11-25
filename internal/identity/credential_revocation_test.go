@@ -36,17 +36,13 @@ type personalRevocationAuthority struct {
 	revoked uuid.UUID
 }
 
-func (a *personalRevocationAuthority) RevokeLocalUserSessions(context.Context, uuid.UUID) error {
-	return a.err
-}
-
 const revocationIssuer = "https://izena.example.test/auth"
 
-func (a *personalRevocationAuthority) RevokeIdentitySessions(_ context.Context, key [sha256.Size]byte) error {
+func (a *personalRevocationAuthority) RevokeIdentitySessions(_ context.Context, user db.UserRecord) error {
 	if a.err != nil {
 		return a.err
 	}
-	delete(a.active, key)
+	delete(a.active, [sha256.Size]byte(user.UpstreamKey))
 	return nil
 }
 

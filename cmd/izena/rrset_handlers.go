@@ -11,10 +11,7 @@ import (
 )
 
 func (h apiHandler) ReplaceRRset(ctx context.Context, request api.ReplaceRRsetRequestObject) (api.ReplaceRRsetResponseObject, error) {
-	principal, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
-	}
+	principal, _ := requestPrincipal(ctx)
 	if request.Body == nil {
 		return nil, problemError(400, "invalid_rrset", "The RRset request is invalid")
 	}
@@ -30,10 +27,7 @@ func (h apiHandler) ReplaceRRset(ctx context.Context, request api.ReplaceRRsetRe
 }
 
 func (h apiHandler) DeleteRRset(ctx context.Context, request api.DeleteRRsetRequestObject) (api.DeleteRRsetResponseObject, error) {
-	principal, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
-	}
+	principal, _ := requestPrincipal(ctx)
 	if err := h.zones.DeleteRRset(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, request.Params.Name, request.Params.Type); err != nil {
 		return nil, deleteRRsetError(err)
 	}

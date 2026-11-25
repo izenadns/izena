@@ -5,7 +5,6 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/izenadns/izena/internal/auth/session"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
@@ -20,9 +19,9 @@ func TestDeleteEnvironmentErrorMapsInvalidIdentifierToNotFound(t *testing.T) {
 }
 
 func TestEnvironmentSearchRejectsInvalidUTF8BeforeDependencies(t *testing.T) {
-	sessions, token, _ := newSecurityTestSessionWithPasswordGate(t, false)
+	sessions, _ := newSecurityTestSessionWithPasswordGate(t, false)
 	authorization := &authz.RelationshipAdapter{}
-	authorizer, err := authz.NewRequestAuthorizer(authorization, auditHTTPChecker{}, unavailableTestCredential, nil)
+	authorizer, err := authz.NewRequestAuthorizer(authorization.ResourceRole, auditHTTPChecker{}.AllowsBrowserPrincipal, unavailableTestCredential, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -33,8 +32,7 @@ func TestEnvironmentSearchRejectsInvalidUTF8BeforeDependencies(t *testing.T) {
 	}
 	server := newHTTPServer(&config.Config{}, t.Context(), httpDependencies{Sessions: sessions, Environments: environments})
 	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/environments?search=a%FFb", nil)
-	request.AddCookie(securitySessionCookie(sessions.CookieName(), token))
-	request.AddCookie(securitySessionCookie(session.DexCookieName, "native-session-proof"))
+	request.AddCookie(securitySessionCookie(sessions.CookieName(), securityNativeProof))
 	response := httptest.NewRecorder()
 	server.Handler.ServeHTTP(response, request)
 	assertProblem(t, response, http.StatusBadRequest, "invalid_environment_query")

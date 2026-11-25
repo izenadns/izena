@@ -3,7 +3,6 @@ package authz
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"net/url"
 	"strings"
 	"time"
@@ -15,79 +14,41 @@ import (
 	"github.com/pressly/goose/v3"
 )
 
-const (
-	openFGASchema      = "openfga"
-	defaultPingTimeout = 5 * time.Second
-)
+const openFGASchema = "openfga"
 
 // openPostgresStorage runs schema setup under the caller's startup lock.
-// The embedded OpenFGA server uses the separate, long-lived runtime context.
-func openPostgresStorage(ctx, runtimeCtx context.Context, databaseURL string, startupTimeout time.Duration) (*Storage, error) {
-	if strings.TrimSpace(databaseURL) == "" {
-		return nil, ErrInvalidDatabaseURL
-	}
+func openPostgresStorage(ctx context.Context, schemaURL string, startupTimeout time.Duration) (*RelationshipAdapter, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
-	schemaURL, err := databaseURLWithSchema(databaseURL)
+	database, err := sql.Open("pgx", schemaURL)
 	if err != nil {
-		return nil, err
+		return nil, ErrMigration
 	}
-	if err := runMigrations(ctx, schemaURL); err != nil {
-		return nil, err
+	if _, err = database.ExecContext(ctx, "create schema if not exists "+openFGASchema); err == nil {
+		err = applyMigrations(ctx, database, goose.DialectPostgres, assets.PostgresMigrationDir)
+	}
+	if closeErr := database.Close(); err != nil || closeErr != nil {
+		return nil, ErrMigration
 	}
 
 	datastore, err := postgres.New(schemaURL, sqlcommon.NewConfig(
-		sqlcommon.WithMaxTuplesPerWrite(maxAtomicRelationshipWrites),
-		sqlcommon.WithPingTimeout(min(defaultPingTimeout, startupTimeout)),
+		sqlcommon.WithMaxTuplesPerWrite(maxEmbeddedRequestItems),
+		sqlcommon.WithPingTimeout(min(5*time.Second, startupTimeout)),
 		sqlcommon.WithPingRetryMaxElapsedTime(startupTimeout),
 	))
 	if err != nil {
-		return nil, fmt.Errorf("%w: initialize datastore", ErrUnavailable)
+		return nil, ErrUnavailable
 	}
-	result, err := newStorage(datastore, runtimeCtx)
-	if err != nil {
-		datastore.Close()
-		return nil, err
-	}
-	return result, nil
+	return newStorage(datastore)
 }
 
-func runMigrations(ctx context.Context, databaseURL string) (err error) {
-	database, err := sql.Open("pgx", databaseURL)
-	if err != nil {
-		return ErrMigration
+func databaseURLWithSchema(databaseURL url.URL) string {
+	if databaseURL.RawQuery != "" && !strings.HasSuffix(databaseURL.RawQuery, "&") {
+		databaseURL.RawQuery += "&"
 	}
-	defer func() {
-		if closeErr := database.Close(); err == nil && closeErr != nil {
-			err = ErrMigration
-		}
-	}()
-	if _, err := database.ExecContext(ctx, `create schema if not exists "openfga"`); err != nil {
-		return fmt.Errorf("%w: create schema", ErrMigration)
-	}
-	if err := applyMigrations(ctx, database, goose.DialectPostgres, assets.PostgresMigrationDir); err != nil {
-		return ErrMigration
-	}
-	return nil
-}
-
-func databaseURLWithSchema(databaseURL string) (string, error) {
-	parsed, err := url.Parse(databaseURL)
-	if err != nil || parsed.Scheme != "postgres" && parsed.Scheme != "postgresql" || parsed.Host == "" {
-		return "", ErrInvalidDatabaseURL
-	}
-	query := parsed.Query()
-	options := strings.TrimSpace(query.Get("options"))
-	searchPath := "-c search_path=" + openFGASchema
-	if options != "" {
-		options += " "
-	}
-	query.Set("options", options+searchPath)
-	// pgx treats '+' as a literal character in PostgreSQL URI query values,
-	// unlike net/url.ParseQuery. Encode spaces as %20 so the resulting options
-	// value remains a valid libpq-style "-c search_path=..." argument.
-	parsed.RawQuery = strings.ReplaceAll(query.Encode(), "+", "%20")
-	return parsed.String(), nil
+	// pgx uses the last occurrence and preserves literal plus signs in connection options.
+	databaseURL.RawQuery += "search_path=" + openFGASchema
+	return databaseURL.String()
 }

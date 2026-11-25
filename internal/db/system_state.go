@@ -2,24 +2,43 @@ package db
 
 import (
 	"context"
-	"database/sql"
-	"errors"
+
+	"github.com/google/uuid"
+	"github.com/uptrace/bun"
 )
 
-var ErrSystemStateNotFound = errors.New("system state value not found")
+// BootstrapConflicts reports unexpected identities and environments by category.
+func (p *Pool) BootstrapConflicts(ctx context.Context, userID, serviceAccountID, environmentID uuid.UUID) (otherIdentities, otherEnvironments bool, err error) {
+	queries, err := p.queries(ctx)
+	if err != nil {
+		return false, false, err
+	}
+	users := queries.NewSelect().Table("users").ColumnExpr("1").Where("? OR id <> ?", userID == uuid.Nil, userID)
+	accounts := queries.NewSelect().Table("service_accounts").ColumnExpr("1").Where("? OR id <> ?", serviceAccountID == uuid.Nil, serviceAccountID)
+	environments := queries.NewSelect().Table("environments").ColumnExpr("1").Where("? OR id <> ?", environmentID == uuid.Nil, environmentID)
+	err = queries.NewSelect().ColumnExpr("EXISTS (?) OR EXISTS (?)", users, accounts).
+		ColumnExpr("EXISTS (?)", environments).Scan(ctx, &otherIdentities, &otherEnvironments)
+	return otherIdentities, otherEnvironments, queryError("check existing bootstrap data", err)
+}
 
-// LoadState reads a small non-secret value used by embedded infrastructure.
-func (p *Pool) LoadState(ctx context.Context, key string) ([]byte, error) {
-	var value []byte
+// LoadStates reads non-secret infrastructure markers in one snapshot.
+func (p *Pool) LoadStates(ctx context.Context, keys ...string) (map[string][]byte, error) {
 	dbConn, err := p.queries(ctx)
 	if err != nil {
 		return nil, err
 	}
-	err = dbConn.NewSelect().Table("system_state").Column("value").Where("key = ?", key).Scan(ctx, &value)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrSystemStateNotFound
+	var rows []struct {
+		Key   string
+		Value []byte
 	}
-	return value, queryError("load system state", err)
+	if err := dbConn.NewSelect().Table("system_state").Where("key IN (?)", bun.List(keys)).Scan(ctx, &rows); err != nil {
+		return nil, queryError("load system state", err)
+	}
+	values := make(map[string][]byte, len(rows))
+	for _, row := range rows {
+		values[row.Key] = row.Value
+	}
+	return values, nil
 }
 
 // SaveState stores a small non-secret value used by embedded infrastructure.

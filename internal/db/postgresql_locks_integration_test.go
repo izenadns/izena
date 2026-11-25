@@ -12,6 +12,7 @@ import (
 	"github.com/uptrace/bun"
 
 	"github.com/izenadns/izena/internal/config"
+	"github.com/izenadns/izena/internal/locking"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -70,8 +71,7 @@ func TestWithAdvisoryLockPreservesCallbackResultWhenReleaseFails(t *testing.T) {
 	}
 	defer func() { _ = p.Close(ctx) }()
 
-	const key int64 = 0x495A454E46
-	if err := p.WithLock(ctx, key, func(lockContext context.Context) error {
+	if err := p.Lock(ctx, func(lockContext context.Context) error {
 		var ownsLock bool
 		err := p.QueryRow(lockContext, `select exists (
 			select 1 from pg_locks where locktype = 'advisory' and pid = pg_backend_pid()
@@ -85,7 +85,7 @@ func TestWithAdvisoryLockPreservesCallbackResultWhenReleaseFails(t *testing.T) {
 	}
 	failure := errors.New("mutation failed")
 	for _, expected := range []error{nil, failure} {
-		err := p.WithLock(ctx, key, func(lockContext context.Context) error {
+		err := p.Lock(ctx, func(lockContext context.Context) error {
 			// Simulate loss of the dedicated connection at the end of the callback.
 			lockConn := p.lockScope(lockContext).connection
 			if lockConn == nil {
@@ -101,7 +101,7 @@ func TestWithAdvisoryLockPreservesCallbackResultWhenReleaseFails(t *testing.T) {
 
 	checkContext, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	if err := p.WithLock(checkContext, key, func(context.Context) error { return nil }); err != nil {
+	if err := p.Lock(checkContext, func(context.Context) error { return nil }); err != nil {
 		t.Fatalf("reacquire advisory lock: %v", err)
 	}
 }
@@ -120,9 +120,8 @@ func TestWithAdvisoryLockKeepsTransactionOnOwningSession(t *testing.T) {
 	}
 	defer func() { _ = p.Close(ctx) }()
 
-	const key int64 = 0x495A454E47
 	for _, finish := range []func(*Transaction, context.Context) error{(*Transaction).Commit, (*Transaction).Rollback} {
-		err := p.WithLock(ctx, key, func(ctx context.Context) error {
+		err := p.Lock(ctx, func(ctx context.Context) error {
 			tx, err := p.Begin(ctx)
 			if err != nil {
 				return err
@@ -164,7 +163,7 @@ func TestBeginWithAdvisoryLockWaitsWithoutPinningAndReusesLockConnection(t *test
 	}
 	defer func() { _ = p.Close(context.Background()) }()
 
-	const key int64 = 0x495A454E44
+	const key = locking.MembershipMutationLockKey
 	holder, err := acquirePoolTestConnection(p, context.Background())
 	if err != nil {
 		t.Fatalf("acquire test connection error = %v", err)
@@ -191,13 +190,13 @@ func TestBeginWithAdvisoryLockWaitsWithoutPinningAndReusesLockConnection(t *test
 		}
 	}
 	go func() {
-		tx, err := p.BeginLocked(waiterContext, key)
+		tx, err := p.BeginLocked(waiterContext)
 		if err != nil {
 			waiterDone <- err
 			return
 		}
 		txContext := WithTransaction(waiterContext, tx)
-		err = p.WithLock(txContext, key, func(lockContext context.Context) error {
+		err = p.Lock(txContext, func(lockContext context.Context) error {
 			_, execErr := tx.Exec(lockContext, "select 1")
 			return execErr
 		})
@@ -341,7 +340,7 @@ func TestBeginWithAdvisoryLockRespectsQueryTimeoutWhenPoolIsExhausted(t *testing
 	defer holder.release()
 
 	started := time.Now()
-	_, err = p.BeginLocked(context.Background(), 0x495A454E46)
+	_, err = p.BeginLocked(context.Background())
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("BeginWithAdvisoryLock() error = %v, want context deadline exceeded", err)
 	}
@@ -364,7 +363,7 @@ func TestWithAdvisoryLockWaiterDoesNotPinApplicationPool(t *testing.T) {
 	}
 	defer func() { _ = p.Close(context.Background()) }()
 
-	const key int64 = 0x495A454E43
+	const key = locking.MembershipMutationLockKey
 	holder, err := acquirePoolTestConnection(p, context.Background())
 	if err != nil {
 		t.Fatalf("acquire test connection error = %v", err)
@@ -381,7 +380,7 @@ func TestWithAdvisoryLockWaiterDoesNotPinApplicationPool(t *testing.T) {
 	defer cancelWaiter()
 	waiterDone := make(chan error, 1)
 	go func() {
-		waiterDone <- p.WithLock(waiterContext, key, func(context.Context) error { return nil })
+		waiterDone <- p.Lock(waiterContext, func(context.Context) error { return nil })
 	}()
 
 	// Give the waiter time to reach the lock acquisition path. The held

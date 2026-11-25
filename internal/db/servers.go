@@ -83,7 +83,7 @@ func (p *Pool) CreateServer(ctx context.Context, record ServerRecord) (ServerRec
 		Value("updated_at", "?", p.dbTime(record.UpdatedAt)).
 		Value("configuration_updated_at", "?", p.dbTime(record.ConfigurationUpdatedAt)).
 		Returning("?Columns").Scan(ctx, &created)
-	return serverResult("create DNS connection", created, err)
+	return recordResult("create DNS connection", created, err, ErrServerNotFound, ErrServerConflict)
 }
 
 func (p *Pool) ServerByID(ctx context.Context, id uuid.UUID) (ServerRecord, error) {
@@ -96,34 +96,39 @@ func (p *Pool) ServerByID(ctx context.Context, id uuid.UUID) (ServerRecord, erro
 		return ServerRecord{}, err
 	}
 	err = dbConn.NewSelect().Model(&row).Where("id = ?", id).Scan(ctx)
-	return serverResult("load DNS connection", row, err)
+	return recordResult("load DNS connection", row, err, ErrServerNotFound, ErrServerConflict)
 }
 
-func (p *Pool) ServerEnvironment(ctx context.Context, id uuid.UUID) (uuid.UUID, error) {
-	var environmentID uuid.UUID
+// ServerParents returns the parents of only the requested live registrations.
+func (p *Pool) ServerParents(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]uuid.UUID, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
 	dbConn, err := p.queries(ctx)
 	if err != nil {
-		return uuid.Nil, err
+		return nil, err
 	}
+	var registrations []ServerRegistration
 	err = dbConn.NewSelect().Model((*ServerRecord)(nil)).
-		Column("environment_id").Where("id = ?", id).Scan(ctx, &environmentID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return uuid.Nil, ErrServerNotFound
+		Column("id", "environment_id").Where("id IN (?)", bun.List(ids)).Scan(ctx, &registrations)
+	if err != nil {
+		return nil, queryError("load DNS connection registrations", err)
 	}
-	return environmentID, queryError("load DNS connection environment", err)
+	parents := make(map[uuid.UUID]uuid.UUID, len(registrations))
+	for _, registration := range registrations {
+		parents[registration.ID] = registration.EnvironmentID
+	}
+	return parents, nil
 }
 
-func (p *Pool) ServerRegistrations(ctx context.Context, environmentID, id uuid.UUID) ([]ServerRegistration, error) {
+func (p *Pool) ServerRegistrationsByTarget(ctx context.Context, providerID, targetKey string) ([]ServerRegistration, error) {
 	result := make([]ServerRegistration, 0)
 	dbConn, err := p.queries(ctx)
 	if err != nil {
 		return nil, err
 	}
-	err = dbConn.NewSelect().TableExpr("servers AS source").
-		Join("JOIN servers AS registration ON registration.provider_id = source.provider_id AND registration.target_key = source.target_key").
-		Column("registration.id", "registration.environment_id").
-		Where("source.id = ? AND source.environment_id = ?", id, environmentID).
-		Order("registration.id").Scan(ctx, &result)
+	err = dbConn.NewSelect().Model((*ServerRecord)(nil)).Column("id", "environment_id").
+		Where("provider_id = ? AND target_key = ?", providerID, targetKey).Order("id").Scan(ctx, &result)
 	if err != nil {
 		return nil, queryError("list DNS connection registrations", err)
 	}
@@ -249,7 +254,7 @@ func (p *Pool) UpdateServer(ctx context.Context, record ServerRecord, expectedUp
 	if errors.Is(err, sql.ErrNoRows) {
 		return ServerRecord{}, p.classifyServerUpdate(ctx, record)
 	}
-	return serverResult("update DNS connection", row, err)
+	return recordResult("update DNS connection", row, err, ErrServerNotFound, ErrServerConflict)
 }
 
 func (p *Pool) UpdateServerName(ctx context.Context, record ServerRecord) (ServerRecord, error) {
@@ -262,7 +267,7 @@ func (p *Pool) UpdateServerName(ctx context.Context, record ServerRecord) (Serve
 		return ServerRecord{}, err
 	}
 	err = p.serverUpdate(dbConn, record).Set("name = ?", record.Name).Scan(ctx, &row)
-	return serverResult("update DNS connection name", row, err)
+	return recordResult("update DNS connection name", row, err, ErrServerNotFound, ErrServerConflict)
 }
 
 func (p *Pool) classifyServerUpdate(ctx context.Context, server ServerRecord) error {
@@ -317,20 +322,6 @@ func (p *Pool) serverUpdate(queries bun.IDB, record ServerRecord) *bun.UpdateQue
 		Where("id = ? AND environment_id = ?", record.ID, record.EnvironmentID).
 		Set("updated_at = "+biggest+"(updated_at, ?)", p.dbTime(record.UpdatedAt)).
 		Returning("?Columns")
-}
-
-func serverResult(operation string, row ServerRecord, err error) (ServerRecord, error) {
-	err = queryError(operation, err)
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		return ServerRecord{}, ErrServerNotFound
-	case isUniqueViolation(err):
-		return ServerRecord{}, NewError(operation, ErrServerConflict, err)
-	case err != nil:
-		return ServerRecord{}, err
-	default:
-		return row, nil
-	}
 }
 
 func normalizeServerStorage(record *ServerRecord) {

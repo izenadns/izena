@@ -66,7 +66,7 @@ func (s *Service) authorizeEnvironmentHistory(ctx context.Context, actor authz.P
 	if environmentID == uuid.Nil {
 		return ErrInvalidEvent
 	}
-	if err := s.authorizer.Authorize(ctx, actor, authz.PermissionViewEnvironment, authz.Environment(environmentID.String())); err != nil {
+	if err := s.authorizer.Authorize(ctx, actor, authz.RelationViewer, authz.Environment(environmentID)); err != nil {
 		return err
 	}
 	if _, err := s.store.EnvironmentByID(ctx, environmentID); errors.Is(err, db.ErrEnvironmentNotFound) {

@@ -1,13 +1,17 @@
 package authz
 
 import (
+	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"slices"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/google/uuid"
+	"github.com/openfga/openfga/pkg/tuple"
 )
 
 type PrincipalKind string
@@ -18,14 +22,8 @@ type Relation string
 
 var membershipRelations = []Relation{RelationOwner, RelationAdmin, RelationOperator, RelationViewer}
 
-// EnvironmentRoleRank is the strength of an environment role, or zero for a
-// value outside the role hierarchy.
-func EnvironmentRoleRank(role Relation) int {
-	index := slices.Index(membershipRelations, role)
-	if index < 0 {
-		return 0
-	}
-	return len(membershipRelations) - index
+func IsEnvironmentRole(role Relation) bool {
+	return slices.Contains(membershipRelations, role)
 }
 
 var (
@@ -39,25 +37,25 @@ var (
 
 type Principal struct {
 	Kind PrincipalKind
-	ID   string
+	ID   uuid.UUID
 	// CredentialID identifies the Dex-validated credential carried by this request.
-	CredentialID string
+	CredentialID uuid.UUID
 }
 
 func (p Principal) Identity() Principal {
-	p.CredentialID = ""
+	p.CredentialID = uuid.Nil
 	return p
 }
 
 func (p Principal) UsesPersonalCredential() bool {
-	return p.Kind == PrincipalUser && p.CredentialID != ""
+	return p.Kind == PrincipalUser && p.CredentialID != uuid.Nil
 }
 
-func User(id string) Principal {
+func User(id uuid.UUID) Principal {
 	return Principal{Kind: PrincipalUser, ID: id}
 }
 
-func ServiceAccount(id string) Principal {
+func ServiceAccount(id uuid.UUID) Principal {
 	return Principal{Kind: PrincipalServiceAccount, ID: id}
 }
 
@@ -65,13 +63,14 @@ func ServiceAccount(id string) Principal {
 // OpenFGA as the group's member userset (group:<id>#member), while the
 // project-owned principal keeps the group identity explicit for API and audit
 // boundaries.
-func Group(id string) Principal {
+func Group(id uuid.UUID) Principal {
 	return Principal{Kind: PrincipalGroup, ID: id}
 }
 
 type Resource struct {
-	Kind ResourceKind
-	ID   string
+	Kind          ResourceKind
+	EnvironmentID uuid.UUID
+	ZoneTarget
 }
 
 // Relationship is a project-owned representation of a direct authorization
@@ -81,114 +80,88 @@ type Relationship struct {
 	Principal Principal
 	Relation  Relation
 	Resource  Resource
-	// Scoped grants identify their environment and server, with ZoneID set
-	// only for an exact zone. Environment memberships keep these fields empty.
-	EnvironmentID string
-	ServerID      string
-	ZoneID        string
 }
 
 // ZoneTarget identifies live DNS provider state without copying its contents.
 // A zone identifier is opaque and is unique only within one connection.
 type ZoneTarget struct {
-	ServerID string
+	ServerID uuid.UUID
 	ZoneID   string
 }
 
-// ServerRegistration gives a connection UUID its environment in OpenFGA.
-type ServerRegistration struct {
-	EnvironmentID string
-	ServerID      string
-}
-
 func (target ZoneTarget) Valid() bool {
-	return validIdentifier(target.ServerID) && ValidZoneID(target.ZoneID)
+	return target.ServerID != uuid.Nil && ValidZoneID(target.ZoneID)
 }
 
 func CompareZoneTargets(left, right ZoneTarget) int {
-	if order := strings.Compare(left.ServerID, right.ServerID); order != 0 {
-		return order
-	}
-	return strings.Compare(left.ZoneID, right.ZoneID)
+	return cmp.Or(bytes.Compare(left.ServerID[:], right.ServerID[:]), cmp.Compare(left.ZoneID, right.ZoneID))
 }
 
-func Environment(id string) Resource {
-	return Resource{Kind: ResourceEnvironment, ID: id}
+func Environment(id uuid.UUID) Resource {
+	return Resource{Kind: ResourceEnvironment, EnvironmentID: id}
 }
 
-func Server(id string) Resource {
-	return Resource{Kind: ResourceServer, ID: id}
+// Server takes its parent from the application's verified server registration.
+func Server(environmentID, id uuid.UUID) Resource {
+	return Resource{Kind: ResourceServer, EnvironmentID: environmentID, ZoneTarget: ZoneTarget{ServerID: id}}
 }
 
-func System(id string) Resource {
-	return Resource{Kind: ResourceSystem, ID: id}
+func System() Resource {
+	return Resource{Kind: ResourceSystem}
 }
 
-// Zone returns the bounded OpenFGA resource for one opaque PowerDNS zone.
-// PowerDNS identifiers are intentionally not used as OpenFGA object IDs: the
-// latter have a bounded length while a zone ID is an external opaque value.
-func Zone(environmentID string, target ZoneTarget) Resource {
-	return Resource{Kind: ResourceZone, ID: zoneObjectID(environmentID, target)}
+func Zone(environmentID uuid.UUID, target ZoneTarget) Resource {
+	return Resource{Kind: ResourceZone, EnvironmentID: environmentID, ZoneTarget: target}
 }
 
-func zoneObjectID(environmentID string, target ZoneTarget) string {
-	digest := sha256.Sum256([]byte(environmentID + "\x00" + target.ServerID + "\x00" + target.ZoneID))
-	return hex.EncodeToString(digest[:])
+func zoneObject(environmentID uuid.UUID, target ZoneTarget) string {
+	digest := sha256.Sum256([]byte(environmentID.String() + "\x00" + target.ServerID.String() + "\x00" + target.ZoneID))
+	return tuple.BuildObject(string(ResourceZone), hex.EncodeToString(digest[:]))
 }
 
 // ValidZoneID checks the opaque identifier shared by grants and DNS operations.
 func ValidZoneID(value string) bool {
-	if value == "" || !utf8.ValidString(value) || utf8.RuneCountInString(value) > 255 || strings.TrimSpace(value) != value || strings.ContainsAny(value, "\x00\t\r\n") {
-		return false
-	}
-	return true
+	return value != "" && utf8.ValidString(value) && utf8.RuneCountInString(value) <= 255 &&
+		strings.TrimSpace(value) == value && !strings.ContainsAny(value, "\x00\t\r\n")
+}
+
+func (p Principal) validRequestSubject() bool {
+	return (p.Kind == PrincipalUser || p.Kind == PrincipalServiceAccount) && p.ID != uuid.Nil
 }
 
 func (p Principal) tupleValue() (string, error) {
-	if p.CredentialID != "" && (p.Kind == PrincipalGroup || !validIdentifier(p.CredentialID)) {
-		return "", ErrInvalidPrincipal
+	switch {
+	case p.validRequestSubject():
+		return tuple.BuildObject(string(p.Kind), p.ID.String()), nil
+	case p.Kind == PrincipalGroup && p.CredentialID == uuid.Nil && p.ID != uuid.Nil:
+		return tuple.FromUserParts(string(p.Kind), p.ID.String(), string(RelationMember)), nil
 	}
-	if p.Kind != PrincipalUser && p.Kind != PrincipalGroup && p.Kind != PrincipalServiceAccount || !validIdentifier(p.ID) {
-		return "", ErrInvalidPrincipal
-	}
-	if p.Kind == PrincipalGroup {
-		return string(p.Kind) + ":" + p.ID + "#member", nil
-	}
-	return string(p.Kind) + ":" + p.ID, nil
+	return "", ErrInvalidPrincipal
 }
 
 func (r Resource) tupleValue() (string, error) {
-	if r.Kind != ResourceSystem && r.Kind != ResourceEnvironment && r.Kind != ResourceServer && r.Kind != ResourceZone || !validIdentifier(r.ID) {
-		return "", ErrInvalidResource
-	}
-	return string(r.Kind) + ":" + r.ID, nil
-}
-
-func validIdentifier(value string) bool {
-	if value == "" || len(value) > 128 {
-		return false
-	}
-	for _, character := range value {
-		if character >= 'a' && character <= 'z' || character >= 'A' && character <= 'Z' || character >= '0' && character <= '9' || character == '.' || character == '_' || character == '-' {
-			continue
+	switch r.Kind {
+	case ResourceSystem:
+		return systemObject, nil
+	case ResourceEnvironment, ResourceServer:
+		hasServer := r.ServerID != uuid.Nil
+		if r.EnvironmentID != uuid.Nil && r.ZoneID == "" && hasServer == (r.Kind == ResourceServer) {
+			return tuple.BuildObject(string(ResourceEnvironment), r.EnvironmentID.String()), nil
 		}
-		return false
+	case ResourceZone:
+		if r.EnvironmentID != uuid.Nil && r.Valid() {
+			return zoneObject(r.EnvironmentID, r.ZoneTarget), nil
+		}
 	}
-	return true
+	return "", ErrInvalidResource
 }
 
-func validRelation(relation Relation, resource Resource, operation string) bool {
-	if resource.Kind == ResourceSystem {
-		return relation == RelationAdmin
+func parseTupleID(value string) uuid.UUID {
+	id, err := uuid.Parse(value)
+	if err != nil || id.String() != value {
+		return uuid.Nil
 	}
-	if resource.Kind == ResourceZone {
-		return false
-	}
-	return EnvironmentRoleRank(relation) > 0 && (operation == "check" || resource.Kind == ResourceEnvironment)
-}
-
-func (p Principal) String() string {
-	return fmt.Sprintf("%s:%s", p.Kind, p.ID)
+	return id
 }
 
 const (
@@ -201,6 +174,7 @@ const (
 )
 
 const (
+	systemObject                     = "system:global"
 	ResourceEnvironment ResourceKind = "environment"
 	ResourceServer      ResourceKind = "server"
 	ResourceSystem      ResourceKind = "system"

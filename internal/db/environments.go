@@ -7,7 +7,10 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/uptrace/bun"
+	"modernc.org/sqlite"
+	sqlitelib "modernc.org/sqlite/lib"
 )
 
 type EnvironmentRecord struct {
@@ -23,8 +26,9 @@ type environmentRow struct {
 }
 
 var (
-	ErrEnvironmentNotFound   = errors.New("environment not found")
-	ErrEnvironmentIDConflict = errors.New("environment id already exists")
+	ErrEnvironmentNotFound     = errors.New("environment not found")
+	ErrEnvironmentIDConflict   = errors.New("environment id already exists")
+	ErrEnvironmentDependencies = errors.New("environment has dependent resources")
 )
 
 func (p *Pool) EnvironmentByID(ctx context.Context, id uuid.UUID) (EnvironmentRecord, error) {
@@ -34,33 +38,36 @@ func (p *Pool) EnvironmentByID(ctx context.Context, id uuid.UUID) (EnvironmentRe
 		return EnvironmentRecord{}, err
 	}
 	err = dbConn.NewSelect().Model((*environmentRow)(nil)).Where("id = ?", id).Scan(ctx, &record)
-	return environmentResult("load environment", record, err)
+	return recordResult("load environment", record, err, ErrEnvironmentNotFound, nil)
 }
 
-func (p *Pool) ListEnvironments(ctx context.Context, search string, allowedIDs []uuid.UUID, limit, offset int) ([]EnvironmentRecord, int64, error) {
+// ListEnvironments includes scoped ancestors only if the registered server
+// still belongs to the authorized environment. Filter before counting or paging.
+func (p *Pool) ListEnvironments(ctx context.Context, search string, allowedIDs []uuid.UUID, scoped []ServerRegistration, limit, offset int) ([]EnvironmentRecord, int64, error) {
 	items := make([]EnvironmentRecord, 0)
 	dbConn, err := p.queries(ctx)
 	if err != nil {
 		return nil, 0, err
 	}
 	query := p.matchAny(dbConn.NewSelect().Model((*environmentRow)(nil)), search, "name")
-	if allowedIDs != nil {
-		query.Where("id IN (?)", bun.List(allowedIDs))
+	if len(scoped) != 0 {
+		paths := make([][]uuid.UUID, 0, len(scoped))
+		for _, registration := range scoped {
+			paths = append(paths, []uuid.UUID{registration.EnvironmentID, registration.ID})
+		}
+		ancestors := dbConn.NewSelect().Table("servers").Column("environment_id").
+			Where("(environment_id, id) IN ?", bun.Tuple(paths))
+		query.WhereGroup(" AND ", func(query *bun.SelectQuery) *bun.SelectQuery {
+			return query.Where("e.id IN (?)", bun.List(allowedIDs)).WhereOr("e.id IN (?)", ancestors)
+		})
+	} else if allowedIDs != nil {
+		query.Where("e.id IN (?)", bun.List(allowedIDs))
 	}
 	total, err := query.Order("id").Limit(int64(limit)).Offset(int64(offset)).ScanAndCount(ctx, &items)
 	if err != nil {
 		return nil, 0, queryError("list environments", err)
 	}
 	return items, total, nil
-}
-
-func (p *Pool) CountEnvironments(ctx context.Context) (int64, error) {
-	dbConn, err := p.queries(ctx)
-	if err != nil {
-		return 0, err
-	}
-	count, err := dbConn.NewSelect().Model((*environmentRow)(nil)).Count(ctx)
-	return count, queryError("count environments", err)
 }
 
 func (p *Pool) UpdateEnvironment(ctx context.Context, record EnvironmentRecord) (EnvironmentRecord, error) {
@@ -71,7 +78,7 @@ func (p *Pool) UpdateEnvironment(ctx context.Context, record EnvironmentRecord) 
 	err = dbConn.NewUpdate().Model((*environmentRow)(nil)).
 		Set("name = ?", record.Name).Set("updated_at = ?", p.dbTime(record.UpdatedAt)).
 		Where("id = ?", record.ID).Returning("?Columns").Scan(ctx, &record)
-	return environmentResult("update environment", record, err)
+	return recordResult("update environment", record, err, ErrEnvironmentNotFound, nil)
 }
 
 func (p *Pool) DeleteEnvironment(ctx context.Context, id uuid.UUID) error {
@@ -79,24 +86,17 @@ func (p *Pool) DeleteEnvironment(ctx context.Context, id uuid.UUID) error {
 	if err != nil {
 		return err
 	}
-	result, err := dbConn.NewDelete().Model((*environmentRow)(nil)).Where("id = ?", id).Exec(ctx)
-	if err != nil {
-		return queryError("delete environment", err)
+	var deleted uuid.UUID
+	err = dbConn.NewDelete().Model((*environmentRow)(nil)).Where("id = ?", id).Returning("id").Scan(ctx, &deleted)
+	var pg *pgconn.PgError
+	var lite *sqlite.Error
+	// SQLite implements the servers foreign key's ON DELETE RESTRICT with a trigger.
+	if errors.As(err, &pg) && pg.Code == "23503" && pg.ConstraintName == "servers_environment_id_fkey" ||
+		errors.As(err, &lite) && lite.Code() == sqlitelib.SQLITE_CONSTRAINT_TRIGGER {
+		return ErrEnvironmentDependencies
 	}
-	count, err := result.RowsAffected()
-	if err == nil && count == 0 {
-		return ErrEnvironmentNotFound
-	}
-	return queryError("delete environment", err)
-}
-
-func (p *Pool) EnvironmentHasServers(ctx context.Context, id uuid.UUID) (bool, error) {
-	dbConn, err := p.queries(ctx)
-	if err != nil {
-		return false, err
-	}
-	exists, err := dbConn.NewSelect().Table("servers").Where("environment_id = ?", id).Exists(ctx)
-	return exists, queryError("check environment servers", err)
+	_, err = recordResult("delete environment", deleted, err, ErrEnvironmentNotFound, nil)
+	return err
 }
 
 func (p *Pool) CreateEnvironment(ctx context.Context, record EnvironmentRecord) (EnvironmentRecord, error) {
@@ -115,15 +115,5 @@ func (p *Pool) CreateEnvironment(ctx context.Context, record EnvironmentRecord) 
 	if errors.Is(err, sql.ErrNoRows) {
 		return EnvironmentRecord{}, ErrEnvironmentIDConflict
 	}
-	return environmentResult("create environment", record, err)
-}
-
-func environmentResult(operation string, row EnvironmentRecord, err error) (EnvironmentRecord, error) {
-	if errors.Is(err, sql.ErrNoRows) {
-		return EnvironmentRecord{}, ErrEnvironmentNotFound
-	}
-	if err != nil {
-		return EnvironmentRecord{}, queryError(operation, err)
-	}
-	return row, nil
+	return recordResult("create environment", record, err, ErrEnvironmentNotFound, nil)
 }

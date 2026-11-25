@@ -251,7 +251,7 @@ Four layout families cover the product: overview with a status rail, operational
 ## Source Of Truth
 
 - Tokens: `web/src/styles/tokens.css` (also wired through `web/src/styles/index.css` / `base.css`)
-- Fonts: `web/src/styles/fonts.css`
+- Fonts: `web/fonts.css`
 - Layout primitives: `web/src/components/layout/`
 - Shared UI: `web/src/components/ui/`, `feedback/`, `forms/`, `collections/`, `navigation/`, `data-display/`
 - App shell: `web/src/app/shell/`
@@ -381,6 +381,8 @@ Quick and mechanical. Hover ≈ 100ms; control border/background ≈ 120ms. Live
 **Empty states.** Shared operational empty state: two action-oriented steps, hairline connector, square markers, primary CTA (“Configure server” for first connection).
 
 **Dialogs and sheets.** Top-aligned dialogs on desktop (~6rem from top, ≤460px confirmations). Sheets: one accessible title + close; guidance and errors beside controls, not product essays in footers. Shared components own styling — no caller `className` / `style` overrides; recurring modes become named variants.
+
+**Sign-in.** One email/password form for local and LDAP; optional OIDC action below.
 
 **Telemetry.** Area chart: 2px primary line, ~35%→0 area fade, 28px grid. Bars: square ends, ~2px gaps. Meters: 6px tracks. Stat blocks: label-caps over metric value. Hatch/grid textures are sparse technical backgrounds only.
 

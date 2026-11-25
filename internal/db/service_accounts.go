@@ -2,7 +2,6 @@ package db
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"time"
 
@@ -46,7 +45,7 @@ func (p *Pool) CreateGlobalServiceAccount(ctx context.Context, account ServiceAc
 		Value("updated_at", "?", p.dbTime(account.UpdatedAt)).
 		Value("disabled_at", "?", p.nullableDBTime(account.DisabledAt)).
 		Returning("?Columns").Scan(ctx)
-	return serviceAccountResult("create global service account", row, err)
+	return recordResult("create global service account", row.ServiceAccountRecord, err, ErrServiceAccountNotFound, ErrServiceAccountConflict)
 }
 
 func (p *Pool) GlobalServiceAccountByID(ctx context.Context, id uuid.UUID) (ServiceAccountRecord, error) {
@@ -59,7 +58,7 @@ func (p *Pool) GlobalServiceAccountByID(ctx context.Context, id uuid.UUID) (Serv
 		return ServiceAccountRecord{}, err
 	}
 	err = dbConn.NewSelect().Model(&row).Where("id = ?", id).Scan(ctx)
-	return serviceAccountResult("load global service account", row, err)
+	return recordResult("load global service account", row.ServiceAccountRecord, err, ErrServiceAccountNotFound, ErrServiceAccountConflict)
 }
 
 func (p *Pool) ListGlobalServiceAccounts(ctx context.Context, search string, limit, offset int) ([]ServiceAccountRecord, int64, error) {
@@ -77,19 +76,6 @@ func (p *Pool) ListGlobalServiceAccounts(ctx context.Context, search string, lim
 	return items, total, nil
 }
 
-func (p *Pool) CountGlobalServiceAccounts(ctx context.Context, search string) (int64, error) {
-	dbConn, err := p.queries(ctx)
-	if err != nil {
-		return 0, err
-	}
-	query := dbConn.NewSelect().Model((*serviceAccount)(nil))
-	total, err := p.matchAny(query, search, "name", "description").Count(ctx)
-	if err != nil {
-		return 0, queryError("count global service accounts", err)
-	}
-	return total, nil
-}
-
 func (p *Pool) UpdateGlobalServiceAccount(ctx context.Context, account ServiceAccountRecord) (ServiceAccountRecord, error) {
 	var row serviceAccount
 	dbConn, err := p.queries(ctx)
@@ -99,32 +85,13 @@ func (p *Pool) UpdateGlobalServiceAccount(ctx context.Context, account ServiceAc
 	err = dbConn.NewUpdate().Model(&row).Where("id = ?", account.ID).
 		Set("name = ?", account.Name).Set("description = ?", account.Description).
 		Set("updated_at = ?", p.dbTime(account.UpdatedAt)).Returning("?Columns").Scan(ctx)
-	return serviceAccountResult("update global service account", row, err)
+	return recordResult("update global service account", row.ServiceAccountRecord, err, ErrServiceAccountNotFound, ErrServiceAccountConflict)
 }
 
 func (p *Pool) SetGlobalServiceAccountStatus(ctx context.Context, id uuid.UUID, status string, disabledAt *time.Time) (ServiceAccountRecord, error) {
 	var row serviceAccount
-	err := p.inTransaction(ctx, func(ctx context.Context) error {
-		queries, err := p.queries(ctx)
-		if err != nil {
-			return err
-		}
-		disabled := p.nullableDBTime(disabledAt)
-		update := queries.NewUpdate().Model(&row).Where("id = ?", id).
-			Set("status = ?", status).Set("disabled_at = ?", disabled).
-			Set("updated_at = ?", p.dbTime(time.Now()))
-		if status != IdentityStatusDeleting {
-			update.Where("status <> ?", IdentityStatusDeleting)
-		}
-		if err := update.Returning("?Columns").Scan(ctx); err != nil {
-			return err
-		}
-		if status == "disabled" {
-			return disableOwnerAPITokens(ctx, queries, "service_account_id", id, disabled)
-		}
-		return nil
-	})
-	return serviceAccountResult("update global service account status", row, err)
+	err := p.setCredentialOwnerStatus(ctx, &row, "service_account_id", id, status, disabledAt)
+	return recordResult("update global service account status", row.ServiceAccountRecord, err, ErrServiceAccountNotFound, ErrServiceAccountConflict)
 }
 
 func (p *Pool) DeleteGlobalServiceAccount(ctx context.Context, id uuid.UUID) error {
@@ -134,21 +101,6 @@ func (p *Pool) DeleteGlobalServiceAccount(ctx context.Context, id uuid.UUID) err
 		return err
 	}
 	err = dbConn.NewDelete().Model(&row).Where("id = ?", id).Returning("id").Scan(ctx)
-	_, err = serviceAccountResult("delete global service account", row, err)
+	_, err = recordResult("delete global service account", row.ID, err, ErrServiceAccountNotFound, ErrServiceAccountConflict)
 	return err
-}
-
-func serviceAccountResult(operation string, row serviceAccount, err error) (ServiceAccountRecord, error) {
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		return ServiceAccountRecord{}, ErrServiceAccountNotFound
-	case err != nil:
-		err = queryError(operation, err)
-		if errors.Is(err, ErrUnique) {
-			return ServiceAccountRecord{}, NewError(operation, ErrServiceAccountConflict, err)
-		}
-		return ServiceAccountRecord{}, err
-	default:
-		return row.ServiceAccountRecord, nil
-	}
 }

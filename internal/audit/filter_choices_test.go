@@ -16,7 +16,7 @@ import (
 
 func choiceService(t *testing.T, store *orderedAuditStore, checker authz.RelationshipChecker) *Service {
 	t.Helper()
-	authorizer, err := authz.NewRequestAuthorizer(checker, allowEnvironmentChecker{}, unavailableTestCredential, nil)
+	authorizer, err := authz.NewRequestAuthorizer(checker, allowEnvironmentChecker{}.AllowsBrowserPrincipal, unavailableTestCredential, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,12 +31,12 @@ func TestFilterChoicesUseIndependentStableValueCursor(t *testing.T) {
 	store := &orderedAuditStore{choices: []db.AuditFilterChoiceRecord{
 		{Value: "rrset.delete"}, {Value: "rrset.replace"}, {Value: "zone.create"},
 	}}
-	service := choiceService(t, store, allowEnvironmentChecker{allowed: true})
+	service := choiceService(t, store, allowEnvironmentChecker{allowed: true}.ResourceRole)
 	environmentID, serverID := uuid.New(), uuid.New()
 	store.environment = map[uuid.UUID]db.EnvironmentRecord{environmentID: {ID: environmentID}}
 	filter := ChoiceFilter{Dimension: ChoiceAction, Limit: 1,
 		Filter: Filter{ServerID: &serverID, Action: "rrset.replace", Query: "  example  ", Cursor: "event pagination is ignored", Limit: 20}}
-	first, err := service.FilterChoices(t.Context(), authz.User(uuid.NewString()), environmentID, filter)
+	first, err := service.FilterChoices(t.Context(), authz.User(uuid.New()), environmentID, filter)
 	if err != nil || len(first.Items) != 1 || first.Items[0].Value != "rrset.delete" || first.NextCursor == "" {
 		t.Fatalf("first choice page=%+v err=%v", first, err)
 	}
@@ -45,12 +45,12 @@ func TestFilterChoicesUseIndependentStableValueCursor(t *testing.T) {
 		t.Fatalf("incorrect contextual choice query: %+v", query)
 	}
 	filter.Cursor = first.NextCursor
-	second, err := service.FilterChoices(t.Context(), authz.User(uuid.NewString()), environmentID, filter)
+	second, err := service.FilterChoices(t.Context(), authz.User(uuid.New()), environmentID, filter)
 	if err != nil || len(second.Items) != 1 || second.Items[0].Value != "rrset.replace" || second.NextCursor == "" {
 		t.Fatalf("second choice page=%+v err=%v", second, err)
 	}
 	filter.Cursor = second.NextCursor
-	last, err := service.FilterChoices(t.Context(), authz.User(uuid.NewString()), environmentID, filter)
+	last, err := service.FilterChoices(t.Context(), authz.User(uuid.New()), environmentID, filter)
 	if err != nil || len(last.Items) != 1 || last.Items[0].Value != "zone.create" || last.NextCursor != "" {
 		t.Fatalf("terminal choice page=%+v err=%v", last, err)
 	}
@@ -79,8 +79,8 @@ func TestFilterChoiceValidationRejectsBeforeStoreRead(t *testing.T) {
 			store := &orderedAuditStore{}
 			environmentID := uuid.New()
 			store.environment = map[uuid.UUID]db.EnvironmentRecord{environmentID: {ID: environmentID}}
-			service := choiceService(t, store, allowEnvironmentChecker{allowed: true})
-			_, err := service.FilterChoices(t.Context(), authz.User(uuid.NewString()), environmentID, filter)
+			service := choiceService(t, store, allowEnvironmentChecker{allowed: true}.ResourceRole)
+			_, err := service.FilterChoices(t.Context(), authz.User(uuid.New()), environmentID, filter)
 			if (!errors.Is(err, ErrInvalidEvent) && !errors.Is(err, ErrInvalidCursor)) || store.choiceReads != 0 {
 				t.Fatalf("invalid choice filter err=%v reads=%d", err, store.choiceReads)
 			}
@@ -95,9 +95,12 @@ type recordingChoiceChecker struct {
 	err       error
 }
 
-func (c *recordingChoiceChecker) Check(_ context.Context, principal authz.Principal, _ authz.Relation, resource authz.Resource) (bool, error) {
+func (c *recordingChoiceChecker) ResourceRole(_ context.Context, principal authz.Principal, resource authz.Resource, roles ...authz.Relation) (authz.Relation, error) {
 	c.principal, c.resource = principal, resource
-	return c.allowed, c.err
+	if c.allowed && len(roles) != 0 {
+		return roles[0], c.err
+	}
+	return "", c.err
 }
 
 func TestChoiceAuthorizationMatchesListAndPreservesCredentialCeiling(t *testing.T) {
@@ -106,10 +109,10 @@ func TestChoiceAuthorizationMatchesListAndPreservesCredentialCeiling(t *testing.
 			store := &orderedAuditStore{}
 			checker := &recordingChoiceChecker{allowed: allowed}
 			userID, tokenID := uuid.New(), uuid.New()
-			load := func(_ context.Context, id uuid.UUID) (db.APITokenRecord, error) {
-				return db.APITokenRecord{ID: id, UserID: userID, Grants: []byte("[]")}, nil
+			load := func(_ context.Context, id uuid.UUID, _ bool) (db.APITokenRecord, error) {
+				return db.APITokenRecord{ID: id, UserID: userID, Grants: []db.CredentialGrant{}}, nil
 			}
-			authorizer, err := authz.NewRequestAuthorizer(checker, allowEnvironmentChecker{}, load, nil)
+			authorizer, err := authz.NewRequestAuthorizer(checker.ResourceRole, allowEnvironmentChecker{}.AllowsBrowserPrincipal, load, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -117,8 +120,8 @@ func TestChoiceAuthorizationMatchesListAndPreservesCredentialCeiling(t *testing.
 			if err != nil {
 				t.Fatal(err)
 			}
-			principal := authz.User(userID.String())
-			principal.CredentialID = tokenID.String()
+			principal := authz.User(userID)
+			principal.CredentialID = tokenID
 			environmentID := uuid.New()
 			store.environment = map[uuid.UUID]db.EnvironmentRecord{environmentID: {ID: environmentID}}
 			if system {
@@ -126,7 +129,7 @@ func TestChoiceAuthorizationMatchesListAndPreservesCredentialCeiling(t *testing.
 			} else {
 				_, err = service.FilterChoices(t.Context(), principal, environmentID, ChoiceFilter{Dimension: ChoiceActor})
 			}
-			if checker.principal != principal || (system && checker.resource != authz.System("global")) || (!system && checker.resource != authz.Environment(environmentID.String())) {
+			if checker.principal != principal || (system && checker.resource != authz.System()) || (!system && checker.resource != authz.Environment(environmentID)) {
 				t.Fatal("choice authorization changed the principal credential or resource scope")
 			}
 			if !allowed && (!errors.Is(err, authz.ErrForbidden) || store.choiceReads != 0) || allowed && (err != nil || store.choiceReads != 1) {
@@ -138,8 +141,8 @@ func TestChoiceAuthorizationMatchesListAndPreservesCredentialCeiling(t *testing.
 		}
 	}
 	store := &orderedAuditStore{}
-	service := choiceService(t, store, &recordingChoiceChecker{err: errors.New("authorization unavailable")})
-	if _, err := service.FilterChoices(t.Context(), authz.User(uuid.NewString()), uuid.New(), ChoiceFilter{Dimension: ChoiceActor}); !errors.Is(err, authz.ErrAuthorizationUnavailable) || store.choiceReads != 0 {
+	service := choiceService(t, store, (&recordingChoiceChecker{err: authz.ErrAuthorizationStore}).ResourceRole)
+	if _, err := service.FilterChoices(t.Context(), authz.User(uuid.New()), uuid.New(), ChoiceFilter{Dimension: ChoiceActor}); !errors.Is(err, authz.ErrAuthorizationStore) || store.choiceReads != 0 {
 		t.Fatal("authorization outage did not fail closed")
 	}
 }
@@ -165,12 +168,4 @@ func TestChoiceLabelsPreserveNamesWithinDisplayBounds(t *testing.T) {
 			t.Fatalf("choice label=%q want=%q", got, sample.want)
 		}
 	}
-}
-
-func (c *recordingChoiceChecker) CheckZone(ctx context.Context, principal authz.Principal, relation authz.Relation, _ string, target authz.ZoneTarget) (bool, error) {
-	return c.Check(ctx, principal, relation, authz.Server(target.ServerID))
-}
-
-func (c *recordingChoiceChecker) EffectiveZoneRole(context.Context, authz.Principal, string, authz.ZoneTarget) (authz.Relation, error) {
-	return "", nil
 }

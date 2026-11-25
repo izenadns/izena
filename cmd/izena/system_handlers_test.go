@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"github.com/izenadns/izena/internal/api"
-	"github.com/izenadns/izena/internal/auth/session"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/buildinfo"
 	"github.com/izenadns/izena/internal/config"
@@ -43,11 +42,11 @@ type capabilityChecker struct {
 	err error
 }
 
-func (c capabilityChecker) Check(ctx context.Context, actor authz.Principal, role authz.Relation, resource authz.Resource) (bool, error) {
+func (c capabilityChecker) ResourceRole(ctx context.Context, actor authz.Principal, resource authz.Resource, roles ...authz.Relation) (authz.Relation, error) {
 	if c.err != nil {
-		return false, c.err
+		return "", c.err
 	}
-	return c.auditHTTPChecker.Check(ctx, actor, role, resource)
+	return c.auditHTTPChecker.ResourceRole(ctx, actor, resource, roles...)
 }
 
 func TestSystemCapabilitiesAreIndependentOfSessionVerification(t *testing.T) {
@@ -63,19 +62,18 @@ func TestSystemCapabilitiesAreIndependentOfSessionVerification(t *testing.T) {
 		{name: "authorization outage", err: authz.ErrAuthorizationStore, status: http.StatusServiceUnavailable, code: "dependency_unavailable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			sessions, token, _ := newSecurityTestSessionWithPasswordGate(t, false)
+			sessions, _ := newSecurityTestSessionWithPasswordGate(t, false)
 			checker := capabilityChecker{auditHTTPChecker: auditHTTPChecker{allowed: tc.admin}, err: tc.err}
-			authorizer, err := authz.NewRequestAuthorizer(checker, checker, unavailableTestCredential, nil)
+			authorizer, err := authz.NewRequestAuthorizer(checker.ResourceRole, checker.AllowsBrowserPrincipal, unavailableTestCredential, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
 			server := newHTTPServer(&config.Config{}, t.Context(), httpDependencies{
-				Sessions: sessions, Users: newSessionTestUsers(t), Authorizer: authorizer,
+				Sessions: sessions, Users: newSessionTestUsers(t, securityTestLocker{}), Authorizer: authorizer,
 			})
 			get := func(path string) *httptest.ResponseRecorder {
 				request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil)
-				request.AddCookie(securitySessionCookie(sessions.CookieName(), token))
-				request.AddCookie(securitySessionCookie(session.DexCookieName, "native-session-proof"))
+				request.AddCookie(securitySessionCookie(sessions.CookieName(), securityNativeProof))
 				response := httptest.NewRecorder()
 				server.Handler.ServeHTTP(response, request)
 				return response
@@ -103,15 +101,14 @@ func TestSystemCapabilitiesAreIndependentOfSessionVerification(t *testing.T) {
 }
 
 func TestVersionEndpointIgnoresBrowserAndBearerCredentials(t *testing.T) {
-	sessions, token, _ := newSecurityTestSession(t)
+	sessions, _ := newSecurityTestSession(t)
 	bearer := deadlineBearer{authenticate: func(*http.Request) (authz.Principal, error) {
 		return authz.Principal{}, serviceaccount.ErrBearerUnavailable
 	}}
 	server := newHTTPServer(&config.Config{}, t.Context(), httpDependencies{Sessions: sessions, Bearer: bearer})
 	for _, header := range []string{"", "Bearer fixture"} {
 		request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/system/version", nil)
-		request.AddCookie(securitySessionCookie(sessions.CookieName(), token))
-		request.AddCookie(securitySessionCookie(session.DexCookieName, "native-session-proof"))
+		request.AddCookie(securitySessionCookie(sessions.CookieName(), securityNativeProof))
 		if header != "" {
 			request.Header.Set("Authorization", header)
 		}

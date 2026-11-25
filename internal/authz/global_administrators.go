@@ -3,93 +3,67 @@ package authz
 import (
 	"context"
 	"slices"
-	"sort"
 
+	"github.com/google/uuid"
 	openfgav1 "github.com/openfga/api/proto/openfga/v1"
+	"github.com/openfga/openfga/pkg/tuple"
 )
 
-// IsGlobalAdmin checks the single global administrator relation for directory
-// administration. Resource inheritance is defined by the OpenFGA model.
-func (a *RelationshipAdapter) IsGlobalAdmin(ctx context.Context, principal Principal) (bool, error) {
-	return a.Check(ctx, principal, RelationAdmin, System("global"))
-}
-
-// systemContext supplies a resource's structural parent, not an allow decision.
-// OpenFGA owns the meaning of that relationship, including administrator access.
-func systemContext(resource Resource, object string) *openfgav1.ContextualTupleKeys {
-	if resource.Kind == ResourceSystem {
-		return nil
-	}
-	return &openfgav1.ContextualTupleKeys{TupleKeys: []*openfgav1.TupleKey{{User: "system:global", Relation: "system", Object: object}}}
-}
-
 func (a *RelationshipAdapter) ListGlobalAdministrators(ctx context.Context) ([]Principal, error) {
-	tuples, err := a.readTuples(ctx, "", RelationAdmin, "system:global")
-	if err != nil {
-		return nil, err
-	}
-	result := make([]Principal, 0, len(tuples))
-	for _, tuple := range tuples {
-		key := tuple.GetKey()
-		if key == nil || key.GetObject() != "system:global" || key.GetRelation() != string(RelationAdmin) {
-			return nil, ErrAuthorizationStore
-		}
-		principal, err := parsePrincipalTuple(key.GetUser())
-		if err != nil {
-			return nil, ErrAuthorizationStore
-		}
-		result = append(result, principal)
-	}
-	sort.Slice(result, func(i, j int) bool { return result[i].String() < result[j].String() })
-	return result, nil
+	return a.listDirectPrincipals(ctx, RelationAdmin, systemObject, "")
 }
 
 func (a *RelationshipAdapter) EnsureGlobalAdministrator(ctx context.Context, principal Principal) error {
-	return a.Ensure(ctx, principal, RelationAdmin, System("global"))
-}
-
-func (a *RelationshipAdapter) DeleteGlobalAdministrator(ctx context.Context, principal Principal) error {
-	admins, err := a.ListGlobalAdministrators(ctx)
+	user, err := principal.tupleValue()
 	if err != nil {
 		return err
 	}
-	if !slices.Contains(admins, principal) {
-		return ErrInvalidPrincipal
-	}
-	if err := a.requireRemainingAdministrator(ctx, admins, principal, Principal{}); err != nil {
-		return err
-	}
-	return a.Delete(ctx, principal, RelationAdmin, System("global"))
+	return a.changeTuples(ctx, []*openfgav1.TupleKey{tuple.NewTupleKey(systemObject, string(RelationAdmin), user)}, nil)
 }
 
-// ensureGlobalAdminRetainedAfterRemoval checks the effective administrators
-// after an identity becomes unavailable, including its memberships in groups.
-func (a *RelationshipAdapter) ensureGlobalAdminRetainedAfterRemoval(ctx context.Context, principal Principal) error {
-	if principal.Kind != PrincipalUser && principal.Kind != PrincipalGroup && principal.Kind != PrincipalServiceAccount {
-		return ErrInvalidPrincipal
-	}
-	admins, err := a.ListGlobalAdministrators(ctx)
+// GrantInitialAccess installs the direct system and environment grants in one OpenFGA write.
+func (a *RelationshipAdapter) GrantInitialAccess(ctx context.Context, environmentID uuid.UUID, principals []Principal) error {
+	environment, err := Environment(environmentID).tupleValue()
 	if err != nil {
 		return err
 	}
-	if principal.Kind != PrincipalUser && !slices.Contains(admins, principal) {
-		return nil
-	}
-	return a.requireRemainingAdministrator(ctx, admins, principal, principal)
-}
-
-func (a *RelationshipAdapter) requireRemainingAdministrator(ctx context.Context, admins []Principal, removedGrant, removedMember Principal) error {
-	for _, candidate := range admins {
-		if candidate == removedGrant {
-			continue
-		}
-		active, err := a.principalEligibleForRetention(ctx, candidate, removedMember)
+	writes := make([]*openfgav1.TupleKey, 0, 2*len(principals))
+	for _, principal := range principals {
+		user, err := principal.tupleValue()
 		if err != nil {
 			return err
 		}
-		if active {
-			return nil
-		}
+		writes = append(writes, tuple.NewTupleKey(systemObject, string(RelationAdmin), user), tuple.NewTupleKey(environment, string(RelationOwner), user))
 	}
-	return ErrLastGlobalAdmin
+	return a.changeTuples(ctx, writes, nil)
+}
+
+func (a *RelationshipAdapter) DeleteGlobalAdministrator(ctx context.Context, principal Principal) error {
+	user, err := a.checkGlobalAdminRemoval(ctx, principal, true)
+	if err != nil {
+		return err
+	}
+	return a.changeTuples(ctx, nil, []*openfgav1.TupleKeyWithoutCondition{{Object: systemObject, Relation: string(RelationAdmin), User: user}})
+}
+
+// checkGlobalAdminRemoval uses the direct grants to find a usable survivor.
+// Removing an identity also excludes its memberships in administrator groups.
+func (a *RelationshipAdapter) checkGlobalAdminRemoval(ctx context.Context, principal Principal, revokingGrant bool) (string, error) {
+	user, err := principal.tupleValue()
+	if err != nil && !revokingGrant {
+		return "", err
+	}
+	admins, err := a.ListGlobalAdministrators(ctx)
+	if err != nil {
+		return "", err
+	}
+	if !revokingGrant {
+		principal = principal.Identity()
+	}
+	if !revokingGrant && principal.Kind == PrincipalUser || slices.Contains(admins, principal) {
+		_, err = a.hasEligiblePrincipal(ctx, admins, principal, !revokingGrant, ErrLastGlobalAdmin)
+	} else if revokingGrant {
+		return "", ErrInvalidPrincipal
+	}
+	return user, err
 }

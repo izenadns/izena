@@ -38,8 +38,18 @@ func TestSQLiteApplication(t *testing.T) {
 
 	origin, stop := startSQLiteApplication(t, "127.0.0.1:0")
 	browser := newSQLiteBrowser(t, origin)
+	page := browser.request(http.MethodGet, "/auth/login?return_to=%2Fidentities", nil, "", http.StatusOK)
+	for _, marker := range []string{`theme-navbar`, `href="/fonts.css"`, `href="/favicon.svg"`, `src="/static/browser-flow.js"`} {
+		if !bytes.Contains(page, []byte(marker)) {
+			t.Fatalf("Dex's initialization page is missing %s", marker)
+		}
+	}
 	browser.login(email, bootstrapPassword)
 	session := browser.session()
+	activity := decodeSQLiteResponse[api.SessionLifetime](t, browser.request(http.MethodPost, "/api/v1/session/activity", nil, session.CsrfToken, http.StatusOK))
+	if !activity.AbsoluteExpiresAt.Equal(session.AbsoluteExpiresAt) || !activity.IdleExpiresAt.After(session.IdleExpiresAt) {
+		t.Fatal("browser activity did not extend only the native idle deadline")
+	}
 	browser.request(http.MethodPost, "/api/v1/users/me/password", map[string]string{"new_password": newPassword}, session.CsrfToken, http.StatusNoContent)
 	session = browser.session()
 	result := browser.request(http.MethodPost, "/api/v1/environments", map[string]string{"name": "SQLite environment"}, session.CsrfToken, http.StatusCreated)
@@ -57,8 +67,15 @@ func TestSQLiteApplication(t *testing.T) {
 			t.Fatalf("database file %s was not persisted: %v", name, err)
 		}
 	}
-	origin, _ = startSQLiteApplication(t, browser.origin.Host)
-	browser = newSQLiteBrowser(t, origin)
+	startSQLiteApplication(t, browser.origin.Host)
+	restarted := browser.session()
+	if restarted.UserId != session.UserId {
+		t.Fatal("browser session did not survive restart")
+	}
+	browser.client.Jar.SetCookies(browser.origin, []*http.Cookie{{Name: "izena_browser_flow", Path: "/", MaxAge: -1}})
+	browser.request(http.MethodPost, "/auth/logout", nil, restarted.CsrfToken, http.StatusSeeOther)
+	browser.request(http.MethodPost, "/auth/logout", nil, restarted.CsrfToken, http.StatusUnauthorized)
+	browser.request(http.MethodGet, "/api/v1/session", nil, "", http.StatusUnauthorized)
 	browser.login(email, newPassword)
 	grants := browser.request(http.MethodGet, environmentPath+"/grants", nil, "", http.StatusOK)
 	if !bytes.Contains(grants, []byte(session.UserId.String())) {

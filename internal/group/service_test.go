@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/db"
 )
@@ -51,7 +52,7 @@ func (groupSearchAuthorizer) RequireGlobalAdministrator(context.Context, authz.P
 func TestGroupSearchRejectsInvalidText(t *testing.T) {
 	service := &Service{repository: groupSearchRepository{}, authorizer: groupSearchAuthorizer{}}
 	for _, search := range []string{"Operators\x00DNS", "Operators\xffDNS"} {
-		if _, err := service.List(t.Context(), authz.User("administrator"), search, 50, 0); !errors.Is(err, ErrInvalid) {
+		if _, err := service.List(t.Context(), authz.User(uuid.New()), search, 50, 0); !errors.Is(err, ErrInvalid) {
 			t.Errorf("search %q = %v, want invalid group input", search, err)
 		}
 	}

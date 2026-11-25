@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -43,10 +44,6 @@ func (e *Error) Unwrap() error {
 }
 
 type Secret = secrets.Secret
-
-func newSecret(value []byte) Secret {
-	return secrets.NewSecret(value)
-}
 
 type Config struct {
 	DevMode           bool                    `json:"dev_mode"`
@@ -191,13 +188,10 @@ func load(get lookupEnv, read readFile) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := validatePublicURL(publicURL, devMode); err != nil {
+	publicURL, err = publicOrigin(publicURL, devMode)
+	if err != nil {
 		return nil, err
 	}
-	// Keep one canonical origin for every redirect and issuer URL. The URL
-	// validator permits a trailing slash for operator convenience, but joining
-	// paths to it must never produce a double slash.
-	publicURL = strings.TrimRight(publicURL, "/")
 	encryptionKeyFile, err := required(get, EnvEncryptionKeyFile)
 	if err != nil {
 		return nil, err
@@ -617,7 +611,7 @@ func readEncryptionKey(path string, read readFile) (Secret, error) {
 	if err != nil || len(decoded) != 32 {
 		return Secret{}, configError(EnvEncryptionKeyFile, ErrInvalid)
 	}
-	return newSecret(decoded), nil
+	return secrets.NewSecret(decoded), nil
 }
 
 func readCredential(path, key string, read readFile, min, max int) (Secret, error) {
@@ -631,11 +625,11 @@ func readCredential(path, key string, read readFile, min, max int) (Secret, erro
 	if len(data) > maxSecretFileBytes {
 		return Secret{}, configError(key, ErrInvalid)
 	}
-	data = []byte(strings.TrimRight(string(data), "\r\n"))
+	data = bytes.TrimRight(data, "\r\n")
 	if key == EnvBootstrapAdminPasswordFile && len(data) > 72 {
 		return Secret{}, configError(key, ErrInvalid)
 	}
-	if key == EnvBootstrapServiceAccountSecretFile && strings.IndexFunc(string(data), unicode.IsControl) >= 0 {
+	if key == EnvBootstrapServiceAccountSecretFile && bytes.ContainsFunc(data, unicode.IsControl) {
 		return Secret{}, configError(key, ErrInvalid)
 	}
 	if !utf8.Valid(data) {
@@ -645,7 +639,7 @@ func readCredential(path, key string, read readFile, min, max int) (Secret, erro
 	if length < min || length > max {
 		return Secret{}, configError(key, ErrInvalid)
 	}
-	return newSecret(data), nil
+	return secrets.NewSecret(data), nil
 }
 
 func readSecretFile(path string) ([]byte, error) {
@@ -667,18 +661,17 @@ func readSecretFile(path string) ([]byte, error) {
 	return data, nil
 }
 
-func validatePublicURL(value string, devMode bool) error {
-	u, err := url.Parse(value)
-	if err != nil || u.Scheme == "" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
-		return configError(EnvPublicURL, ErrInvalid)
+// publicOrigin validates and canonicalizes the issuer's root URL.
+func publicOrigin(value string, allowHTTP bool) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(value))
+	if err != nil || u.Hostname() == "" || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || u.RawPath != "" || (u.Path != "" && u.Path != "/") {
+		return "", configError(EnvPublicURL, ErrInvalid)
 	}
-	if u.Scheme != "https" && (!devMode || u.Scheme != "http") {
-		return configError(EnvPublicURL, ErrInvalid)
+	if u.Scheme != "https" && (!allowHTTP || u.Scheme != "http") {
+		return "", configError(EnvPublicURL, ErrInvalid)
 	}
-	if u.Hostname() == "" {
-		return configError(EnvPublicURL, ErrInvalid)
-	}
-	return nil
+	u.Path = ""
+	return u.String(), nil
 }
 
 func configError(key string, kind error) error {

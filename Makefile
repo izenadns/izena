@@ -21,7 +21,7 @@ RELEASE_ARTIFACTS := \
 SHA256 := $(shell command -v sha256sum 2>/dev/null || printf 'shasum -a 256')
 
 DEV_TUI ?= true
-export DEV_TUI PDNS_VERSION DB_ENGINE
+export DEV_TUI PDNS_VERSION DB_ENGINE PROVIDER PROVIDER_VERSION
 
 .PHONY: help bootstrap generate generate-check
 .PHONY: fmt fmt-backend fmt-frontend fmt-check fmt-check-backend fmt-check-frontend
@@ -69,7 +69,7 @@ fmt-check-frontend: ## Fail when frontend source is not formatted.
 
 lint: lint-backend lint-frontend ## Run the configured backend and frontend linters.
 
-lint-backend: prepare-connectors ## Run the configured Go linters.
+lint-backend: ## Run the configured Go linters.
 	@go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 config verify
 	@go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run $(GO_PACKAGES)
 
@@ -90,7 +90,7 @@ module-check: ## Check standalone module dependencies.
 
 test: test-backend test-frontend test-dev ## Run infrastructure-free unit tests.
 
-test-backend: prepare-connectors ## Run Go unit tests with the race detector.
+test-backend: ## Run Go unit tests with the race detector.
 	@go test -race $(GO_PACKAGES)
 
 test-frontend: ## Run frontend unit tests.
@@ -99,7 +99,7 @@ test-frontend: ## Run frontend unit tests.
 test-dev: ## Run development script tests.
 	@python3 -B -m unittest discover -s dev/session -p '*_test.py'
 
-test-integration: prepare-connectors ## Run integration tests with disposable fixtures (DB_ENGINE=postgresql or sqlite).
+test-integration: $(if $(filter-out generic,$(PROVIDER)),prepare-connectors) ## Run generic or provider integration tests (PROVIDER, PROVIDER_VERSION, DB_ENGINE).
 	@sh dev/test-integration.sh
 
 test-e2e: ## Run browser interaction tests with stubbed API responses.

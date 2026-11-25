@@ -5,8 +5,10 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/izenadns/izena/internal/auth/session"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/db"
 )
@@ -21,54 +23,119 @@ func (r *globalTokenTestRepository) ListAPITokensByUser(_ context.Context, id uu
 	return result, nil
 }
 
+func (*globalTokenTestRepository) ServerParents(context.Context, []uuid.UUID) (map[uuid.UUID]uuid.UUID, error) {
+	return nil, nil
+}
+
 type personalUsers map[uuid.UUID]db.UserRecord
 
-func (u personalUsers) UserByID(_ context.Context, id uuid.UUID) (db.UserRecord, error) {
-	user, ok := u[id]
-	if !ok {
-		return db.UserRecord{}, db.ErrUserNotFound
+type personalTestSessions struct {
+	session.Store
+	session.IdentityResolver
+	session.BrowserAuthority
+	users personalUsers
+}
+
+func (s personalTestSessions) SessionBinding(_ context.Context, id string, _ []byte) (db.SessionBinding, db.UserRecord, error) {
+	userID, err := uuid.Parse(id)
+	user, ok := s.users[userID]
+	if err != nil || !ok {
+		return db.SessionBinding{}, db.UserRecord{}, db.ErrSessionNotFound
 	}
-	return user, nil
+	return db.SessionBinding{}, user, nil
 }
 
-type personalRelationships struct {
-	deny          bool
-	validationErr error
+func (personalTestSessions) CurrentSession(_ context.Context, proof string, bind func(string) (bool, error)) (session.AuthoritySession, error) {
+	_, err := bind(proof)
+	return session.AuthoritySession{ID: proof}, err
 }
 
-func (r *personalRelationships) ValidateCredentialGrants(context.Context, uuid.UUID, []authz.CredentialGrant) error {
-	if r.deny {
-		return authz.ErrForbidden
-	}
-	return r.validationErr
-}
+type personalTestBrowser struct{ sessions *session.Service }
 
-func TestPersonalTokenGrantValidationLeavesExistingCredentialsUnchanged(t *testing.T) {
-	owner := uuid.New()
-	tokens := &globalTokenTestRepository{}
-	authority := &fakeCredentialAuthority{tokens: make(map[string]uuid.UUID)}
-	relationships := &personalRelationships{}
-	service, err := NewPersonalTokenService(tokens, personalUsers{owner: {ID: owner, Status: "active"}}, relationships, authority, globalTokenTestLocker{})
+func newPersonalTestBrowser(t *testing.T, users personalUsers) personalTestBrowser {
+	t.Helper()
+	bindings := personalTestSessions{users: users}
+	sessions, err := session.NewService(bindings, bindings, bindings, session.Config{
+		AdmissionLocker: globalTokenTestLocker{}, LoginStateTimeout: time.Minute, CookieName: "session",
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, actor := t.Context(), authz.User(owner.String())
-	grants := []authz.CredentialGrant{{EnvironmentID: uuid.NewString(), Role: authz.RelationViewer}}
-	issued, err := service.Create(ctx, actor, "cli", grants)
+	return personalTestBrowser{sessions}
+}
+
+func (b personalTestBrowser) context(t *testing.T, user uuid.UUID) context.Context {
+	t.Helper()
+	browser, err := b.sessions.Current(t.Context(), user.String(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return session.WithBrowserSession(t.Context(), browser)
+}
+
+func (b personalTestBrowser) Lock(ctx context.Context, mutate func(context.Context) error) error {
+	browser, ok := session.BrowserSessionFromContext(ctx)
+	if !ok {
+		return mutate(ctx)
+	}
+	scope, cancel := context.WithCancel(ctx)
+	defer cancel()
+	verified, err := b.sessions.Revalidate(scope, browser)
+	if err != nil {
+		return err
+	}
+	return mutate(session.WithBrowserSession(scope, verified))
+}
+
+type personalRelationships struct {
+	validationErr error
+}
+
+func (r *personalRelationships) ValidateCredentialGrants(context.Context, uuid.UUID, []db.CredentialGrant, map[uuid.UUID]uuid.UUID) error {
+	return r.validationErr
+}
+
+func TestPersonalTokenGrantChangesRespectOwnerAccess(t *testing.T) {
+	owner := uuid.New()
+	tokens := &globalTokenTestRepository{}
+	authority := &fakeCredentialAuthority{tokens: make(map[string]uuid.UUID)}
+	relationships := &personalRelationships{validationErr: authz.ErrForbidden}
+	browser := newPersonalTestBrowser(t, personalUsers{owner: {ID: owner, Status: "active"}})
+	service, err := NewPersonalTokenService(tokens, relationships, authority, browser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := browser.context(t, owner)
+	grants := []db.CredentialGrant{{EnvironmentID: uuid.New(), Role: string(authz.RelationViewer)}}
+	if _, err := service.Create(ctx, "denied", grants); !errors.Is(err, authz.ErrForbidden) || authority.createCalls != 0 {
+		t.Fatal("ceiling above owner access issued a credential")
+	}
+	relationships.validationErr = nil
+	issued, err := service.Create(ctx, "cli", grants)
 	if err != nil {
 		t.Fatal(err)
 	}
 	relationships.validationErr = authz.ErrInvalidCredentialGrant
-	replacement := []authz.CredentialGrant{{EnvironmentID: uuid.NewString(), Role: authz.RelationOperator}}
-	if _, err := service.Create(ctx, actor, "rejected", replacement); !errors.Is(err, ErrInvalidAPIToken) {
+	replacement := []db.CredentialGrant{{EnvironmentID: uuid.New(), Role: string(authz.RelationOperator)}}
+	if _, err := service.Create(ctx, "rejected", replacement); !errors.Is(err, ErrInvalidAPIToken) {
 		t.Fatalf("invalid issuance error = %v", err)
 	}
-	if _, err := service.ReplaceGrants(ctx, actor, issued.Record.ID, replacement); !errors.Is(err, ErrInvalidAPIToken) {
+	if _, err := service.ReplaceGrants(ctx, issued.Metadata.ID, replacement); !errors.Is(err, ErrInvalidAPIToken) {
 		t.Fatalf("invalid replacement error = %v", err)
 	}
-	saved, err := authz.DecodeCredentialGrants(tokens.rows[issued.Record.ID].Grants)
-	if err != nil || !slices.Equal(saved, grants) || authority.createCalls != 1 {
-		t.Fatalf("rejected changes affected credentials or permissions: %v, %v", saved, err)
+	if saved := tokens.rows[issued.Metadata.ID].Grants; !slices.Equal(saved, grants) || authority.createCalls != 1 {
+		t.Fatalf("rejected changes affected credentials or permissions: %v", saved)
+	}
+	relationships.validationErr = nil
+	if _, err := service.SetStatus(ctx, issued.Metadata.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := service.ReplaceGrants(ctx, issued.Metadata.ID, replacement)
+	if err != nil || updated.ID != issued.Metadata.ID || updated.DisabledAt == nil {
+		t.Fatalf("disabled credential did not retain replacement scope and status: %v", err)
+	}
+	if !slices.Equal(updated.Grants, replacement) {
+		t.Fatalf("updated scope = %v; want %v", updated.Grants, replacement)
 	}
 }
 
@@ -77,30 +144,31 @@ type personalCreateFailure struct {
 	err error
 }
 
-func (r personalCreateFailure) CreateAPIToken(context.Context, db.APITokenRecord) (db.APITokenRecord, error) {
-	return db.APITokenRecord{}, r.err
+func (r personalCreateFailure) CreateAPIToken(context.Context, db.APITokenRecord) error {
+	return r.err
 }
 
 func TestPersonalCredentialRevocation(t *testing.T) {
 	for _, deleteUser := range []bool{false, true} {
 		t.Run(map[bool]string{false: "token", true: "user"}[deleteUser], func(t *testing.T) {
 			id := uuid.New()
-			actor := authz.User(id.String())
 			tokens := &globalTokenTestRepository{}
 			authority := &fakeCredentialAuthority{tokens: make(map[string]uuid.UUID)}
 			relationships := &personalRelationships{}
-			service, err := NewPersonalTokenService(tokens, personalUsers{id: {ID: id, Status: "active"}}, relationships, authority, globalTokenTestLocker{})
+			browser := newPersonalTestBrowser(t, personalUsers{id: {ID: id, Status: "active"}})
+			service, err := NewPersonalTokenService(tokens, relationships, authority, browser)
 			if err != nil {
 				t.Fatal(err)
 			}
-			created, err := service.Create(t.Context(), actor, "cli", nil)
+			ctx := browser.context(t, id)
+			created, err := service.Create(ctx, "cli", nil)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if deleteUser {
-				err = RevokeOwnerCredentials(t.Context(), authority, []db.APITokenRecord{created.Record})
+				err = RevokeOwnerCredentials(t.Context(), authority, []db.APITokenRecord{created.Metadata})
 			} else {
-				err = service.Delete(t.Context(), actor, created.Record.ID)
+				err = service.Delete(ctx, created.Metadata.ID)
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -108,7 +176,7 @@ func TestPersonalCredentialRevocation(t *testing.T) {
 			if len(authority.tokens) != 0 {
 				t.Fatal("issuer credential still active")
 			}
-			_, retained := tokens.rows[created.Record.ID]
+			_, retained := tokens.rows[created.Metadata.ID]
 			if retained != deleteUser {
 				t.Fatalf("credential reference retained = %t, want %t", retained, deleteUser)
 			}
@@ -122,11 +190,12 @@ func TestFailedPersonalCredentialReservationDoesNotCallDex(t *testing.T) {
 	tokens := personalCreateFailure{globalTokenTestRepository: &globalTokenTestRepository{}, err: original}
 	authority := &fakeCredentialAuthority{tokens: make(map[string]uuid.UUID)}
 	relationships := &personalRelationships{}
-	service, err := NewPersonalTokenService(tokens, personalUsers{id: {ID: id, Status: "active"}}, relationships, authority, globalTokenTestLocker{})
+	browser := newPersonalTestBrowser(t, personalUsers{id: {ID: id, Status: "active"}})
+	service, err := NewPersonalTokenService(tokens, relationships, authority, browser)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.Create(t.Context(), authz.User(id.String()), "cli", []authz.CredentialGrant{{EnvironmentID: uuid.NewString(), Role: authz.RelationViewer}}); !errors.Is(err, original) {
+	if _, err := service.Create(browser.context(t, id), "cli", []db.CredentialGrant{{EnvironmentID: uuid.New(), Role: string(authz.RelationViewer)}}); !errors.Is(err, original) {
 		t.Fatalf("failed creation = %v, want original storage error", err)
 	}
 	if authority.createCalls != 0 {
@@ -139,94 +208,22 @@ func TestPersonalCredentialsHaveNoLifetimeCountCeiling(t *testing.T) {
 	tokens := &globalTokenTestRepository{rows: make(map[uuid.UUID]db.APITokenRecord)}
 	for range 1000 {
 		tokenID := uuid.New()
-		tokens.rows[tokenID] = db.APITokenRecord{ID: tokenID, UserID: id, Grants: []byte(`[]`)}
+		tokens.rows[tokenID] = db.APITokenRecord{ID: tokenID, UserID: id, Grants: []db.CredentialGrant{}}
 	}
-	service, err := NewPersonalTokenService(tokens, personalUsers{id: {ID: id, Status: "active"}}, &personalRelationships{}, &fakeCredentialAuthority{tokens: make(map[string]uuid.UUID)}, globalTokenTestLocker{})
+	browser := newPersonalTestBrowser(t, personalUsers{id: {ID: id, Status: "active"}})
+	service, err := NewPersonalTokenService(tokens, &personalRelationships{}, &fakeCredentialAuthority{tokens: make(map[string]uuid.UUID)}, browser)
 	if err != nil {
 		t.Fatal(err)
 	}
-	actor := authz.User(id.String())
-	if _, err := service.Create(t.Context(), actor, "next credential", nil); err != nil {
-		t.Fatal(err)
+	ctx := browser.context(t, id)
+	issued, err := service.Create(ctx, "next credential", nil)
+	if err != nil || issued.Metadata.Grants == nil || len(issued.Metadata.Grants) != 0 {
+		t.Fatalf("unrestricted credential creation: %v", err)
 	}
-	listed, err := service.List(t.Context(), actor)
+	listed, err := service.List(ctx)
 	if err != nil || len(listed) != 1001 {
 		t.Fatalf("complete token list = %d, %v, want 1001", len(listed), err)
 	}
-}
-
-func TestPersonalCredentialLifecycleUsesAuthorityAndBindsOwner(t *testing.T) {
-	ctx := t.Context()
-	id := uuid.New()
-	actor := authz.User(id.String())
-	users := personalUsers{id: {ID: id, Status: "active"}}
-	tokens := &globalTokenTestRepository{}
-	authority := &fakeCredentialAuthority{tokens: make(map[string]uuid.UUID)}
-	relationships := &personalRelationships{}
-	service, err := NewPersonalTokenService(tokens, users, relationships, authority, globalTokenTestLocker{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	grant := authz.CredentialGrant{EnvironmentID: uuid.NewString(), Role: authz.RelationViewer}
-	relationships.deny = true
-	if _, err := service.Create(ctx, actor, "cli", []authz.CredentialGrant{grant}); !errors.Is(err, authz.ErrForbidden) || len(authority.tokens) != 0 {
-		t.Fatal("ceiling above current owner access issued a credential")
-	}
-	relationships.deny = false
-	created, err := service.Create(ctx, actor, "cli", []authz.CredentialGrant{grant})
-	if err != nil || created.Record.UserID != id || created.Record.ServiceAccountID != uuid.Nil {
-		t.Fatalf("personal creation ownership: %v", err)
-	}
-	replacement := authz.CredentialGrant{EnvironmentID: grant.EnvironmentID, Role: authz.RelationOperator}
-	updated, err := service.ReplaceGrants(ctx, actor, created.Record.ID, []authz.CredentialGrant{replacement})
-	if err != nil || updated.Record.ID != created.Record.ID || len(updated.Grants) != 1 || updated.Grants[0] != replacement {
-		t.Fatalf("personal credential grant replacement: %+v, %v", updated, err)
-	}
-	if got, err := authz.DecodeCredentialGrants(tokens.rows[created.Record.ID].Grants); err != nil || len(got) != 1 || got[0] != replacement {
-		t.Fatalf("personal credential relationship replacement: %+v", got)
-	}
-	disabled, err := service.SetStatus(ctx, actor, created.Record.ID, false)
-	if err != nil || disabled.Record.DisabledAt == nil {
-		t.Fatalf("personal credential disable: %+v, %v", disabled, err)
-	}
-	disabledGrant := authz.CredentialGrant{EnvironmentID: grant.EnvironmentID, Role: authz.RelationViewer}
-	updated, err = service.ReplaceGrants(ctx, actor, created.Record.ID, []authz.CredentialGrant{disabledGrant})
-	if err != nil || len(updated.Grants) != 1 || updated.Grants[0] != disabledGrant {
-		t.Fatalf("disabled personal credential grant replacement: %+v, %v", updated, err)
-	}
-	if _, err := service.SetStatus(ctx, actor, created.Record.ID, true); err != nil {
-		t.Fatalf("personal credential re-enable: %v", err)
-	}
-	unrestricted, err := service.Create(ctx, actor, "all current access", nil)
-	if err != nil || len(unrestricted.Grants) != 0 {
-		t.Fatalf("unrestricted personal credential creation: %v", err)
-	}
-	list, err := service.List(ctx, actor)
-	if err != nil || len(list) != 2 {
-		t.Fatalf("personal metadata list: %v", err)
-	}
-	bearer, err := NewBearerAuthenticator(&bearerTokens{values: tokens.rows, users: users}, authority)
-	if err != nil {
-		t.Fatal(err)
-	}
-	token, err := bearer.authenticate(ctx, string(created.Credential.AccessToken.Bytes()))
-	principal := authz.CredentialPrincipal(token)
-	if err != nil || principal.ID != actor.ID || principal.CredentialID != created.Record.ID.String() {
-		t.Fatalf("Dex-approved credential did not select its owner and ceiling: %v", err)
-	}
-	if _, err := service.Create(ctx, principal, "nested", []authz.CredentialGrant{grant}); !errors.Is(err, authz.ErrForbidden) {
-		t.Fatal("personal credential created another credential")
-	}
-	otherID := uuid.New()
-	users[otherID] = db.UserRecord{ID: otherID, Status: "active"}
-	if err := service.Delete(ctx, authz.User(otherID.String()), created.Record.ID); !errors.Is(err, db.ErrAPITokenNotFound) {
-		t.Fatal("another user deleted a personal credential")
-	}
-	users[id] = db.UserRecord{ID: id, Status: "disabled"}
-	if _, err := bearer.authenticate(ctx, string(created.Credential.AccessToken.Bytes())); !errors.Is(err, ErrBearerAuthentication) {
-		t.Fatal("disabled owner's personal credential was accepted")
-	}
-
 }
 
 type personalLookupFailure struct {
@@ -238,50 +235,42 @@ func (r personalLookupFailure) APITokenByID(context.Context, uuid.UUID) (db.APIT
 	return db.APITokenRecord{}, r.err
 }
 
-type personalUserLookupFailure struct{ err error }
-
-func (u personalUserLookupFailure) UserByID(context.Context, uuid.UUID) (db.UserRecord, error) {
-	return db.UserRecord{}, u.err
+func (r personalLookupFailure) SetAPITokenStatus(context.Context, db.APITokenRecord, db.APITokenStatus, time.Time) (db.APITokenRecord, error) {
+	return db.APITokenRecord{}, r.err
 }
 
-func TestPersonalTokenAuthorizationDistinguishesUnavailableUsers(t *testing.T) {
+func TestPersonalTokensRequireVerifiedBrowser(t *testing.T) {
 	id := uuid.New()
-	failure := errors.Join(db.ErrQuery, context.DeadlineExceeded)
-	for _, test := range []struct {
-		name  string
-		users CredentialUsers
-		want  error
-	}{
-		{name: "missing", users: personalUsers{}, want: authz.ErrForbidden},
-		{name: "disabled", users: personalUsers{id: {ID: id, Status: "disabled"}}, want: authz.ErrForbidden},
-		{name: "password change required", users: personalUsers{id: {ID: id, Status: "active", MustChangePassword: true}}, want: authz.ErrForbidden},
-		{name: "lookup unavailable", users: personalUserLookupFailure{err: failure}, want: failure},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			service, err := NewPersonalTokenService(&globalTokenTestRepository{}, test.users, &personalRelationships{}, &fakeCredentialAuthority{}, globalTokenTestLocker{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, err = service.List(t.Context(), authz.User(id.String()))
-			if !errors.Is(err, test.want) || errors.Is(test.want, failure) && errors.Is(err, authz.ErrForbidden) {
-				t.Fatalf("authorization error = %v, want %v", err, test.want)
-			}
-		})
+	user := db.UserRecord{ID: id, Status: "active"}
+	browser := newPersonalTestBrowser(t, personalUsers{id: user})
+	service, err := NewPersonalTokenService(&globalTokenTestRepository{}, &personalRelationships{}, &fakeCredentialAuthority{}, globalTokenTestLocker{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unverified := session.WithBrowserSession(t.Context(), session.BrowserSession{User: user})
+	for _, ctx := range []context.Context{t.Context(), unverified} {
+		if _, err := service.List(ctx); !errors.Is(err, authz.ErrForbidden) {
+			t.Fatalf("unverified list = %v, want forbidden", err)
+		}
+	}
+	if _, err := service.Create(browser.context(t, id), "cli", nil); !errors.Is(err, authz.ErrForbidden) {
+		t.Fatalf("creation without live revalidation = %v, want forbidden", err)
 	}
 }
 
 func TestPersonalTokenMutationsPreserveLookupFailures(t *testing.T) {
 	actorID := uuid.New()
 	failure := errors.Join(db.ErrQuery, errors.New("lookup unavailable"))
-	service, err := NewPersonalTokenService(personalLookupFailure{globalTokenTestRepository: &globalTokenTestRepository{}, err: failure}, personalUsers{actorID: {ID: actorID, Status: "active"}}, &personalRelationships{}, &fakeCredentialAuthority{tokens: make(map[string]uuid.UUID)}, globalTokenTestLocker{})
+	browser := newPersonalTestBrowser(t, personalUsers{actorID: {ID: actorID, Status: "active"}})
+	service, err := NewPersonalTokenService(personalLookupFailure{globalTokenTestRepository: &globalTokenTestRepository{}, err: failure}, &personalRelationships{}, &fakeCredentialAuthority{tokens: make(map[string]uuid.UUID)}, browser)
 	if err != nil {
 		t.Fatal(err)
 	}
-	actor, tokenID := authz.User(actorID.String()), uuid.New()
+	ctx, tokenID := browser.context(t, actorID), uuid.New()
 	for name, mutation := range map[string]func() error{
-		"replace grants": func() error { _, err := service.ReplaceGrants(t.Context(), actor, tokenID, nil); return err },
-		"disable":        func() error { _, err := service.SetStatus(t.Context(), actor, tokenID, false); return err },
-		"delete":         func() error { return service.Delete(t.Context(), actor, tokenID) },
+		"replace grants": func() error { _, err := service.ReplaceGrants(ctx, tokenID, nil); return err },
+		"disable":        func() error { _, err := service.SetStatus(ctx, tokenID, false); return err },
+		"delete":         func() error { return service.Delete(ctx, tokenID) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			if err := mutation(); !errors.Is(err, failure) || errors.Is(err, db.ErrAPITokenNotFound) {
@@ -293,16 +282,19 @@ func TestPersonalTokenMutationsPreserveLookupFailures(t *testing.T) {
 
 func TestPersonalTokenDeletionHidesMissingAndOtherOwnersTokens(t *testing.T) {
 	actorID, tokenID := uuid.New(), uuid.New()
+	browser := newPersonalTestBrowser(t, personalUsers{actorID: {ID: actorID, Status: "active"}})
+	ctx := browser.context(t, actorID)
 	for _, rows := range []map[uuid.UUID]db.APITokenRecord{
 		{},
 		{tokenID: {ID: tokenID, UserID: uuid.New()}},
+		{tokenID: {ID: tokenID, ServiceAccountID: actorID}},
 	} {
 		tokens := &globalTokenTestRepository{rows: rows}
-		service, err := NewPersonalTokenService(tokens, personalUsers{actorID: {ID: actorID, Status: "active"}}, &personalRelationships{}, &fakeCredentialAuthority{tokens: make(map[string]uuid.UUID)}, globalTokenTestLocker{})
+		service, err := NewPersonalTokenService(tokens, &personalRelationships{}, &fakeCredentialAuthority{tokens: make(map[string]uuid.UUID)}, browser)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := service.Delete(t.Context(), authz.User(actorID.String()), tokenID); !errors.Is(err, db.ErrAPITokenNotFound) {
+		if err := service.Delete(ctx, tokenID); !errors.Is(err, db.ErrAPITokenNotFound) {
 			t.Fatalf("unowned token deletion = %v, want not found", err)
 		}
 	}

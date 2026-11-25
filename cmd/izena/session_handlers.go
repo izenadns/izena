@@ -6,7 +6,6 @@ import (
 
 	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/auth/session"
-	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/identity"
 	openapi_types "github.com/oapi-codegen/runtime/types"
 )
@@ -14,7 +13,7 @@ import (
 func (h apiHandler) GetSession(ctx context.Context, _ api.GetSessionRequestObject) (api.GetSessionResponseObject, error) {
 	browser, ok := session.BrowserSessionFromContext(ctx)
 	if !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
+		return nil, session.ErrUnauthenticated
 	}
 	passwordPolicy := passwordPolicyResponse(h.passwordPolicy)
 	provider := api.IdentityProviderKind(browser.User.IdentityProviderKind)
@@ -24,8 +23,8 @@ func (h apiHandler) GetSession(ctx context.Context, _ api.GetSessionRequestObjec
 	}
 	return api.GetSession200JSONResponse(api.Session{
 		IdentityProvider:         provider,
-		IdleExpiresAt:            browser.Lifetime.IdleExpiresAt,
-		AbsoluteExpiresAt:        browser.Lifetime.AbsoluteExpiresAt,
+		IdleExpiresAt:            browser.IdleExpiresAt,
+		AbsoluteExpiresAt:        browser.AbsoluteExpiresAt,
 		EnabledIdentityProviders: enabledProviders,
 		UserId:                   openapi_types.UUID(browser.User.ID),
 		Email:                    openapi_types.Email(browser.User.Email),
@@ -41,11 +40,7 @@ func (h apiHandler) RecordSessionActivity(ctx context.Context, _ api.RecordSessi
 	if !ok {
 		return nil, session.ErrUnauthenticated
 	}
-	lifetime, err := h.sessions.RecordActivity(ctx, browser)
-	if err != nil {
-		return nil, err
-	}
-	return api.RecordSessionActivity200JSONResponse{IdleExpiresAt: lifetime.IdleExpiresAt, AbsoluteExpiresAt: lifetime.AbsoluteExpiresAt}, nil
+	return api.RecordSessionActivity200JSONResponse{IdleExpiresAt: browser.IdleExpiresAt, AbsoluteExpiresAt: browser.AbsoluteExpiresAt}, nil
 }
 
 func passwordPolicyResponse(policy passwordPolicyConfig) api.PasswordPolicy {
@@ -58,16 +53,10 @@ func passwordPolicyResponse(policy passwordPolicyConfig) api.PasswordPolicy {
 }
 
 func (h apiHandler) ChangeMyPassword(ctx context.Context, request api.ChangeMyPasswordRequestObject) (api.ChangeMyPasswordResponseObject, error) {
-	browser, ok := session.BrowserSessionFromContext(ctx)
-	if !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
-	}
 	if request.Body == nil || request.Body.NewPassword == nil {
 		return nil, problemError(400, "invalid_password", "The password is invalid")
 	}
-	if err := h.passwordChange.Change(ctx, []byte(*request.Body.NewPassword), func(lockContext context.Context) (db.UserRecord, error) {
-		return h.sessions.Revalidate(lockContext, browser)
-	}); err != nil {
+	if err := h.users.ChangePassword(ctx, []byte(*request.Body.NewPassword)); err != nil {
 		if errors.Is(err, identity.ErrProviderManaged) {
 			return nil, problemError(409, "provider_managed", "Manage your password through your identity provider")
 		}
@@ -75,7 +64,7 @@ func (h apiHandler) ChangeMyPassword(ctx context.Context, request api.ChangeMyPa
 			return nil, problemError(400, "invalid_password", "The password is invalid")
 		}
 		if errors.Is(err, identity.ErrInvalidUser) || errors.Is(err, session.ErrUnauthenticated) || errors.Is(err, session.ErrSessionExpired) {
-			return nil, problemError(401, "authentication_required", "Authentication required")
+			return nil, session.ErrUnauthenticated
 		}
 		return nil, problemError(503, "password_change_failed", "Password change is temporarily unavailable")
 	}

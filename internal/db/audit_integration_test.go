@@ -16,7 +16,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/locking"
 )
 
 func TestAuditEventsFinalizeAndPreserveHistoricalData(t *testing.T) {
@@ -38,7 +37,7 @@ func TestAuditEventsFinalizeAndPreserveHistoricalData(t *testing.T) {
 	}
 
 	sqlDB := p.SQLDB(t)
-	rollbackTx, err := p.BeginLocked(ctx, locking.MembershipMutationLockKey)
+	rollbackTx, err := p.BeginLocked(ctx)
 	if err != nil {
 		t.Fatalf("Begin() error = %v", err)
 	}

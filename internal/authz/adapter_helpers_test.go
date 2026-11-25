@@ -4,62 +4,37 @@ import (
 	"context"
 	"testing"
 
-	openfgav1 "github.com/openfga/api/proto/openfga/v1"
+	"github.com/google/uuid"
 )
 
-func readTestMemberships(ctx context.Context, adapter *RelationshipAdapter, principal Principal) ([]Relationship, error) {
-	user, err := principal.tupleValue()
-	if err != nil {
-		return nil, err
-	}
-	var memberships []Relationship
-	err = adapter.walkEnvironmentMemberships(ctx, "", user, "", func(_ *openfgav1.TupleKey, membership Relationship) error {
-		memberships = append(memberships, membership)
-		return nil
-	})
-	return memberships, err
+func testID(label string) uuid.UUID {
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte(label))
 }
 
 type activeTestPrincipals struct{}
 
-type testServerParents map[string]string
-
-func (p testServerParents) lookup(_ context.Context, serverID string) (string, error) {
-	return p[serverID], nil
-}
-
-func useTestServerParents(adapter *RelationshipAdapter) testServerParents {
-	parents := make(testServerParents)
-	adapter.serverEnvironment = parents.lookup
-	return parents
-}
-
-func (activeTestPrincipals) PrincipalEnabled(context.Context, Principal) (bool, error) {
-	return true, nil
+func (activeTestPrincipals) AllowsBrowserPrincipal(context.Context, Principal) bool {
+	return true
 }
 
 func (activeTestPrincipals) PrincipalEligibleForRetention(context.Context, Principal) (bool, error) {
 	return true, nil
 }
 
-func newTestAdapter(t *testing.T, activity RelationshipPrincipalActivity) (*RelationshipAdapter, func()) {
+func newTestAdapter(t *testing.T, activity RelationshipPrincipalActivity) *RelationshipAdapter {
 	t.Helper()
-	runtime, err := newMemoryStorage(context.Background())
+	ctx := t.Context()
+	adapter, err := newMemoryStorage()
 	if err != nil {
 		t.Fatalf("newMemoryStorage() error = %v", err)
 	}
-	state := newMemoryState()
-	modelState, err := bootstrap(context.Background(), runtime, state)
+	t.Cleanup(adapter.server.Close)
+	adapter.modelState, err = bootstrap(ctx, adapter, &memoryState{})
 	if err != nil {
-		runtime.close()
 		t.Fatalf("bootstrap() error = %v", err)
 	}
-	adapter, err := NewRelationshipAdapter(runtime, modelState, activity, testServerParents(nil).lookup, testEnvironmentExists)
-	if err != nil {
-		runtime.close()
-		t.Fatalf("NewRelationshipAdapter() error = %v", err)
-	}
-	return adapter, runtime.close
+	adapter.activity = activity
+	return adapter
 }
 
 type administratorCredentialActivity struct {
@@ -74,16 +49,12 @@ func (a administratorCredentialActivity) PrincipalEligibleForRetention(_ context
 
 type relationshipActivityFake map[Principal]bool
 
-func (f relationshipActivityFake) PrincipalEnabled(_ context.Context, principal Principal) (bool, error) {
+func (f relationshipActivityFake) PrincipalEligibleForRetention(_ context.Context, principal Principal) (bool, error) {
 	active, ok := f[principal]
 	if !ok {
 		return false, ErrInvalidPrincipal
 	}
 	return active, nil
-}
-
-func (f relationshipActivityFake) PrincipalEligibleForRetention(ctx context.Context, principal Principal) (bool, error) {
-	return f.PrincipalEnabled(ctx, principal)
 }
 
 func activeGroupMembers(members ...Principal) map[Principal]bool {
@@ -92,8 +63,4 @@ func activeGroupMembers(members ...Principal) map[Principal]bool {
 		result[member] = true
 	}
 	return result
-}
-
-func testEnvironmentExists(context.Context, string) (bool, error) {
-	return true, nil
 }

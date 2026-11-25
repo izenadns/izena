@@ -2,195 +2,151 @@ package authz
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"strconv"
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/db"
 	openfgav1 "github.com/openfga/api/proto/openfga/v1"
+	"github.com/openfga/openfga/pkg/tuple"
 )
 
-type CredentialGrant struct {
-	EnvironmentID string   `json:"environment_id"`
-	ServerID      string   `json:"server_id,omitempty"`
-	ZoneID        string   `json:"zone_id,omitempty"`
-	Role          Relation `json:"role"`
+func validCredentialGrant(grant db.CredentialGrant) bool {
+	return grant.EnvironmentID != uuid.Nil && (grant.ServerID == nil || *grant.ServerID != uuid.Nil) &&
+		(grant.ZoneID == nil || grant.ServerID != nil && ValidZoneID(*grant.ZoneID) && Relation(grant.Role) != RelationOwner) &&
+		IsEnvironmentRole(Relation(grant.Role))
 }
 
 var ErrInvalidCredentialGrant = errors.New("invalid credential grant")
 
-// CredentialPrincipal maps an admitted bearer credential to its OpenFGA owner.
-func CredentialPrincipal(token db.APITokenRecord) Principal {
-	owner := ServiceAccount(token.ServiceAccountID.String())
-	if token.UserID != uuid.Nil {
-		owner = User(token.UserID.String())
+const maxCredentialGrants = 100
+
+func credentialPrincipal(token db.APITokenRecord) Principal {
+	kind, owner := PrincipalUser, token.UserID
+	if owner == uuid.Nil {
+		kind, owner = PrincipalServiceAccount, token.ServiceAccountID
 	}
-	owner.CredentialID = token.ID.String()
-	return owner
+	return Principal{Kind: kind, ID: owner, CredentialID: token.ID}
 }
 
 type credentialScopeKey struct{}
 
 type admittedCredential struct {
 	principal Principal
-	grants    []CredentialGrant
+	object    string
+	paths     map[Resource][]*openfgav1.TupleKey
 	read      bool
 }
 
-func DecodeCredentialGrants(data []byte) ([]CredentialGrant, error) {
-	var grants []CredentialGrant
-	if err := json.Unmarshal(data, &grants); err != nil || grants == nil {
-		return nil, ErrAuthorizationStore
-	}
-	return grants, nil
+// ResolveBearerCredential resolves a Dex-verified ID to its active owner.
+// Only HTTP reads carry the scope forward. Mutations reload it under their lock.
+func (a *RequestAuthorizer) ResolveBearerCredential(ctx context.Context, id uuid.UUID, read bool) (context.Context, Principal, error) {
+	return a.resolveCredential(ctx, id, read, nil)
 }
 
-func (a *RequestAuthorizer) admitCredential(ctx context.Context, principal Principal) (context.Context, error) {
-	id, err := uuid.Parse(principal.CredentialID)
-	if err != nil {
-		return nil, ErrInvalidPrincipal
+func (a *RequestAuthorizer) resolveCredential(ctx context.Context, id uuid.UUID, read bool, expected *Principal) (context.Context, Principal, error) {
+	withGrants := read || expected != nil
+	token, err := a.loadCredential(ctx, id, withGrants)
+	switch {
+	case errors.Is(err, db.ErrAPITokenNotFound):
+		return nil, Principal{}, ErrForbidden
+	case err != nil:
+		return nil, Principal{}, dependencyError(err)
 	}
-	token, err := a.loadCredential(ctx, id)
-	if errors.Is(err, db.ErrAPITokenNotFound) {
-		return nil, ErrForbidden
+	principal := credentialPrincipal(token)
+	if id == uuid.Nil || token.ID != id || expected != nil && *expected != principal {
+		return nil, Principal{}, ErrForbidden
 	}
-	if err != nil {
-		return nil, ErrAuthorizationStore
+	if withGrants {
+		ctx, err = contextWithCredential(ctx, principal, token.Grants, read)
 	}
-	if CredentialPrincipal(token) != principal {
-		return nil, ErrForbidden
-	}
-	return withCredential(ctx, principal, token, false)
-}
-
-// WithReadCredential carries the active credential verified for this HTTP read.
-func WithReadCredential(ctx context.Context, token db.APITokenRecord) (context.Context, Principal, error) {
-	principal := CredentialPrincipal(token)
-	ctx, err := withCredential(ctx, principal, token, true)
 	return ctx, principal, err
 }
 
-func withCredential(ctx context.Context, principal Principal, token db.APITokenRecord, read bool) (context.Context, error) {
-	var grants []CredentialGrant
+func contextWithCredential(ctx context.Context, principal Principal, grants []db.CredentialGrant, read bool) (context.Context, error) {
+	scope := admittedCredential{principal: principal, read: read}
 	if principal.UsesPersonalCredential() {
-		var err error
-		grants, err = DecodeCredentialGrants(token.Grants)
-		if err != nil {
-			return nil, err
+		if grants == nil || len(grants) > maxCredentialGrants {
+			return nil, ErrAuthorizationStore
+		}
+		scope.object = tuple.BuildObject("personal_credential", principal.CredentialID.String())
+		user := tuple.BuildObject(string(PrincipalUser), principal.ID.String())
+		scope.paths = make(map[Resource][]*openfgav1.TupleKey, len(grants))
+		for _, grant := range grants {
+			if !validCredentialGrant(grant) {
+				return nil, ErrAuthorizationStore
+			}
+			path := scopedResource(grant)
+			scope.paths[path] = append(scope.paths[path], tuple.NewTupleKey(scope.object, grant.Role, user))
 		}
 	}
-	return context.WithValue(ctx, credentialScopeKey{}, admittedCredential{principal: principal, grants: grants, read: read}), nil
+	return context.WithValue(ctx, credentialScopeKey{}, scope), nil
 }
 
-// credentialGrants reads the scope admitted for this authorization or discovery operation.
-func credentialGrants(ctx context.Context, principal Principal) ([]CredentialGrant, error) {
-	if principal.CredentialID == "" {
-		return nil, nil
+func authorizationSubject(ctx context.Context, principal Principal) (string, admittedCredential, error) {
+	user, err := principal.tupleValue()
+	if err != nil || principal.CredentialID == uuid.Nil {
+		return user, admittedCredential{}, err
 	}
 	scope, ok := ctx.Value(credentialScopeKey{}).(admittedCredential)
 	if !ok || scope.principal != principal {
-		return nil, ErrAuthorizationStore
+		return "", admittedCredential{}, ErrAuthorizationStore
 	}
-	return scope.grants, nil
+	return user, scope, nil
 }
 
-// The ceiling matches a resource path and caps the role. OpenFGA separately
-// decides whether the user currently has that role on the same path.
-func credentialAllows(grants []CredentialGrant, role Relation, environmentID, serverID, zoneID string) bool {
-	if len(grants) == 0 {
-		return true
+// CredentialGrantServers validates a proposed ceiling and returns the server
+// identifiers the application needs to resolve before checking permissions.
+func CredentialGrantServers(grants []db.CredentialGrant) ([]uuid.UUID, error) {
+	if len(grants) > maxCredentialGrants {
+		return nil, ErrInvalidCredentialGrant
 	}
-	minimum := EnvironmentRoleRank(role)
+	type grantKey struct {
+		path Resource
+		role string
+	}
+	seen := make(map[grantKey]bool, len(grants))
+	var servers []uuid.UUID
 	for _, grant := range grants {
-		if minimum > 0 && EnvironmentRoleRank(grant.Role) >= minimum && grant.EnvironmentID == environmentID &&
-			(grant.ServerID == "" || grant.ServerID == serverID) &&
-			(grant.ZoneID == "" || grant.ZoneID == zoneID) {
-			return true
+		key := grantKey{scopedResource(grant), grant.Role}
+		if !validCredentialGrant(grant) || seen[key] {
+			return nil, ErrInvalidCredentialGrant
+		}
+		seen[key] = true
+		if grant.ServerID != nil {
+			servers = append(servers, *grant.ServerID)
 		}
 	}
-	return false
+	return servers, nil
 }
 
-// ValidateCredentialGrants checks a proposed ceiling against the owner's current access.
-func (a *RelationshipAdapter) ValidateCredentialGrants(ctx context.Context, ownerID uuid.UUID, grants []CredentialGrant) error {
-	if len(grants) > 100 {
-		return ErrInvalidCredentialGrant
-	}
-	if len(grants) == 0 {
-		return nil
-	}
-	owner := User(ownerID.String())
-	user, err := owner.tupleValue()
-	if err != nil {
-		return err
-	}
-	seen := make(map[CredentialGrant]bool, len(grants))
-	parents := make(map[string]string)
-	queued := make(map[CredentialGrant]bool, len(grants))
+// ValidateCredentialGrants checks a validated ceiling against the owner's live
+// permissions using server parents resolved by the caller.
+func (a *RelationshipAdapter) ValidateCredentialGrants(ctx context.Context, ownerID uuid.UUID, grants []db.CredentialGrant, parents map[uuid.UUID]uuid.UUID) error {
+	user := tuple.BuildObject(string(PrincipalUser), ownerID.String())
 	checks := make([]*openfgav1.BatchCheckItem, 0, len(grants))
+	var err error
 	for _, grant := range grants {
-		if id, err := uuid.Parse(grant.EnvironmentID); err != nil || id == uuid.Nil || id.String() != grant.EnvironmentID || seen[grant] {
+		if grant.ServerID != nil && parents[*grant.ServerID] != grant.EnvironmentID {
 			return ErrInvalidCredentialGrant
 		}
-		seen[grant] = true
-		if EnvironmentRoleRank(grant.Role) == 0 {
-			return ErrInvalidCredentialGrant
+		checks, err = appendResourceChecks(checks, user, scopedResource(grant), admittedCredential{}, Relation(grant.Role))
+		if err != nil {
+			return err
 		}
-		if grant.ServerID != "" || grant.ZoneID != "" {
-			if id, err := uuid.Parse(grant.ServerID); err != nil || id == uuid.Nil || id.String() != grant.ServerID {
-				return ErrInvalidCredentialGrant
-			}
-			environmentID, resolved := parents[grant.ServerID]
-			if !resolved {
-				var lookupErr error
-				environmentID, lookupErr = a.serverEnvironment(ctx, grant.ServerID)
-				if lookupErr != nil {
-					return lookupErr
-				}
-				parents[grant.ServerID] = environmentID
-			}
-			if environmentID != grant.EnvironmentID {
-				return ErrInvalidCredentialGrant
-			}
-		}
-		target := ZoneTarget{ServerID: grant.ServerID, ZoneID: grant.ZoneID}
-		if grant.ZoneID == "" {
-			// Server-wide scopes inherit the environment role. The parent
-			// above is still verified for every distinct server.
-			grant.ServerID = ""
-		} else if grant.Role == RelationOwner || !target.Valid() {
-			return ErrInvalidCredentialGrant
-		}
-		if queued[grant] {
-			continue
-		}
-		queued[grant] = true
-
-		var check *openfgav1.BatchCheckItem
-		if grant.ZoneID == "" {
-			resource := Environment(grant.EnvironmentID)
-			object := "environment:" + resource.ID
-			check = &openfgav1.BatchCheckItem{
-				TupleKey:         &openfgav1.CheckRequestTupleKey{User: user, Object: object},
-				ContextualTuples: systemContext(resource, object),
-			}
-		} else {
-			check, err = zoneCheckItem(owner, grant.EnvironmentID, target)
-			if err != nil {
-				return err
-			}
-		}
-		check.TupleKey.Relation = string(grant.Role)
-		check.CorrelationId = strconv.Itoa(len(checks))
-		checks = append(checks, check)
 	}
-	allowed, err := a.allowedBatchChecks(ctx, checks)
-	if err != nil {
+	allowed := 0
+	if err := a.batchCheck(ctx, checks, func(int) { allowed++ }); err != nil || allowed == len(checks) {
 		return err
 	}
-	if len(allowed) != len(checks) {
-		return ErrForbidden
+	return ErrForbidden
+}
+
+func scopedResource(grant db.CredentialGrant) Resource {
+	if grant.ServerID == nil {
+		return Environment(grant.EnvironmentID)
 	}
-	return nil
+	if grant.ZoneID != nil {
+		return Zone(grant.EnvironmentID, ZoneTarget{ServerID: *grant.ServerID, ZoneID: *grant.ZoneID})
+	}
+	return Server(grant.EnvironmentID, *grant.ServerID)
 }

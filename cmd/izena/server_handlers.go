@@ -13,10 +13,7 @@ import (
 )
 
 func (h apiHandler) ListServers(ctx context.Context, request api.ListServersRequestObject) (api.ListServersResponseObject, error) {
-	principal, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
-	}
+	principal, _ := requestPrincipal(ctx)
 	limit, offset := 0, 0
 	if request.Params.Limit != nil {
 		limit = int(*request.Params.Limit)
@@ -36,10 +33,7 @@ func (h apiHandler) ListServers(ctx context.Context, request api.ListServersRequ
 }
 
 func (h apiHandler) CreateServer(ctx context.Context, request api.CreateServerRequestObject) (api.CreateServerResponseObject, error) {
-	principal, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
-	}
+	principal, _ := requestPrincipal(ctx)
 	if request.Body == nil {
 		return nil, createServerError(server.ErrServerInput)
 	}
@@ -53,10 +47,7 @@ func (h apiHandler) CreateServer(ctx context.Context, request api.CreateServerRe
 }
 
 func (h apiHandler) GetServer(ctx context.Context, request api.GetServerRequestObject) (api.GetServerResponseObject, error) {
-	principal, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
-	}
+	principal, _ := requestPrincipal(ctx)
 	value, err := h.servers.Get(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId))
 	if err != nil {
 		return nil, getServerError(err)
@@ -65,10 +56,7 @@ func (h apiHandler) GetServer(ctx context.Context, request api.GetServerRequestO
 }
 
 func (h apiHandler) UpdateServer(ctx context.Context, request api.UpdateServerRequestObject) (api.UpdateServerResponseObject, error) {
-	principal, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
-	}
+	principal, _ := requestPrincipal(ctx)
 	if request.Body == nil {
 		return nil, updateServerError(server.ErrServerInput)
 	}
@@ -85,10 +73,7 @@ func (h apiHandler) UpdateServer(ctx context.Context, request api.UpdateServerRe
 }
 
 func (h apiHandler) TestServer(ctx context.Context, request api.TestServerRequestObject) (api.TestServerResponseObject, error) {
-	principal, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
-	}
+	principal, _ := requestPrincipal(ctx)
 	value, err := h.servers.Test(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId))
 	if err != nil {
 		return nil, testServerError(err)
@@ -100,10 +85,7 @@ func (h apiHandler) TestServer(ctx context.Context, request api.TestServerReques
 }
 
 func (h apiHandler) DeleteServer(ctx context.Context, request api.DeleteServerRequestObject) (api.DeleteServerResponseObject, error) {
-	principal, ok := requestPrincipal(ctx)
-	if !ok {
-		return nil, problemError(401, "authentication_required", "Authentication required")
-	}
+	principal, _ := requestPrincipal(ctx)
 	if err := h.servers.Delete(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId)); err != nil {
 		return nil, deleteServerError(err)
 	}

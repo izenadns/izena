@@ -1,12 +1,8 @@
 package dex
 
 import (
-	"context"
 	"crypto/rand"
-	"encoding/json"
 	"errors"
-	"net/http"
-	"net/url"
 	"strings"
 	"testing"
 
@@ -14,59 +10,30 @@ import (
 	"github.com/izenadns/izena/internal/serviceaccount"
 )
 
-func TestMachineCredentialIsIssuedValidatedAndRevokedByDex(t *testing.T) {
-	runtime := newMemoryIssuer(t)
-
-	if err := runtime.Start(t.Context()); err != nil {
+func TestMachineTokenIDDistinguishesRejectionFromIssuerFailure(t *testing.T) {
+	issuer := newMemoryIssuer(t)
+	if _, err := issuer.MachineTokenID(t.Context(), "invalid token"); !errors.Is(err, serviceaccount.ErrBearerUnavailable) {
+		t.Fatalf("unstarted issuer should be unavailable: %v", err)
+	}
+	if err := issuer.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = runtime.Close(context.Background()) })
-	id := uuid.New()
-	credential, err := runtime.CreateMachineCredential(t.Context(), id)
-	if err != nil {
-		t.Fatal("Dex machine grant failed")
+	t.Cleanup(func() { _ = issuer.Close(t.Context()) })
+	if _, err := issuer.MachineTokenID(t.Context(), "invalid token"); !errors.Is(err, serviceaccount.ErrBearerAuthentication) {
+		t.Fatalf("invalid token should be rejected: %v", err)
 	}
-	for range 2 {
-		got, err := runtime.MachineTokenID(t.Context(), string(credential.AccessToken.Bytes()))
-		if err != nil || got != id {
-			t.Fatal("Dex introspection rejected its own machine token")
-		}
-	}
-	if _, err := runtime.MachineTokenID(t.Context(), "izn_sa_"+uuid.NewString()+"."+uuid.NewString()); !errors.Is(err, serviceaccount.ErrBearerAuthentication) {
-		t.Fatal("malformed bearer did not retain its authentication rejection")
-	}
-	canceled, cancel := context.WithCancel(t.Context())
-	cancel()
-	if _, err := runtime.MachineTokenID(canceled, string(credential.AccessToken.Bytes())); !errors.Is(err, serviceaccount.ErrBearerUnavailable) {
-		t.Fatal("failed issuer request did not retain its availability category")
-	}
-	if err := runtime.RevokeMachineCredential(t.Context(), id); err != nil {
-		t.Fatal(err)
-	}
-	// Dex reports a deleted access-token client as an internal introspection
-	// failure. Preserve that availability category while still rejecting it.
-	if _, err := runtime.MachineTokenID(t.Context(), string(credential.AccessToken.Bytes())); !errors.Is(err, serviceaccount.ErrBearerUnavailable) {
-		t.Fatal("deleted Dex client did not fail closed as issuer unavailable")
-	}
-}
-
-func TestMachineTokenIDWithUnavailableIssuer(t *testing.T) {
-	runtime := &Runtime{}
-	if _, err := runtime.MachineTokenID(t.Context(), uuid.NewString()); !errors.Is(err, serviceaccount.ErrBearerUnavailable) {
-		t.Fatal("unavailable issuer did not retain its availability category")
-	}
-	if _, err := runtime.MachineTokenID(t.Context(), strings.Repeat("x", 16385)); !errors.Is(err, serviceaccount.ErrBearerAuthentication) {
-		t.Fatal("oversized bearer did not retain its authentication rejection")
+	if _, err := (&Runtime{}).MachineTokenID(t.Context(), strings.Repeat("x", (16<<10)+1)); !errors.Is(err, serviceaccount.ErrBearerAuthentication) {
+		t.Fatal("oversized bearer was not rejected before calling Dex")
 	}
 }
 
 func TestBootstrapMachineCredentialUsesSuppliedSecretWithoutRotation(t *testing.T) {
 	runtime := newMemoryIssuer(t)
-
 	if err := runtime.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = runtime.Close(context.Background()) })
+	t.Cleanup(func() { _ = runtime.Close(t.Context()) })
+	store := runtime.currentIssuer().store
 	id := uuid.New()
 	secret := []byte(rand.Text() + "+%:& é" + rand.Text())
 	for range 2 {
@@ -77,31 +44,11 @@ func TestBootstrapMachineCredentialUsesSuppliedSecretWithoutRotation(t *testing.
 	if err := runtime.EnsureMachineCredential(t.Context(), id, []byte(rand.Text()+rand.Text())); err == nil {
 		t.Fatal("bootstrap rotated an existing credential")
 	}
-	client, err := runtime.backchannelClient()
-	if err != nil {
-		t.Fatal(err)
+	if _, err := runtime.CreateMachineCredential(t.Context(), id); !errors.Is(err, ErrIssuerUnavailable) {
+		t.Fatal("ordinary issuance must reject an existing client ID")
 	}
-	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, runtime.IssuerURL()+"/token", strings.NewReader(url.Values{"grant_type": {"client_credentials"}, "scope": {"openid"}}.Encode()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	request.SetBasicAuth(url.QueryEscape(machineClientPrefix+id.String()), url.QueryEscape(string(secret)))
-	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	response, err := client.Do(request)
-	if err != nil {
-		t.Fatal("bootstrap client-credentials request failed")
-	}
-	defer func() { _ = response.Body.Close() }()
-	if response.StatusCode != http.StatusOK {
-		t.Fatal("Dex rejected the supplied bootstrap secret")
-	}
-	var issued struct {
-		AccessToken string `json:"access_token"`
-	}
-	if err := json.NewDecoder(response.Body).Decode(&issued); err != nil {
-		t.Fatal("Dex did not return a token")
-	}
-	if tokenID, err := runtime.MachineTokenID(t.Context(), issued.AccessToken); err != nil || tokenID != id {
-		t.Fatal("bootstrap token failed normal machine introspection")
+	client, err := store.GetClient(t.Context(), machineClientPrefix+id.String())
+	if err != nil || client.Secret != string(secret) {
+		t.Fatal("bootstrap failed to preserve the configured Dex client secret")
 	}
 }

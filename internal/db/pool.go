@@ -37,7 +37,7 @@ type Pool struct {
 	tracer           trace.Tracer
 	transactions     map[*Transaction]struct{}
 	sessions         map[*bun.Conn]struct{}
-	locks            keyedLocks
+	sqliteLock       chan struct{}
 	sqliteCallbacks  sync.WaitGroup
 }
 
@@ -78,7 +78,7 @@ func NewPool(databaseURL string, cfg config.DatabaseConfig) (*Pool, error) {
 		settings.MaxConnIdleTime = cfg.ConnMaxIdleTime
 		p.engine, p.config = connection.PostgreSQL, settings
 	} else {
-		p.locks.entries = make(map[int64]*lockEntry)
+		p.sqliteLock = make(chan struct{}, 1)
 	}
 	if cfg.StartupTimeout <= 0 || cfg.QueryTimeout <= 0 {
 		return nil, ErrInvalidConfig

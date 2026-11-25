@@ -11,11 +11,9 @@ const (
 	referrerPolicy              = "strict-origin-when-cross-origin"
 )
 
-// SecurityHeaders applies the browser protections shared by the API,
-// authentication endpoints, and SPA. Composition supplies the browser policy.
-// The optional predicate lets independently rendered Dex pages retain their
-// own CSP.
-func SecurityHeaders(contentSecurityPolicy, publicURL string, appliesContentSecurityPolicy func(*http.Request) bool) func(http.Handler) http.Handler {
+// SecurityHeaders sets the default browser protections. Dex replaces the CSP
+// with its configured policy when it renders its own pages.
+func SecurityHeaders(contentSecurityPolicy, publicURL string) func(http.Handler) http.Handler {
 	if contentSecurityPolicy == "" {
 		contentSecurityPolicy = "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; object-src 'none'"
 	}
@@ -27,9 +25,7 @@ func SecurityHeaders(contentSecurityPolicy, publicURL string, appliesContentSecu
 		}
 		return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 			header := writer.Header()
-			if appliesContentSecurityPolicy == nil || appliesContentSecurityPolicy(request) {
-				header.Set(contentSecurityPolicyHeader, contentSecurityPolicy)
-			}
+			header.Set(contentSecurityPolicyHeader, contentSecurityPolicy)
 			header.Set("Cache-Control", "no-store")
 			header.Set("Cross-Origin-Opener-Policy", "same-origin")
 			header.Set("Cross-Origin-Resource-Policy", "same-origin")

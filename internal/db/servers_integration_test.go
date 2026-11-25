@@ -39,15 +39,15 @@ func TestServerPersistenceRejectsStaleWritesAndPaginatesHealth(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = p.DeleteEnvironment(ctx, id) })
 		}
-		items, total, err := p.ListEnvironments(ctx, "literal_%", []uuid.UUID{first, second}, 1, 1)
+		items, total, err := p.ListEnvironments(ctx, "literal_%", []uuid.UUID{first, second}, nil, 1, 1)
 		if err != nil || len(items) != 1 || total != 2 {
 			t.Fatalf("filtered environment page = %v, %d, %v", items, total, err)
 		}
-		items, total, err = p.ListEnvironments(ctx, "", []uuid.UUID{}, 100, 0)
+		items, total, err = p.ListEnvironments(ctx, "", []uuid.UUID{}, nil, 100, 0)
 		if err != nil || len(items) != 0 || total != 0 {
 			t.Fatalf("empty visibility = %v, %d, %v", items, total, err)
 		}
-		items, total, err = p.ListEnvironments(ctx, first.String(), nil, 100, 0)
+		items, total, err = p.ListEnvironments(ctx, first.String(), nil, nil, 100, 0)
 		if err != nil || len(items) != 1 || total != 1 || items[0].ID != first {
 			t.Fatalf("unrestricted search = %v, %d, %v", items, total, err)
 		}
@@ -63,10 +63,8 @@ func TestServerPersistenceRejectsStaleWritesAndPaginatesHealth(t *testing.T) {
 
 	t.Cleanup(func() { _ = p.DeleteEnvironment(ctx, environmentID) })
 
-	for _, id := range []uuid.UUID{environmentID, uuid.New()} {
-		if hasServers, err := p.EnvironmentHasServers(ctx, id); err != nil || hasServers {
-			t.Fatalf("empty or missing environment has servers = %t, %v", hasServers, err)
-		}
+	if err := p.DeleteEnvironment(ctx, uuid.New()); !errors.Is(err, db.ErrEnvironmentNotFound) {
+		t.Fatalf("delete missing environment = %v, want not found", err)
 	}
 
 	serverID := uuid.New()
@@ -83,9 +81,24 @@ func TestServerPersistenceRejectsStaleWritesAndPaginatesHealth(t *testing.T) {
 	if created.ConfigurationUpdatedAt.IsZero() {
 		t.Fatal("CreateServer() returned an empty configuration revision")
 	}
-	if hasServers, err := p.EnvironmentHasServers(ctx, environmentID); err != nil || !hasServers {
-		t.Fatalf("populated environment has servers = %t, %v", hasServers, err)
+	if err := p.DeleteEnvironment(ctx, environmentID); !errors.Is(err, db.ErrEnvironmentDependencies) {
+		t.Fatalf("delete environment with a server = %v, want dependency conflict", err)
 	}
+	t.Run("scoped ancestor requires a matching live registration", func(t *testing.T) {
+		scoped := []db.ServerRegistration{
+			{ID: serverID, EnvironmentID: environmentID},
+			{ID: uuid.New(), EnvironmentID: environmentID},
+			{ID: serverID, EnvironmentID: uuid.New()},
+		}
+		items, total, err := p.ListEnvironments(ctx, "Server integration", nil, scoped, 1, 0)
+		if err != nil || total != 1 || len(items) != 1 || items[0].ID != environmentID {
+			t.Fatalf("live scoped page = %v, %d, %v", items, total, err)
+		}
+		items, total, err = p.ListEnvironments(ctx, "", nil, scoped[1:], 1, 0)
+		if err != nil || total != 0 || len(items) != 0 {
+			t.Fatalf("detached or mismatched scopes = %v, %d, %v", items, total, err)
+		}
+	})
 	diagnostic := created
 	status, code := "passed", "ok"
 	diagnostic.LastTestStatus = &status

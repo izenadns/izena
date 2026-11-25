@@ -2,13 +2,11 @@ package dex
 
 import (
 	"bytes"
-	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"strings"
 	"testing"
-
-	"encoding/json"
 
 	dexldap "github.com/dexidp/dex/connector/ldap"
 	dexoidc "github.com/dexidp/dex/connector/oidc"
@@ -25,43 +23,21 @@ func testLDAPProvider(id, name string) config.IdentityProvider {
 	}}
 }
 
-func TestProviderConfigurationUsesStaticDexConnectors(t *testing.T) {
+func TestLDAPProviderAdapterKeepsTLSAndTheConfiguredIdentityAttributes(t *testing.T) {
 	i := newMemoryIssuer(t)
-	store, err := i.storage.storeBackend()
-	if err != nil {
+	provider := testLDAPProvider("directory", "Directory")
+	var ldap dexldap.Config
+	if err := json.Unmarshal(i.nativeConnector(provider).Config, &ldap); err != nil {
 		t.Fatal(err)
 	}
-	provider := testLDAPProvider("directory", "Directory")
-	i.providers.Providers = []config.IdentityProvider{provider}
-	for _, name := range []string{"Directory", "Renamed directory"} {
-		i.providers.Providers[0].Name = name
-		configured, err := i.providerStorage(t.Context(), store)
-		if err != nil {
-			t.Fatal(err)
-		}
-		loaded, err := configured.GetConnector(t.Context(), provider.ID)
-		if err != nil || loaded.Name != name || loaded.Type != "ldap" {
-			t.Fatal("Dex did not receive the configured provider")
-		}
-		if _, err := configured.GetConnector(t.Context(), "retired"); !errors.Is(err, dexstorage.ErrNotFound) {
-			t.Fatal("a provider removed from configuration is still visible to Dex")
-		}
-		if stored, err := store.ListConnectors(t.Context()); err != nil || len(stored) != 0 {
-			t.Fatalf("persisted connector count = %d, error = %v, want zero", len(stored), err)
-		}
-		var ldap dexldap.Config
-		if err := json.Unmarshal(loaded.Config, &ldap); err != nil {
-			t.Fatal(err)
-		}
-		if ldap.InsecureNoSSL || ldap.InsecureSkipVerify || ldap.Host != provider.LDAP.Host || ldap.UserSearch.IDAttr != "entryUUID" || len(ldap.UserSearch.Username) != 1 || ldap.UserSearch.Username[0] != provider.LDAP.UserSearch.EmailAttr {
-			t.Fatal("LDAP adapter weakened TLS or changed the stable subject mapping")
-		}
+	if ldap.InsecureNoSSL || ldap.InsecureSkipVerify || ldap.UserSearch.IDAttr != provider.LDAP.UserSearch.IDAttr || len(ldap.UserSearch.Username) != 1 || ldap.UserSearch.Username[0] != provider.LDAP.UserSearch.EmailAttr {
+		t.Fatal("LDAP adapter weakened TLS or changed the stable subject mapping")
 	}
 }
 
 func TestProviderRemovalRevokesOnlyRemovedProviderSessions(t *testing.T) {
 	i := newMemoryIssuer(t)
-	store, err := i.storage.storeBackend()
+	store, err := i.openStorage(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,6 +45,9 @@ func TestProviderRemovalRevokesOnlyRemovedProviderSessions(t *testing.T) {
 	i.providers.Providers = []config.IdentityProvider{testLDAPProvider("first", "First"), testLDAPProvider("second", "Second"), retained}
 	if _, err := i.providerStorage(t.Context(), store); err != nil {
 		t.Fatal(err)
+	}
+	if stored, err := store.GetConnector(t.Context(), retained.ID); err != nil || stored.Type != retained.Type || string(stored.Config) != "{}" {
+		t.Fatal("Dex connector reservation must keep the provider kind without its configuration")
 	}
 	for _, id := range []string{"first", "second", "retained", "local"} {
 		if err := store.CreateAuthSession(t.Context(), dexstorage.AuthSession{ID: id, ConnectorID: id}); err != nil {
@@ -101,15 +80,12 @@ func TestOIDCProviderAdapterKeepsVerificationAndPKCE(t *testing.T) {
 	provider := config.IdentityProvider{ID: "corporate", Name: "Corporate", Type: "oidc", OIDC: &config.OIDCProvider{
 		Issuer: "https://id.example.test/tenant", ClientID: "izena", ClientSecretFile: "/provider-secret", ClientSecret: secrets.NewSecret([]byte(uuid.NewString())),
 	}}
-	prepared, err := i.prepareProvider(provider)
-	if err != nil {
-		t.Fatal(err)
-	}
+	prepared := i.nativeConnector(provider)
 	var settings dexoidc.Config
 	if err := json.Unmarshal(prepared.Config, &settings); err != nil {
 		t.Fatal(err)
 	}
-	if settings.InsecureSkipVerify || settings.InsecureSkipEmailVerified || settings.InsecureEnableGroups || settings.UserIDKey != "" || settings.IssuerAlias != "" || settings.PKCEChallenge != "S256" || settings.RedirectURI != i.IssuerURL()+"/callback" {
+	if settings.InsecureSkipVerify || settings.InsecureSkipEmailVerified || settings.PKCEChallenge != "S256" || settings.RedirectURI != i.issuerURL+"/callback" {
 		t.Fatal("OIDC adapter bypassed a verification or subject boundary")
 	}
 }
@@ -117,9 +93,11 @@ func TestOIDCProviderAdapterKeepsVerificationAndPKCE(t *testing.T) {
 func TestIdentityLogBoundaryNeverForwardsProviderPayloads(t *testing.T) {
 	secret := uuid.NewString()
 	var output bytes.Buffer
-	logger := identityLogger(slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{Level: slog.LevelDebug})))
-	logger.With("inherited", secret).WithGroup(secret).ErrorContext(context.Background(), secret, "err", errors.New(secret), "password", secret)
-	if strings.Contains(output.String(), secret) || !strings.Contains(output.String(), "embedded identity event") {
-		t.Fatal("Dex logging boundary exposed an upstream-controlled credential payload")
+	logger := identityLogger(slog.New(slog.NewJSONHandler(&output, nil))).With("inherited", secret).WithGroup(secret)
+	logger.ErrorContext(t.Context(), secret)
+	logger.ErrorContext(t.Context(), "failed to rotate keys", "err", errors.New(secret), "token", secret)
+	if logged := output.String(); strings.Count(logged, "\n") != 1 || strings.Contains(logged, secret) ||
+		!strings.Contains(logged, `"msg":"failed to rotate keys"`) || !strings.Contains(logged, `"component":"dex"`) {
+		t.Fatal("Dex logging did not isolate the signing-key diagnostic from untrusted data")
 	}
 }

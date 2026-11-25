@@ -5,9 +5,10 @@ import (
 	"errors"
 
 	"github.com/izenadns/izena/internal/authz"
+	"github.com/izenadns/izena/internal/db"
 )
 
-func (s *Service) ListGlobalAdministrators(ctx context.Context, actor authz.Principal) ([]Identity, error) {
+func (s *Service) ListGlobalAdministrators(ctx context.Context, actor authz.Principal) ([]db.GrantIdentityRecord, error) {
 	if err := s.authorizer.RequireGlobalAdministrator(ctx, actor); err != nil {
 		return nil, err
 	}
@@ -15,44 +16,31 @@ func (s *Service) ListGlobalAdministrators(ctx context.Context, actor authz.Prin
 	if err != nil {
 		return nil, err
 	}
-	result := make([]Identity, 0, len(principals))
-	for _, principal := range principals {
-		identity, err := s.principal(ctx, principal)
-		if err != nil {
-			if errors.Is(err, ErrInvalid) {
-				return nil, authz.ErrAuthorizationStore
-			}
-			return nil, errors.Join(ErrDirectory, err)
-		}
-		result = append(result, Identity{Principal: principal, Name: identity.Name, Email: identity.Email})
+	identities, err := s.grantIdentities(ctx, principals)
+	if err != nil {
+		return nil, errors.Join(ErrDirectory, err)
 	}
-	return result, nil
+	return identities, nil
 }
 
-func (s *Service) GrantGlobalAdministrator(ctx context.Context, actor, principal authz.Principal) error {
-	return s.locker.Lock(ctx, func(lockContext context.Context) error {
-		if err := s.authorizer.RequireGlobalAdministrator(lockContext, actor); err != nil {
-			return err
-		}
-		identity, err := s.principal(lockContext, principal)
-		if err != nil {
-			return err
-		}
-		if err := identity.requireEnabled(); err != nil {
-			return err
-		}
-		return s.relationships.EnsureGlobalAdministrator(lockContext, principal)
-	})
-}
-
-func (s *Service) RevokeGlobalAdministrator(ctx context.Context, actor, principal authz.Principal) error {
-	if actor.Identity() == principal {
+func (s *Service) SetGlobalAdministrator(ctx context.Context, actor, principal authz.Principal, granted bool) error {
+	if !granted && actor.Identity() == principal {
 		return authz.ErrForbidden
 	}
 	return s.locker.Lock(ctx, func(lockContext context.Context) error {
 		if err := s.authorizer.RequireGlobalAdministrator(lockContext, actor); err != nil {
 			return err
 		}
-		return s.relationships.DeleteGlobalAdministrator(lockContext, principal)
+		if !granted {
+			return s.relationships.DeleteGlobalAdministrator(lockContext, principal)
+		}
+		identity, err := s.principal(lockContext, principal)
+		if err != nil {
+			return err
+		}
+		if !identity.Active {
+			return ErrDisabled
+		}
+		return s.relationships.EnsureGlobalAdministrator(lockContext, principal)
 	})
 }

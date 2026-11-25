@@ -16,7 +16,7 @@ type Transaction struct {
 	sql     bun.Tx
 	release func()
 	cancel  context.CancelFunc
-	lockKey *int64
+	locked  bool
 	mu      sync.Mutex
 	done    bool
 }
@@ -37,16 +37,16 @@ func (p *Pool) transaction(ctx context.Context) *Transaction {
 }
 
 func (p *Pool) Begin(ctx context.Context) (*Transaction, error) {
-	return p.begin(ctx, nil)
+	return p.begin(ctx, false)
 }
 
 // BeginLocked acquires the mutation lock before opening the transaction.
-func (p *Pool) BeginLocked(ctx context.Context, key int64) (*Transaction, error) {
-	return p.begin(ctx, &key)
+func (p *Pool) BeginLocked(ctx context.Context) (*Transaction, error) {
+	return p.begin(ctx, true)
 }
 
-func (p *Pool) begin(ctx context.Context, key *int64) (*Transaction, error) {
-	conn, release, err := p.transactionConnection(ctx, key)
+func (p *Pool) begin(ctx context.Context, locked bool) (*Transaction, error) {
+	conn, release, err := p.transactionConnection(ctx, locked)
 	if err != nil {
 		return nil, err
 	}
@@ -68,7 +68,7 @@ func (p *Pool) begin(ctx context.Context, key *int64) (*Transaction, error) {
 		release()
 		return nil, queryError("begin transaction", err)
 	}
-	tx := &Transaction{pool: p, sql: raw, release: release, cancel: cancel, lockKey: key}
+	tx := &Transaction{pool: p, sql: raw, release: release, cancel: cancel, locked: locked}
 	p.mu.Lock()
 	if p.database == nil {
 		p.mu.Unlock()
@@ -82,20 +82,21 @@ func (p *Pool) begin(ctx context.Context, key *int64) (*Transaction, error) {
 	return tx, nil
 }
 
-func (p *Pool) transactionConnection(ctx context.Context, key *int64) (*bun.Conn, func(), error) {
+func (p *Pool) transactionConnection(ctx context.Context, locked bool) (*bun.Conn, func(), error) {
+	scope := p.lockScope(ctx)
 	if p.engine == connection.PostgreSQL {
-		if key != nil && !p.holdsLock(ctx, *key) {
-			return p.advisoryLock(ctx, *key)
-		}
-		if scope := p.lockScope(ctx); scope != nil {
+		if scope != nil {
 			return scope.connection, func() {}, nil
+		}
+		if locked {
+			return p.advisoryLock(ctx)
 		}
 	}
 	deadline, cancel := p.QueryContext(ctx)
 	defer cancel()
 	releaseLock := func() {}
-	if p.engine == connection.SQLite && key != nil && !p.holdsLock(ctx, *key) {
-		release, err := p.locks.acquire(deadline, *key)
+	if p.engine == connection.SQLite && locked && scope == nil {
+		release, err := p.lockSQLite(deadline)
 		if err != nil {
 			return nil, nil, err
 		}

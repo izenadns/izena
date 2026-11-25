@@ -19,24 +19,9 @@ import (
 type IdentityProvidersConfig struct {
 	Providers           []IdentityProvider `json:"providers"`
 	PasswordMethodOrder []string           `json:"-"`
-	allowLoopback       bool
 }
 
-// Validate is also called at the embedded adapter boundary so direct Go
-// composition cannot bypass the manifest's allowlist and namespace rules.
-func (c IdentityProvidersConfig) Validate() error {
-	if err := c.validateStructure(); err != nil {
-		return err
-	}
-	for _, p := range c.Providers {
-		if p.Type == "oidc" && p.OIDC.ClientSecret.IsZero() || p.Type == "ldap" && p.LDAP.BindPassword.IsZero() {
-			return configError(EnvIdentityProvidersFile, ErrInvalid)
-		}
-	}
-	return nil
-}
-
-func (c IdentityProvidersConfig) validateStructure() error {
+func (c IdentityProvidersConfig) validateStructure(allowLoopback bool) error {
 	if len(c.Providers) > 16 {
 		return configError(EnvIdentityProvidersFile, ErrInvalid)
 	}
@@ -62,7 +47,7 @@ func (c IdentityProvidersConfig) validateStructure() error {
 				return configError(EnvIdentityProvidersFile, ErrConflict)
 			}
 		}
-		valid := p.Type == "oidc" && p.OIDC != nil && p.LDAP == nil && validOIDCProvider(*p.OIDC, c.allowLoopback) || p.Type == "ldap" && p.LDAP != nil && p.OIDC == nil && validLDAPProvider(*p.LDAP)
+		valid := p.Type == "oidc" && p.OIDC != nil && p.LDAP == nil && validOIDCProvider(*p.OIDC, allowLoopback) || p.Type == "ldap" && p.LDAP != nil && p.OIDC == nil && validLDAPProvider(*p.LDAP)
 		if !valid {
 			return configError(EnvIdentityProvidersFile, ErrInvalid)
 		}
@@ -118,17 +103,13 @@ type LDAPUserSearch struct {
 var providerID = regexp.MustCompile(`^[a-z][a-z0-9-]{0,63}$`)
 
 func loadIdentityProviders(get lookupEnv, read readFile, devMode bool) (IdentityProvidersConfig, error) {
-	methodOrder, err := loadPasswordMethodOrder(get)
-	if err != nil {
-		return IdentityProvidersConfig{}, err
-	}
-	providers := IdentityProvidersConfig{PasswordMethodOrder: methodOrder, allowLoopback: devMode}
+	providers := IdentityProvidersConfig{PasswordMethodOrder: loadPasswordMethodOrder(get)}
 	path, err := optional(get, EnvIdentityProvidersFile, "")
 	if err != nil {
 		return providers, err
 	}
 	if path == "" {
-		return providers, providers.validateStructure()
+		return providers, providers.validateStructure(devMode)
 	}
 	data, err := read(path)
 	if err != nil {
@@ -145,15 +126,15 @@ func loadIdentityProviders(get lookupEnv, read readFile, devMode bool) (Identity
 	if err := decoder.Decode(new(any)); err != io.EOF {
 		return providers, configError(EnvIdentityProvidersFile, ErrInvalid)
 	}
-	if err := providers.validateStructure(); err != nil {
+	if err := providers.validateStructure(devMode); err != nil {
 		return providers, err
 	}
 	for index := range providers.Providers {
 		provider := &providers.Providers[index]
 		if provider.Type == "oidc" {
-			provider.OIDC.ClientSecret, err = readProviderSecret(provider.OIDC.ClientSecretFile, read)
+			provider.OIDC.ClientSecret, err = readCredential(provider.OIDC.ClientSecretFile, EnvIdentityProvidersFile, read, 1, maxSecretFileBytes)
 		} else {
-			provider.LDAP.BindPassword, err = readProviderSecret(provider.LDAP.BindPasswordFile, read)
+			provider.LDAP.BindPassword, err = readCredential(provider.LDAP.BindPasswordFile, EnvIdentityProvidersFile, read, 1, maxSecretFileBytes)
 		}
 		if err != nil {
 			return providers, err
@@ -162,22 +143,19 @@ func loadIdentityProviders(get lookupEnv, read readFile, devMode bool) (Identity
 	return providers, nil
 }
 
-func loadPasswordMethodOrder(get lookupEnv) ([]string, error) {
+func loadPasswordMethodOrder(get lookupEnv) []string {
 	value, configured := get(EnvAuthMethodOrder)
 	if !configured {
-		return nil, nil
+		return nil
 	}
 	if strings.TrimSpace(value) == "" {
-		return []string{}, nil
+		return []string{}
 	}
 	methods := strings.Split(value, ",")
 	for index := range methods {
 		methods[index] = strings.TrimSpace(methods[index])
 	}
-	if !validPasswordMethodOrder(methods) {
-		return nil, configError(EnvAuthMethodOrder, ErrInvalid)
-	}
-	return methods, nil
+	return methods
 }
 
 func validPasswordMethodOrder(methods []string) bool {
@@ -192,12 +170,7 @@ func validPasswordMethodOrder(methods []string) bool {
 }
 
 func (c IdentityProvidersConfig) hasProviderType(kind string) bool {
-	for _, provider := range c.Providers {
-		if provider.Type == kind {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(c.Providers, func(provider IdentityProvider) bool { return provider.Type == kind })
 }
 
 func reservedProviderID(id string) bool {
@@ -246,18 +219,4 @@ func validLDAPProvider(p LDAPProvider) bool {
 	}
 	search := p.UserSearch
 	return providerText(search.BaseDN, 2048) && providerText(search.IDAttr, 128) && providerText(search.EmailAttr, 128) && providerText(search.NameAttr, 128) && (search.Filter == "" || providerText(search.Filter, 2048))
-}
-
-func readProviderSecret(path string, read readFile) (Secret, error) {
-	data, err := read(path)
-	if err != nil {
-		return Secret{}, configError(EnvIdentityProvidersFile, ErrUnreadable)
-	}
-	data = append([]byte(nil), data...)
-	defer clear(data)
-	data = bytes.TrimRight(data, "\r\n")
-	if len(data) == 0 || len(data) > maxSecretFileBytes || !utf8.Valid(data) {
-		return Secret{}, configError(EnvIdentityProvidersFile, ErrInvalid)
-	}
-	return newSecret(data), nil
 }

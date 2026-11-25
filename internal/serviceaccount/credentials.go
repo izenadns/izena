@@ -15,17 +15,8 @@ var (
 	ErrTokenLifecycleConflict = errors.New("token setup or revocation is incomplete")
 )
 
-type APIToken struct {
-	ID               uuid.UUID
-	ServiceAccountID uuid.UUID
-	Name             string
-	CreatedAt        time.Time
-	Status           db.APITokenStatus
-	DisabledAt       *time.Time
-}
-
 type APITokenCreation struct {
-	Metadata   APIToken
+	Metadata   db.APITokenRecord
 	Credential MachineCredential
 }
 
@@ -47,55 +38,41 @@ type CredentialAuthority interface {
 }
 
 type tokenRepository interface {
-	CreateAPIToken(context.Context, db.APITokenRecord) (db.APITokenRecord, error)
-	PublishAPIToken(context.Context, uuid.UUID) (db.APITokenRecord, error)
-	DisableAPIToken(context.Context, uuid.UUID, time.Time) (db.APITokenRecord, error)
-	EnableAPIToken(context.Context, uuid.UUID) (db.APITokenRecord, error)
-	BeginAPITokenRevocation(context.Context, uuid.UUID, time.Time) error
+	CreateAPIToken(context.Context, db.APITokenRecord) error
+	SetAPITokenStatus(context.Context, db.APITokenRecord, db.APITokenStatus, time.Time) (db.APITokenRecord, error)
 	DeleteAPIToken(context.Context, uuid.UUID) error
 }
 
-func issueCredential(ctx context.Context, tokens tokenRepository, authority CredentialAuthority, record db.APITokenRecord) (db.APITokenRecord, MachineCredential, error) {
+func issueCredential(ctx context.Context, tokens tokenRepository, authority CredentialAuthority, record db.APITokenRecord) (APITokenCreation, error) {
 	record.ID = uuid.New()
 	record.CreatedAt = time.Now().UTC()
 	record.Status = db.APITokenProvisioning
-	if _, err := tokens.CreateAPIToken(ctx, record); err != nil {
-		return db.APITokenRecord{}, MachineCredential{}, err
+	if err := tokens.CreateAPIToken(ctx, record); err != nil {
+		return APITokenCreation{}, err
 	}
 
 	credential, err := authority.CreateMachineCredential(ctx, record.ID)
 	if err != nil {
-		return db.APITokenRecord{}, MachineCredential{}, err
+		return APITokenCreation{}, err
 	}
-	published, err := tokens.PublishAPIToken(ctx, record.ID)
+	published, err := tokens.SetAPITokenStatus(ctx, record, db.APITokenActive, record.CreatedAt)
 	if err != nil {
-		return db.APITokenRecord{}, MachineCredential{}, err
+		return APITokenCreation{}, err
 	}
-	return published, credential, nil
-}
-
-func tokenMetadata(record db.APITokenRecord) APIToken {
-	return APIToken{ID: record.ID, ServiceAccountID: record.ServiceAccountID, Name: record.Name, CreatedAt: record.CreatedAt, Status: record.Status, DisabledAt: copyTime(record.DisabledAt)}
-}
-
-func copyTime(value *time.Time) *time.Time {
-	if value == nil {
-		return nil
-	}
-	copy := value.UTC()
-	return &copy
+	return APITokenCreation{Metadata: published, Credential: credential}, nil
 }
 
 // Revocation is irreversible as soon as Izena records the intent. If either
 // later step fails, repeating deletion resumes it without permitting enable.
-func deleteCredential(ctx context.Context, tokens tokenRepository, authority CredentialRevoker, id uuid.UUID, now time.Time) error {
-	if err := tokens.BeginAPITokenRevocation(ctx, id, now); err != nil {
-		return err
+func changeCredentialStatus(ctx context.Context, tokens tokenRepository, authority CredentialRevoker, target db.APITokenRecord, status db.APITokenStatus) (db.APITokenRecord, error) {
+	record, err := tokens.SetAPITokenStatus(ctx, target, status, time.Now().UTC())
+	if err != nil || status != db.APITokenRevoking {
+		return record, err
 	}
-	if err := authority.RevokeMachineCredential(ctx, id); err != nil {
-		return err
+	if err := authority.RevokeMachineCredential(ctx, target.ID); err != nil {
+		return db.APITokenRecord{}, err
 	}
-	return tokens.DeleteAPIToken(ctx, id)
+	return db.APITokenRecord{}, tokens.DeleteAPIToken(ctx, target.ID)
 }
 
 // RevokeOwnerCredentials deletes the owner's Dex clients while leaving their

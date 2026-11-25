@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 
 type serverTestStore struct {
 	records        map[uuid.UUID]db.ServerRecord
+	states         map[string][]byte
 	created        int
 	deleted        int
 	updated        int
@@ -34,6 +36,22 @@ type serverTestStore struct {
 	diagnosticsErr error
 	byIDErr        error
 	listCalls      int
+}
+
+func (s *serverTestStore) LoadStates(_ context.Context, keys ...string) (map[string][]byte, error) {
+	states := make(map[string][]byte, len(keys))
+	for _, key := range keys {
+		states[key] = s.states[key]
+	}
+	return states, nil
+}
+
+func (s *serverTestStore) SaveState(_ context.Context, key string, value []byte) error {
+	if s.states == nil {
+		s.states = make(map[string][]byte)
+	}
+	s.states[key] = value
+	return nil
 }
 
 func (s *serverTestStore) EnvironmentByID(_ context.Context, id uuid.UUID) (db.EnvironmentRecord, error) {
@@ -66,14 +84,10 @@ func (s *serverTestStore) ServerByID(_ context.Context, id uuid.UUID) (db.Server
 	return record, nil
 }
 
-func (s *serverTestStore) ServerRegistrations(_ context.Context, environmentID, id uuid.UUID) ([]db.ServerRegistration, error) {
-	record, ok := s.records[id]
-	if !ok || record.EnvironmentID != environmentID {
-		return nil, nil
-	}
+func (s *serverTestStore) ServerRegistrationsByTarget(_ context.Context, providerID, targetKey string) ([]db.ServerRegistration, error) {
 	var registrations []db.ServerRegistration
 	for _, alias := range s.records {
-		if alias.ProviderID == record.ProviderID && alias.TargetKey == record.TargetKey {
+		if alias.ProviderID == providerID && alias.TargetKey == targetKey {
 			registrations = append(registrations, db.ServerRegistration{ID: alias.ID, EnvironmentID: alias.EnvironmentID})
 		}
 	}
@@ -93,7 +107,7 @@ func (s *serverTestStore) ListServersByEnvironment(_ context.Context, environmen
 		return []db.ServerRecord{}, int64(len(result)), nil
 	}
 	end := offset + limit
-	if end > len(result) {
+	if limit == 0 || end > len(result) {
 		end = len(result)
 	}
 	return result[offset:end], int64(len(result)), nil
@@ -198,17 +212,18 @@ func (a serverTestAuthorizer) Admit(ctx context.Context, _ authz.Principal) (con
 }
 
 func TestScopedZoneDiscoveryRejectsInactiveActors(t *testing.T) {
-	actor := authz.ServiceAccount(uuid.NewString())
+	actor := authz.ServiceAccount(uuid.New())
 	environmentID, serverID := uuid.New(), uuid.New()
-	relationships := &serverTestRelationships{roles: map[string]authz.Relation{environmentID.String(): authz.RelationOwner}}
-	service := newServerTestService(t, &serverTestStore{}, serverTestAuthorizer{activeErr: authz.ErrForbidden}, relationships)
+	relationships := &serverTestRelationships{roles: map[authz.Resource]authz.Relation{authz.Environment(environmentID): authz.RelationOwner}}
+	store := &serverTestStore{records: map[uuid.UUID]db.ServerRecord{serverID: {ID: serverID, EnvironmentID: environmentID}}}
+	service := newServerTestService(t, store, serverTestAuthorizer{activeErr: authz.ErrForbidden}, relationships)
 	if _, err := service.List(t.Context(), actor, environmentID, 100, 0); !errors.Is(err, authz.ErrForbidden) {
 		t.Fatalf("server discovery for disabled actor = %v, want forbidden", err)
 	}
 	if _, err := service.Get(t.Context(), actor, environmentID, serverID); !errors.Is(err, authz.ErrForbidden) {
 		t.Fatalf("server ancestor read for disabled actor = %v, want forbidden", err)
 	}
-	if _, err := testZoneItems(service, t.Context(), actor, environmentID, serverID); !errors.Is(err, authz.ErrForbidden) {
+	if _, err := service.ListZones(t.Context(), actor, environmentID, serverID, connector.PageInput{}); !errors.Is(err, authz.ErrForbidden) {
 		t.Fatalf("server-zone discovery for disabled actor = %v, want forbidden", err)
 	}
 	if _, err := service.GetZone(t.Context(), actor, environmentID, serverID, "selected.example."); !errors.Is(err, authz.ErrForbidden) {
@@ -217,18 +232,21 @@ func TestScopedZoneDiscoveryRejectsInactiveActors(t *testing.T) {
 }
 
 type serverAuthorizationCall struct {
-	permission authz.Permission
-	resource   authz.Resource
+	relation authz.Relation
+	resource authz.Resource
 }
 
-func (a serverTestAuthorizer) Authorize(_ context.Context, _ authz.Principal, permission authz.Permission, resource authz.Resource) error {
+func (a serverTestAuthorizer) Authorize(_ context.Context, _ authz.Principal, relation authz.Relation, resource authz.Resource) error {
 	if a.calls != nil {
-		*a.calls = append(*a.calls, serverAuthorizationCall{permission: permission, resource: resource})
+		*a.calls = append(*a.calls, serverAuthorizationCall{relation: relation, resource: resource})
 	}
 	return a.manageErr
 }
 
-func (a serverTestAuthorizer) AuthorizeHidden(context.Context, authz.Principal, authz.Permission, authz.Resource) error {
+func (a serverTestAuthorizer) AuthorizeHidden(_ context.Context, _ authz.Principal, relation authz.Relation, resource authz.Resource) error {
+	if a.calls != nil {
+		*a.calls = append(*a.calls, serverAuthorizationCall{relation: relation, resource: resource})
+	}
 	if a.hiddenErr != nil {
 		return a.hiddenErr
 	}
@@ -245,46 +263,44 @@ func (l serverTestLocker) Lock(ctx context.Context, run func(context.Context) er
 }
 
 type serverTestRelationships struct {
-	roles      map[string]authz.Relation
+	roles      map[authz.Resource]authz.Relation
 	readErr    error
 	roleReads  int
 	scopeReads int
 	remove     func(context.Context) error
 }
 
-func (r *serverTestRelationships) DeleteServerZoneGrants(ctx context.Context, _, _ string) (bool, error) {
+func (r *serverTestRelationships) DeleteResourceGrants(ctx context.Context, _ ...authz.Resource) (bool, error) {
 	if r.remove == nil {
 		return false, nil
 	}
 	return true, r.remove(ctx)
 }
 
-func (r *serverTestRelationships) EnvironmentRoles(_ context.Context, _ authz.Principal, ids []string) (map[string]authz.Relation, error) {
+func (r *serverTestRelationships) ResourceRole(_ context.Context, _ authz.Principal, resource authz.Resource, _ ...authz.Relation) (authz.Relation, error) {
 	r.roleReads++
-	result := make(map[string]authz.Relation)
-	for _, id := range ids {
-		if role := r.roles[id]; role != "" {
-			result[id] = role
-		}
+	role := r.roles[resource]
+	if role == "" && resource.Kind == authz.ResourceServer {
+		role = r.roles[authz.Environment(resource.EnvironmentID)]
 	}
-	return result, r.readErr
+	return role, r.readErr
 }
 
 type serverTestScopedRelationships struct {
 	serverTestRelationships
-	grants []authz.ScopedRole
+	grants map[authz.Resource]authz.Relation
 }
 
-func (r *serverTestScopedRelationships) ListPrincipalScopedGrants(context.Context, authz.Principal, string) ([]authz.ScopedRole, error) {
+func (r *serverTestScopedRelationships) ListEnvironmentPaths(context.Context, authz.Principal, uuid.UUID, ...authz.Relation) (map[authz.Resource]authz.Relation, error) {
 	r.scopeReads++
-	return append([]authz.ScopedRole(nil), r.grants...), nil
+	return r.grants, nil
 }
 
 func TestEnvironmentOwnerReadsIgnoreScopedDiscoveryFailure(t *testing.T) {
 	environmentID := uuid.New()
-	actor := authz.User(uuid.NewString())
+	actor := authz.User(uuid.New())
 	relationships := &serverTestFailingScopedRelationships{
-		serverTestRelationships: serverTestRelationships{roles: map[string]authz.Relation{environmentID.String(): authz.RelationOwner}},
+		serverTestRelationships: serverTestRelationships{roles: map[authz.Resource]authz.Relation{authz.Environment(environmentID): authz.RelationOwner}},
 	}
 	client := &serverTestZoneClient{zones: []connector.Zone{{ID: "selected.example."}, {ID: "sibling.example."}}}
 	service := newServerTestService(t, &serverTestStore{}, serverTestAuthorizer{}, relationships, testProviderForClient(client))
@@ -300,11 +316,11 @@ func TestEnvironmentOwnerReadsIgnoreScopedDiscoveryFailure(t *testing.T) {
 	if err != nil || value.ID != created.ID || value.Role != authz.RelationOwner {
 		t.Errorf("Get() = %+v, %v; want the owned server", value, err)
 	}
-	zones, err := testZoneItems(service, t.Context(), actor, environmentID, created.ID)
-	if err != nil || len(zones) != len(client.zones) {
+	zones, err := service.ListZones(t.Context(), actor, environmentID, created.ID, connector.PageInput{})
+	if err != nil || len(zones.Items) != len(client.zones) {
 		t.Errorf("ListZones() = %+v, %v; want all owned zones", zones, err)
 	}
-	for _, zone := range zones {
+	for _, zone := range zones.Items {
 		if zone.Role != authz.RelationOwner {
 			t.Errorf("zone %s role = %q; want owner", zone.ID, zone.Role)
 		}
@@ -323,21 +339,27 @@ func TestServerListFiltersScopedAncestorsBeforePagination(t *testing.T) {
 		ids[index] = id
 		store.records[id] = db.ServerRecord{ID: id, EnvironmentID: environmentID, Name: "server"}
 	}
-	relationships := &serverTestScopedRelationships{grants: []authz.ScopedRole{
-		{EnvironmentID: environmentID.String(), ServerID: ids[1003].String(), ZoneID: "selected.example.", Relation: authz.RelationOperator},
-		{EnvironmentID: environmentID.String(), ServerID: ids[1104].String(), Relation: authz.RelationViewer},
+	detached := authz.Server(environmentID, uuid.New())
+	relationships := &serverTestScopedRelationships{grants: map[authz.Resource]authz.Relation{
+		authz.Zone(environmentID, authz.ZoneTarget{ServerID: ids[1003], ZoneID: "selected.example."}): authz.RelationOperator,
+		authz.Server(environmentID, ids[1104]):                                                        authz.RelationViewer,
+		detached:                                                                                      authz.RelationViewer,
 	}}
 	service := newServerTestService(t, store, serverTestAuthorizer{hiddenErr: authz.ErrNotFound}, relationships)
-	page, err := service.List(t.Context(), authz.User("reader"), environmentID, 1, 1)
+	page, err := service.List(t.Context(), authz.User(uuid.New()), environmentID, 1, 1)
 	if err != nil || page.Total != 2 || len(page.Items) != 1 || page.Items[0].ID != ids[1104] {
 		t.Fatalf("List(scoped, offset=1) = %+v, %v; want second authorized server and total 2", page, err)
 	}
 	if store.listCalls != 1 {
 		t.Fatalf("server page reads = %d; want one filtered page", store.listCalls)
 	}
-	relationships.roles = map[string]authz.Relation{environmentID.String(): authz.RelationViewer}
+	relationships.grants = map[authz.Resource]authz.Relation{detached: authz.RelationViewer}
+	if _, err := service.List(t.Context(), authz.User(uuid.New()), environmentID, 1, 0); !errors.Is(err, authz.ErrNotFound) {
+		t.Fatalf("List(detached scopes only) = %v; want hidden", err)
+	}
+	relationships.roles = map[authz.Resource]authz.Relation{authz.Environment(environmentID): authz.RelationViewer}
 	store.listCalls = 0
-	page, err = service.List(t.Context(), authz.User("reader"), environmentID, 1, 1104)
+	page, err = service.List(t.Context(), authz.User(uuid.New()), environmentID, 1, 1104)
 	if err != nil || page.Total != 1105 || len(page.Items) != 1 || page.Items[0].ID != ids[1104] || store.listCalls != 1 {
 		t.Fatalf("List(broad role) = %+v, %v, store reads=%d; want direct final page", page, err, store.listCalls)
 	}
@@ -345,7 +367,8 @@ func TestServerListFiltersScopedAncestorsBeforePagination(t *testing.T) {
 
 func TestServerHierarchyReadsPreserveScopeAndOperationBoundaries(t *testing.T) {
 	environmentID, selectedID, siblingID := uuid.New(), uuid.New(), uuid.New()
-	actors := []authz.Principal{authz.User("reader"), authz.ServiceAccount("reader"), {Kind: authz.PrincipalUser, ID: "reader", CredentialID: "credential"}}
+	readerID := uuid.New()
+	actors := []authz.Principal{authz.User(readerID), authz.ServiceAccount(readerID), {Kind: authz.PrincipalUser, ID: readerID, CredentialID: uuid.New()}}
 	for _, test := range []struct {
 		name        string
 		environment authz.Relation
@@ -361,36 +384,46 @@ func TestServerHierarchyReadsPreserveScopeAndOperationBoundaries(t *testing.T) {
 		{name: "server and stronger zone", server: authz.RelationViewer, zone: authz.RelationAdmin, wantRole: authz.RelationViewer, wantTotal: 1},
 	} {
 		for _, actor := range actors {
-			t.Run(test.name+"/"+string(actor.Kind)+"/"+actor.CredentialID, func(t *testing.T) {
+			t.Run(test.name+"/"+string(actor.Kind)+"/"+actor.CredentialID.String(), func(t *testing.T) {
 				store := &serverTestStore{records: map[uuid.UUID]db.ServerRecord{
 					selectedID: {ID: selectedID, EnvironmentID: environmentID, Name: "Selected"},
 					siblingID:  {ID: siblingID, EnvironmentID: environmentID, Name: "Sibling"},
 				}}
-				relationships := &serverTestScopedRelationships{serverTestRelationships: serverTestRelationships{roles: map[string]authz.Relation{environmentID.String(): test.environment}}}
+				relationships := &serverTestScopedRelationships{
+					serverTestRelationships: serverTestRelationships{roles: map[authz.Resource]authz.Relation{authz.Environment(environmentID): test.environment}},
+					grants:                  map[authz.Resource]authz.Relation{},
+				}
 				if test.server != "" {
-					relationships.grants = append(relationships.grants, authz.ScopedRole{EnvironmentID: environmentID.String(), ServerID: selectedID.String(), Relation: test.server})
+					server := authz.Server(environmentID, selectedID)
+					relationships.roles[server] = test.server
+					relationships.grants[server] = test.server
 				}
 				if test.zone != "" {
-					relationships.grants = append(relationships.grants, authz.ScopedRole{EnvironmentID: environmentID.String(), ServerID: selectedID.String(), ZoneID: "selected.example.", Relation: test.zone})
+					zone := authz.Zone(environmentID, authz.ZoneTarget{ServerID: selectedID, ZoneID: "selected.example."})
+					relationships.grants[zone] = test.zone
 				}
 				// Operation admission deliberately denies all requests. Metadata
 				// visibility must neither need nor replace that authorization.
-				service := newServerTestService(t, store, serverTestAuthorizer{hiddenErr: authz.ErrNotFound}, relationships)
+				service := newServerTestService(t, store, serverTestAuthorizer{manageErr: authz.ErrForbidden, hiddenErr: authz.ErrNotFound}, relationships)
 				page, err := service.List(t.Context(), actor, environmentID, 100, 0)
 				if err != nil || page.Total != test.wantTotal || len(page.Items) != int(test.wantTotal) {
 					t.Fatalf("List() = %+v, %v; want total %d", page, err, test.wantTotal)
 				}
+				scopeReads := relationships.scopeReads
 				value, err := service.Get(t.Context(), actor, environmentID, selectedID)
 				if err != nil || value.ID != selectedID || value.Role != test.wantRole {
 					t.Fatalf("Get(selected) = %+v, %v; want role %q", value, err, test.wantRole)
+				}
+				if test.server != "" && actor.UsesPersonalCredential() && relationships.scopeReads != scopeReads {
+					t.Fatal("Get discovered zone grants despite the credential's whole-server role")
 				}
 				if test.wantTotal == 1 {
 					if _, err := service.Get(t.Context(), actor, environmentID, siblingID); !errors.Is(err, authz.ErrNotFound) {
 						t.Fatalf("Get(sibling) = %v; want hidden", err)
 					}
 				}
-				if _, err := service.ClientForMutation(t.Context(), actor, environmentID, selectedID); !errors.Is(err, authz.ErrNotFound) {
-					t.Fatalf("ClientForMutation() = %v; operation admission must remain authoritative", err)
+				if _, err := service.PrepareZoneLifecycle(t.Context(), actor, environmentID, selectedID); !errors.Is(err, authz.ErrForbidden) {
+					t.Fatalf("PrepareZoneLifecycle() = %v; operation admission must remain authoritative", err)
 				}
 				name := "Updated"
 				if _, err := service.Update(t.Context(), actor, environmentID, selectedID, UpdateInput{Name: &name}); !errors.Is(err, authz.ErrNotFound) || store.updated != 0 {
@@ -410,25 +443,26 @@ type serverTestFailingScopedRelationships struct {
 	serverTestRelationships
 }
 
-func (r *serverTestFailingScopedRelationships) ListPrincipalScopedGrants(context.Context, authz.Principal, string) ([]authz.ScopedRole, error) {
+func (r *serverTestFailingScopedRelationships) ListEnvironmentPaths(context.Context, authz.Principal, uuid.UUID, ...authz.Relation) (map[authz.Resource]authz.Relation, error) {
 	r.scopeReads++
 	return nil, authz.ErrAuthorizationStore
 }
 
 func TestServerHierarchyReadsFailClosedOnAuthorizationDependencyFailure(t *testing.T) {
 	relationships := &serverTestRelationships{readErr: authz.ErrAuthorizationStore}
-	service := newServerTestService(t, &serverTestStore{}, serverTestAuthorizer{zoneReadErr: authz.ErrAuthorizationStore}, relationships)
 	environmentID, serverID := uuid.New(), uuid.New()
-	if _, err := service.List(t.Context(), authz.User("reader"), environmentID, 100, 0); !errors.Is(err, authz.ErrAuthorizationStore) {
+	store := &serverTestStore{records: map[uuid.UUID]db.ServerRecord{serverID: {ID: serverID, EnvironmentID: environmentID}}}
+	service := newServerTestService(t, store, serverTestAuthorizer{zoneReadErr: authz.ErrAuthorizationStore}, relationships)
+	if _, err := service.List(t.Context(), authz.User(uuid.New()), environmentID, 100, 0); !errors.Is(err, authz.ErrAuthorizationStore) {
 		t.Fatalf("List() = %v; want dependency failure", err)
 	}
-	if _, err := service.Get(t.Context(), authz.User("reader"), environmentID, serverID); !errors.Is(err, authz.ErrAuthorizationStore) {
+	if _, err := service.Get(t.Context(), authz.User(uuid.New()), environmentID, serverID); !errors.Is(err, authz.ErrAuthorizationStore) {
 		t.Fatalf("Get() = %v; want dependency failure", err)
 	}
-	if zones, err := testZoneItems(service, t.Context(), authz.User("reader"), environmentID, serverID); !errors.Is(err, authz.ErrAuthorizationStore) || zones != nil {
+	if zones, err := service.ListZones(t.Context(), authz.User(uuid.New()), environmentID, serverID, connector.PageInput{}); !errors.Is(err, authz.ErrAuthorizationStore) || zones.Items != nil {
 		t.Fatalf("ListZones() = %+v, %v; want dependency failure without data", zones, err)
 	}
-	if _, err := service.GetZone(t.Context(), authz.User("reader"), environmentID, serverID, "selected.example."); !errors.Is(err, authz.ErrAuthorizationStore) {
+	if _, err := service.GetZone(t.Context(), authz.User(uuid.New()), environmentID, serverID, "selected.example."); !errors.Is(err, authz.ErrAuthorizationStore) {
 		t.Fatalf("GetZone() = %v; want dependency failure", err)
 	}
 }
@@ -460,28 +494,115 @@ type serverTestZoneClient struct {
 	serverTestClient
 	zones          []connector.Zone
 	zoneReads      int
-	existenceReads int
+	metadataReads  int
+	existenceReads atomic.Int32
+	pageInputs     []connector.PageInput
+	nextCursor     string
 }
 
 func (c *serverTestZoneClient) ListZonesPage(_ context.Context, input connector.PageInput) (connector.Page[connector.ZoneMetadata], error) {
 	c.zoneReads++
-
+	c.pageInputs = append(c.pageInputs, input)
 	if c.err != nil {
 		return connector.Page[connector.ZoneMetadata]{}, c.err
 	}
-	page := connector.Page[connector.ZoneMetadata]{}
+	page := connector.Page[connector.ZoneMetadata]{NextCursor: c.nextCursor}
 	for _, zone := range c.zones {
 		page.Items = append(page.Items, testZoneMetadata(zone))
 	}
 	return page, nil
 }
 
+func testZoneMetadata(zone connector.Zone) connector.ZoneMetadata {
+	return connector.ZoneMetadata{
+		ID: zone.ID, Name: zone.Name, Kind: zone.Kind, Serial: zone.Serial,
+		DNSSEC: zone.DNSSEC, DNSSECUnavailable: zone.DNSSECUnavailable,
+	}
+}
+
 func (c *serverTestZoneClient) GetZone(context.Context, string) (connector.Zone, error) {
 	return connector.Zone{}, nil
 }
 
+func (c *serverTestZoneClient) GetZoneMetadata(_ context.Context, id string) (connector.ZoneMetadata, error) {
+	c.metadataReads++
+	if c.err != nil {
+		return connector.ZoneMetadata{}, c.err
+	}
+	for _, zone := range c.zones {
+		if zone.ID == id {
+			return testZoneMetadata(zone), nil
+		}
+	}
+	return connector.ZoneMetadata{}, connector.ErrNotFound
+}
+
+func (c *serverTestZoneClient) CheckZoneExists(_ context.Context, id string) error {
+	c.existenceReads.Add(1)
+	if c.err != nil {
+		return c.err
+	}
+	for _, zone := range c.zones {
+		if zone.ID == id {
+			return nil
+		}
+	}
+	return connector.ErrNotFound
+}
+
 func (c *serverTestZoneClient) GetRRset(context.Context, string, string, string) (connector.RRset, error) {
 	return connector.RRset{}, nil
+}
+
+type rrsetReadFixture struct {
+	serverTestClient
+	connector.IndividualRecordOperations
+}
+
+func (*rrsetReadFixture) GetZone(_ context.Context, id string) (connector.Zone, error) {
+	return connector.Zone{ID: id, RRsets: []connector.RRset{}, Capabilities: &connector.ZoneCapabilities{RecordModel: connector.RecordModelRRsets}}, nil
+}
+
+func TestGetZoneDoesNotFetchIndividualRecordsForAnEmptyRRsetZone(t *testing.T) {
+	store := &serverTestStore{records: make(map[uuid.UUID]db.ServerRecord)}
+	client := &rrsetReadFixture{}
+	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{}, testProviderForClient(client))
+	environmentID, actor := uuid.New(), authz.User(uuid.New())
+	server, err := service.Create(t.Context(), actor, environmentID, powerDNSCreate("fixture", "https://dns.example.test", "localhost", "secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	zone, err := service.GetZone(t.Context(), actor, environmentID, server.ID, "example.test.")
+	if err != nil || zone.ID != "example.test." || zone.Records != nil || zone.RRsets == nil {
+		t.Fatalf("GetZone() = %+v, %v", zone, err)
+	}
+}
+
+type individualReadFixture struct {
+	serverTestClient
+	connector.IndividualRecordOperations
+}
+
+func (*individualReadFixture) GetZone(_ context.Context, id string) (connector.Zone, error) {
+	return connector.Zone{ID: id, RRsets: []connector.RRset{}, Capabilities: &connector.ZoneCapabilities{RecordModel: connector.RecordModelIndividual}}, nil
+}
+
+func (*individualReadFixture) ListRecords(context.Context, string) ([]connector.IndividualRecord, error) {
+	return []connector.IndividualRecord{{ID: "opaque-id"}}, nil
+}
+
+func TestGetZoneReadsReadOnlyIndividualRecordInventory(t *testing.T) {
+	store := &serverTestStore{records: make(map[uuid.UUID]db.ServerRecord)}
+	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{}, testProviderForClient(&individualReadFixture{}))
+	environmentID, actor := uuid.New(), authz.User(uuid.New())
+	server, err := service.Create(t.Context(), actor, environmentID, powerDNSCreate("fixture", "https://dns.example.test", "localhost", "secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	zone, err := service.GetZone(t.Context(), actor, environmentID, server.ID, "example.test.")
+	if err != nil || len(zone.Records) != 1 || zone.Records[0].ID != "opaque-id" {
+		t.Fatalf("GetZone() = %+v, %v", zone, err)
+	}
 }
 
 func (*serverTestClient) Capabilities(context.Context) (connector.ServerCapabilities, error) {
@@ -493,17 +614,29 @@ func (c *serverTestClient) Probe(context.Context) (connector.Profile, error) {
 	return c.profile, c.err
 }
 
-func TestClientForMutationAuthorizesBeforeLoadingCredential(t *testing.T) {
-	store := &serverTestStore{}
-	relationships := &serverTestRelationships{}
-	client := &serverTestZoneClient{serverTestClient: serverTestClient{profile: connector.Profile{DaemonType: "Authoritative", Version: "5.0.0"}}}
-	service := newServerTestService(t, store, serverTestAuthorizer{hiddenErr: authz.ErrNotFound}, relationships, testProviderForClient(client))
-	_, err := service.ClientForMutation(context.Background(), authz.User("user"), uuid.New(), uuid.New())
-	if !errors.Is(err, authz.ErrNotFound) {
-		t.Fatalf("ClientForMutation() error = %v, want authorization failure", err)
+func TestPrepareZoneLifecycleChecksOwnershipBeforeResolvingServer(t *testing.T) {
+	environmentID, serverID := uuid.New(), uuid.New()
+	store := &serverTestStore{records: map[uuid.UUID]db.ServerRecord{
+		serverID: {ID: serverID, EnvironmentID: uuid.New()},
+	}}
+	var calls []serverAuthorizationCall
+	authorizer := serverTestAuthorizer{manageErr: authz.ErrForbidden, calls: &calls}
+	service := newServerTestService(t, store, authorizer, &serverTestRelationships{})
+	actor := authz.User(uuid.New())
+	if resolve, err := service.PrepareZoneLifecycle(t.Context(), actor, environmentID, serverID); !errors.Is(err, authz.ErrForbidden) || resolve != nil {
+		t.Fatalf("denied owner request returned resolver = %t, error = %v", resolve != nil, err)
 	}
-	if client.calls != 0 {
-		t.Fatalf("probe calls = %d, want no client use", client.calls)
+	service.authorizer = serverTestAuthorizer{calls: &calls}
+	resolve, err := service.PrepareZoneLifecycle(t.Context(), actor, environmentID, serverID)
+	if err != nil {
+		t.Fatalf("PrepareZoneLifecycle() resolved the server before the caller recorded the audit intent: %v", err)
+	}
+	if _, err := resolve(true); !errors.Is(err, ErrServerNotFound) {
+		t.Fatalf("server linked to a different environment = %v, want not found", err)
+	}
+	want := serverAuthorizationCall{authz.RelationOwner, authz.Environment(environmentID)}
+	if !slices.Equal(calls, []serverAuthorizationCall{want, want}) {
+		t.Fatalf("authorization calls = %v, want one owner check per request", calls)
 	}
 }
 
@@ -515,11 +648,11 @@ func TestZoneTargetValidationReadsOnlyRequestedServers(t *testing.T) {
 	}
 	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{}, testProviderForClient(client))
 	environmentID := uuid.New()
-	created, err := service.Create(t.Context(), authz.User(uuid.NewString()), environmentID, powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
+	created, err := service.Create(t.Context(), authz.User(uuid.New()), environmentID, powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.Create(t.Context(), authz.User(uuid.NewString()), environmentID, powerDNSCreate("unrelated", "https://unrelated.example.test", "localhost", "secret")); err != nil {
+	if _, err := service.Create(t.Context(), authz.User(uuid.New()), environmentID, powerDNSCreate("unrelated", "https://unrelated.example.test", "localhost", "secret")); err != nil {
 		t.Fatal(err)
 	}
 	service.registry = registryWithTestProvider(t, testProvider(func(config connector.ConnectionConfig) (connector.Client, error) {
@@ -528,33 +661,53 @@ func TestZoneTargetValidationReadsOnlyRequestedServers(t *testing.T) {
 		}
 		return client, nil
 	}))
-	targets := []authz.ZoneTarget{{ServerID: created.ID.String(), ZoneID: "opaque/zone?one"}, {ServerID: created.ID.String(), ZoneID: "second.example."}}
-	exists, err := service.ZoneTargetsExist(t.Context(), environmentID, targets)
-	if err != nil || !exists || client.zoneReads != 0 || client.existenceReads != 2 {
-		t.Fatalf("requested zones = %t, %v, inventory reads=%d, existence reads=%d", exists, err, client.zoneReads, client.existenceReads)
+	targets := []authz.ZoneTarget{{ServerID: created.ID, ZoneID: "opaque/zone?one"}, {ServerID: created.ID, ZoneID: "second.example."}}
+	store.byIDErr = errors.New("unexpected individual registration lookup")
+	exists := func(environmentID uuid.UUID, targets []authz.ZoneTarget) (bool, error) {
+		check, err := service.ValidateZoneTargets(t.Context(), environmentID, targets, func(context.Context) error { return nil })
+		if err != nil || check == nil {
+			return false, err
+		}
+		return check(t.Context())
+	}
+	found, err := exists(environmentID, targets)
+	if err != nil || !found || store.listCalls != 2 || client.zoneReads != 0 || client.metadataReads != 0 || client.existenceReads.Load() != 2 {
+		t.Fatalf("requested zones = %t, %v, registration reads=%d, zone reads=%d, existence reads=%d", found, err, store.listCalls, client.zoneReads, client.existenceReads.Load())
 	}
 	targets[0].ZoneID = "missing.example."
-	if exists, err := service.ZoneTargetsExist(t.Context(), environmentID, targets); err != nil || exists {
+	if exists, err := exists(environmentID, targets); err != nil || exists {
 		t.Fatalf("missing zone = %t, %v", exists, err)
 	}
-	if exists, err := service.ZoneTargetsExist(t.Context(), uuid.New(), targets); err != nil || exists {
+	if exists, err := exists(uuid.New(), targets); err != nil || exists {
 		t.Fatalf("cross-environment server = %t, %v", exists, err)
 	}
 	failed := store.records[created.ID]
 	status := "failed"
 	failed.LastTestStatus = &status
 	store.records[created.ID] = failed
-	reads := client.existenceReads
+	reads := client.existenceReads.Load()
 	targets[0].ZoneID = "opaque/zone?one"
-	if exists, err := service.ZoneTargetsExist(t.Context(), environmentID, targets); err != nil || !exists {
+	if exists, err := exists(environmentID, targets); err != nil || !exists {
 		t.Fatalf("recovered server with failed diagnostics = %t, %v", exists, err)
 	}
-	if client.existenceReads != reads+2 {
+	if client.zoneReads != 0 || client.metadataReads != 0 || client.existenceReads.Load() != reads+2 {
 		t.Fatal("failed diagnostics prevented current zone verification")
 	}
 	client.err = &connector.Error{Kind: connector.ErrAuthentication}
-	if exists, err := service.ZoneTargetsExist(t.Context(), environmentID, targets); !errors.Is(err, connector.ErrAuthentication) || exists {
+	if exists, err := exists(environmentID, targets); !errors.Is(err, connector.ErrAuthentication) || exists {
 		t.Fatalf("live authentication failure = %t, %v", exists, err)
+	}
+	client.err = nil
+	reads = client.existenceReads.Load()
+	if exists, err := exists(environmentID, targets[:1]); err != nil || !exists {
+		t.Fatalf("single target = %t, %v", exists, err)
+	}
+	if client.zoneReads != 0 || client.metadataReads != 0 || client.existenceReads.Load() != reads+1 {
+		t.Fatal("single-target validation fetched the account-wide listing")
+	}
+	client.err = connector.ErrValidation
+	if exists, err := exists(environmentID, targets[:1]); err != nil || exists {
+		t.Fatalf("provider rejects the submitted ID = %t, %v", exists, err)
 	}
 }
 
@@ -562,11 +715,7 @@ func TestListZonesUsesOneScopeForVisibilityAndRoles(t *testing.T) {
 	store := &serverTestStore{records: make(map[uuid.UUID]db.ServerRecord)}
 	environmentID := uuid.New()
 	zoneID := "live.example."
-	relationships := &serverTestScopedRelationships{grants: []authz.ScopedRole{{
-		Relation:      authz.RelationAdmin,
-		EnvironmentID: environmentID.String(),
-		ZoneID:        zoneID,
-	}}}
+	relationships := &serverTestScopedRelationships{}
 	client := &serverTestZoneClient{
 		serverTestClient: serverTestClient{profile: connector.Profile{DaemonType: "Authoritative", Version: "5.0.0"}},
 		zones: []connector.Zone{
@@ -575,16 +724,17 @@ func TestListZonesUsesOneScopeForVisibilityAndRoles(t *testing.T) {
 		},
 	}
 	service := newServerTestService(t, store, serverTestAuthorizer{}, relationships, testProviderForClient(client))
-	created, err := service.Create(context.Background(), authz.User("user-1"), environmentID, powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
+	created, err := service.Create(context.Background(), authz.User(uuid.New()), environmentID, powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
-	relationships.grants[0].ServerID = created.ID.String()
-	other, err := service.Create(context.Background(), authz.User("user-1"), environmentID, powerDNSCreate("other", "https://other.example.test", "localhost", "secret"))
+	zone := authz.Zone(environmentID, authz.ZoneTarget{ServerID: created.ID, ZoneID: zoneID})
+	relationships.grants = map[authz.Resource]authz.Relation{zone: authz.RelationAdmin}
+	other, err := service.Create(context.Background(), authz.User(uuid.New()), environmentID, powerDNSCreate("other", "https://other.example.test", "localhost", "secret"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if zones, err := testZoneItems(service, context.Background(), authz.User("user-1"), environmentID, other.ID); !errors.Is(err, authz.ErrNotFound) || len(zones) != 0 {
+	if zones, err := service.ListZones(context.Background(), authz.User(uuid.New()), environmentID, other.ID, connector.PageInput{}); !errors.Is(err, authz.ErrNotFound) || len(zones.Items) != 0 {
 		t.Fatalf("same zone ID on another connection was visible: %+v, %v", zones, err)
 	}
 	for _, test := range []struct {
@@ -596,30 +746,42 @@ func TestListZonesUsesOneScopeForVisibilityAndRoles(t *testing.T) {
 		{name: "exact zones", wantRoles: []authz.Relation{authz.RelationAdmin}},
 		{name: "environment and stronger zone", environment: authz.RelationViewer, wantRoles: []authz.Relation{authz.RelationAdmin, authz.RelationViewer}},
 		{name: "server and stronger zone", server: authz.RelationOperator, wantRoles: []authz.Relation{authz.RelationAdmin, authz.RelationOperator}},
+		{name: "credential server administrator", server: authz.RelationAdmin, wantRoles: []authz.Relation{authz.RelationAdmin, authz.RelationAdmin}},
+		{name: "environment administrator", environment: authz.RelationAdmin, wantRoles: []authz.Relation{authz.RelationAdmin, authz.RelationAdmin}},
 		{name: "environment owner", environment: authz.RelationOwner, wantRoles: []authz.Relation{authz.RelationOwner, authz.RelationOwner}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			relationships.roles = map[string]authz.Relation{environmentID.String(): test.environment}
-			relationships.grants = relationships.grants[:1]
+			actor := authz.User(uuid.New())
+			relationships.roles = map[authz.Resource]authz.Relation{authz.Environment(environmentID): test.environment}
+			relationships.grants = map[authz.Resource]authz.Relation{zone: authz.RelationAdmin}
+			wholeServerRole := test.environment
 			if test.server != "" {
-				relationships.grants = append(relationships.grants, authz.ScopedRole{EnvironmentID: environmentID.String(), ServerID: created.ID.String(), Relation: test.server})
+				actor.CredentialID = uuid.New()
+				server := authz.Server(environmentID, created.ID)
+				relationships.roles[server] = test.server
+				relationships.grants[server] = test.server
+				wholeServerRole = test.server
 			}
-			relationships.roleReads, relationships.scopeReads, client.zoneReads = 0, 0, 0
-			values, err := testZoneItems(service, t.Context(), authz.User("user-1"), environmentID, created.ID)
-			if err != nil || len(values) != len(test.wantRoles) {
+			relationships.roleReads, relationships.scopeReads, client.zoneReads, client.metadataReads = 0, 0, 0, 0
+			values, err := service.ListZones(t.Context(), actor, environmentID, created.ID, connector.PageInput{})
+			if err != nil || len(values.Items) != len(test.wantRoles) {
 				t.Fatalf("ListZones() = %+v, %v; want %d authorized zones", values, err, len(test.wantRoles))
 			}
 			for index, role := range test.wantRoles {
-				if values[index].ID != client.zones[index].ID || values[index].Role != role {
-					t.Fatalf("zone %d = %+v; want %s at %s", index, values[index], client.zones[index].ID, role)
+				if values.Items[index].ID != client.zones[index].ID || values.Items[index].Role != role {
+					t.Fatalf("zone %d = %+v; want %s at %s", index, values.Items[index], client.zones[index].ID, role)
 				}
 			}
 			wantScopeReads := 1
-			if test.environment == authz.RelationOwner {
+			if wholeServerRole == authz.RelationAdmin || wholeServerRole == authz.RelationOwner {
 				wantScopeReads = 0
 			}
-			if relationships.roleReads != 1 || relationships.scopeReads != wantScopeReads || client.zoneReads != 1 {
-				t.Fatalf("environment/scoped/live reads = %d/%d/%d; want 1/%d/1", relationships.roleReads, relationships.scopeReads, client.zoneReads, wantScopeReads)
+			if relationships.roleReads != 1 || relationships.scopeReads != wantScopeReads {
+				t.Fatalf("role reads = %d/%d; want 1/%d", relationships.roleReads, relationships.scopeReads, wantScopeReads)
+			}
+			if wholeServerRole == "" && (client.zoneReads != 0 || client.metadataReads != 1) ||
+				wholeServerRole != "" && (client.zoneReads != 1 || client.metadataReads != 0) {
+				t.Fatalf("inventory/metadata reads = %d/%d for %q", client.zoneReads, client.metadataReads, wholeServerRole)
 			}
 		})
 	}
@@ -631,14 +793,14 @@ func TestZoneReadsVerifyServerParentBeforeLoadingCredentials(t *testing.T) {
 		serverID: {ID: serverID, EnvironmentID: uuid.New()},
 	}}
 	for _, role := range []authz.Relation{authz.RelationViewer, authz.RelationOwner} {
-		relationships := &serverTestRelationships{roles: map[string]authz.Relation{environmentID.String(): role}}
+		relationships := &serverTestRelationships{roles: map[authz.Resource]authz.Relation{authz.Environment(environmentID): role}}
 		service := newServerTestService(t, store, serverTestAuthorizer{}, relationships, testProvider(func(connector.ConnectionConfig) (connector.Client, error) {
 			t.Fatal("constructed a PowerDNS client for a server in another environment")
 			return nil, nil
 		}))
-		actor := authz.User("reader")
-		zones, err := testZoneItems(service, t.Context(), actor, environmentID, serverID)
-		if !errors.Is(err, ErrServerNotFound) || zones != nil {
+		actor := authz.User(uuid.New())
+		zones, err := service.ListZones(t.Context(), actor, environmentID, serverID, connector.PageInput{})
+		if !errors.Is(err, ErrServerNotFound) || zones.Items != nil {
 			t.Fatalf("ListZones(%s) = %+v, %v; want server not found", role, zones, err)
 		}
 		if _, err := service.GetZone(t.Context(), actor, environmentID, serverID, "selected.example."); !errors.Is(err, ErrServerNotFound) {
@@ -662,7 +824,7 @@ func TestCreateEncryptsCredentialAndReturnsSanitizedServer(t *testing.T) {
 	var calls []serverAuthorizationCall
 	service := newServerTestService(t, store, serverTestAuthorizer{calls: &calls}, relationships)
 	environmentID := uuid.New()
-	actor := authz.User(uuid.NewString())
+	actor := authz.User(uuid.New())
 	created, err := service.Create(context.Background(), actor, environmentID, powerDNSCreate("primary", "https://dns.example.test/edge/", "localhost", "secret-api-key"))
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
@@ -673,7 +835,7 @@ func TestCreateEncryptsCredentialAndReturnsSanitizedServer(t *testing.T) {
 	if len(store.records) != 1 {
 		t.Fatalf("records = %d, want 1", len(store.records))
 	}
-	wantCheck := serverAuthorizationCall{permission: authz.PermissionManageEnvironment, resource: authz.Environment(environmentID.String())}
+	wantCheck := serverAuthorizationCall{relation: authz.RelationAdmin, resource: authz.Environment(environmentID)}
 	if !slices.Equal(calls, []serverAuthorizationCall{wantCheck, wantCheck}) {
 		t.Fatalf("create authorization = %+v", calls)
 	}
@@ -693,7 +855,7 @@ func TestCreateReturnsPersistenceFailure(t *testing.T) {
 	store := &serverTestStore{createErr: errors.New("database unavailable")}
 	relationships := &serverTestRelationships{}
 	service := newServerTestService(t, store, serverTestAuthorizer{}, relationships)
-	_, err := service.Create(context.Background(), authz.User(uuid.NewString()), uuid.New(), powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
+	_, err := service.Create(context.Background(), authz.User(uuid.New()), uuid.New(), powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
 	if err == nil || !strings.Contains(err.Error(), "database unavailable") {
 		t.Fatalf("Create() error = %v, want persistence failure", err)
 	}
@@ -720,7 +882,7 @@ func TestCreateStoresInitialDiagnostics(t *testing.T) {
 			relationships := &serverTestRelationships{}
 			probe := &serverTestClient{profile: connector.Profile{DaemonType: "Authoritative", Version: "5.0.0"}, err: test.err}
 			service := newServerTestService(t, store, serverTestAuthorizer{}, relationships, testProviderForClient(probe))
-			created, err := service.Create(t.Context(), authz.User(uuid.NewString()), uuid.New(), powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
+			created, err := service.Create(t.Context(), authz.User(uuid.New()), uuid.New(), powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
 			if err != nil || created.ID == uuid.Nil {
 				t.Fatalf("Create() = %+v, %v; want server with initial diagnostics", created, err)
 			}
@@ -745,7 +907,7 @@ func TestCreateStoresInitialDiagnostics(t *testing.T) {
 func TestCreateRejectsInvalidServerBeforePersistence(t *testing.T) {
 	store := &serverTestStore{}
 	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{})
-	_, err := service.Create(context.Background(), authz.User(uuid.NewString()), uuid.New(), powerDNSCreate("primary", "https://user:credential@dns.example.test", "localhost", "api-key-value"))
+	_, err := service.Create(context.Background(), authz.User(uuid.New()), uuid.New(), powerDNSCreate("primary", "https://user:credential@dns.example.test", "localhost", "api-key-value"))
 	if !errors.Is(err, ErrServerInput) {
 		t.Fatalf("Create() error = %v, want ErrServerInput", err)
 	}
@@ -761,20 +923,20 @@ func TestListAndGetAuthorizeBeforeReturningServer(t *testing.T) {
 	store := &serverTestStore{records: map[uuid.UUID]db.ServerRecord{
 		serverID: {ID: serverID, EnvironmentID: environmentID, Name: "primary", ProviderID: "powerdns-authoritative", TargetKey: "fixture", Settings: map[string]string{"base_url": "https://dns.example.test", "server_id": "localhost"}, EncryptedSecrets: map[string]db.ServerSecret{"api_key": {Version: 1, Nonce: []byte("nonce"), Ciphertext: []byte("cipher")}}, CreatedAt: now, UpdatedAt: now, ConfigurationUpdatedAt: now},
 	}}
-	relationships := &serverTestRelationships{roles: map[string]authz.Relation{environmentID.String(): authz.RelationViewer}}
+	relationships := &serverTestRelationships{roles: map[authz.Resource]authz.Relation{authz.Environment(environmentID): authz.RelationViewer}}
 	service := newServerTestService(t, store, serverTestAuthorizer{}, relationships)
-	page, err := service.List(context.Background(), authz.User(uuid.NewString()), environmentID, 0, 0)
+	page, err := service.List(context.Background(), authz.User(uuid.New()), environmentID, 0, 0)
 	if err != nil || len(page.Items) != 1 || !page.Items[0].CredentialConfigured {
 		t.Fatalf("List() = %+v, %v", page, err)
 	}
 	if page.Items[0].Role != authz.RelationViewer {
 		t.Fatalf("list role = %q; want viewer", page.Items[0].Role)
 	}
-	value, err := service.Get(context.Background(), authz.User(uuid.NewString()), environmentID, serverID)
+	value, err := service.Get(context.Background(), authz.User(uuid.New()), environmentID, serverID)
 	if err != nil || value.ID != serverID || value.Role != authz.RelationViewer {
 		t.Fatalf("Get() = %+v, %v", value, err)
 	}
-	_, err = service.Get(context.Background(), authz.User(uuid.NewString()), uuid.New(), serverID)
+	_, err = service.Get(context.Background(), authz.User(uuid.New()), uuid.New(), serverID)
 	if !errors.Is(err, authz.ErrNotFound) {
 		t.Fatalf("cross-environment Get() error = %v, want hidden", err)
 	}
@@ -784,7 +946,7 @@ func TestUpdateMetadataPreservesCredentialAndReplacementChangesIt(t *testing.T) 
 	store := &serverTestStore{}
 	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{})
 	environmentID := uuid.New()
-	created, err := service.Create(context.Background(), authz.User(uuid.NewString()), environmentID, powerDNSCreate("primary", "https://dns.example.test", "localhost", "old-secret"))
+	created, err := service.Create(context.Background(), authz.User(uuid.New()), environmentID, powerDNSCreate("primary", "https://dns.example.test", "localhost", "old-secret"))
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
@@ -794,7 +956,7 @@ func TestUpdateMetadataPreservesCredentialAndReplacementChangesIt(t *testing.T) 
 	original.EncryptedSecrets["api_key"] = credential
 	store.records[created.ID] = original
 	name := "renamed"
-	updated, err := service.Update(context.Background(), authz.User(uuid.NewString()), environmentID, created.ID, UpdateInput{Name: &name})
+	updated, err := service.Update(context.Background(), authz.User(uuid.New()), environmentID, created.ID, UpdateInput{Name: &name})
 	if err != nil {
 		t.Fatalf("Update(metadata) error = %v", err)
 	}
@@ -805,7 +967,7 @@ func TestUpdateMetadataPreservesCredentialAndReplacementChangesIt(t *testing.T) 
 		t.Fatalf("metadata updates = %d, full updates = %d", store.metadata, store.updated)
 	}
 	newSecret := "new-secret"
-	if _, err := service.Update(context.Background(), authz.User(uuid.NewString()), environmentID, created.ID, powerDNSSecretPatch(newSecret)); err != nil {
+	if _, err := service.Update(context.Background(), authz.User(uuid.New()), environmentID, created.ID, powerDNSSecretPatch(newSecret)); err != nil {
 		t.Fatalf("Update(credential) error = %v", err)
 	}
 	replaced := store.records[created.ID]
@@ -822,7 +984,7 @@ func TestUpdateCanReplaceCredentialWithoutDecryptingOldEnvelope(t *testing.T) {
 	store := &serverTestStore{}
 	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{})
 	environmentID := uuid.New()
-	created, err := service.Create(context.Background(), authz.User(uuid.NewString()), environmentID, powerDNSCreate("primary", "https://dns.example.test", "localhost", "old-secret"))
+	created, err := service.Create(context.Background(), authz.User(uuid.New()), environmentID, powerDNSCreate("primary", "https://dns.example.test", "localhost", "old-secret"))
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
@@ -832,7 +994,7 @@ func TestUpdateCanReplaceCredentialWithoutDecryptingOldEnvelope(t *testing.T) {
 	corrupted.EncryptedSecrets["api_key"] = credential
 	store.records[created.ID] = corrupted
 	replacement := "new-secret"
-	if _, err := service.Update(context.Background(), authz.User(uuid.NewString()), environmentID, created.ID, powerDNSSecretPatch(replacement)); err != nil {
+	if _, err := service.Update(context.Background(), authz.User(uuid.New()), environmentID, created.ID, powerDNSSecretPatch(replacement)); err != nil {
 		t.Fatalf("Update(api_key) error = %v", err)
 	}
 	key, _ := secrets.NewMasterKey(make([]byte, secrets.MasterKeySize))
@@ -847,14 +1009,14 @@ func TestUpdateConnectionMaterialClearsDiagnostics(t *testing.T) {
 	store := &serverTestStore{}
 	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{})
 	environmentID := uuid.New()
-	created, err := service.Create(context.Background(), authz.User(uuid.NewString()), environmentID, powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
+	created, err := service.Create(context.Background(), authz.User(uuid.New()), environmentID, powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
 	if err != nil || created.LastTestStatus == nil {
 		t.Fatalf("Create() = %+v, %v; want initial diagnostics", created, err)
 	}
 	existing := store.records[created.ID]
 	existing.Settings["ca_bundle_pem"] = "configured private CA"
 	store.records[created.ID] = existing
-	updated, err := service.Update(t.Context(), authz.User(uuid.NewString()), environmentID, created.ID, powerDNSSettingPatch("ca_bundle_pem", ""))
+	updated, err := service.Update(t.Context(), authz.User(uuid.New()), environmentID, created.ID, powerDNSSettingPatch("ca_bundle_pem", ""))
 	if err != nil {
 		t.Fatalf("Update() error = %v", err)
 	}
@@ -868,7 +1030,7 @@ func TestUpdateUnchangedConnectionMetadataPreservesDiagnostics(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			store := &serverTestStore{}
 			service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{})
-			actor, environmentID := authz.User(uuid.NewString()), uuid.New()
+			actor, environmentID := authz.User(uuid.New()), uuid.New()
 			created, err := service.Create(t.Context(), actor, environmentID, powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
 			if err != nil {
 				t.Fatal(err)
@@ -899,7 +1061,7 @@ func TestUpdateRejectsStaleConfigurationSnapshot(t *testing.T) {
 	store := &serverTestStore{}
 	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{})
 	environmentID := uuid.New()
-	created, err := service.Create(context.Background(), authz.User(uuid.NewString()), environmentID, powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
+	created, err := service.Create(context.Background(), authz.User(uuid.New()), environmentID, powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
@@ -912,7 +1074,7 @@ func TestUpdateRejectsStaleConfigurationSnapshot(t *testing.T) {
 		store.records[record.ID] = current
 	}
 	replacement := "replacement-secret"
-	if _, err := service.Update(context.Background(), authz.User(uuid.NewString()), environmentID, created.ID, powerDNSSecretPatch(replacement)); !errors.Is(err, ErrServerChanged) {
+	if _, err := service.Update(context.Background(), authz.User(uuid.New()), environmentID, created.ID, powerDNSSecretPatch(replacement)); !errors.Is(err, ErrServerChanged) {
 		t.Fatalf("Update() error = %v, want ErrServerChanged", err)
 	}
 	if got := store.records[created.ID].Name; got != concurrentName {
@@ -924,7 +1086,7 @@ func TestUpdatePreservesConcurrentNameDuringConnectionChange(t *testing.T) {
 	store := &serverTestStore{}
 	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{})
 	environmentID := uuid.New()
-	created, err := service.Create(context.Background(), authz.User(uuid.NewString()), environmentID, powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
+	created, err := service.Create(context.Background(), authz.User(uuid.New()), environmentID, powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
@@ -937,7 +1099,7 @@ func TestUpdatePreservesConcurrentNameDuringConnectionChange(t *testing.T) {
 		current.UpdatedAt = current.UpdatedAt.Add(time.Second)
 		store.records[record.ID] = current
 	}
-	updated, err := service.Update(t.Context(), authz.User(uuid.NewString()), environmentID, created.ID, powerDNSSettingPatch("ca_bundle_pem", ""))
+	updated, err := service.Update(t.Context(), authz.User(uuid.New()), environmentID, created.ID, powerDNSSettingPatch("ca_bundle_pem", ""))
 	if err != nil {
 		t.Fatalf("Update() error = %v, want last-commit metadata update", err)
 	}
@@ -953,13 +1115,13 @@ func TestPersistTestResultRejectsStaleConfiguration(t *testing.T) {
 	store := &serverTestStore{}
 	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{})
 	environmentID := uuid.New()
-	created, err := service.Create(context.Background(), authz.User(uuid.NewString()), environmentID, powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
+	created, err := service.Create(context.Background(), authz.User(uuid.New()), environmentID, powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
 	snapshot := store.records[created.ID]
 	key := "example-replacement-key"
-	if _, err := service.Update(context.Background(), authz.User(uuid.NewString()), environmentID, created.ID, powerDNSSecretPatch(key)); err != nil {
+	if _, err := service.Update(context.Background(), authz.User(uuid.New()), environmentID, created.ID, powerDNSSecretPatch(key)); err != nil {
 		t.Fatalf("Update() error = %v", err)
 	}
 	result, err := service.persistTestResultAt(context.Background(), snapshot, TestResult{Status: "passed", Code: stringPointer("ok"), Version: stringPointer("5.0.0")}, true)
@@ -975,7 +1137,7 @@ func TestPersistTestResultAllowsConcurrentDiagnostics(t *testing.T) {
 	store := &serverTestStore{}
 	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{})
 	environmentID := uuid.New()
-	created, err := service.Create(context.Background(), authz.User(uuid.NewString()), environmentID, powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
+	created, err := service.Create(context.Background(), authz.User(uuid.New()), environmentID, powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
@@ -993,16 +1155,16 @@ func TestTestPersistsPassedAndFailedDiagnostics(t *testing.T) {
 	probe := &serverTestClient{profile: connector.Profile{DaemonType: "Authoritative", Version: "5.0.0"}}
 	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{}, testProviderForClient(probe))
 	environmentID := uuid.New()
-	created, err := service.Create(context.Background(), authz.User(uuid.NewString()), environmentID, powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
+	created, err := service.Create(context.Background(), authz.User(uuid.New()), environmentID, powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
-	result, err := service.Test(context.Background(), authz.User(uuid.NewString()), environmentID, created.ID)
+	result, err := service.Test(context.Background(), authz.User(uuid.New()), environmentID, created.ID)
 	if err != nil || result.Status != "passed" || probe.calls != 2 || store.diagnostics != 1 {
 		t.Fatalf("Test(passed) = %+v, %v; calls=%d diagnostics=%d", result, err, probe.calls, store.diagnostics)
 	}
 	probe.err = connector.ErrAuthentication
-	result, err = service.Test(context.Background(), authz.User(uuid.NewString()), environmentID, created.ID)
+	result, err = service.Test(context.Background(), authz.User(uuid.New()), environmentID, created.ID)
 	if err != nil || result.Status != "failed" || result.Code == nil || *result.Code != "authentication_failed" || result.Detail == nil || *result.Detail != "DNS connection test failed" {
 		t.Fatalf("Test(failed) = %+v, %v", result, err)
 	}
@@ -1014,12 +1176,12 @@ func TestDeleteRemovesOnlyLocalServer(t *testing.T) {
 	probe := &serverTestClient{profile: connector.Profile{DaemonType: "Authoritative", Version: "5.0.0"}}
 	service := newServerTestService(t, store, serverTestAuthorizer{}, relationships, testProviderForClient(probe))
 	environmentID := uuid.New()
-	created, err := service.Create(context.Background(), authz.User(uuid.NewString()), environmentID, powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
+	created, err := service.Create(context.Background(), authz.User(uuid.New()), environmentID, powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
 	probeCalls := probe.calls
-	if err := service.Delete(context.Background(), authz.User(uuid.NewString()), environmentID, created.ID); err != nil {
+	if err := service.Delete(context.Background(), authz.User(uuid.New()), environmentID, created.ID); err != nil {
 		t.Fatalf("Delete() error = %v", err)
 	}
 	if len(store.records) != 0 {
@@ -1028,14 +1190,14 @@ func TestDeleteRemovesOnlyLocalServer(t *testing.T) {
 	if probe.calls != probeCalls {
 		t.Fatalf("detach invoked PowerDNS probe %d additional times", probe.calls-probeCalls)
 	}
-	if err := service.Delete(context.Background(), authz.User(uuid.NewString()), environmentID, created.ID); !errors.Is(err, ErrServerNotFound) {
+	if err := service.Delete(context.Background(), authz.User(uuid.New()), environmentID, created.ID); !errors.Is(err, ErrServerNotFound) {
 		t.Fatalf("retry Delete() error = %v, want not found", err)
 	}
 }
 
 func TestDetachRetriesGrantCleanupAfterLocalDeletion(t *testing.T) {
 	environmentID, serverID := uuid.New(), uuid.New()
-	actor := authz.User(uuid.NewString())
+	actor := authz.User(uuid.New())
 	failure := errors.New("dependency unavailable")
 	store := &serverTestStore{
 		records:   map[uuid.UUID]db.ServerRecord{serverID: {ID: serverID, EnvironmentID: environmentID}},
@@ -1075,18 +1237,22 @@ func TestServerWritesAuthorizeWithinMutationLock(t *testing.T) {
 	authorizer := &serverTestAuthorizer{}
 	probe := &serverTestClient{profile: connector.Profile{DaemonType: "Authoritative", Version: "5.0.0"}}
 	service := newServerTestService(t, store, authorizer, &serverTestRelationships{}, testProviderForClient(probe))
+	locks := 0
 	service.locker = serverTestLocker{before: func() {
-		if probe.calls != 1 {
-			t.Fatalf("registration probe calls before acquiring lock = %d", probe.calls)
+		if probe.calls != min(locks, 1) {
+			t.Fatalf("registration probe calls before lock %d = %d", locks+1, probe.calls)
 		}
-		authorizer.manageErr = authz.ErrForbidden
-		authorizer.hiddenErr = authz.ErrNotFound
+		locks++
+		if locks > 1 {
+			authorizer.manageErr = authz.ErrForbidden
+			authorizer.hiddenErr = authz.ErrNotFound
+		}
 	}}
 	environmentID, serverID := uuid.New(), uuid.New()
-	actor := authz.User(uuid.NewString())
+	actor := authz.User(uuid.New())
 	input := powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret")
-	if _, err := service.Create(t.Context(), actor, environmentID, input); !errors.Is(err, authz.ErrForbidden) || store.created != 0 {
-		t.Fatalf("registration after access changed = %v, writes = %d", err, store.created)
+	if _, err := service.Create(t.Context(), actor, environmentID, input); !errors.Is(err, authz.ErrForbidden) || store.created != 0 || locks != 2 {
+		t.Fatalf("registration after access changed = %v, writes = %d, locks = %d", err, store.created, locks)
 	}
 	store.records = map[uuid.UUID]db.ServerRecord{serverID: {ID: serverID, EnvironmentID: environmentID}}
 	authorizer.hiddenErr = nil
@@ -1098,7 +1264,7 @@ func TestServerWritesAuthorizeWithinMutationLock(t *testing.T) {
 func TestDeleteHidesUnauthorizedServerExistence(t *testing.T) {
 	store := &serverTestStore{records: map[uuid.UUID]db.ServerRecord{uuid.New(): {}}}
 	service := newServerTestService(t, store, serverTestAuthorizer{hiddenErr: authz.ErrNotFound}, &serverTestRelationships{})
-	err := service.Delete(context.Background(), authz.User(uuid.NewString()), uuid.New(), uuid.New())
+	err := service.Delete(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New())
 	if !errors.Is(err, authz.ErrNotFound) {
 		t.Fatalf("Delete() error = %v, want authz.ErrNotFound", err)
 	}
@@ -1107,14 +1273,11 @@ func TestDeleteHidesUnauthorizedServerExistence(t *testing.T) {
 	}
 }
 
-func (r *serverTestRelationships) ListPrincipalScopedGrants(context.Context, authz.Principal, string) ([]authz.ScopedRole, error) {
+func (r *serverTestRelationships) ListEnvironmentPaths(context.Context, authz.Principal, uuid.UUID, ...authz.Relation) (map[authz.Resource]authz.Relation, error) {
 	r.scopeReads++
 	return nil, r.readErr
 }
 
-func (a serverTestAuthorizer) AuthorizeZone(context.Context, authz.Principal, authz.Permission, string, authz.ZoneTarget) error {
-	return a.hiddenErr
-}
 func (c *serverTestClient) ListZonesPage(context.Context, connector.PageInput) (connector.Page[connector.ZoneMetadata], error) {
 	return connector.Page[connector.ZoneMetadata]{}, c.err
 }
@@ -1130,6 +1293,7 @@ func (*serverTestClient) GetDNSSEC(context.Context, string) (connector.DNSSEC, e
 func (*serverTestClient) GetZoneMetadata(context.Context, string) (connector.ZoneMetadata, error) {
 	return connector.ZoneMetadata{}, nil
 }
+func (*serverTestClient) CheckZoneExists(context.Context, string) error { return nil }
 func (*serverTestClient) CreateZone(context.Context, connector.ZoneCreateInput) (connector.Zone, error) {
 	return connector.Zone{}, nil
 }
@@ -1146,7 +1310,7 @@ func (*serverTestClient) RectifyZone(context.Context, string) error             
 func (*serverTestClient) NotifyZone(context.Context, string) error                  { return nil }
 func (*serverTestClient) AxfrZone(context.Context, string) error                    { return nil }
 
-func (a serverTestAuthorizer) AuthorizeZoneRead(context.Context, authz.Principal, string, authz.ZoneTarget) (authz.Relation, error) {
+func (a serverTestAuthorizer) AuthorizeZoneRead(context.Context, authz.Principal, uuid.UUID, authz.ZoneTarget) (authz.Relation, error) {
 	return authz.RelationViewer, errors.Join(a.activeErr, a.zoneReadErr)
 }
 
@@ -1204,45 +1368,4 @@ func powerDNSSettingPatch(field, value string) UpdateInput {
 
 func powerDNSSecretPatch(value string) UpdateInput {
 	return UpdateInput{Connection: &ProviderConfiguration{Provider: "powerdns-authoritative", Secrets: map[string]string{"api_key": value}}}
-}
-
-func (*serverTestClient) CheckZoneExists(context.Context, string) error { return nil }
-
-func (c *serverTestZoneClient) CheckZoneExists(_ context.Context, id string) error {
-	c.existenceReads++
-
-	if c.err != nil {
-		return c.err
-	}
-	for _, zone := range c.zones {
-		if zone.ID == id {
-			return nil
-		}
-	}
-	return connector.ErrNotFound
-}
-
-func (c *serverTestZoneClient) GetZoneMetadata(_ context.Context, id string) (connector.ZoneMetadata, error) {
-	c.zoneReads++
-	if c.err != nil {
-		return connector.ZoneMetadata{}, c.err
-	}
-	for _, zone := range c.zones {
-		if zone.ID == id {
-			return testZoneMetadata(zone), nil
-		}
-	}
-	return connector.ZoneMetadata{}, connector.ErrNotFound
-}
-
-func testZoneMetadata(zone connector.Zone) connector.ZoneMetadata {
-	return connector.ZoneMetadata{
-		ID: zone.ID, Name: zone.Name, Kind: zone.Kind, Serial: zone.Serial,
-		DNSSEC: zone.DNSSEC, DNSSECUnavailable: zone.DNSSECUnavailable,
-	}
-}
-
-func testZoneItems(s *Service, ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID) ([]Zone, error) {
-	page, err := s.ListZones(ctx, actor, environmentID, serverID, connector.PageInput{})
-	return page.Items, err
 }
