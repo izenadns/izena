@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/access"
+	"github.com/izenadns/izena/internal/auth/claims"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
@@ -44,7 +45,7 @@ func TestUserLifecycleUsesDatabaseAndOpenFGA(t *testing.T) {
 		t.Fatalf("project migrations error = %v", err)
 	}
 
-	providers := []identity.Provider{{ID: "corporate", Kind: "oidc"}}
+	providers := []string{"oidc"}
 	directory, err := identity.NewDirectory(projectPool, providers)
 	if err != nil {
 		t.Fatalf("identity.NewDirectory() error = %v", err)
@@ -75,18 +76,26 @@ func TestUserLifecycleUsesDatabaseAndOpenFGA(t *testing.T) {
 	service := newService(credentials)
 	actor := authz.User(uuid.New())
 
-	firstUser := uuid.New()
-	secondUser := uuid.New()
+	createOwner := func(name string) uuid.UUID {
+		t.Helper()
+		accountID := uuid.NewString()
+		var user db.UserRecord
+		if err := projectPool.Lock(ctx, func(ctx context.Context) error {
+			var err error
+			user, err = directory.ResolveIdentity(ctx, claims.Identity{
+				Issuer: "https://izena.example.test", Provider: "oidc", AccountID: accountID,
+				Email: accountID + "@example.test", EmailVerified: true, DisplayName: name,
+			})
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return user.ID
+	}
+	firstUser := createOwner("First owner")
+	secondUser := createOwner("Second owner")
 	firstPrincipal := authz.User(firstUser)
 	secondPrincipal := authz.User(secondUser)
-	for _, user := range []db.UserRecord{
-		{IdentityProvider: "corporate", IdentityProviderKind: "oidc", ID: firstUser, Email: firstUser.String() + "@example.test", NormalizedEmail: firstUser.String() + "@example.test", DisplayName: "First owner", Status: "active"},
-		{IdentityProvider: "corporate", IdentityProviderKind: "oidc", ID: secondUser, Email: secondUser.String() + "@example.test", NormalizedEmail: secondUser.String() + "@example.test", DisplayName: "Second owner", Status: "active"},
-	} {
-		if _, err := projectPool.CreateUser(ctx, user); err != nil {
-			t.Fatalf("CreateUser(%s) error = %v", user.ID, err)
-		}
-	}
 	t.Run("selected-zone access discovers an environment without widening its role", func(t *testing.T) {
 		environmentID := uuid.New()
 		now := time.Now().UTC()
@@ -195,11 +204,11 @@ func TestUserLifecycleUsesDatabaseAndOpenFGA(t *testing.T) {
 	}
 	groupID := uuid.New()
 	groupMembers := []authz.Principal{firstPrincipal}
-	if err := administration.ReplaceGroupMembers(ctx, groupID, map[authz.Principal]bool{firstPrincipal: true}, true); err != nil {
+	if err := administration.ReplaceGroupMembers(ctx, groupID, map[authz.Principal]bool{firstPrincipal: true}); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_ = administration.ReplaceGroupMembers(ctx, groupID, nil, false)
+		_ = administration.ReplaceGroupMembers(ctx, groupID, nil)
 	})
 	if _, err := service.Disable(ctx, actor, firstUser); err != nil {
 		t.Fatalf("Disable(first owner) error = %v", err)

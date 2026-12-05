@@ -2,7 +2,7 @@ import contextlib
 import io
 import os
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from configure import configured_database
 from providers import parse_provider_selection, seed_configuration_errors
@@ -189,6 +189,48 @@ class PowerDNSSeedTests(unittest.TestCase):
 
 
 class DevSeedSelectionTests(unittest.TestCase):
+    def test_reseed_creates_only_missing_mappings_for_available_sources(self):
+        client = Mock()
+        users = [
+            ("Elliot Reed", "elliot.reed@demo.example.test", "local"),
+            ("Elowen Pike", "elowen.pike@example.test", "oidc"),
+            ("Maren Ashcroft", "maren.ashcroft@example.test", "ldap"),
+        ]
+        catalog = {
+            "/environments": [{"name": name} for name in ["Production", "Staging", "Sandbox"]],
+            "/users": [
+                {
+                    "id": name, "email": email, "identity_provider": provider,
+                    "status": "disabled" if name == "Elliot Reed" else "active",
+                }
+                for name, email, provider in users
+            ],
+            "/groups": [{
+                "id": "existing",
+                "name": "Renamed engineering group",
+                "directory_source": {"provider": "oidc", "group": "engineering"},
+            }],
+            "/service-accounts": [],
+        }
+        client.page.side_effect = catalog.__getitem__
+        client.api.side_effect = [
+            {"directory_providers": ["oidc"]},
+            {"id": "support"},
+            [{"principal_kind": "user", "principal_id": "Elowen Pike"}],
+        ]
+        with patch.multiple("seed", USERS=users, GROUPS=[], ACCOUNTS=[]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            Demo(client, {}).directory()
+
+        self.assertEqual(client.api.call_args_list, [
+            call("/groups?limit=1"),
+            call("/groups", "POST", {
+                "name": "OIDC Support",
+                "directory_source": {"provider": "oidc", "group": "support"},
+            }),
+            call("/system/administrators"),
+        ])
+
     def test_uses_provider_selection_from_the_running_session(self):
         with patch("sys.argv", ["seed.py"]), \
                 patch("seed.load_session", return_value={"dns_providers": []}), \

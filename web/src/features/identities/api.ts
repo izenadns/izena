@@ -1,6 +1,7 @@
 import * as api from '@/lib/api/openapi.gen'
 
 export type Group = api.Group
+export type DirectoryGroupProvider = api.DirectoryGroupProvider
 
 export type GlobalServiceAccount = api.GlobalServiceAccount
 

@@ -7,13 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"reflect"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/izenadns/izena/internal/access"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
@@ -43,7 +41,7 @@ func TestGroupLifecycleUsesDatabaseAndOpenFGA(t *testing.T) {
 	if err := pool.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
-	directory, err := identity.NewDirectory(pool, []identity.Provider{{ID: "local", Kind: "local"}})
+	directory, err := identity.NewDirectory(pool, []string{"local"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,13 +64,12 @@ func TestGroupLifecycleUsesDatabaseAndOpenFGA(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	administration := access.NewAdministration(authorization, pool)
-	groupService, err := group.NewService(pool, administration, requestAuthorizer, pool, directory.CanSignIn)
+	groupService, err := group.NewService(pool, authorization, requestAuthorizer, pool)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, id := range []uuid.UUID{adminID, memberID} {
-		if _, err := pool.CreateUser(ctx, db.UserRecord{ID: id, Email: id.String() + "@example.test", NormalizedEmail: id.String() + "@example.test", DisplayName: "Group test user", IdentityProvider: "local", IdentityProviderKind: "local", Status: "active"}); err != nil {
+		if _, err := pool.CreateUser(ctx, db.UserRecord{ID: id, Email: id.String() + "@example.test", NormalizedEmail: id.String() + "@example.test", DisplayName: "Group test user", IdentityProvider: "local", Status: "active"}); err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = pool.DeleteUser(context.Background(), id) })
@@ -93,7 +90,7 @@ func TestGroupLifecycleUsesDatabaseAndOpenFGA(t *testing.T) {
 	}
 	environmentID := env.ID
 	t.Cleanup(func() { _ = environmentService.Delete(context.Background(), adminPrincipal, env.ID) })
-	operators, err := groupService.Create(ctx, adminPrincipal, "Operators "+uuid.NewString(), "")
+	operators, err := groupService.Create(ctx, adminPrincipal, "Operators "+uuid.NewString(), "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,6 +98,90 @@ func TestGroupLifecycleUsesDatabaseAndOpenFGA(t *testing.T) {
 	if _, err := groupService.SetMembers(ctx, adminPrincipal, operators.ID, []uuid.UUID{memberID}); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("directory memberships affect only explicitly linked groups", func(t *testing.T) {
+		const ldap, oidc = "ldap", "oidc"
+		service, err := group.NewService(pool, authorization, requestAuthorizer, pool, ldap, oidc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		claim := "dns-operators-" + uuid.NewString()
+		create := func(provider string) group.Group {
+			t.Helper()
+			value, err := service.Create(ctx, adminPrincipal, provider+" "+claim, "", &group.DirectorySource{Provider: provider, Group: claim})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = service.Delete(ctx, adminPrincipal, value.ID) })
+			return value
+		}
+		linked, other := create(ldap), create(oidc)
+		userID := uuid.New()
+		email := userID.String() + "@example.test"
+		user, err := pool.CreateUser(ctx, db.UserRecord{ID: userID, Email: email, NormalizedEmail: email, DisplayName: "Directory member", IdentityProvider: ldap, Status: "active"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		principal := authz.User(user.ID)
+		t.Cleanup(func() {
+			_ = authorization.DeletePrincipalGrants(ctx, principal)
+			_ = pool.DeleteUser(ctx, user.ID)
+		})
+		if _, err := service.SetMembers(ctx, adminPrincipal, linked.ID, []uuid.UUID{user.ID}); !errors.Is(err, group.ErrDirectoryManaged) {
+			t.Fatalf("manual directory membership = %v", err)
+		}
+		if _, err := service.SetMembers(ctx, adminPrincipal, operators.ID, []uuid.UUID{memberID, user.ID}); err != nil {
+			t.Fatal(err)
+		}
+		if err := authorization.ChangeEnvironmentGrant(ctx, authz.Group(linked.ID), "", authz.RelationOperator, environmentID, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		for _, memberships := range [][]string{{claim, "unlinked"}, nil} {
+			ids, err := pool.DirectoryGroupIDs(ctx, user.IdentityProvider, memberships)
+			if err != nil || len(memberships) > 0 && !slices.Equal(ids, []uuid.UUID{linked.ID}) {
+				t.Fatalf("expected only the explicitly linked LDAP group, got %v, %v", ids, err)
+			}
+			if err := pool.Lock(ctx, func(ctx context.Context) error {
+				return authorization.ReplaceDirectoryGroupMemberships(ctx, user.ID, ids)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			role, err := authorization.ResourceRole(ctx, principal, authz.Environment(environmentID), authz.RelationOperator)
+			if err != nil || (role == authz.RelationOperator) != (len(memberships) > 0) {
+				t.Fatalf("directory access did not follow sign-in memberships: %q, %v", role, err)
+			}
+			current, err := service.Get(ctx, adminPrincipal, linked.ID)
+			if err != nil || slices.Contains(current.MemberIDs, user.ID) != (len(memberships) > 0) {
+				t.Fatalf("directory members did not follow sign-in memberships: %v, %v", current.MemberIDs, err)
+			}
+		}
+		if err := pool.Lock(ctx, func(ctx context.Context) error {
+			if err := authorization.ReplaceDirectoryGroupMemberships(ctx, user.ID, []uuid.UUID{linked.ID}); err != nil {
+				return err
+			}
+			ids, err := pool.DirectoryGroupsWithoutSources(ctx, []string{oidc})
+			if err != nil || !slices.Contains(ids, linked.ID) || slices.Contains(ids, other.ID) || slices.Contains(ids, operators.ID) {
+				t.Fatalf("disconnected source groups = %v, %v", ids, err)
+			}
+			return authorization.ClearDirectoryGroupMemberships(ctx, linked.ID)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		grants, err := authorization.ReadEnvironmentGrants(ctx, environmentID, authz.Group(linked.ID))
+		if err != nil || len(grants) != 1 || grants[0].Relation != authz.RelationOperator {
+			t.Fatalf("disconnecting provider changed the group grant: %v, %v", grants, err)
+		}
+		if role, err := authorization.ResourceRole(ctx, principal, authz.Environment(environmentID), authz.RelationOperator); err != nil || role == authz.RelationOperator {
+			t.Fatalf("disconnecting provider retained directory access: %q, %v", role, err)
+		}
+		group, err := service.Get(ctx, adminPrincipal, other.ID)
+		if err != nil || len(group.MemberIDs) != 0 {
+			t.Fatalf("directory membership crossed provider boundaries: %v, %v", group.MemberIDs, err)
+		}
+		group, err = service.Get(ctx, adminPrincipal, operators.ID)
+		if err != nil || !slices.Contains(group.MemberIDs, user.ID) {
+			t.Fatalf("directory sync changed manual memberships: %v, %v", group.MemberIDs, err)
+		}
+	})
 	t.Run("missing submitted users are invalid membership input", func(t *testing.T) {
 		if _, err := groupService.SetMembers(ctx, adminPrincipal, operators.ID, []uuid.UUID{adminID, uuid.New()}); !errors.Is(err, group.ErrInvalid) {
 			t.Fatalf("missing submitted user = %v, want invalid membership input", err)
@@ -159,7 +240,7 @@ func TestGroupLifecycleUsesDatabaseAndOpenFGA(t *testing.T) {
 	if err := authorization.ChangeEnvironmentGrant(ctx, authz.Group(operators.ID), "", authz.RelationViewer, environmentID, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	t.Run("group edits retain disabled members and protect the last active owner", func(t *testing.T) {
+	t.Run("group edits retain disabled members but cannot add them", func(t *testing.T) {
 		now := time.Now().UTC()
 		if _, err := pool.SetUserStatus(ctx, memberID, "disabled", &now); err != nil {
 			t.Fatal(err)
@@ -175,41 +256,8 @@ func TestGroupLifecycleUsesDatabaseAndOpenFGA(t *testing.T) {
 		t.Cleanup(func() {
 			_ = authorization.ChangeEnvironmentGrant(ctx, authz.Group(groupID), authz.RelationOwner, "", environmentID, nil, nil)
 		})
-		if err := authorization.ChangeEnvironmentGrant(ctx, adminPrincipal, authz.RelationOwner, "", environmentID, nil, nil); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() {
-			_ = authorization.ChangeEnvironmentGrant(ctx, adminPrincipal, "", authz.RelationOwner, environmentID, nil, nil)
-		})
-		if _, err := groupService.SetMembers(ctx, adminPrincipal, groupID, []uuid.UUID{memberID}); !errors.Is(err, authz.ErrLastOwner) {
-			t.Fatalf("removing the last active owner while retaining disabled member: %v", err)
-		}
-		unavailable := uuid.New()
-		email := unavailable.String() + "@example.test"
-		if _, err := pool.CreateUser(ctx, db.UserRecord{ID: unavailable, Email: email, NormalizedEmail: email, DisplayName: "External user", IdentityProviderKind: "oidc", Status: "active"}); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = pool.DeleteUser(context.Background(), unavailable) })
-		if _, err := groupService.SetMembers(ctx, adminPrincipal, groupID, []uuid.UUID{memberID, unavailable}); !errors.Is(err, authz.ErrLastOwner) {
-			t.Fatalf("replacing the last usable owner with a user whose provider is unavailable: %v", err)
-		}
-		groupPrincipal := authz.Group(groupID)
-		before, err := authorization.ReadEnvironmentGrants(ctx, environmentID, groupPrincipal)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := groupService.Delete(ctx, adminPrincipal, groupID); !errors.Is(err, authz.ErrLastOwner) {
-			t.Fatalf("deleting the last owner group: %v", err)
-		}
-		groupGrants, err := authorization.ReadEnvironmentGrants(ctx, environmentID, groupPrincipal)
-		if err != nil || !reflect.DeepEqual(before, groupGrants) {
-			t.Fatalf("rejected deletion changed group ownership: %+v, %v", groupGrants, err)
-		}
-		if err := authorization.ChangeEnvironmentGrant(ctx, adminPrincipal, "", authz.RelationOwner, environmentID, nil, nil); err != nil {
-			t.Fatal(err)
-		}
 		if _, err := groupService.SetMembers(ctx, adminPrincipal, groupID, nil); err != nil {
-			t.Fatal(err)
+			t.Fatalf("clearing a group with a direct owner in place: %v", err)
 		}
 		if _, err := groupService.SetMembers(ctx, adminPrincipal, groupID, []uuid.UUID{memberID}); !errors.Is(err, authz.ErrDisabledGroupMember) {
 			t.Fatalf("adding a new disabled member: %v", err)
@@ -224,11 +272,11 @@ func TestGroupLifecycleUsesDatabaseAndOpenFGA(t *testing.T) {
 	for _, afterCommit := range []bool{false, true} {
 		t.Run(fmt.Sprintf("group deletion failure after commit %t", afterCommit), func(t *testing.T) {
 			store := &groupDeletionFailureStore{Pool: pool, afterCommit: afterCommit}
-			service, err := group.NewService(store, administration, requestAuthorizer, pool, directory.CanSignIn)
+			service, err := group.NewService(store, authorization, requestAuthorizer, pool)
 			if err != nil {
 				t.Fatal(err)
 			}
-			created, err := service.Create(ctx, adminPrincipal, "cleanup-"+uuid.NewString(), "")
+			created, err := service.Create(ctx, adminPrincipal, "cleanup-"+uuid.NewString(), "", nil)
 			if err != nil {
 				t.Fatal(err)
 			}

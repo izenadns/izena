@@ -36,11 +36,11 @@ func TestPrincipalGrantCleanupPreservesOtherPrincipals(t *testing.T) {
 				members = append(members, principal)
 			}
 			if principal.Kind == PrincipalGroup {
-				if err := adapter.replaceTestGroupMembers(ctx, principal.ID, activeGroupMembers(other)); err != nil {
+				if err := adapter.ReplaceGroupMembers(ctx, principal.ID, activeGroupMembers(other)); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if err := adapter.replaceTestGroupMembers(ctx, groupID, activeGroupMembers(members...)); err != nil {
+			if err := adapter.ReplaceGroupMembers(ctx, groupID, activeGroupMembers(members...)); err != nil {
 				t.Fatal(err)
 			}
 			for range 2 {

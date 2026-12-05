@@ -33,6 +33,11 @@ test('explains required names and restores submission after correction', async (
     await page.getByRole('tab', { name: tab }).click()
     await page.getByRole('button', { name: action, exact: true }).click()
     const sheet = page.getByRole('dialog', { name: action, exact: true })
+    if (action === 'Create group') {
+      const source = sheet.getByRole('combobox', { name: 'Group source' })
+      await expect(source).toContainText('Local')
+      await expect(source).toBeDisabled()
+    }
     const name = sheet.getByRole('textbox', { name: 'Name', exact: true })
     const submit = sheet.getByRole('button', { name: action, exact: true })
     await name.fill('DNS operators')
@@ -49,6 +54,96 @@ test('explains required names and restores submission after correction', async (
     await sheet.getByRole('button', { name: 'Cancel', exact: true }).click()
     await expect(sheet).not.toBeVisible()
   }
+})
+
+test('links a directory group and shows its read-only membership', async ({
+  page,
+}) => {
+  const groupId = '66666666-6666-4666-8666-666666666666'
+  const member = {
+    id: '44444444-4444-4444-8444-444444444444',
+    display_name: 'Directory member',
+    email: 'member@example.test',
+  }
+  const providers = ['oidc', 'ldap']
+  let created: object | undefined
+  let submitted: unknown
+  let membershipWrites = 0
+  await page.route('**/api/v1/session', (route) =>
+    route.fulfill({ json: session }),
+  )
+  await page.route('**/api/v1/users?*', (route) =>
+    route.fulfill({ json: { items: [], total: 0, limit: 50, offset: 0 } }),
+  )
+  await page.route('**/api/v1/groups?*', (route) =>
+    route.fulfill({
+      json: {
+        items: created ? [created] : [],
+        total: created ? 1 : 0,
+        limit: 50,
+        offset: 0,
+        directory_providers: providers,
+      },
+    }),
+  )
+  await page.route('**/api/v1/groups', (route) => {
+    const body = route.request().postDataJSON()
+    submitted = body
+    created = { ...body, id: groupId, member_ids: [member.id] }
+    return route.fulfill({ status: 201, json: created })
+  })
+  await page.route(`**/api/v1/groups/${groupId}/members`, (route) => {
+    if (route.request().method() !== 'GET') membershipWrites++
+    return route.fulfill({ json: [member] })
+  })
+
+  await page.goto('/identities')
+  await page.getByRole('tab', { name: /^Groups/ }).click()
+  await page.getByRole('button', { name: 'Create group', exact: true }).click()
+  const form = page.getByRole('dialog', { name: 'Create group' })
+  await expect(
+    form.getByRole('button', { name: /^Choose members/ }),
+  ).toBeVisible()
+  await form
+    .getByRole('textbox', { name: 'Name', exact: true })
+    .fill('DNS operators')
+  await form.getByRole('combobox', { name: 'Group source' }).click()
+  await expect(page.getByRole('option', { name: 'OIDC' })).toBeVisible()
+  await page.getByRole('option', { name: 'LDAP' }).click()
+  await expect(
+    form.getByRole('button', { name: /^Choose members/ }),
+  ).toHaveCount(0)
+  await form
+    .getByRole('textbox', { name: 'Directory group' })
+    .fill('dns-operators')
+  await form.getByRole('button', { name: 'Create group', exact: true }).click()
+  await expect(form).not.toBeVisible()
+  expect(submitted).toEqual({
+    name: 'DNS operators',
+    description: '',
+    directory_source: { provider: 'ldap', group: 'dns-operators' },
+  })
+
+  await expect(page.getByRole('columnheader', { name: 'Source' })).toBeVisible()
+  const row = page.getByRole('row', { name: /DNS operators/ })
+  await expect(
+    row.getByRole('cell', { name: 'LDAP', exact: true }),
+  ).toBeVisible()
+  await row.getByRole('button', { name: 'Edit', exact: true }).click()
+  const edit = page.getByRole('dialog', { name: 'Edit group' })
+  const source = edit.getByRole('combobox', { name: 'Group source' })
+  await expect(source).toContainText('LDAP')
+  await expect(source).toBeDisabled()
+  const directoryGroup = edit.getByRole('textbox', { name: 'Directory group' })
+  await expect(directoryGroup).toHaveValue('dns-operators')
+  await expect(directoryGroup).toBeDisabled()
+  await expect(
+    edit.getByRole('list', { name: 'Directory group members' }),
+  ).toContainText('Directory member')
+  await expect(
+    edit.getByRole('button', { name: /^Choose members/ }),
+  ).toHaveCount(0)
+  expect(membershipWrites).toBe(0)
 })
 
 for (const change of ['deleted', 'disabled'] as const) {
@@ -268,6 +363,12 @@ test('renames a group without restoring a concurrently removed member', async ({
     .click()
   const sheet = page.getByRole('dialog', { name: 'Edit group' })
   await expect(sheet).toBeVisible()
+  const source = sheet.getByRole('combobox', { name: 'Group source' })
+  await expect(source).toContainText('Local')
+  await expect(source).toBeDisabled()
+  await expect(
+    sheet.getByRole('textbox', { name: 'Directory group' }),
+  ).toHaveCount(0)
   group = { ...group, member_ids: [] }
   await sheet.getByRole('textbox', { name: 'Name', exact: true }).fill('DNS')
   await sheet.getByRole('button', { name: 'Save changes' }).click()

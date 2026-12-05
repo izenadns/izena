@@ -16,7 +16,7 @@ func (a *RelationshipAdapter) DeletePrincipalGrants(ctx context.Context, princip
 	}
 	filters := []storage.ReadFilter{{User: user}}
 	if object, relation := tuple.SplitObjectRelation(user); relation != "" {
-		filters = append(filters, storage.ReadFilter{Object: object, Relation: relation})
+		filters = append(filters, storage.ReadFilter{Object: object})
 	}
 	var deletes storage.Deletes
 	for _, filter := range filters {

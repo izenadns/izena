@@ -44,7 +44,7 @@ func TestUserCreationFinishesCredentialsBeforeConcurrentDeletion(t *testing.T) {
 	passwords := &pausedUserPasswordCreate{entered: make(chan LocalIdentity, 1), resume: make(chan struct{})}
 	locker := &testPasswordLocker{}
 	revoker := &userSessionRevokerFake{}
-	service, err := NewUserService(repository, passwords, userAuthorizerFake{}, newUserRelationshipsFake(), revoker, []Provider{{ID: "local", Kind: "local"}}, locker)
+	service, err := NewUserService(repository, passwords, userAuthorizerFake{}, newUserRelationshipsFake(), revoker, []string{"local"}, locker)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +104,7 @@ func TestUserCreationRejectsActorDisabledWhileWaitingForMutationLock(t *testing.
 				t.Fatal(err)
 			}
 			revoker := &userSessionRevokerFake{}
-			service, err := NewUserService(repository, passwords, authorizer, newUserRelationshipsFake(), revoker, []Provider{{ID: kind, Kind: kind}}, locker)
+			service, err := NewUserService(repository, passwords, authorizer, newUserRelationshipsFake(), revoker, []string{kind}, locker)
 			if err != nil {
 				t.Fatal(err)
 			}

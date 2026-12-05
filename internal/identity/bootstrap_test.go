@@ -193,7 +193,7 @@ func newBootstrapper(t *testing.T, users *bootstrapUsers, environments *bootstra
 		AdminEmail:       "Admin@Example.Test",
 		AdminDisplayName: "Administrator",
 		EnvironmentName:  "Default",
-	}, []byte("correct horse battery staple"), nil, time.Minute, []Provider{{ID: "local", Kind: "local"}})
+	}, []byte("correct horse battery staple"), nil, time.Minute, []string{"local"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,7 +258,7 @@ func TestUserOnlyBootstrapRequiresLocalSignIn(t *testing.T) {
 	relationships := &bootstrapRelationships{}
 	state := &bootstrapState{values: make(map[string][]byte)}
 	bootstrap := newBootstrapper(t, users, environments, passwords, relationships, state)
-	bootstrap.providers = []Provider{{ID: "corporate", Kind: "oidc"}}
+	bootstrap.providers = []string{"oidc"}
 	if err := bootstrap.Start(t.Context()); !errors.Is(err, ErrBootstrapRequired) {
 		t.Fatalf("bootstrap with no usable administrator = %v, want ErrBootstrapRequired", err)
 	}
@@ -342,7 +342,7 @@ func TestBootstrapperBoundsAdvisoryLockStartup(t *testing.T) {
 		config.BootstrapConfig{AdminEmail: "admin@example.test", EnvironmentName: "Default"},
 		[]byte("password"), nil,
 		10*time.Millisecond,
-		[]Provider{{ID: "local", Kind: "local"}},
+		[]string{"local"},
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -365,7 +365,7 @@ func TestBootstrapperDoesNotMarkLateStartupReady(t *testing.T) {
 		&bootstrapRelationships{},
 		config.BootstrapConfig{}, nil, nil,
 		5*time.Millisecond,
-		[]Provider{{ID: "local", Kind: "local"}},
+		[]string{"local"},
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -419,7 +419,7 @@ func TestBootstrapperRejectsUnconfiguredInitialState(t *testing.T) {
 			}
 			state := &bootstrapState{values: make(map[string][]byte)}
 			store := bootstrapTestStore{users, &bootstrapEnvironments{}, machines, state, bootstrapLocker{}}
-			bootstrap, err := NewBootstrapper(store, bootstrapTestAuthority{&bootstrapPasswords{}, machines}, &bootstrapRelationships{}, config.BootstrapConfig{}, nil, nil, time.Minute, []Provider{{ID: "local", Kind: "local"}})
+			bootstrap, err := NewBootstrapper(store, bootstrapTestAuthority{&bootstrapPasswords{}, machines}, &bootstrapRelationships{}, config.BootstrapConfig{}, nil, nil, time.Minute, []string{"local"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -435,11 +435,11 @@ func TestBootstrapperRejectsUnconfiguredInitialState(t *testing.T) {
 
 func TestBootstrapperDoesNotCompletePartialBootstrapWithoutConfiguration(t *testing.T) {
 	userID := uuid.New()
-	users := &bootstrapUsers{users: []db.UserRecord{{IdentityProvider: "local", IdentityProviderKind: "local", ID: userID, Email: "admin@example.test", NormalizedEmail: "admin@example.test", Status: "active"}}}
+	users := &bootstrapUsers{users: []db.UserRecord{{IdentityProvider: "local", ID: userID, Email: "admin@example.test", NormalizedEmail: "admin@example.test", Status: "active"}}}
 	state := &bootstrapState{values: map[string][]byte{bootstrapUserStateKey: []byte(userID.String())}}
 	machines := &bootstrapMachines{}
 	store := bootstrapTestStore{users, &bootstrapEnvironments{}, machines, state, bootstrapLocker{}}
-	bootstrap, err := NewBootstrapper(store, bootstrapTestAuthority{&bootstrapPasswords{}, machines}, &bootstrapRelationships{}, config.BootstrapConfig{}, nil, nil, time.Minute, []Provider{{ID: "local", Kind: "local"}})
+	bootstrap, err := NewBootstrapper(store, bootstrapTestAuthority{&bootstrapPasswords{}, machines}, &bootstrapRelationships{}, config.BootstrapConfig{}, nil, nil, time.Minute, []string{"local"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -452,7 +452,7 @@ func TestBootstrapperDoesNotCompletePartialBootstrapWithoutConfiguration(t *test
 }
 
 func TestBootstrapperRejectsExistingUserWithoutPartialBootstrapMarker(t *testing.T) {
-	existing := db.UserRecord{IdentityProvider: "local", IdentityProviderKind: "local",
+	existing := db.UserRecord{IdentityProvider: "local",
 		ID:              uuid.New(),
 		Email:           "admin@example.test",
 		NormalizedEmail: "admin@example.test",
@@ -480,8 +480,8 @@ func TestBootstrapperRejectsExistingUserWithoutPartialBootstrapMarker(t *testing
 func TestBootstrapperRejectsInconsistentPartialUserBeforeMutation(t *testing.T) {
 	markerID := uuid.New()
 	users := &bootstrapUsers{users: []db.UserRecord{
-		{IdentityProvider: "local", IdentityProviderKind: "local", ID: markerID, Email: "admin@example.test", NormalizedEmail: "admin@example.test", DisplayName: "Administrator", Status: "active", MustChangePassword: true},
-		{IdentityProvider: "local", IdentityProviderKind: "local", ID: uuid.New(), Email: "other@example.test", NormalizedEmail: "other@example.test", DisplayName: "Other", Status: "active"},
+		{IdentityProvider: "local", ID: markerID, Email: "admin@example.test", NormalizedEmail: "admin@example.test", DisplayName: "Administrator", Status: "active", MustChangePassword: true},
+		{IdentityProvider: "local", ID: uuid.New(), Email: "other@example.test", NormalizedEmail: "other@example.test", DisplayName: "Other", Status: "active"},
 	}}
 	state := &bootstrapState{values: map[string][]byte{bootstrapUserStateKey: []byte(markerID.String())}}
 	passwords := &bootstrapPasswords{}
@@ -546,7 +546,7 @@ func TestCompletedBootstrapPreservesHistoryStorageFailure(t *testing.T) {
 func TestBootstrapperRejectsCompletedActiveUserWithoutDexIdentity(t *testing.T) {
 	userID := uuid.New()
 	environmentID := uuid.New()
-	users := &bootstrapUsers{users: []db.UserRecord{{IdentityProvider: "local", IdentityProviderKind: "local",
+	users := &bootstrapUsers{users: []db.UserRecord{{IdentityProvider: "local",
 		ID:              userID,
 		Email:           "admin@example.test",
 		NormalizedEmail: "admin@example.test",
@@ -571,7 +571,7 @@ func TestBootstrapperRejectsCompletedActiveUserWithoutDexIdentity(t *testing.T) 
 func TestBootstrapperAllowsCompletedDisabledMarker(t *testing.T) {
 	userID := uuid.New()
 	environmentID := uuid.New()
-	users := &bootstrapUsers{users: []db.UserRecord{{IdentityProvider: "local", IdentityProviderKind: "local",
+	users := &bootstrapUsers{users: []db.UserRecord{{IdentityProvider: "local",
 		ID:              userID,
 		Email:           "admin@example.test",
 		NormalizedEmail: "admin@example.test",
@@ -663,7 +663,7 @@ func TestCompletedBootstrapAllowsAdministratorDeletion(t *testing.T) {
 				t.Fatal(err)
 			}
 			originalMarker := string(state.values[bootstrapUserStateKey])
-			replacement := db.UserRecord{IdentityProvider: "local", IdentityProviderKind: "local",
+			replacement := db.UserRecord{IdentityProvider: "local",
 				ID: uuid.New(), Email: "replacement@example.test", NormalizedEmail: "replacement@example.test",
 				DisplayName: "Replacement administrator", Status: "active",
 			}

@@ -60,6 +60,12 @@ GROUPS = [
      ["calla.rowan", "rhea.calder"]),
     ("New Starters", "Onboarding group ready for membership and grants.", []),
 ]
+DIRECTORY_GROUPS = [
+    ("OIDC Engineering", "oidc", "engineering"),
+    ("OIDC Support", "oidc", "support"),
+    ("LDAP Engineering", "ldap", "engineering"),
+    ("LDAP Finance", "ldap", "finance"),
+]
 ACCOUNTS = [
     ("deployment-pipeline", "Publishes DNS during staging deployments."),
     ("external-dns", "Updates selected Production application zones."),
@@ -280,6 +286,18 @@ class Demo:
             desired = set(group["member_ids"]) | {self.users[m]["id"] for m in members}
             if desired != set(group["member_ids"]):
                 api(f"/groups/{group['id']}/members", "PUT", {"user_ids": sorted(desired)})
+        mapped_sources = {
+            (source["provider"], source["group"])
+            for group in self.groups.values()
+            if (source := group.get("directory_source"))
+        }
+        directory_providers = set(api("/groups?limit=1").get("directory_providers", []))
+        for name, provider, group_value in DIRECTORY_GROUPS:
+            if provider in directory_providers and (provider, group_value) not in mapped_sources:
+                self.groups[name] = api("/groups", "POST", {
+                    "name": name,
+                    "directory_source": {"provider": provider, "group": group_value},
+                })
         self.accounts = self.catalog("/service-accounts", "name")
         for name, description in ACCOUNTS:
             if name not in self.accounts:

@@ -26,7 +26,7 @@ func (l *testPasswordLocker) Lock(ctx context.Context, fn func(context.Context) 
 }
 func TestAdministrativeResetRevokesSessionsBeforeReplacingPassword(t *testing.T) {
 	id := uuid.New()
-	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", IdentityProviderKind: "local", ID: id, Email: "person@example.test", Status: "active"}}}
+	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", ID: id, Email: "person@example.test", Status: "active"}}}
 	passwords, revoker := &userPasswordFake{}, &userSessionRevokerFake{}
 	revoker.before = func(_ context.Context, userID uuid.UUID) error {
 		if userID != id || repository.users[0].MustChangePassword || len(passwords.updated) != 0 {
@@ -34,7 +34,7 @@ func TestAdministrativeResetRevokesSessionsBeforeReplacingPassword(t *testing.T)
 		}
 		return nil
 	}
-	service, err := NewUserService(repository, passwords, userAuthorizerFake{}, newUserRelationshipsFake(), revoker, []Provider{{ID: "local", Kind: "local"}}, &testPasswordLocker{})
+	service, err := NewUserService(repository, passwords, userAuthorizerFake{}, newUserRelationshipsFake(), revoker, []string{"local"}, &testPasswordLocker{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,10 +51,10 @@ func TestAdministrativeResetRevokesSessionsBeforeReplacingPassword(t *testing.T)
 
 func TestAdministrativeResetStopsOnRevocationFailure(t *testing.T) {
 	id := uuid.New()
-	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", IdentityProviderKind: "local", ID: id, Email: "person@example.test", Status: "active"}}}
+	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", ID: id, Email: "person@example.test", Status: "active"}}}
 	failure := errors.New("session revocation unavailable")
 	passwords, revoker := &userPasswordFake{}, &userSessionRevokerFake{err: failure}
-	service, err := NewUserService(repository, passwords, userAuthorizerFake{}, newUserRelationshipsFake(), revoker, []Provider{{ID: "local", Kind: "local"}}, &testPasswordLocker{})
+	service, err := NewUserService(repository, passwords, userAuthorizerFake{}, newUserRelationshipsFake(), revoker, []string{"local"}, &testPasswordLocker{})
 	if err != nil {
 		t.Fatal(err)
 	}

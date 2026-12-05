@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -14,50 +15,25 @@ import (
 )
 
 type userRepositoryFake struct {
-	connectorIDs []string
-	users        []db.UserRecord
-	deleteCalls  []uuid.UUID
-	deleteErr    error
+	users       []db.UserRecord
+	deleteCalls []uuid.UUID
+	deleteErr   error
 }
 
-func (r *userRepositoryFake) CreateExternalIdentityReservation(ctx context.Context, user db.UserRecord, connectorIDs []string) (db.UserRecord, error) {
-	r.connectorIDs = append([]string(nil), connectorIDs...)
+func (r *userRepositoryFake) CreateExternalIdentityReservation(ctx context.Context, user db.UserRecord) (db.UserRecord, error) {
 	return r.CreateUser(ctx, user)
 }
 
-func TestExternalUserReservationCoversEveryConnectorOfSelectedKind(t *testing.T) {
-	repository := &userRepositoryFake{}
-	service, err := NewUserService(repository, &userPasswordFake{}, userAuthorizerFake{}, newUserRelationshipsFake(), &userSessionRevokerFake{}, []Provider{
-		{ID: "oidc-second", Kind: "oidc"},
-		{ID: "ldap-main", Kind: "ldap"},
-		{ID: "oidc-first", Kind: "oidc"},
-	}, &testPasswordLocker{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	user, err := service.CreateWithProvider(t.Context(), authz.User(uuid.New()), "person@example.test", "Example Person", "oidc", nil)
-	if err != nil {
-		t.Fatalf("CreateWithProvider() error = %v", err)
-	}
-	if user.IdentityProvider != "" || user.IdentityProviderKind != "oidc" {
-		t.Fatalf("initial reservation source = (%q, %q), want an unbound OIDC identity", user.IdentityProvider, user.IdentityProviderKind)
-	}
-	want := []string{"oidc-second", "oidc-first"}
-	if len(repository.connectorIDs) != len(want) {
-		t.Fatalf("reserved connector IDs = %v, want %v", repository.connectorIDs, want)
-	}
-	for i := range want {
-		if repository.connectorIDs[i] != want[i] {
-			t.Fatalf("reserved connector IDs = %v, want %v", repository.connectorIDs, want)
-		}
+func TestEnabledProviderKindsUseProvisioningOrder(t *testing.T) {
+	service := UserService{providers: []string{"ldap", "local", "oidc"}}
+	if got := service.EnabledProviderKinds(); !slices.Equal(got, []string{"local", "oidc", "ldap"}) {
+		t.Fatalf("provisioning providers = %v, want Local, OIDC, LDAP", got)
 	}
 }
 
 func TestUserCreationRequiresExplicitProviderKind(t *testing.T) {
 	repository := &userRepositoryFake{}
-	service, err := NewUserService(repository, &userPasswordFake{}, userAuthorizerFake{}, newUserRelationshipsFake(), &userSessionRevokerFake{}, []Provider{
-		{ID: "local", Kind: "local"},
-	}, &testPasswordLocker{})
+	service, err := NewUserService(repository, &userPasswordFake{}, userAuthorizerFake{}, newUserRelationshipsFake(), &userSessionRevokerFake{}, []string{"local"}, &testPasswordLocker{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,9 +148,9 @@ func (p *userPasswordFake) Delete(_ context.Context, identity LocalIdentity) err
 
 func TestProviderOwnedProfilesCannotBeChangedThroughLocalFacade(t *testing.T) {
 	id := uuid.New()
-	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProviderKind: "oidc", ID: id, Email: "same@example.test", NormalizedEmail: "same@example.test", DisplayName: "Federated user", Status: "active", IdentityProvider: "corporate"}}}
+	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "oidc", ID: id, Email: "same@example.test", NormalizedEmail: "same@example.test", DisplayName: "Federated user", Status: "active"}}}
 	passwords := &userPasswordFake{}
-	service, err := NewUserService(repository, passwords, userAuthorizerFake{}, newUserRelationshipsFake(), &userSessionRevokerFake{}, []Provider{{ID: "local", Kind: "local"}}, &testPasswordLocker{})
+	service, err := NewUserService(repository, passwords, userAuthorizerFake{}, newUserRelationshipsFake(), &userSessionRevokerFake{}, []string{"local"}, &testPasswordLocker{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -272,7 +248,7 @@ func TestUserAdministrationRejectsActorsDisabledBeforeMutationLock(t *testing.T)
 	for _, actor := range []authz.Principal{authz.User(uuid.New()), authz.ServiceAccount(uuid.New())} {
 		t.Run(string(actor.Kind), func(t *testing.T) {
 			id := uuid.New()
-			repository := &userRepositoryFake{users: []db.UserRecord{{ID: id, Email: "person@example.test", Status: "active", IdentityProvider: "local"}}}
+			repository := &userRepositoryFake{users: []db.UserRecord{{ID: id, Email: "person@example.test", Status: "active"}}}
 			passwords := &userPasswordFake{}
 			activity := &userPrincipalActivityFake{enabled: true}
 			locker := &testPasswordLocker{before: func() { activity.enabled = false }}
@@ -281,7 +257,7 @@ func TestUserAdministrationRejectsActorsDisabledBeforeMutationLock(t *testing.T)
 				t.Fatal(err)
 			}
 			revoker := &userSessionRevokerFake{}
-			service, err := NewUserService(repository, passwords, authorizer, newUserRelationshipsFake(), revoker, []Provider{{ID: "local", Kind: "local"}}, locker)
+			service, err := NewUserService(repository, passwords, authorizer, newUserRelationshipsFake(), revoker, []string{"local"}, locker)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -317,7 +293,7 @@ func TestUserDeletionCleansCredentialsBeforeRemovingTheDirectoryRecord(t *testin
 	for _, provider := range []string{"local", "oidc"} {
 		t.Run(provider, func(t *testing.T) {
 			id := uuid.New()
-			repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProviderKind: provider, ID: id, Email: "delete@example.test", Status: "active", IdentityProvider: provider}}}
+			repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: provider, ID: id, Email: "delete@example.test", Status: "active"}}}
 			passwords := &userPasswordFake{}
 			revoker := &userSessionRevokerFake{}
 			locked := false
@@ -330,7 +306,7 @@ func TestUserDeletionCleansCredentialsBeforeRemovingTheDirectoryRecord(t *testin
 				checks++
 				return nil
 			}}
-			service, err := NewUserService(repository, passwords, authorizer, newUserRelationshipsFake(), revoker, []Provider{{ID: "local", Kind: "local"}}, locker)
+			service, err := NewUserService(repository, passwords, authorizer, newUserRelationshipsFake(), revoker, []string{"local"}, locker)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -359,10 +335,10 @@ func TestUserDeletionCleansCredentialsBeforeRemovingTheDirectoryRecord(t *testin
 
 func TestUserDeletionFailsClosedAndCanBeRetried(t *testing.T) {
 	id := uuid.New()
-	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProviderKind: "local", ID: id, Email: "delete@example.test", Status: "active", IdentityProvider: "local"}}}
+	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", ID: id, Email: "delete@example.test", Status: "active"}}}
 	failure := errors.New("credential cleanup failed")
 	revoker := &userSessionRevokerFake{err: failure}
-	service, err := NewUserService(repository, &userPasswordFake{}, userAuthorizerFake{}, newUserRelationshipsFake(), revoker, []Provider{{ID: "local", Kind: "local"}}, &testPasswordLocker{})
+	service, err := NewUserService(repository, &userPasswordFake{}, userAuthorizerFake{}, newUserRelationshipsFake(), revoker, []string{"local"}, &testPasswordLocker{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -392,7 +368,7 @@ func (r *userSessionRevokerFake) RevokeBrowserSessions(ctx context.Context, user
 
 func newTestUserService(t *testing.T, repository Repository, passwords PasswordManager, authorizer userAuthorizerFake) *UserService {
 	t.Helper()
-	service, err := NewUserService(repository, passwords, authorizer, newUserRelationshipsFake(), &userSessionRevokerFake{}, []Provider{{ID: "local", Kind: "local"}}, &testPasswordLocker{})
+	service, err := NewUserService(repository, passwords, authorizer, newUserRelationshipsFake(), &userSessionRevokerFake{}, []string{"local"}, &testPasswordLocker{})
 	if err != nil {
 		t.Fatalf("NewUserService() error = %v", err)
 	}
@@ -426,9 +402,9 @@ func TestUserServiceCreateListAndGetUsesSanitizedRepositoryRecords(t *testing.T)
 
 func TestUserServiceListValidatesAndFiltersStatus(t *testing.T) {
 	repository := &userRepositoryFake{users: []db.UserRecord{
-		{IdentityProvider: "local", IdentityProviderKind: "local", ID: uuid.New(), Email: "active@example.test", DisplayName: "Active", Status: "active"},
-		{IdentityProvider: "local", IdentityProviderKind: "local", ID: uuid.New(), Email: "disabled@example.test", DisplayName: "Disabled", Status: "disabled"},
-		{IdentityProvider: "local", IdentityProviderKind: "local", ID: uuid.New(), Email: "deleting@example.test", DisplayName: "Deleting", Status: db.IdentityStatusDeleting},
+		{IdentityProvider: "local", ID: uuid.New(), Email: "active@example.test", DisplayName: "Active", Status: "active"},
+		{IdentityProvider: "local", ID: uuid.New(), Email: "disabled@example.test", DisplayName: "Disabled", Status: "disabled"},
+		{IdentityProvider: "local", ID: uuid.New(), Email: "deleting@example.test", DisplayName: "Deleting", Status: db.IdentityStatusDeleting},
 	}}
 	service := newTestUserService(t, repository, &userPasswordFake{}, userAuthorizerFake{})
 	page, err := service.List(context.Background(), authz.User(uuid.New()), "", "disabled", 0, 0)
@@ -473,7 +449,7 @@ func TestUserServiceCreateLeavesUserDisabledWhenDexFails(t *testing.T) {
 
 func TestUserServiceCreateRejectsNormalizedEmailDuplicate(t *testing.T) {
 	id := uuid.New()
-	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", IdentityProviderKind: "local", ID: id, NormalizedEmail: "admin@example.test"}}}
+	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", ID: id, NormalizedEmail: "admin@example.test"}}}
 	service := newTestUserService(t, repository, &userPasswordFake{}, userAuthorizerFake{})
 	if _, err := service.CreateWithProvider(context.Background(), authz.User(uuid.New()), "ADMIN@example.test", "Other", "local", []byte("correct horse battery staple")); !errors.Is(err, ErrUserExists) {
 		t.Fatalf("Create() error = %v, want ErrUserExists", err)
@@ -493,7 +469,7 @@ func TestUserServiceRequiresSystemAuthorization(t *testing.T) {
 
 func TestUserServiceDisplayNameUpdateDoesNotNeedDex(t *testing.T) {
 	id := uuid.New()
-	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", IdentityProviderKind: "local", ID: id, Email: "old@example.test", NormalizedEmail: "old@example.test", DisplayName: "Old"}}}
+	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", ID: id, Email: "old@example.test", NormalizedEmail: "old@example.test", DisplayName: "Old"}}}
 	service := newTestUserService(t, repository, &userPasswordFake{fail: ErrPasswordUnavailable}, userAuthorizerFake{})
 	display := "New"
 	updated, err := service.UpdateDisplayName(t.Context(), authz.User(uuid.New()), id, display)
@@ -504,7 +480,7 @@ func TestUserServiceDisplayNameUpdateDoesNotNeedDex(t *testing.T) {
 
 func TestUserServiceResetPasswordKeepsChangeRequiredOnReplacementFailure(t *testing.T) {
 	id := uuid.New()
-	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", IdentityProviderKind: "local", ID: id, Email: "user@example.test", NormalizedEmail: "user@example.test", DisplayName: "User"}}}
+	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", ID: id, Email: "user@example.test", NormalizedEmail: "user@example.test", DisplayName: "User"}}}
 	passwords := &userPasswordFake{}
 	service := newTestUserService(t, repository, passwords, userAuthorizerFake{})
 	err := service.ResetPassword(context.Background(), authz.User(uuid.New()), id, []byte("correct horse battery staple"))
@@ -513,7 +489,7 @@ func TestUserServiceResetPasswordKeepsChangeRequiredOnReplacementFailure(t *test
 	}
 
 	failingPasswords := &userPasswordFake{fail: errors.New("dex unavailable")}
-	secondRepository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", IdentityProviderKind: "local", ID: id, Email: "user@example.test", NormalizedEmail: "user@example.test", DisplayName: "User"}}}
+	secondRepository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", ID: id, Email: "user@example.test", NormalizedEmail: "user@example.test", DisplayName: "User"}}}
 	secondService := newTestUserService(t, secondRepository, failingPasswords, userAuthorizerFake{})
 	if err := secondService.ResetPassword(context.Background(), authz.User(uuid.New()), id, []byte("correct horse battery staple")); !errors.Is(err, ErrUserProvisioning) {
 		t.Fatalf("failed ResetPassword() error = %v, want ErrUserProvisioning", err)
@@ -525,7 +501,7 @@ func TestUserServiceResetPasswordKeepsChangeRequiredOnReplacementFailure(t *test
 
 func newLifecycleUserService(t *testing.T, repository *userRepositoryFake, relationships UserRelationships, revoker *userSessionRevokerFake) *UserService {
 	t.Helper()
-	service, err := NewUserService(repository, &userPasswordFake{}, userAuthorizerFake{}, relationships, revoker, []Provider{{ID: "local", Kind: "local"}}, &testPasswordLocker{})
+	service, err := NewUserService(repository, &userPasswordFake{}, userAuthorizerFake{}, relationships, revoker, []string{"local"}, &testPasswordLocker{})
 	if err != nil {
 		t.Fatalf("NewUserService() error = %v", err)
 	}
@@ -534,7 +510,7 @@ func newLifecycleUserService(t *testing.T, repository *userRepositoryFake, relat
 
 func TestUserServiceDisableRevokesSessionsAndIsIdempotent(t *testing.T) {
 	id := uuid.New()
-	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", IdentityProviderKind: "local", ID: id, Email: "user@example.test", NormalizedEmail: "user@example.test", DisplayName: "User", Status: "active"}}}
+	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", ID: id, Email: "user@example.test", NormalizedEmail: "user@example.test", DisplayName: "User", Status: "active"}}}
 	relationships := newUserRelationshipsFake()
 	revoker := &userSessionRevokerFake{}
 	service := newLifecycleUserService(t, repository, relationships, revoker)
@@ -552,7 +528,7 @@ func TestUserServiceDisableRevokesSessionsAndIsIdempotent(t *testing.T) {
 
 func TestUserServiceEnableRevokesSessionsBeforeReenabling(t *testing.T) {
 	id := uuid.New()
-	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", IdentityProviderKind: "local", ID: id, Email: "user@example.test", NormalizedEmail: "user@example.test", DisplayName: "User", Status: "disabled"}}}
+	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", ID: id, Email: "user@example.test", NormalizedEmail: "user@example.test", DisplayName: "User", Status: "disabled"}}}
 	relationships := newUserRelationshipsFake()
 	revoker := &userSessionRevokerFake{}
 	service := newLifecycleUserService(t, repository, relationships, revoker)
@@ -594,7 +570,7 @@ func TestUserServiceRejectsChangesWhileDeletionIsInProgress(t *testing.T) {
 
 func TestUserServiceEnableLeavesUserDisabledWhenSessionRevocationFails(t *testing.T) {
 	id := uuid.New()
-	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", IdentityProviderKind: "local", ID: id, Email: "user@example.test", NormalizedEmail: "user@example.test", DisplayName: "User", Status: "disabled"}}}
+	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", ID: id, Email: "user@example.test", NormalizedEmail: "user@example.test", DisplayName: "User", Status: "disabled"}}}
 	relationships := newUserRelationshipsFake()
 	revoker := &userSessionRevokerFake{err: db.ErrQuery}
 	service := newLifecycleUserService(t, repository, relationships, revoker)
@@ -608,7 +584,7 @@ func TestUserServiceEnableLeavesUserDisabledWhenSessionRevocationFails(t *testin
 
 func TestUserServiceDisableLeavesUserDisabledWhenSessionRevocationFails(t *testing.T) {
 	id := uuid.New()
-	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", IdentityProviderKind: "local", ID: id, Email: "user@example.test", NormalizedEmail: "user@example.test", DisplayName: "User", Status: "active"}}}
+	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", ID: id, Email: "user@example.test", NormalizedEmail: "user@example.test", DisplayName: "User", Status: "active"}}}
 	relationships := newUserRelationshipsFake()
 	revoker := &userSessionRevokerFake{err: db.ErrQuery}
 	service := newLifecycleUserService(t, repository, relationships, revoker)
@@ -622,7 +598,7 @@ func TestUserServiceDisableLeavesUserDisabledWhenSessionRevocationFails(t *testi
 
 func TestUserServiceDisableRetriesFailedRevocation(t *testing.T) {
 	id := uuid.New()
-	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", IdentityProviderKind: "local", ID: id, Email: "user@example.test", NormalizedEmail: "user@example.test", DisplayName: "User", Status: "active"}}}
+	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", ID: id, Email: "user@example.test", NormalizedEmail: "user@example.test", DisplayName: "User", Status: "active"}}}
 	relationships := newUserRelationshipsFake()
 	revoker := &userSessionRevokerFake{err: db.ErrQuery}
 	service := newLifecycleUserService(t, repository, relationships, revoker)
@@ -668,26 +644,5 @@ func TestUserTextRejectsInvalidInput(t *testing.T) {
 				t.Fatal("invalid text changed a directory profile or Dex identity")
 			}
 		})
-	}
-}
-
-func TestAdministratorSignInRespectsConnectorBinding(t *testing.T) {
-	providers := []Provider{{ID: "replacement", Kind: "oidc"}, {ID: "directory", Kind: "ldap"}}
-	for _, test := range []struct {
-		connector string
-		kind      string
-		want      bool
-	}{
-		{connector: "local", kind: "local"},
-		{connector: "previous", kind: "oidc"},
-		{connector: "replacement", kind: "oidc", want: true},
-		{connector: "directory", kind: "ldap", want: true},
-		{kind: "oidc", want: true},
-		{kind: "ldap", want: true},
-	} {
-		user := db.UserRecord{IdentityProvider: test.connector, IdentityProviderKind: test.kind}
-		if got := allowsSignIn(providers, user); got != test.want {
-			t.Errorf("sign-in availability for provider %q of kind %q = %v, want %v", test.connector, test.kind, got, test.want)
-		}
 	}
 }

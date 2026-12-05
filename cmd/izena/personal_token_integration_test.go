@@ -70,7 +70,8 @@ func TestPersonalCredentialsUseRealDexAndOpenFGA(t *testing.T) {
 	if err := pool.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
-	directory, err := identity.NewDirectory(pool, []identity.Provider{{ID: "local", Kind: "local"}})
+	providers := []string{"local", "oidc"}
+	directory, err := identity.NewDirectory(pool, providers)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +113,7 @@ func TestPersonalCredentialsUseRealDexAndOpenFGA(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = authentication.Delete(context.Background(), binding) })
 		if _, err := pool.CreateUser(ctx, db.UserRecord{
-			IdentityProvider: "local", IdentityProviderKind: "local", ID: id,
+			IdentityProvider: "local", ID: id,
 			Email: binding.Email, NormalizedEmail: binding.Email,
 			DisplayName: "Credential owner", Status: "active",
 		}); err != nil {
@@ -240,7 +241,7 @@ func TestPersonalCredentialsUseRealDexAndOpenFGA(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	userService, err := identity.NewUserService(pool, authentication, requestAuthorizer, administration, credentialRevoker, []identity.Provider{{ID: "local", Kind: "local"}}, mutationLocker)
+	userService, err := identity.NewUserService(pool, authentication, requestAuthorizer, administration, credentialRevoker, providers, mutationLocker)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -294,6 +295,19 @@ func TestPersonalCredentialsUseRealDexAndOpenFGA(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		external, err := userService.CreateWithProvider(adminCtx, admin, uuid.NewString()+"@example.test", "External backup", "oidc", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		externalPrincipal := authz.User(external.ID)
+		t.Cleanup(func() {
+			_ = authorization.DeletePrincipalGrants(ctx, externalPrincipal)
+			_ = pool.DeleteUser(ctx, external.ID)
+		})
+		if err := authorization.GrantInitialAccess(ctx, environmentID, []authz.Principal{externalPrincipal}); err != nil {
+			t.Fatal(err)
+		}
+
 		first := issue(adminCtx, admin, "First credential")
 		if err := authorization.DeleteGlobalAdministrator(ctx, admin); err != nil {
 			t.Fatal(err)
@@ -339,6 +353,25 @@ func TestPersonalCredentialsUseRealDexAndOpenFGA(t *testing.T) {
 		}
 		if err := accounts.Delete(adminCtx, admin, machineID); !errors.Is(err, authz.ErrLastOwner) {
 			t.Fatalf("delete last environment owner account = %v; want last owner denial", err)
+		}
+
+		if err := authorization.DeleteGlobalAdministrator(ctx, admin); err != nil {
+			t.Fatal(err)
+		}
+		if err := pool.Lock(ctx, func(ctx context.Context) error {
+			bound, err := directory.ResolveIdentity(ctx, claims.Identity{
+				Issuer: issuerOrigin, Provider: "oidc", AccountID: uuid.NewString(),
+				Email: external.Email, EmailVerified: true, DisplayName: external.DisplayName,
+			})
+			if err == nil && bound.ID != external.ID {
+				return errors.New("verified sign-in did not bind the precreated user")
+			}
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := accounts.SetTokenStatus(ctx, replacement, machineID, second.Metadata.ID, false); err != nil {
+			t.Fatalf("bound backup should retain both grants: %v", err)
 		}
 	})
 	t.Run("disabled administrator cannot use its queued browser proof", func(t *testing.T) {
@@ -464,16 +497,16 @@ func TestPersonalCredentialsUseRealDexAndOpenFGA(t *testing.T) {
 	t.Run("external session is revoked before its binding can be cleaned up", func(t *testing.T) {
 		id := uuid.New()
 		now := time.Now().UTC()
-		connector := "corporate"
+		connector := "oidc"
 		email := id.String() + "@example.test"
 		if _, err := pool.CreateExternalIdentityReservation(ctx, db.UserRecord{
-			ID: id, IdentityProviderKind: "oidc", Email: email, NormalizedEmail: email,
+			ID: id, IdentityProvider: "oidc", Email: email, NormalizedEmail: email,
 			DisplayName: "External user", Status: "active",
-		}, []string{connector}); err != nil {
+		}); err != nil {
 			t.Fatal(err)
 		}
 		projected, err := directory.ResolveIdentity(ctx, claims.Identity{
-			Issuer: issuerOrigin, ConnectorID: connector, ProviderKind: "oidc",
+			Issuer: issuerOrigin, Provider: connector,
 			AccountID: id.String(), Email: email, EmailVerified: true, DisplayName: "External user",
 		})
 		if err != nil || projected.ID != id {
@@ -502,7 +535,7 @@ func TestPersonalCredentialsUseRealDexAndOpenFGA(t *testing.T) {
 		}
 		externalUsers, err := identity.NewUserService(pool, authentication, requestAuthorizer, administration,
 			credentialRevoker,
-			[]identity.Provider{{ID: "local", Kind: "local"}, {ID: "corporate", Kind: "oidc"}},
+			[]string{"local", "oidc"},
 			mutationLocker)
 		if err != nil {
 			t.Fatal(err)

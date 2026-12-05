@@ -5,7 +5,8 @@ type user
 
 type group
   relations
-    define member: [user]
+    define directory_member: [user]
+    define member: [user] or directory_member
 
 type service_account
 

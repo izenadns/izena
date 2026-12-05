@@ -61,7 +61,7 @@ func (r *Runtime) CurrentSession(ctx context.Context, proof string, bind func(st
 			return session.AuthoritySession{}, session.ErrSessionExpired
 		}
 	}
-	return session.AuthoritySession{ID: native.ID, ConnectorID: native.ConnectorID, AccountID: native.UserID,
+	return session.AuthoritySession{ID: native.ID, Provider: native.ConnectorID, AccountID: native.UserID,
 		IdleExpiresAt: native.IdleExpiry, AbsoluteExpiresAt: native.AbsoluteExpiry}, nil
 }
 

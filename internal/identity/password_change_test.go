@@ -9,7 +9,7 @@ import (
 )
 
 func TestPasswordChangeClearsRequirementOnlyAfterDexSuccess(t *testing.T) {
-	user := db.UserRecord{IdentityProvider: "local", IdentityProviderKind: "local", ID: uuid.New(), Email: "admin@example.test", NormalizedEmail: "admin@example.test", DisplayName: "Admin", Status: "active", MustChangePassword: true}
+	user := db.UserRecord{IdentityProvider: "local", ID: uuid.New(), Email: "admin@example.test", NormalizedEmail: "admin@example.test", DisplayName: "Admin", Status: "active", MustChangePassword: true}
 	users := &userRepositoryFake{users: []db.UserRecord{user}}
 	passwords := &userPasswordFake{}
 	service := &UserService{users: users, passwords: passwords}

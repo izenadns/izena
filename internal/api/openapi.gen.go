@@ -164,6 +164,24 @@ func (e DNSSECKeyKeyType) Valid() bool {
 	}
 }
 
+// Defines values for DirectoryGroupProvider.
+const (
+	DirectoryGroupProviderLdap DirectoryGroupProvider = "ldap"
+	DirectoryGroupProviderOidc DirectoryGroupProvider = "oidc"
+)
+
+// Valid indicates whether the value is a known member of the DirectoryGroupProvider enum.
+func (e DirectoryGroupProvider) Valid() bool {
+	switch e {
+	case DirectoryGroupProviderLdap:
+		return true
+	case DirectoryGroupProviderOidc:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for EnvironmentGrantPrincipalKind.
 const (
 	EnvironmentGrantPrincipalKindGroup          EnvironmentGrantPrincipalKind = "group"
@@ -328,19 +346,19 @@ func (e GrantableIdentityStatus) Valid() bool {
 
 // Defines values for IdentityProviderKind.
 const (
-	Ldap  IdentityProviderKind = "ldap"
-	Local IdentityProviderKind = "local"
-	Oidc  IdentityProviderKind = "oidc"
+	IdentityProviderKindLdap  IdentityProviderKind = "ldap"
+	IdentityProviderKindLocal IdentityProviderKind = "local"
+	IdentityProviderKindOidc  IdentityProviderKind = "oidc"
 )
 
 // Valid indicates whether the value is a known member of the IdentityProviderKind enum.
 func (e IdentityProviderKind) Valid() bool {
 	switch e {
-	case Ldap:
+	case IdentityProviderKindLdap:
 		return true
-	case Local:
+	case IdentityProviderKindLocal:
 		return true
-	case Oidc:
+	case IdentityProviderKindOidc:
 		return true
 	default:
 		return false
@@ -941,6 +959,16 @@ type DNSSECPutRequest struct {
 	Enabled bool `json:"enabled"`
 }
 
+// DirectoryGroupProvider defines model for DirectoryGroupProvider.
+type DirectoryGroupProvider string
+
+// DirectoryGroupSource defines model for DirectoryGroupSource.
+type DirectoryGroupSource struct {
+	// Group Exact membership value reported by the provider. Limited to 2,048 UTF-8 bytes and excludes control characters.
+	Group    string                 `json:"group"`
+	Provider DirectoryGroupProvider `json:"provider"`
+}
+
 // Environment defines model for Environment.
 type Environment struct {
 	CreatedAt time.Time          `json:"created_at"`
@@ -1081,18 +1109,20 @@ type GrantableIdentityPage struct {
 
 // Group defines model for Group.
 type Group struct {
-	CreatedAt   time.Time            `json:"created_at"`
-	Description string               `json:"description"`
-	Id          openapi_types.UUID   `json:"id"`
-	MemberIds   []openapi_types.UUID `json:"member_ids"`
-	Name        string               `json:"name"`
-	UpdatedAt   time.Time            `json:"updated_at"`
+	CreatedAt       time.Time             `json:"created_at"`
+	Description     string                `json:"description"`
+	DirectorySource *DirectoryGroupSource `json:"directory_source,omitempty"`
+	Id              openapi_types.UUID    `json:"id"`
+	MemberIds       []openapi_types.UUID  `json:"member_ids"`
+	Name            string                `json:"name"`
+	UpdatedAt       time.Time             `json:"updated_at"`
 }
 
 // GroupCreateRequest defines model for GroupCreateRequest.
 type GroupCreateRequest struct {
-	Description *string `json:"description,omitempty"`
-	Name        string  `json:"name"`
+	Description     *string               `json:"description,omitempty"`
+	DirectorySource *DirectoryGroupSource `json:"directory_source,omitempty"`
+	Name            string                `json:"name"`
 }
 
 // GroupMembersReplaceRequest defines model for GroupMembersReplaceRequest.
@@ -1102,10 +1132,11 @@ type GroupMembersReplaceRequest struct {
 
 // GroupPage defines model for GroupPage.
 type GroupPage struct {
-	Items  []Group `json:"items"`
-	Limit  int32   `json:"limit"`
-	Offset int32   `json:"offset"`
-	Total  int64   `json:"total"`
+	DirectoryProviders *[]DirectoryGroupProvider `json:"directory_providers,omitempty"`
+	Items              []Group                   `json:"items"`
+	Limit              int32                     `json:"limit"`
+	Offset             int32                     `json:"offset"`
+	Total              int64                     `json:"total"`
 }
 
 // GroupPatch defines model for GroupPatch.
@@ -12054,22 +12085,6 @@ func (response DeleteGroup404ApplicationProblemPlusJSONResponse) VisitDeleteGrou
 	return err
 }
 
-type DeleteGroup409ApplicationProblemPlusJSONResponse struct {
-	ConflictApplicationProblemPlusJSONResponse
-}
-
-func (response DeleteGroup409ApplicationProblemPlusJSONResponse) VisitDeleteGroupResponse(w http.ResponseWriter) error {
-
-	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
-		return err
-	}
-	w.Header().Set("Content-Type", "application/problem+json")
-	w.WriteHeader(409)
-	_, err := buf.WriteTo(w)
-	return err
-}
-
 type DeleteGroup503ApplicationProblemPlusJSONResponse struct {
 	ServiceUnavailableApplicationProblemPlusJSONResponse
 }
@@ -12496,9 +12511,7 @@ func (response ReplaceGroupMembers404ApplicationProblemPlusJSONResponse) VisitRe
 	return err
 }
 
-type ReplaceGroupMembers409ApplicationProblemPlusJSONResponse struct {
-	ConflictApplicationProblemPlusJSONResponse
-}
+type ReplaceGroupMembers409ApplicationProblemPlusJSONResponse Problem
 
 func (response ReplaceGroupMembers409ApplicationProblemPlusJSONResponse) VisitReplaceGroupMembersResponse(w http.ResponseWriter) error {
 

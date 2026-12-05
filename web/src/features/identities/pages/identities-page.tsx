@@ -67,6 +67,10 @@ const accountColumn = createColumnHelper<
   GlobalServiceAccount
 >()
 
+function sourceLabel(source: User['identity_provider']) {
+  return source === 'local' ? 'Local' : source.toUpperCase()
+}
+
 function principalKey(
   principalKind: GlobalAdministrator['principal_kind'],
   principalId: string,
@@ -146,6 +150,7 @@ export function IdentitiesPage({
     offset,
   })
   const groups = useGroups({ search: debouncedSearch, limit: pageSize, offset })
+  const directoryProviders = groups.data?.directory_providers
   const accounts = useIdentityServiceAccounts({
     search: debouncedSearch,
     limit: pageSize,
@@ -258,13 +263,7 @@ export function IdentitiesPage({
         }),
         userColumn.accessor('identity_provider', {
           header: 'Source',
-          cell: ({ row }) => {
-            const user = row.original
-
-            return user.identity_provider === 'local'
-              ? 'Local'
-              : user.identity_provider.toUpperCase()
-          },
+          cell: ({ row }) => sourceLabel(row.original.identity_provider),
           meta: { cell: { variant: 'muted' } },
         }),
         userColumn.accessor('status', {
@@ -403,6 +402,13 @@ export function IdentitiesPage({
               </PrincipalName>
             )
           },
+        }),
+        groupColumn.display({
+          id: 'source',
+          header: 'Source',
+          cell: ({ row }) =>
+            sourceLabel(row.original.directory_source?.provider ?? 'local'),
+          meta: { cell: { variant: 'muted' } },
         }),
         groupColumn.display({
           id: 'members',
@@ -914,6 +920,7 @@ export function IdentitiesPage({
       {groupForm ? (
         <GroupFormSheet
           group={groupForm === 'create' ? undefined : groupForm}
+          directoryProviders={directoryProviders}
           onClose={() => setGroupForm(null)}
         />
       ) : null}

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/access"
@@ -48,6 +49,7 @@ func newDependencies(cfg *config.Config, ctx context.Context, metrics *observabi
 		return app.Dependencies{}, err
 	}
 	providers := authentication.EnabledProviders()
+	groupProviders := authentication.DirectoryGroupProviders()
 	directory, err := identity.NewDirectory(pool, providers)
 	if err != nil {
 		return app.Dependencies{}, err
@@ -99,6 +101,16 @@ func newDependencies(cfg *config.Config, ctx context.Context, metrics *observabi
 			sessions, err := session.NewService(pool, directory, authentication, session.Config{
 				AdmissionLocker:   pool,
 				LoginStateTimeout: cfg.Session.LoginStateTimeout, CookieName: session.BrowserCookieName(cfg.PublicURL),
+				SyncDirectoryGroups: func(ctx context.Context, user db.UserRecord, groups []string) error {
+					if !slices.Contains(groupProviders, user.IdentityProvider) {
+						return nil
+					}
+					ids, err := pool.DirectoryGroupIDs(ctx, user.IdentityProvider, groups)
+					if err != nil {
+						return err
+					}
+					return relationships.ReplaceDirectoryGroupMemberships(ctx, user.ID, ids)
+				},
 			})
 			if err != nil {
 				return app.Services{}, err
@@ -113,6 +125,20 @@ func newDependencies(cfg *config.Config, ctx context.Context, metrics *observabi
 			if err := dnsProviders.RefreshBindings(bindingContext, pool); err != nil {
 				return app.Services{}, fmt.Errorf("refresh DNS connection bindings: %w", err)
 			}
+			if err := pool.Lock(bindingContext, func(ctx context.Context) error {
+				staleGroups, err := pool.DirectoryGroupsWithoutSources(ctx, groupProviders)
+				if err != nil {
+					return err
+				}
+				for _, id := range staleGroups {
+					if err := relationships.ClearDirectoryGroupMemberships(ctx, id); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				return app.Services{}, fmt.Errorf("clear disconnected directory memberships: %w", err)
+			}
 			serverService, err := server.NewService(pool, requestAuthorizer, relationships, mutationLocker, masterKey, dnsProviders)
 			if err != nil {
 				return app.Services{}, err
@@ -122,7 +148,7 @@ func newDependencies(cfg *config.Config, ctx context.Context, metrics *observabi
 				return app.Services{}, err
 			}
 			administration := access.NewAdministration(relationships, pool)
-			groupService, err := group.NewService(pool, administration, requestAuthorizer, mutationLocker, directory.CanSignIn)
+			groupService, err := group.NewService(pool, relationships, requestAuthorizer, mutationLocker, groupProviders...)
 			if err != nil {
 				return app.Services{}, err
 			}

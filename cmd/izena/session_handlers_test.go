@@ -20,11 +20,11 @@ func TestGetSessionReportsPasswordPolicy(t *testing.T) {
 	userID := uuid.New()
 	browser := session.BrowserSession{
 		User: db.UserRecord{
-			IdentityProviderKind: "local",
-			ID:                   userID,
-			Email:                "admin@example.test",
-			DisplayName:          "Admin",
-			MustChangePassword:   true,
+			IdentityProvider:   "local",
+			ID:                 userID,
+			Email:              "admin@example.test",
+			DisplayName:        "Admin",
+			MustChangePassword: true,
 		},
 		CSRFToken: "csrf-token",
 	}

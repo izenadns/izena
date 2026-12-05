@@ -125,7 +125,7 @@ func (h apiHandler) EnableUser(ctx context.Context, request api.EnableUserReques
 }
 
 func (h apiHandler) userResponse(user db.UserRecord) api.User {
-	provider := api.IdentityProviderKind(user.IdentityProviderKind)
+	provider := api.IdentityProviderKind(user.IdentityProvider)
 	return api.User{
 		Id: openapi_types.UUID(user.ID), Email: openapi_types.Email(user.Email), DisplayName: user.DisplayName,
 		Status: api.UserStatus(user.Status), MustChangePassword: user.MustChangePassword,

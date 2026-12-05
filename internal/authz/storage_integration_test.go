@@ -52,10 +52,10 @@ func assertMaximumGroupReplacement(t *testing.T, a *RelationshipAdapter) {
 	}
 	ctx := t.Context()
 	groupID := uuid.New()
-	if err := a.replaceTestGroupMembers(ctx, groupID, activeGroupMembers(previous...)); err != nil {
+	if err := a.ReplaceGroupMembers(ctx, groupID, activeGroupMembers(previous...)); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.replaceTestGroupMembers(ctx, groupID, activeGroupMembers(next...)); err != nil {
+	if err := a.ReplaceGroupMembers(ctx, groupID, activeGroupMembers(next...)); err != nil {
 		t.Fatalf("maximum atomic replacement: %v", err)
 	}
 	members, err := a.ListGroupMembers(ctx, groupID)

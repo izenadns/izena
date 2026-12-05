@@ -106,7 +106,7 @@ func (s *UserService) userForStatusChange(ctx context.Context, actor authz.Princ
 		return db.UserRecord{}, err
 	}
 	if user.Status == "active" && status != "active" {
-		err = s.relationships.EnsureAdministrationRetainedAfterRemoval(ctx, principal, new(allowsSignIn(s.providers, user)))
+		err = s.relationships.EnsureAdministrationRetainedAfterRemoval(ctx, principal, new(userEligibleForRetention(user, s.providers)))
 	}
 	return user, err
 }

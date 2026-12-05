@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/izenadns/izena/internal/auth/claims"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/locking"
@@ -26,9 +27,10 @@ const (
 )
 
 var (
-	ErrInvalid  = errors.New("invalid group")
-	ErrNotFound = db.ErrGroupNotFound
-	ErrConflict = db.ErrGroupConflict
+	ErrInvalid          = errors.New("invalid group")
+	ErrDirectoryManaged = errors.New("group membership is managed by its identity provider")
+	ErrNotFound         = db.ErrGroupNotFound
+	ErrConflict         = db.ErrGroupConflict
 )
 
 type Group struct {
@@ -36,11 +38,17 @@ type Group struct {
 	MemberIDs []uuid.UUID
 }
 
+type DirectorySource struct {
+	Provider string
+	Group    string
+}
+
 type Page struct {
-	Items  []Group
-	Total  int64
-	Limit  int
-	Offset int
+	Items              []Group
+	Total              int64
+	Limit              int
+	Offset             int
+	DirectoryProviders []string
 }
 
 type Repository interface {
@@ -54,8 +62,9 @@ type Repository interface {
 
 type Relationships interface {
 	ListGroupMembers(context.Context, uuid.UUID) ([]authz.Principal, error)
-	ReplaceGroupMembers(context.Context, uuid.UUID, map[authz.Principal]bool, bool) error
-	DeleteGroupRelationships(context.Context, uuid.UUID) error
+	ListDirectoryGroupMembers(context.Context, uuid.UUID) ([]authz.Principal, error)
+	ReplaceGroupMembers(context.Context, uuid.UUID, map[authz.Principal]bool) error
+	DeletePrincipalGrants(context.Context, authz.Principal) error
 }
 
 type SystemAuthorizer interface {
@@ -67,14 +76,15 @@ type Service struct {
 	relationships Relationships
 	authorizer    SystemAuthorizer
 	locker        locking.Locker
-	canSignIn     func(db.UserRecord) bool
+	providers     []string
 }
 
-func NewService(repository Repository, relationships Relationships, authorizer SystemAuthorizer, locker locking.Locker, canSignIn func(db.UserRecord) bool) (*Service, error) {
-	if repository == nil || relationships == nil || authorizer == nil || locker == nil || canSignIn == nil {
+func NewService(repository Repository, relationships Relationships, authorizer SystemAuthorizer, locker locking.Locker, providers ...string) (*Service, error) {
+	if repository == nil || relationships == nil || authorizer == nil || locker == nil {
 		return nil, ErrInvalid
 	}
-	return &Service{repository: repository, relationships: relationships, authorizer: authorizer, locker: locker, canSignIn: canSignIn}, nil
+
+	return &Service{repository: repository, relationships: relationships, authorizer: authorizer, locker: locker, providers: slices.Clone(providers)}, nil
 }
 
 func (s *Service) List(ctx context.Context, actor authz.Principal, search string, limit, offset int) (Page, error) {
@@ -92,9 +102,9 @@ func (s *Service) List(ctx context.Context, actor authz.Principal, search string
 	if err != nil {
 		return Page{}, err
 	}
-	page := Page{Total: result.Total, Limit: limit, Offset: offset, Items: make([]Group, 0, len(result.Items))}
+	page := Page{Total: result.Total, Limit: limit, Offset: offset, Items: make([]Group, 0, len(result.Items)), DirectoryProviders: slices.Clone(s.providers)}
 	for _, record := range result.Items {
-		ids, err := s.memberIDs(ctx, record.ID)
+		ids, err := s.memberIDs(ctx, record)
 		if err != nil {
 			return Page{}, err
 		}
@@ -103,10 +113,17 @@ func (s *Service) List(ctx context.Context, actor authz.Principal, search string
 	return page, nil
 }
 
-func (s *Service) Create(ctx context.Context, actor authz.Principal, name, description string) (Group, error) {
+func (s *Service) Create(ctx context.Context, actor authz.Principal, name, description string, source *DirectorySource) (Group, error) {
 	name, description, err := normalize(name, description)
 	if err != nil {
 		return Group{}, err
+	}
+	record := db.GroupRecord{Name: name, Description: description}
+	if source != nil {
+		if !claims.ValidKey(source.Group) || !slices.Contains(s.providers, source.Provider) {
+			return Group{}, ErrInvalid
+		}
+		record.DirectoryProvider, record.DirectoryGroup = source.Provider, source.Group
 	}
 	var result Group
 	err = s.locker.Lock(ctx, func(lockContext context.Context) error {
@@ -114,11 +131,12 @@ func (s *Service) Create(ctx context.Context, actor authz.Principal, name, descr
 			return err
 		}
 		now := time.Now().UTC()
-		record, err := s.repository.CreateGroup(lockContext, db.GroupRecord{ID: uuid.New(), Name: name, Description: description, CreatedAt: now, UpdatedAt: now})
+		record.ID, record.CreatedAt, record.UpdatedAt = uuid.New(), now, now
+		created, err := s.repository.CreateGroup(lockContext, record)
 		if err != nil {
 			return err
 		}
-		result = fromRecord(record, nil)
+		result = fromRecord(created, nil)
 		return nil
 	})
 	return result, err
@@ -132,7 +150,7 @@ func (s *Service) Get(ctx context.Context, actor authz.Principal, id uuid.UUID) 
 	if err != nil {
 		return Group{}, err
 	}
-	ids, err := s.memberIDs(ctx, id)
+	ids, err := s.memberIDs(ctx, record)
 	if err != nil {
 		return Group{}, err
 	}
@@ -178,7 +196,7 @@ func (s *Service) Update(ctx context.Context, actor authz.Principal, id uuid.UUI
 		// directory record. A successful database update followed by a failed
 		// membership read would otherwise return an error while the update had
 		// already committed.
-		ids, err := s.memberIDs(lockContext, id)
+		ids, err := s.memberIDs(lockContext, current)
 		if err != nil {
 			return err
 		}
@@ -203,6 +221,9 @@ func (s *Service) SetMembers(ctx context.Context, actor authz.Principal, id uuid
 		if err != nil {
 			return err
 		}
+		if record.DirectoryProvider != "" {
+			return ErrDirectoryManaged
+		}
 		members := slices.Compact(slices.SortedFunc(slices.Values(userIDs), func(left, right uuid.UUID) int {
 			return bytes.Compare(left[:], right[:])
 		}))
@@ -214,12 +235,10 @@ func (s *Service) SetMembers(ctx context.Context, actor authz.Principal, id uuid
 			return ErrInvalid
 		}
 		desired := make(map[authz.Principal]bool, len(members))
-		hasUsableMember := false
 		for _, user := range users {
 			desired[authz.User(user.ID)] = user.Status == "active"
-			hasUsableMember = hasUsableMember || s.canSignIn(user)
 		}
-		if err := s.relationships.ReplaceGroupMembers(lockContext, id, desired, hasUsableMember); err != nil {
+		if err := s.relationships.ReplaceGroupMembers(lockContext, id, desired); err != nil {
 			return err
 		}
 		result = fromRecord(record, members)
@@ -236,7 +255,7 @@ func (s *Service) Delete(ctx context.Context, actor authz.Principal, id uuid.UUI
 		if _, err := s.authorizedGroup(lockContext, actor, id); err != nil {
 			return err
 		}
-		if err := s.relationships.DeleteGroupRelationships(lockContext, id); err != nil {
+		if err := s.relationships.DeletePrincipalGrants(lockContext, authz.Group(id)); err != nil {
 			return err
 		}
 		return s.repository.DeleteGroup(lockContext, id)
@@ -250,8 +269,12 @@ func (s *Service) authorizedGroup(ctx context.Context, actor authz.Principal, id
 	return s.repository.GroupByID(ctx, id)
 }
 
-func (s *Service) memberIDs(ctx context.Context, id uuid.UUID) ([]uuid.UUID, error) {
-	members, err := s.relationships.ListGroupMembers(ctx, id)
+func (s *Service) memberIDs(ctx context.Context, group db.GroupRecord) ([]uuid.UUID, error) {
+	list := s.relationships.ListGroupMembers
+	if group.DirectoryProvider != "" {
+		list = s.relationships.ListDirectoryGroupMembers
+	}
+	members, err := list(ctx, group.ID)
 	if err != nil {
 		return nil, err
 	}

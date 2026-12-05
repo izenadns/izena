@@ -124,36 +124,31 @@ export IZENA_DEV_LDAP_PASSWORD_FILE="${fixture_dir}/ldap-bind-password"
 export IZENA_IDENTITY_PROVIDERS_FILE="${fixture_dir}/identity-providers.json"
 cat >"${IZENA_IDENTITY_PROVIDERS_FILE}" <<EOF
 {
-  "providers": [
-    {
-      "id": "oidc-fixture",
-      "name": "OIDC fixture",
-      "type": "oidc",
-      "oidc": {
-        "issuer": "http://127.0.0.1:${IZENA_OIDC_HOST_PORT}/dex",
-        "client_id": "example-fixture",
-        "client_secret_file": "${IZENA_DEV_OIDC_SECRET_FILE}",
-        "scopes": ["profile", "email", "groups"]
-      }
+  "oidc": {
+    "issuer": "http://127.0.0.1:${IZENA_OIDC_HOST_PORT}/dex",
+    "client_id": "example-fixture",
+    "client_secret_file": "${IZENA_DEV_OIDC_SECRET_FILE}",
+    "scopes": ["profile", "email", "groups"],
+    "groups_claim": "groups"
+  },
+  "ldap": {
+    "host": "127.0.0.1:${IZENA_LDAP_HOST_PORT}",
+    "root_ca_file": "${IZENA_DEV_LDAP_CA_FILE}",
+    "bind_dn": "cn=admin,dc=example,dc=test",
+    "bind_password_file": "${IZENA_DEV_LDAP_PASSWORD_FILE}",
+    "user_search": {
+      "base_dn": "ou=people,dc=example,dc=test",
+      "id_attr": "uid",
+      "email_attr": "mail",
+      "name_attr": "cn"
     },
-    {
-      "id": "ldap-fixture",
-      "name": "LDAP",
-      "type": "ldap",
-      "ldap": {
-        "host": "127.0.0.1:${IZENA_LDAP_HOST_PORT}",
-        "root_ca_file": "${IZENA_DEV_LDAP_CA_FILE}",
-        "bind_dn": "cn=admin,dc=example,dc=test",
-        "bind_password_file": "${IZENA_DEV_LDAP_PASSWORD_FILE}",
-        "user_search": {
-          "base_dn": "ou=people,dc=example,dc=test",
-          "id_attr": "uid",
-          "email_attr": "mail",
-          "name_attr": "cn"
-        }
-      }
+    "group_search": {
+      "base_dn": "ou=groups,dc=example,dc=test",
+      "filter": "(objectClass=groupOfNames)",
+      "name_attr": "cn",
+      "user_matchers": [{ "user_attr": "DN", "group_attr": "member" }]
     }
-  ]
+  }
 }
 EOF
 

@@ -83,7 +83,7 @@ func TestScopedDiscoveryMergesDirectAndGroupGrantsAtCredentialCeiling(t *testing
 	ctx := t.Context()
 	production, primary := uuid.New(), uuid.New()
 	user, group := User(testID("holder")), Group(uuid.New())
-	if err := a.replaceTestGroupMembers(ctx, group.ID, activeGroupMembers(user)); err != nil {
+	if err := a.ReplaceGroupMembers(ctx, group.ID, activeGroupMembers(user)); err != nil {
 		t.Fatal(err)
 	}
 	target := ZoneTarget{ServerID: primary, ZoneID: "selected.example."}
@@ -155,7 +155,7 @@ func TestScopedDiscoveryMatchesTheCurrentGroupRoleAndCredentialCeiling(t *testin
 	production, primary, secondary := uuid.New(), uuid.New(), uuid.New()
 	credential := User(testID("holder"))
 	group := Group(uuid.New())
-	if err := a.replaceTestGroupMembers(ctx, group.ID, activeGroupMembers(credential)); err != nil {
+	if err := a.ReplaceGroupMembers(ctx, group.ID, activeGroupMembers(credential)); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.ChangeEnvironmentGrant(ctx, group, "", RelationOperator, production, nil, nil); err != nil {
@@ -174,7 +174,7 @@ func TestScopedDiscoveryMatchesTheCurrentGroupRoleAndCredentialCeiling(t *testin
 	if err != nil || !maps.Equal(roles, want) {
 		t.Fatalf("server discovery = %+v, %v; want %+v", roles, err, want)
 	}
-	if err := a.replaceTestGroupMembers(ctx, group.ID, nil); err != nil {
+	if err := a.ReplaceGroupMembers(ctx, group.ID, nil); err != nil {
 		t.Fatal(err)
 	}
 	if roles, err := a.ListEnvironmentPaths(admitted, credential, uuid.Nil); err != nil || len(roles) != 0 {
@@ -198,7 +198,7 @@ func TestScopedDiscoveryRetainsExactPrincipalAndInheritedCredentialZoneScopes(t 
 			ctx := t.Context()
 
 			if test.grantee.Kind == PrincipalGroup {
-				if err := a.replaceTestGroupMembers(ctx, test.grantee.ID, activeGroupMembers(test.principal)); err != nil {
+				if err := a.ReplaceGroupMembers(ctx, test.grantee.ID, activeGroupMembers(test.principal)); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -236,7 +236,7 @@ func TestScopedDiscoveryRetainsExactPrincipalAndInheritedCredentialZoneScopes(t 
 				}
 			}
 			if test.grantee.Kind == PrincipalGroup {
-				if err := a.replaceTestGroupMembers(ctx, test.grantee.ID, nil); err != nil {
+				if err := a.ReplaceGroupMembers(ctx, test.grantee.ID, nil); err != nil {
 					t.Fatal(err)
 				}
 			} else if err := a.ChangeEnvironmentGrant(ctx, test.grantee, RelationOperator, "", environmentID, targets, nil); err != nil {

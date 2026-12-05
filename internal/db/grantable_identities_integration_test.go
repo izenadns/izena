@@ -30,7 +30,7 @@ func TestGrantableIdentitiesPaginateActiveDirectoriesWithoutSizeCeiling(t *testi
 		email := fmt.Sprintf("%s%d@example.test", prefix, n)
 		_, err := p.CreateUser(ctx, db.UserRecord{
 			ID: uuid.New(), Email: email, NormalizedEmail: email, DisplayName: fmt.Sprintf("%s user %04d", prefix, n),
-			Status: "active", IdentityProvider: "local", IdentityProviderKind: "local",
+			Status: "active", IdentityProvider: "local",
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -39,7 +39,7 @@ func TestGrantableIdentitiesPaginateActiveDirectoriesWithoutSizeCeiling(t *testi
 	sharedName := prefix + " shared"
 	user, err := p.CreateUser(ctx, db.UserRecord{
 		ID: uuid.New(), Email: "emailonly" + prefix + "@example.test", NormalizedEmail: "emailonly" + prefix + "@example.test",
-		DisplayName: sharedName, Status: "active", IdentityProvider: "local", IdentityProviderKind: "local",
+		DisplayName: sharedName, Status: "active", IdentityProvider: "local",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -55,7 +55,7 @@ func TestGrantableIdentitiesPaginateActiveDirectoriesWithoutSizeCeiling(t *testi
 	}
 	disabled, err := p.CreateUser(ctx, db.UserRecord{
 		ID: uuid.New(), Email: "disabled" + prefix + "@example.test", NormalizedEmail: "disabled" + prefix + "@example.test",
-		DisplayName: prefix + " disabled", Status: "disabled", IdentityProvider: "local", IdentityProviderKind: "local",
+		DisplayName: prefix + " disabled", Status: "disabled", IdentityProvider: "local",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -111,7 +111,7 @@ func TestGrantableIdentitiesPaginateActiveDirectoriesWithoutSizeCeiling(t *testi
 					email := uuid.NewString() + "@example.test"
 					if _, err := p.CreateUser(ctx, db.UserRecord{
 						ID: uuid.New(), Email: email, NormalizedEmail: email, DisplayName: name,
-						Status: status, IdentityProvider: "local", IdentityProviderKind: "local",
+						Status: status, IdentityProvider: "local",
 					}); err != nil {
 						t.Fatal(err)
 					}

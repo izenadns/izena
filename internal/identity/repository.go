@@ -39,7 +39,7 @@ type Users interface {
 // exposes only sanitized user records; credential material remains in Dex.
 type Repository interface {
 	Users
-	CreateExternalIdentityReservation(context.Context, db.UserRecord, []string) (db.UserRecord, error)
+	CreateExternalIdentityReservation(context.Context, db.UserRecord) (db.UserRecord, error)
 	ListUsers(context.Context, string, string, int, int) ([]db.UserRecord, int64, error)
 	SetLocalUserDisplayName(context.Context, uuid.UUID, string) (db.UserRecord, error)
 	DeleteUser(context.Context, uuid.UUID) error
@@ -48,23 +48,23 @@ type Repository interface {
 // Directory projects verified identities and checks administrator eligibility.
 type Directory struct {
 	pool      *db.Pool
-	providers []Provider
+	providers []string
 }
 
-func NewDirectory(pool *db.Pool, providers []Provider) (*Directory, error) {
+func NewDirectory(pool *db.Pool, providers []string) (*Directory, error) {
 	if pool == nil {
 		return nil, ErrInvalidUser
 	}
 	return &Directory{pool: pool, providers: slices.Clone(providers)}, nil
 }
 
-// ResolveIdentity projects only a cryptographically verified Dex result. It
-// does not create credentials, link by email, or grant authorization tuples.
+// ResolveIdentity projects a cryptographically verified Dex result. A verified
+// email can claim a precreated reservation for the same provider.
 func (r *Directory) ResolveIdentity(ctx context.Context, verified claims.Identity) (db.UserRecord, error) {
 	if !verified.Valid() {
 		return db.UserRecord{}, ErrInvalidUser
 	}
-	if verified.ConnectorID == "local" {
+	if verified.Provider == "local" {
 		id, err := uuid.Parse(verified.AccountID)
 		if err != nil || id == uuid.Nil {
 			return db.UserRecord{}, ErrInvalidUser
@@ -83,9 +83,8 @@ func (r *Directory) ResolveIdentity(ctx context.Context, verified claims.Identit
 		return db.UserRecord{}, err
 	}
 	return r.pool.ResolveExternalIdentity(ctx, db.ExternalIdentity{
-		UpstreamKey:     claims.UpstreamKey(verified.Issuer, verified.ConnectorID, verified.AccountID),
-		ConnectorID:     verified.ConnectorID,
-		ProviderKind:    verified.ProviderKind,
+		UpstreamKey:     claims.UpstreamKey(verified.Issuer, verified.Provider, verified.AccountID),
+		Provider:        verified.Provider,
 		Email:           verified.Email,
 		NormalizedEmail: normalizedEmail,
 		DisplayName:     verified.DisplayName,
@@ -105,24 +104,15 @@ func (r *Directory) PrincipalEligibleForRetention(ctx context.Context, principal
 		if err != nil {
 			return false, err
 		}
-		return r.CanSignIn(user), nil
+		return userEligibleForRetention(user, r.providers), nil
 	default:
 		return false, ErrInvalidUser
 	}
 }
 
-func (r *Directory) CanSignIn(user db.UserRecord) bool {
-	return user.Status == "active" && allowsSignIn(r.providers, user)
-}
-
-func allowsSignIn(providers []Provider, user db.UserRecord) bool {
-	// Unclaimed reservations are matched by connector kind at their first sign-in.
-	if user.IdentityProvider == "" {
-		return providerEnabled(providers, user.IdentityProviderKind)
-	}
-	return slices.ContainsFunc(providers, func(provider Provider) bool {
-		return provider.ID == user.IdentityProvider && provider.Kind == user.IdentityProviderKind
-	})
+func userEligibleForRetention(user db.UserRecord, providers []string) bool {
+	return user.Status == "active" && slices.Contains(providers, user.IdentityProvider) &&
+		(user.IdentityProvider == "local" || len(user.UpstreamKey) != 0)
 }
 
 func normalizeEmail(email string) string {

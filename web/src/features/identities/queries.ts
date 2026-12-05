@@ -38,6 +38,12 @@ export function useGroups({
   )
 }
 
+export function useDirectoryGroupMembers(groupId?: string) {
+  return generated.useListGroupMembers(groupId ?? '', {
+    query: { enabled: Boolean(groupId) },
+  })
+}
+
 export function useIdentityServiceAccounts({
   search = '',
   limit = 20,

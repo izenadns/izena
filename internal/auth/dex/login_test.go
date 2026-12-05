@@ -40,7 +40,7 @@ func newPasswordLoginRequest(t *testing.T, handler http.Handler, connectorID, em
 
 func TestDisabledLocalLoginRejectsPendingRequest(t *testing.T) {
 	issuer := newMemoryIssuer(t)
-	issuer.providers = config.IdentityProvidersConfig{Providers: []config.IdentityProvider{testLDAPProvider("directory", "Directory")}, PasswordMethodOrder: []string{"ldap"}}
+	issuer.providers = config.IdentityProvidersConfig{LDAP: testLDAPProvider(), PasswordMethodOrder: []string{"ldap"}}
 	if err := issuer.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -59,6 +59,19 @@ func TestDisabledLocalLoginRejectsPendingRequest(t *testing.T) {
 	handler.ServeHTTP(response, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/auth/local/login?state="+state, nil))
 	if response.Code != http.StatusForbidden {
 		t.Fatalf("disabled local login returned %d, want forbidden", response.Code)
+	}
+}
+
+func TestBrowserSignInRejectsOfflineAccess(t *testing.T) {
+	issuer := newMemoryIssuer(t)
+	handler := issuer.passwordLogin(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Fatal("offline access reached Dex")
+	}), []string{"local"}, false)
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/auth/local?scope=openid+offline_access", nil)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("offline access returned %d, want bad request", response.Code)
 	}
 }
 
@@ -114,7 +127,7 @@ func TestLocalPasswordVerificationAndSessionPublicationRemainInsideResetLock(t *
 			issuer.application = locker
 			issuer.sessionConfig.PasswordMinLength, issuer.sessionConfig.PasswordMaxLength = 12, 72
 			if !reset {
-				issuer.providers.Providers = []config.IdentityProvider{testLDAPProvider("directory", "Directory")}
+				issuer.providers.LDAP = testLDAPProvider()
 				issuer.providers.PasswordMethodOrder = []string{"ldap", "local"}
 			}
 			store, err := issuer.openStorage(t.Context())
@@ -129,7 +142,7 @@ func TestLocalPasswordVerificationAndSessionPublicationRemainInsideResetLock(t *
 			t.Cleanup(func() { _ = issuer.Close(context.Background()) })
 			current := issuer.currentIssuer()
 			if !reset {
-				current.server.Connectors().Set("directory", dexconnectors.Connector{Type: "ldap", Connector: &directoryPassword{}})
+				current.server.Connectors().Set("ldap", dexconnectors.Connector{Type: "ldap", Connector: &directoryPassword{}})
 			}
 			identity := directory.LocalIdentity{UserID: uuid.New(), Email: "local@example.test"}
 			password := []byte(uuid.NewString())
@@ -202,7 +215,7 @@ func (p *directoryPassword) Login(_ context.Context, _ connector.Scopes, email, 
 
 func TestSharedPasswordFormRetriesThroughLDAPOnTheSameAuthorizationRequest(t *testing.T) {
 	issuer := newMemoryIssuer(t)
-	issuer.providers.Providers = []config.IdentityProvider{testLDAPProvider("directory", "LDAP")}
+	issuer.providers.LDAP = testLDAPProvider()
 	store, err := issuer.openStorage(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -214,7 +227,7 @@ func TestSharedPasswordFormRetriesThroughLDAPOnTheSameAuthorizationRequest(t *te
 	}
 	t.Cleanup(func() { _ = issuer.Close(context.Background()) })
 	directory := &directoryPassword{}
-	issuer.currentIssuer().server.Connectors().Set("directory", dexconnectors.Connector{Type: "ldap", Connector: directory})
+	issuer.currentIssuer().server.Connectors().Set("ldap", dexconnectors.Connector{Type: "ldap", Connector: directory})
 	handler, err := issuer.Handler()
 	if err != nil {
 		t.Fatal(err)
@@ -244,14 +257,14 @@ func TestSharedPasswordFormRetriesThroughLDAPOnTheSameAuthorizationRequest(t *te
 		t.Fatalf("shared form retry returned %d after %d LDAP attempts and %d auth request updates", accepted.Code, directory.calls, counted.authUpdates)
 	}
 	sessions, err := issuer.currentIssuer().store.ListAuthSessions(t.Context())
-	if err != nil || len(sessions) != 1 || sessions[0].ConnectorID != "directory" {
+	if err != nil || len(sessions) != 1 || sessions[0].ConnectorID != "ldap" {
 		t.Fatal("fallback did not publish a native session for the authenticated connector")
 	}
 }
 
 func TestSharedPasswordFormShowsOnlyCredentialsAndOptionalOIDC(t *testing.T) {
 	_, _, _, pages, err := dextemplates.LoadWebConfig(dextemplates.Config{
-		WebFS: issuerWebAssets{}, Theme: "izena", Extra: map[string]string{"primary_oidc_connector_id": "corporate"},
+		WebFS: issuerWebAssets{}, Theme: "izena", Extra: map[string]string{"primary_oidc_connector_id": "oidc"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -263,7 +276,7 @@ func TestSharedPasswordFormShowsOnlyCredentialsAndOptionalOIDC(t *testing.T) {
 		t.Fatal(err)
 	}
 	body := response.Body.String()
-	want := `href="/auth/corporate?nonce=some-nonce&amp;redirect_uri=https%3A%2F%2Fizena.example.test%2Fauth%2Fcallback&amp;state=login-state"`
+	want := `href="/auth/oidc?nonce=some-nonce&amp;redirect_uri=https%3A%2F%2Fizena.example.test%2Fauth%2Fcallback&amp;state=login-state"`
 	if !strings.Contains(body, want) {
 		t.Fatal("OIDC sign-in link is missing or lost the authorization query")
 	}

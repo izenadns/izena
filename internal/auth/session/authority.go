@@ -22,7 +22,7 @@ type OIDCLogin struct {
 // browser binding has no independent authentication lifetime.
 type AuthoritySession struct {
 	ID                string
-	ConnectorID       string
+	Provider          string
 	AccountID         string
 	IdleExpiresAt     time.Time
 	AbsoluteExpiresAt time.Time

@@ -18,18 +18,18 @@ func TestDisabledPrincipalsDoNotRetainEnvironmentOwnership(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := adapter.requireEnvironmentOwner(t.Context(), environmentID, Principal{}, false); err != nil {
+	if err := adapter.requireEnvironmentOwner(t.Context(), environmentID, Principal{}); err != nil {
 		t.Fatalf("active user owner was not recognized: %v", err)
 	}
 	group, inactiveMember := Group(uuid.New()), User(testID("disabled-member"))
-	if err := adapter.replaceTestGroupMembers(t.Context(), group.ID, activeGroupMembers(inactiveMember)); err != nil {
+	if err := adapter.ReplaceGroupMembers(t.Context(), group.ID, activeGroupMembers(inactiveMember)); err != nil {
 		t.Fatal(err)
 	}
 	if err := adapter.ChangeEnvironmentGrant(t.Context(), group, "", RelationOwner, environmentID, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	activity[inactiveMember] = false
-	if err := adapter.requireEnvironmentOwner(t.Context(), environmentID, user, false); !errors.Is(err, ErrLastOwner) {
+	if err := adapter.requireEnvironmentOwner(t.Context(), environmentID, user); !errors.Is(err, ErrLastOwner) {
 		t.Fatalf("disabled user group or disabled service account retained ownership: %v", err)
 	}
 }
@@ -46,7 +46,7 @@ func TestEnvironmentOwnerGrantRetention(t *testing.T) {
 	}{
 		{name: "sole user", principal: User(testID("owner")), active: true, want: ErrLastOwner},
 		{name: "sole service account", principal: ServiceAccount(testID("owner")), active: true, want: ErrLastOwner},
-		{name: "sole populated group", principal: Group(uuid.New()), active: true, member: true, want: ErrLastOwner},
+		{name: "sole populated group", principal: Group(uuid.New()), active: true, member: true},
 		{name: "empty group", principal: Group(uuid.New())},
 		{name: "disabled user", principal: User(testID("owner"))},
 		{name: "disabled service account", principal: ServiceAccount(testID("owner"))},
@@ -59,7 +59,7 @@ func TestEnvironmentOwnerGrantRetention(t *testing.T) {
 			adapter := newTestAdapter(t, activity)
 			ctx := t.Context()
 			if test.member {
-				if err := adapter.replaceTestGroupMembers(ctx, test.principal.ID, activeGroupMembers(member)); err != nil {
+				if err := adapter.ReplaceGroupMembers(ctx, test.principal.ID, activeGroupMembers(member)); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -112,7 +112,7 @@ func TestHumanOwnerNeedsConfiguredSignInToRetainOwnership(t *testing.T) {
 	}
 }
 
-func TestEnvironmentOwnerRemovalIncludesAllAffectedGroups(t *testing.T) {
+func TestEnvironmentOwnerRemovalChecksOnlyDirectGrants(t *testing.T) {
 	production := uuid.New()
 	ctx := t.Context()
 	user, other := User(testID("owner")), User(testID("other"))
@@ -122,22 +122,28 @@ func TestEnvironmentOwnerRemovalIncludesAllAffectedGroups(t *testing.T) {
 		if err := adapter.ChangeEnvironmentGrant(ctx, group, "", RelationOwner, production, nil, nil); err != nil {
 			t.Fatal(err)
 		}
-		if err := adapter.replaceTestGroupMembers(ctx, group.ID, activeGroupMembers(user, other)); err != nil {
+		if err := adapter.ReplaceGroupMembers(ctx, group.ID, activeGroupMembers(user, other)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := adapter.checkTestOwnersAfterRemoval(ctx, user); !errors.Is(err, ErrLastOwner) {
-		t.Fatalf("removing an owner whose only grants are inherited through groups = %v", err)
+	if err := adapter.checkTestOwnersAfterRemoval(ctx, user); err != nil {
+		t.Fatalf("removing a user whose only grants are inherited through groups: %v", err)
 	}
 	if err := adapter.ChangeEnvironmentGrant(ctx, user, "", RelationOwner, production, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := adapter.checkTestOwnersAfterRemoval(ctx, user); !errors.Is(err, ErrLastOwner) {
-		t.Fatalf("removing the direct owner and both effective group owners = %v", err)
+		t.Fatalf("group membership did not preserve the last direct owner: %v", err)
 	}
 	activity[other] = true
+	if err := adapter.CheckEnvironmentOwnersAfterRemoval(ctx, user, []uuid.UUID{production}); !errors.Is(err, ErrLastOwner) {
+		t.Fatalf("an active group member counted toward direct ownership: %v", err)
+	}
+	if err := adapter.ChangeEnvironmentGrant(ctx, other, "", RelationOwner, production, nil, nil); err != nil {
+		t.Fatal(err)
+	}
 	if err := adapter.checkTestOwnersAfterRemoval(ctx, user); err != nil {
-		t.Fatalf("groups retain another active member: %v", err)
+		t.Fatalf("another direct owner permits removal: %v", err)
 	}
 	if err := adapter.ChangeEnvironmentGrant(ctx, user, "", RelationOwner, uuid.New(), nil, nil); err != nil {
 		t.Fatal(err)

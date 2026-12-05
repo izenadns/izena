@@ -191,7 +191,7 @@ func TestAuditEventsFinalizeAndPreserveHistoricalData(t *testing.T) {
 		}
 		actor, err := p.CreateUser(ctx, db.UserRecord{
 			ID: actorID, Email: actorID.String() + "@example.test", NormalizedEmail: actorID.String() + "@example.test",
-			DisplayName: "Historical actor", Status: "active", IdentityProvider: "local", IdentityProviderKind: "local",
+			DisplayName: "Historical actor", Status: "active", IdentityProvider: "local",
 		})
 		if err != nil {
 			t.Fatalf("CreateUser(history) error = %v", err)

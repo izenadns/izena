@@ -42,7 +42,7 @@ func TestSessionsRespectUserStatusAndRevocationAcrossReactivation(t *testing.T) 
 
 	userID := uuid.New()
 	now := time.Now().UTC()
-	if _, err := p.CreateUser(ctx, db.UserRecord{IdentityProvider: "local", IdentityProviderKind: "local", ID: userID, Email: userID.String() + "@example.test", NormalizedEmail: userID.String() + "@example.test", DisplayName: "Integration user", Status: "active"}); err != nil {
+	if _, err := p.CreateUser(ctx, db.UserRecord{IdentityProvider: "local", ID: userID, Email: userID.String() + "@example.test", NormalizedEmail: userID.String() + "@example.test", DisplayName: "Integration user", Status: "active"}); err != nil {
 		t.Fatalf("CreateUser() error = %v", err)
 	}
 	t.Cleanup(func() { _ = p.DeleteUser(ctx, userID) })

@@ -92,7 +92,7 @@ func newEnvironmentHTTPFixture(t *testing.T, providers ...connector.Provider) *e
 		auditDB = stdlib.OpenDB(*cfg)
 	}
 	t.Cleanup(func() { _ = auditDB.Close() })
-	directory, err := identity.NewDirectory(pool, []identity.Provider{{ID: "local", Kind: "local"}})
+	directory, err := identity.NewDirectory(pool, []string{"local"})
 	if err != nil {
 		t.Fatalf("identity.NewDirectory() error = %v", err)
 	}
@@ -118,8 +118,8 @@ func newEnvironmentHTTPFixture(t *testing.T, providers ...connector.Provider) *e
 		t.Fatalf("secrets.NewMasterKey() error = %v", err)
 	}
 	adminID, memberID := uuid.New(), uuid.New()
-	admin := db.UserRecord{IdentityProvider: "local", IdentityProviderKind: "local", ID: adminID, Email: fmt.Sprintf("%s@example.test", adminID), NormalizedEmail: fmt.Sprintf("%s@example.test", adminID), DisplayName: "Integration admin", Status: "active"}
-	member := db.UserRecord{IdentityProvider: "local", IdentityProviderKind: "local", ID: memberID, Email: fmt.Sprintf("%s@example.test", memberID), NormalizedEmail: fmt.Sprintf("%s@example.test", memberID), DisplayName: "Integration member", Status: "active"}
+	admin := db.UserRecord{IdentityProvider: "local", ID: adminID, Email: fmt.Sprintf("%s@example.test", adminID), NormalizedEmail: fmt.Sprintf("%s@example.test", adminID), DisplayName: "Integration admin", Status: "active"}
+	member := db.UserRecord{IdentityProvider: "local", ID: memberID, Email: fmt.Sprintf("%s@example.test", memberID), NormalizedEmail: fmt.Sprintf("%s@example.test", memberID), DisplayName: "Integration member", Status: "active"}
 	for _, user := range []db.UserRecord{admin, member} {
 		if _, err := pool.CreateUser(ctx, user); err != nil {
 			t.Fatalf("CreateUser(%s) error = %v", user.ID, err)
@@ -193,7 +193,7 @@ func newEnvironmentHTTPFixture(t *testing.T, providers ...connector.Provider) *e
 	if err != nil {
 		t.Fatal(err)
 	}
-	groupService, err := group.NewService(pool, access.NewAdministration(authorization, pool), requestAuthorizer, mutationLocker, directory.CanSignIn)
+	groupService, err := group.NewService(pool, authorization, requestAuthorizer, mutationLocker)
 	if err != nil {
 		t.Fatal(err)
 	}

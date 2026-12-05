@@ -60,9 +60,10 @@ type IdentityResolver interface {
 }
 
 type Config struct {
-	AdmissionLocker   locking.Locker
-	LoginStateTimeout time.Duration
-	CookieName        string
+	AdmissionLocker     locking.Locker
+	LoginStateTimeout   time.Duration
+	CookieName          string
+	SyncDirectoryGroups func(context.Context, db.UserRecord, []string) error
 }
 
 type Service struct {
@@ -137,12 +138,17 @@ func (s *Service) CompleteLogin(ctx context.Context, state, code, browserFlow, n
 		identity := login.Identity
 		// Bind the verified OIDC identity to this browser's live native session.
 		native, err := s.authority.CurrentSession(ctx, nativeCookie, nil)
-		if err != nil || native.ID != login.SessionID || native.ConnectorID != identity.ConnectorID || native.AccountID != identity.AccountID {
+		if err != nil || native.ID != login.SessionID || native.Provider != identity.Provider || native.AccountID != identity.AccountID {
 			return ErrUnauthenticated
 		}
 		user, err := s.users.ResolveIdentity(ctx, identity)
 		if err != nil || user.Status != "active" {
 			return ErrUnauthenticated
+		}
+		if s.cfg.SyncDirectoryGroups != nil {
+			if err := s.cfg.SyncDirectoryGroups(ctx, user, identity.Groups); err != nil {
+				return ErrLoginFailed
+			}
 		}
 		csrf := make([]byte, secretBytes)
 		rand.Read(csrf)

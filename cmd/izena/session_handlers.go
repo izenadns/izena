@@ -16,7 +16,7 @@ func (h apiHandler) GetSession(ctx context.Context, _ api.GetSessionRequestObjec
 		return nil, session.ErrUnauthenticated
 	}
 	passwordPolicy := passwordPolicyResponse(h.passwordPolicy)
-	provider := api.IdentityProviderKind(browser.User.IdentityProviderKind)
+	provider := api.IdentityProviderKind(browser.User.IdentityProvider)
 	enabledProviders := make([]api.IdentityProviderKind, 0, 3)
 	for _, kind := range h.users.EnabledProviderKinds() {
 		enabledProviders = append(enabledProviders, api.IdentityProviderKind(kind))

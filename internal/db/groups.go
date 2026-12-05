@@ -15,11 +15,13 @@ var (
 )
 
 type GroupRecord struct {
-	ID          uuid.UUID
-	Name        string
-	Description string
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
+	ID                uuid.UUID
+	Name              string
+	Description       string
+	DirectoryProvider string
+	DirectoryGroup    string
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
 }
 
 type groupRow struct {
@@ -72,6 +74,36 @@ func (p *Pool) ListGroups(ctx context.Context, search string, limit, offset int)
 		return GroupPage{}, queryError("list groups", err)
 	}
 	return GroupPage{Items: items, Total: total}, nil
+}
+
+// DirectoryGroupIDs matches memberships against administrator-created group mappings.
+func (p *Pool) DirectoryGroupIDs(ctx context.Context, provider string, memberships []string) ([]uuid.UUID, error) {
+	if provider == "" || len(memberships) == 0 {
+		return nil, nil
+	}
+	queries, err := p.queries(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var ids []uuid.UUID
+	err = queries.NewSelect().Model((*groupRow)(nil)).Column("id").
+		Where("directory_provider = ? AND directory_group IN (?)", provider, bun.List(memberships)).Scan(ctx, &ids)
+	return ids, queryError("match directory groups", err)
+}
+
+// DirectoryGroupsWithoutSources resolves mappings that can no longer be refreshed.
+func (p *Pool) DirectoryGroupsWithoutSources(ctx context.Context, providers []string) ([]uuid.UUID, error) {
+	queries, err := p.queries(ctx)
+	if err != nil {
+		return nil, err
+	}
+	query := queries.NewSelect().Model((*groupRow)(nil)).Column("id").Where("directory_provider <> ''")
+	if len(providers) > 0 {
+		query.Where("directory_provider NOT IN (?)", bun.List(providers))
+	}
+	var ids []uuid.UUID
+	err = query.Scan(ctx, &ids)
+	return ids, queryError("find groups without directory sources", err)
 }
 
 func (p *Pool) UpdateGroup(ctx context.Context, record GroupRecord) (GroupRecord, error) {

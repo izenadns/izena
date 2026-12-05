@@ -50,25 +50,28 @@ func (a *RelationshipAdapter) walkResourceGrants(ctx context.Context, resource R
 // EnsureEnvironmentOwnerRetained checks removal of one direct owner grant.
 // Callers hold the mutation lock through the grant change.
 func (a *RelationshipAdapter) EnsureEnvironmentOwnerRetained(ctx context.Context, principal Principal, environmentID uuid.UUID) error {
-	active, err := a.hasEligiblePrincipal(ctx, []Principal{principal}, Principal{}, false, nil)
+	if principal.Kind == PrincipalGroup {
+		return nil
+	}
+	active, err := a.activity.PrincipalEligibleForRetention(ctx, principal)
 	if err != nil || !active {
 		return err
 	}
-	return a.requireEnvironmentOwner(ctx, environmentID, principal, false)
+	return a.requireEnvironmentOwner(ctx, environmentID, principal)
 }
 
 // CheckEnvironmentOwnersAfterRemoval checks the live environments resolved by
 // the caller from the affected owner relationships, under the mutation lock.
 func (a *RelationshipAdapter) CheckEnvironmentOwnersAfterRemoval(ctx context.Context, principal Principal, environments []uuid.UUID) error {
 	for _, environmentID := range environments {
-		if err := a.requireEnvironmentOwner(ctx, environmentID, principal, true); err != nil {
+		if err := a.requireEnvironmentOwner(ctx, environmentID, principal); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (a *RelationshipAdapter) requireEnvironmentOwner(ctx context.Context, environmentID uuid.UUID, removed Principal, removeMemberships bool) error {
+func (a *RelationshipAdapter) requireEnvironmentOwner(ctx context.Context, environmentID uuid.UUID, removed Principal) error {
 	object, err := Environment(environmentID).tupleValue()
 	if err != nil {
 		return err
@@ -77,6 +80,5 @@ func (a *RelationshipAdapter) requireEnvironmentOwner(ctx context.Context, envir
 	if err != nil {
 		return err
 	}
-	_, err = a.hasEligiblePrincipal(ctx, candidates, removed, removeMemberships, ErrLastOwner)
-	return err
+	return a.requireDirectSurvivor(ctx, candidates, removed, ErrLastOwner)
 }

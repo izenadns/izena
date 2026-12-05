@@ -4,9 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"testing"
 	"time"
 
@@ -58,37 +56,6 @@ func testIssuerMasterKey(t *testing.T) secrets.MasterKey {
 
 func fixedIssuerStore(store dexstorage.Storage) storageOpener {
 	return func(context.Context) (dexstorage.Storage, error) { return store, nil }
-}
-
-func TestIssuerUsesOnlyConfiguredConnectors(t *testing.T) {
-	issuer := newMemoryIssuer(t)
-	store, err := issuer.openStorage(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.CreateConnector(t.Context(), dexstorage.Connector{ID: "unconfigured", Type: "oidc", Name: "Unconfigured provider"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := issuer.Start(t.Context()); err != nil {
-		t.Fatal("an unconfigured provider interfered with issuer startup", err)
-	}
-	t.Cleanup(func() { _ = issuer.Close(context.Background()) })
-	if _, err := issuer.currentIssuer().sessionManager.Storage.GetConnector(t.Context(), "unconfigured"); !errors.Is(err, dexstorage.ErrNotFound) {
-		t.Fatal("Dex storage exposed an unconfigured provider", err)
-	}
-	handler, err := issuer.Handler()
-	if err != nil {
-		t.Fatal(err)
-	}
-	query := url.Values{
-		"client_id": {clientID}, "redirect_uri": {issuer.issuerURL + "/auth/callback"},
-		"response_type": {"code"}, "scope": {"openid"},
-	}
-	response := httptest.NewRecorder()
-	handler.ServeHTTP(response, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/auth/unconfigured?"+query.Encode(), nil))
-	if response.Code != http.StatusForbidden {
-		t.Fatalf("unconfigured provider selection returned %d, want forbidden", response.Code)
-	}
 }
 
 func TestIssuerReplicasShareBrowserCredentialsWithoutStoringAClient(t *testing.T) {

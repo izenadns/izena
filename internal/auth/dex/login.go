@@ -10,6 +10,7 @@ import (
 	"time"
 
 	dexconnectors "github.com/dexidp/dex/server/connectors"
+	"github.com/dexidp/dex/server/tokens"
 	dexstorage "github.com/dexidp/dex/storage"
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/db"
@@ -17,9 +18,22 @@ import (
 )
 
 // passwordLogin lets the native Dex form try the enabled password connectors.
-func (i *Runtime) passwordLogin(dex http.Handler, passwords []string) http.HandlerFunc {
+func (i *Runtime) passwordLogin(dex http.Handler, passwords []string, requireFresh bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		path, prefix := strings.CutPrefix(r.URL.Path, "/auth/")
+		authorize := r.URL.Path == "/auth"
+		if authorize || prefix && !strings.Contains(path, "/") {
+			if err := r.ParseForm(); err != nil || slices.Contains(strings.Fields(r.Form.Get("scope")), tokens.ScopeOfflineAccess) {
+				http.Error(w, "Invalid sign-in request.", http.StatusBadRequest)
+				return
+			}
+			// The browser carries the OAuth request. Require Dex's reauthentication
+			// option on entry and let Dex validate its own continuation.
+			if requireFresh && (r.Method != http.MethodGet || (!authorize || r.Form.Get("req") == "") && r.Form.Get("max_age") != "0") {
+				http.Error(w, "Sign-in requires a fresh authentication.", http.StatusBadRequest)
+				return
+			}
+		}
 		connector, suffix := strings.CutSuffix(path, "/login")
 		if r.Method != http.MethodPost || !prefix || !suffix || connector == "" || strings.Contains(connector, "/") {
 			dex.ServeHTTP(w, r)

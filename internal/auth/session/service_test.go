@@ -54,7 +54,7 @@ func (f *fakeOIDC) CurrentSession(_ context.Context, proof string, bind func(str
 	}
 	if f.native.ID == "" {
 		now := time.Now().UTC()
-		f.native = AuthoritySession{ID: "native-session", ConnectorID: f.identity.ConnectorID, AccountID: f.identity.AccountID,
+		f.native = AuthoritySession{ID: "native-session", Provider: f.identity.Provider, AccountID: f.identity.AccountID,
 			IdleExpiresAt: now.Add(time.Hour), AbsoluteExpiresAt: now.Add(12 * time.Hour)}
 	}
 	if bind != nil {
@@ -140,8 +140,8 @@ func (f *fakeStore) ResolveIdentity(context.Context, claims.Identity) (db.UserRe
 func newTestService(t *testing.T, oidc *fakeOIDC) (*Service, *fakeStore) {
 	t.Helper()
 	userID := uuid.New()
-	if oidc.identity.ConnectorID == "" {
-		oidc.identity.ConnectorID, oidc.identity.ProviderKind = "local", "local"
+	if oidc.identity.Provider == "" {
+		oidc.identity.Provider = "local"
 		oidc.identity.Issuer = "https://dex.example.test/auth"
 		oidc.identity.AccountID = cmp.Or(oidc.identity.AccountID, userID.String())
 		userID = uuid.MustParse(oidc.identity.AccountID)
@@ -180,7 +180,7 @@ func signIn(t *testing.T, service *Service) {
 }
 
 func TestCompleteLoginUsesProjectedFederatedIdentity(t *testing.T) {
-	oidc := &fakeOIDC{identity: claims.Identity{Issuer: "https://izena.example/auth", ConnectorID: "corporate", ProviderKind: "oidc", AccountID: "not-a-uuid"}}
+	oidc := &fakeOIDC{identity: claims.Identity{Issuer: "https://izena.example/auth", Provider: "oidc", AccountID: "not-a-uuid"}}
 	service, store := newTestService(t, oidc)
 	signIn(t, service)
 	stored := store.sessions[oidc.native.ID]
@@ -194,12 +194,12 @@ func TestCompleteLoginUsesProjectedFederatedIdentity(t *testing.T) {
 
 func TestCompleteLoginRequiresTheSameConnectorAccount(t *testing.T) {
 	for _, native := range []AuthoritySession{
-		{ID: "another-session", ConnectorID: "corporate", AccountID: "account"},
-		{ID: "native-session", ConnectorID: "directory", AccountID: "account"},
-		{ID: "native-session", ConnectorID: "corporate", AccountID: "other-account"},
+		{ID: "another-session", Provider: "oidc", AccountID: "account"},
+		{ID: "native-session", Provider: "ldap", AccountID: "account"},
+		{ID: "native-session", Provider: "oidc", AccountID: "other-account"},
 	} {
 		authority := &fakeOIDC{
-			identity: claims.Identity{ConnectorID: "corporate", AccountID: "account"},
+			identity: claims.Identity{Provider: "oidc", AccountID: "account"},
 			native:   native,
 		}
 		service, store := newTestService(t, authority)

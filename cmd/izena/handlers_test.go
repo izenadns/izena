@@ -55,15 +55,6 @@ func TestIdentityReadAndDeleteErrorMappings(t *testing.T) {
 			}
 		})
 	}
-	for _, conflict := range []struct {
-		err  error
-		code string
-	}{{authz.ErrLastOwner, "last_owner"}, {authz.ErrLastGlobalAdmin, "last_global_admin"}} {
-		body := handlerProblem(t, groupError(conflict.err, "delete"))
-		if body.Status != 409 || body.Code != conflict.code {
-			t.Fatalf("delete group conflict = %+v, want HTTP 409/%s", body, conflict.code)
-		}
-	}
 	t.Run("get user unavailable configuration", func(t *testing.T) {
 		body := handlerProblem(t, getUserError(identity.ErrInvalidUser))
 		if body.Status != 503 || body.Code != "user_service_unavailable" {

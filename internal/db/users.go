@@ -20,18 +20,17 @@ const IdentityStatusDeleting = "deleting"
 // UserRecord is the project-owned representation of an Izena user. Local
 // credentials belong to Dex.
 type UserRecord struct {
-	ID                   uuid.UUID
-	Email                string
-	NormalizedEmail      string
-	DisplayName          string
-	Status               string
-	MustChangePassword   bool
-	CreatedAt            time.Time
-	UpdatedAt            time.Time
-	DisabledAt           *time.Time
-	IdentityProvider     string
-	IdentityProviderKind string
-	UpstreamKey          []byte `json:"-"` // Digest of the bound external identity, if present.
+	ID                 uuid.UUID
+	Email              string
+	NormalizedEmail    string
+	DisplayName        string
+	Status             string
+	MustChangePassword bool
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
+	DisabledAt         *time.Time
+	IdentityProvider   string
+	UpstreamKey        []byte `json:"-"` // Digest of the bound external identity, if present.
 }
 
 type userRow struct {
@@ -83,31 +82,20 @@ func (p *Pool) createUser(ctx context.Context, user UserRecord, upstreamKey []by
 	}
 	err = dbConn.NewInsert().Model(&userRow{UserRecord: user}).
 		Value("created_at", "?", now).Value("updated_at", "?", now).
-		Value("identity_provider", "?", bun.NullZero(user.IdentityProvider)).
 		Returning("?Columns").Scan(ctx, &user)
 	return recordResult("create user", user, err, ErrUserNotFound, ErrUserConflict)
 }
 
 // CreateExternalIdentityReservation runs under the shared membership mutation lock.
-func (p *Pool) CreateExternalIdentityReservation(ctx context.Context, user UserRecord, connectorIDs []string) (UserRecord, error) {
-	if user.ID == uuid.Nil || user.NormalizedEmail == "" || len(connectorIDs) == 0 || user.IdentityProvider != "" || (user.IdentityProviderKind != "oidc" && user.IdentityProviderKind != "ldap") {
+func (p *Pool) CreateExternalIdentityReservation(ctx context.Context, user UserRecord) (UserRecord, error) {
+	if user.ID == uuid.Nil || user.NormalizedEmail == "" || (user.IdentityProvider != "oidc" && user.IdentityProvider != "ldap") {
 		return UserRecord{}, ErrUserConflict
-	}
-	seen := make(map[string]struct{}, len(connectorIDs))
-	for _, connectorID := range connectorIDs {
-		if connectorID == "" {
-			return UserRecord{}, ErrUserConflict
-		}
-		if _, exists := seen[connectorID]; exists {
-			return UserRecord{}, ErrUserConflict
-		}
-		seen[connectorID] = struct{}{}
 	}
 	queries, err := p.queries(ctx)
 	if err != nil {
 		return UserRecord{}, err
 	}
-	exists, err := externalUserExists(ctx, queries, connectorIDs, user.NormalizedEmail, "")
+	exists, err := externalUserExists(ctx, queries, user.IdentityProvider, user.NormalizedEmail)
 	if err != nil {
 		return UserRecord{}, err
 	}

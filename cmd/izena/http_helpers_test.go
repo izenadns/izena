@@ -37,7 +37,7 @@ func newSessionTestUsers(t *testing.T, locker locking.Locker) *identity.UserServ
 		struct{ identity.SystemAuthorizer }{},
 		struct{ identity.UserRelationships }{},
 		struct{ identity.UserCredentialRevoker }{},
-		[]identity.Provider{{ID: "local", Kind: "local"}},
+		[]string{"local"},
 		locker,
 	)
 	if err != nil {

@@ -65,13 +65,13 @@ type Bootstrapper struct {
 	config         config.BootstrapConfig
 	password       []byte
 	machineSecret  []byte
-	providers      []Provider
+	providers      []string
 	startupTimeout time.Duration
 	mu             sync.Mutex
 }
 
 // NewBootstrapper bounds provisioning and the shared lock by startupTimeout.
-func NewBootstrapper(store bootstrapStore, authority bootstrapAuthority, relationships RelationshipProvisioner, bootstrapConfig config.BootstrapConfig, password, machineSecret []byte, startupTimeout time.Duration, providers []Provider) (*Bootstrapper, error) {
+func NewBootstrapper(store bootstrapStore, authority bootstrapAuthority, relationships RelationshipProvisioner, bootstrapConfig config.BootstrapConfig, password, machineSecret []byte, startupTimeout time.Duration, providers []string) (*Bootstrapper, error) {
 	if store == nil || authority == nil || relationships == nil {
 		return nil, ErrBootstrapFailed
 	}
@@ -140,7 +140,7 @@ func (b *Bootstrapper) runLocked(ctx context.Context) error {
 		return ErrBootstrapCompletion
 	}
 	if !completed {
-		if b.config.AdminEmail != "" && b.config.ServiceAccountName == "" && !providerEnabled(b.providers, "local") {
+		if b.config.AdminEmail != "" && b.config.ServiceAccountName == "" && !slices.Contains(b.providers, "local") {
 			return fmt.Errorf("%w: enable local sign-in or configure a bootstrap service account", ErrBootstrapRequired)
 		}
 		if b.config.AdminEmail != "" {
@@ -253,7 +253,7 @@ func (b *Bootstrapper) ensureBootstrapUser(ctx context.Context, id uuid.UUID) (d
 	normalizedEmail := normalizeEmail(b.config.AdminEmail)
 	user, err := b.store.UserByID(ctx, id)
 	if errors.Is(err, db.ErrUserNotFound) {
-		user, err = b.store.CreateUser(ctx, db.UserRecord{ID: id, Email: b.config.AdminEmail, NormalizedEmail: normalizedEmail, DisplayName: b.config.AdminDisplayName, Status: "disabled", MustChangePassword: true, IdentityProvider: "local", IdentityProviderKind: "local"})
+		user, err = b.store.CreateUser(ctx, db.UserRecord{ID: id, Email: b.config.AdminEmail, NormalizedEmail: normalizedEmail, DisplayName: b.config.AdminDisplayName, Status: "disabled", MustChangePassword: true, IdentityProvider: "local"})
 	}
 	if err != nil {
 		return db.UserRecord{}, bootstrapFailure(ctx, "create administrator", err)

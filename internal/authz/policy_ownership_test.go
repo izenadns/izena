@@ -17,7 +17,7 @@ func TestModelGrantsGlobalAdministratorsResourceAccess(t *testing.T) {
 		t.Fatal(err)
 	}
 	group := Group(uuid.New())
-	if err := adapter.replaceTestGroupMembers(ctx, group.ID, activeGroupMembers(member)); err != nil {
+	if err := adapter.ReplaceGroupMembers(ctx, group.ID, activeGroupMembers(member)); err != nil {
 		t.Fatal(err)
 	}
 	if err := adapter.EnsureGlobalAdministrator(ctx, group); err != nil {
@@ -52,7 +52,7 @@ func TestEnvironmentDiscoveryUsesModelAndCredentialScope(t *testing.T) {
 	adapter := newTestAdapter(t, activeTestPrincipals{})
 	ctx := t.Context()
 	user, group := User(testID("catalog-reader")), Group(uuid.New())
-	if err := adapter.replaceTestGroupMembers(ctx, group.ID, activeGroupMembers(user)); err != nil {
+	if err := adapter.ReplaceGroupMembers(ctx, group.ID, activeGroupMembers(user)); err != nil {
 		t.Fatal(err)
 	}
 	catalog := make([]uuid.UUID, 1001)
@@ -66,7 +66,7 @@ func TestEnvironmentDiscoveryUsesModelAndCredentialScope(t *testing.T) {
 	if err != nil || len(paths) != 1001 {
 		t.Fatalf("inherited discovery = %d environments, %v; want all 1001", len(paths), err)
 	}
-	if err := adapter.replaceTestGroupMembers(ctx, group.ID, nil); err != nil {
+	if err := adapter.ReplaceGroupMembers(ctx, group.ID, nil); err != nil {
 		t.Fatal(err)
 	}
 	paths, err = adapter.ListEnvironmentPaths(ctx, user, uuid.Nil)
@@ -100,7 +100,7 @@ func TestEnvironmentDiscoveryUsesModelAndCredentialScope(t *testing.T) {
 	if paths, err := adapter.ListEnvironmentPaths(admitTestCredential(t, ctx, credential, grants), credential, uuid.Nil); err != nil || paths == nil || len(paths) != 0 {
 		t.Fatalf("revoked administrator still discovers environments: %v, %v", paths, err)
 	}
-	if err := adapter.replaceTestGroupMembers(ctx, group.ID, activeGroupMembers(user)); err != nil {
+	if err := adapter.ReplaceGroupMembers(ctx, group.ID, activeGroupMembers(user)); err != nil {
 		t.Fatal(err)
 	}
 	grants = grants[:1]

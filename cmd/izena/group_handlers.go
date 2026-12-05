@@ -30,7 +30,11 @@ func (h apiHandler) ListGroups(ctx context.Context, request api.ListGroupsReques
 	for _, item := range page.Items {
 		items = append(items, groupResponse(item))
 	}
-	return api.ListGroups200JSONResponse(api.GroupPage{Items: items, Total: page.Total, Limit: int32(page.Limit), Offset: int32(page.Offset)}), nil //nolint:gosec // service bounds pagination
+	providers := make([]api.DirectoryGroupProvider, 0, len(page.DirectoryProviders))
+	for _, provider := range page.DirectoryProviders {
+		providers = append(providers, api.DirectoryGroupProvider(provider))
+	}
+	return api.ListGroups200JSONResponse(api.GroupPage{Items: items, Total: page.Total, Limit: int32(page.Limit), Offset: int32(page.Offset), DirectoryProviders: &providers}), nil //nolint:gosec // service bounds pagination
 }
 
 func (h apiHandler) CreateGroup(ctx context.Context, request api.CreateGroupRequestObject) (api.CreateGroupResponseObject, error) {
@@ -42,8 +46,15 @@ func (h apiHandler) CreateGroup(ctx context.Context, request api.CreateGroupRequ
 	if request.Body.Description != nil {
 		description = *request.Body.Description
 	}
-	value, err := h.groups.Create(ctx, actor, request.Body.Name, description)
+	var source *group.DirectorySource
+	if provided := request.Body.DirectorySource; provided != nil {
+		source = &group.DirectorySource{Provider: string(provided.Provider), Group: provided.Group}
+	}
+	value, err := h.groups.Create(ctx, actor, request.Body.Name, description, source)
 	if err != nil {
+		if source != nil && errors.Is(err, group.ErrConflict) {
+			return nil, problemError(409, "group_exists", "A group with that name or directory source already exists")
+		}
 		return nil, groupError(err, "create")
 	}
 	return api.CreateGroup201JSONResponse(groupResponse(value)), nil
@@ -104,7 +115,11 @@ func (h apiHandler) ReplaceGroupMembers(ctx context.Context, request api.Replace
 }
 
 func groupResponse(value group.Group) api.Group {
-	return api.Group{Id: value.ID, Name: value.Name, Description: value.Description, MemberIds: value.MemberIDs, CreatedAt: value.CreatedAt, UpdatedAt: value.UpdatedAt}
+	result := api.Group{Id: value.ID, Name: value.Name, Description: value.Description, MemberIds: value.MemberIDs, CreatedAt: value.CreatedAt, UpdatedAt: value.UpdatedAt}
+	if value.DirectoryProvider != "" {
+		result.DirectorySource = &api.DirectoryGroupSource{Provider: api.DirectoryGroupProvider(value.DirectoryProvider), Group: value.DirectoryGroup}
+	}
+	return result
 }
 
 func groupError(err error, operation string) error {
@@ -122,6 +137,8 @@ func groupError(err error, operation string) error {
 		return problemError(400, "invalid_group", "The group request is invalid")
 	case operation == "replace_members" && errors.Is(err, authz.ErrDisabledGroupMember):
 		return problemError(409, "disabled_member", "A disabled user cannot be added to a group")
+	case operation == "replace_members" && errors.Is(err, group.ErrDirectoryManaged):
+		return problemError(409, "directory_managed_group", "Membership is managed by the group's identity provider")
 	case operation == "replace_members" && errors.Is(err, group.ErrInvalid):
 		return problemError(400, "invalid_group_members", "The group member request is invalid")
 	}
@@ -135,9 +152,7 @@ func groupError(err error, operation string) error {
 	case "create", "update":
 		return preserveSessionError(err, problemError(503, code, detail))
 	case "replace_members":
-		return retentionRemovalError(err, preserveSessionError(err, problemError(503, code, detail)))
-	case "delete":
-		return retentionRemovalError(err, operationFallbackError(err, code, detail))
+		return preserveSessionError(err, problemError(503, code, detail))
 	default:
 		return operationFallbackError(err, code, detail)
 	}

@@ -105,13 +105,13 @@ func (p *Pool) SessionBinding(ctx context.Context, id string, flowHash []byte) (
 	err := p.scanBound(ctx, `
 		select session.csrf_secret, session.dex_session_id, session.browser_flow_hash,
 			owner.id, owner.email, owner.display_name, owner.status, owner.must_change_password,
-			coalesce(owner.identity_provider, ''), owner.identity_provider_kind
+			owner.identity_provider
 		from sessions as session
 		join users as owner on owner.id = session.user_id and owner.status = 'active'
 		where `+lookup, args,
 		&binding.CSRFSecret, &binding.DexSessionID, &binding.BrowserFlowHash,
 		&user.ID, &user.Email, &user.DisplayName, &user.Status, &user.MustChangePassword,
-		&user.IdentityProvider, &user.IdentityProviderKind)
+		&user.IdentityProvider)
 	if errors.Is(err, sql.ErrNoRows) {
 		return SessionBinding{}, UserRecord{}, ErrSessionNotFound
 	}

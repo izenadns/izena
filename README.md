@@ -16,7 +16,7 @@ only offer what that connector reports for a connection.
 - Environments that hold DNS connections and bound access
 - Bundled DNS connectors; credentials are encrypted and write-only after save
 - Local users, plus optional OIDC and LDAP sign-in through Dex
-- Local groups for shared grants
+- Local groups, and directory groups mapped from OIDC or LDAP at sign-in
 - Role grants, service accounts, and personal API tokens
 - Audit events that keep names and IDs after resources are renamed or deleted
 - PostgreSQL or SQLite for application state (one Izena process per SQLite
@@ -88,49 +88,51 @@ variables after the first successful start.
 ### Identity providers
 
 Local passwords are enabled by default. Point
-`IZENA_IDENTITY_PROVIDERS_FILE` at a JSON manifest of OIDC and/or LDAP
-connectors. Keep secrets in separate absolute paths referenced from that JSON.
-`IZENA_AUTH_METHOD_ORDER` lists password sources as `local` and/or `ldap`
-(default `local,ldap`). OIDC stays available when configured.
+`IZENA_IDENTITY_PROVIDERS_FILE` at a JSON file with optional top-level `oidc`
+and `ldap` objects (at most one of each). Keep secrets in separate absolute
+paths referenced from that JSON. `IZENA_AUTH_METHOD_ORDER` lists password
+sources as `local` and/or `ldap` (default `local,ldap`). OIDC stays available
+when configured.
 
 ```json
 {
-  "providers": [
-    {
-      "id": "corporate",
-      "name": "Corporate identity",
-      "type": "oidc",
-      "oidc": {
-        "issuer": "https://identity.example.test/tenant",
-        "client_id": "izena",
-        "client_secret_file": "/run/izena/oidc-client-secret",
-        "scopes": ["profile", "email"]
-      }
+  "oidc": {
+    "issuer": "https://identity.example.test/tenant",
+    "client_id": "izena",
+    "client_secret_file": "/run/izena/oidc-client-secret",
+    "scopes": ["profile", "email", "groups"],
+    "groups_claim": "groups"
+  },
+  "ldap": {
+    "host": "ldap.example.test:636",
+    "bind_dn": "cn=izena,dc=example,dc=test",
+    "bind_password_file": "/run/izena/ldap-bind-password",
+    "user_search": {
+      "base_dn": "ou=people,dc=example,dc=test",
+      "id_attr": "entryUUID",
+      "email_attr": "mail",
+      "name_attr": "cn"
     },
-    {
-      "id": "directory",
-      "name": "Corporate directory",
-      "type": "ldap",
-      "ldap": {
-        "host": "ldap.example.test:636",
-        "bind_dn": "cn=izena,dc=example,dc=test",
-        "bind_password_file": "/run/izena/ldap-bind-password",
-        "user_search": {
-          "base_dn": "ou=people,dc=example,dc=test",
-          "id_attr": "entryUUID",
-          "email_attr": "mail",
-          "name_attr": "cn"
-        }
-      }
+    "group_search": {
+      "base_dn": "ou=groups,dc=example,dc=test",
+      "filter": "(objectClass=groupOfNames)",
+      "name_attr": "cn",
+      "user_matchers": [{ "user_attr": "DN", "group_attr": "member" }]
     }
-  ]
+  }
 }
 ```
 
 OIDC needs HTTPS, verified email, and PKCE. The redirect URI is
 `IZENA_PUBLIC_URL` + `/callback`. LDAP uses LDAPS by default, or StartTLS when
-`start_tls` is true. Sign-in through OIDC or LDAP does not grant access by
-itself; assign roles in Izena after the account exists.
+`start_tls` is true.
+
+Sign-in through OIDC or LDAP does not grant access by itself. Create Izena
+groups (local, OIDC, or LDAP) and assign roles there. For directory groups, set
+`groups_claim` (OIDC) or `group_search` (LDAP), then create a matching group
+under Identities. Membership updates when the user signs in. Keep at least one
+direct global administrator and one direct environment owner; group grants do
+not count toward those minimums.
 
 ## Develop
 

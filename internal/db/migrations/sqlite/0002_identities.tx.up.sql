@@ -8,16 +8,10 @@ create table users (
     created_at timestamp not null,
     updated_at timestamp not null,
     disabled_at timestamp,
-    identity_provider text default 'local',
-    identity_provider_kind text not null,
+    identity_provider text not null,
     upstream_key blob check (length(upstream_key) = 32),
     constraint users_status_check check (status in ('active', 'disabled', 'deleting')),
-    constraint users_identity_provider_check check (
-        (identity_provider is not null and length(identity_provider) between 1 and 2048)
-        or (identity_provider is null and identity_provider_kind in ('oidc', 'ldap')
-            and length(normalized_email) between 3 and 320)
-    ),
-    constraint users_identity_provider_kind_check check (identity_provider_kind in ('local', 'oidc', 'ldap'))
+    constraint users_identity_provider_check check (identity_provider in ('local', 'oidc', 'ldap'))
 );
 
 create unique index users_upstream_key_key on users (upstream_key);
@@ -26,7 +20,7 @@ create unique index users_local_normalized_email_key
     on users (normalized_email) WHERE identity_provider = 'local';
 
 create unique index users_pending_provider_email_key
-    on users (identity_provider_kind, normalized_email) WHERE identity_provider is null;
+    on users (identity_provider, normalized_email) WHERE identity_provider <> 'local' and upstream_key is null;
 
 create table service_accounts (
     id uuid_text primary key not null,
@@ -46,8 +40,15 @@ create table groups (
     id uuid_text primary key not null,
     name text not null,
     description text not null default '',
+    directory_provider text not null default '',
+    directory_group text not null default '',
     created_at timestamp not null,
-    updated_at timestamp not null
+    updated_at timestamp not null,
+    constraint groups_directory_source_check check (directory_provider in ('', 'oidc', 'ldap') and (directory_provider = '') = (directory_group = ''))
 );
 
 create unique index groups_name_key on groups (name);
+
+create unique index groups_directory_source_key
+    on groups (directory_provider, directory_group)
+    where directory_provider <> '';

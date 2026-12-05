@@ -147,8 +147,8 @@ func (i *Runtime) closeIssuer(current *runningIssuer) error {
 	}
 	current.stop()
 	if current.server != nil {
-		for _, provider := range i.providers.Providers {
-			cached, _ := current.server.Connectors().Cached(provider.ID)
+		for _, provider := range []string{"oidc", "ldap"} {
+			cached, _ := current.server.Connectors().Cached(provider)
 			if closer, ok := cached.Connector.(io.Closer); ok {
 				_ = closer.Close()
 			}

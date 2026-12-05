@@ -194,6 +194,17 @@ export interface PasswordResetRequest {
   password: string;
 }
 
+export type DirectoryGroupProvider = 'oidc' | 'ldap';
+export interface DirectoryGroupSource {
+  provider: DirectoryGroupProvider;
+  /**
+     * Exact membership value reported by the provider. Limited to 2,048 UTF-8 bytes and excludes control characters.
+     * @minLength 1
+     * @maxLength 2048
+     */
+  group: string;
+}
+
 export interface Group {
   id: string;
   /**
@@ -203,8 +214,8 @@ export interface Group {
   name: string;
   /** @maxLength 1000 */
   description: string;
-  /** @maxItems 1000 */
   member_ids: string[];
+  directory_source?: DirectoryGroupSource;
   created_at: string;
   updated_at: string;
 }
@@ -220,6 +231,7 @@ export interface GroupPage {
   limit: number;
   /** @minimum 0 */
   offset: number;
+  directory_providers?: DirectoryGroupProvider[];
 }
 
 export interface GroupCreateRequest {
@@ -234,6 +246,7 @@ export interface GroupCreateRequest {
      * @pattern ^[^\x00]*$
      */
   description?: string;
+  directory_source?: DirectoryGroupSource;
 }
 
 export interface GroupPatch {
@@ -3921,6 +3934,9 @@ export const getCreateGroupUrl = () => {
   return `/api/v1/groups`
 }
 
+/**
+ * Create a local group or link a group to an exact membership value from a configured identity provider. The source is set at creation.
+ */
 export const createGroup = async (groupCreateRequest: GroupCreateRequest, options?: Parameters<typeof apiFetch>[1]): Promise<Group> => {
 
     const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
@@ -3984,7 +4000,8 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type CreateGroupMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ConflictResponse | ServiceUnavailableResponse>
     export type CreateGroupMutationVariables = {data: GroupCreateRequest}
 
-    export const useCreateGroup = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ConflictResponse | ServiceUnavailableResponse>,
+    /** Create a local group or link a group to an exact membership value from a configured identity provider. The source is set at creation. */
+export const useCreateGroup = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ConflictResponse | ServiceUnavailableResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof createGroup>>, TError,CreateGroupMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof createGroup>>,
@@ -4200,7 +4217,7 @@ export const deleteGroup = async (groupId: string, options?: Parameters<typeof a
 
 export const getDeleteGroupMutationKey = () => ['deleteGroup'] as const;
 
-export const getDeleteGroupMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ServiceUnavailableResponse>,
+export const getDeleteGroupMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof deleteGroup>>, TError,DeleteGroupMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof deleteGroup>>, TError,DeleteGroupMutationVariables, TContext> => {
 
@@ -4229,11 +4246,11 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type DeleteGroupMutationResult = NonNullable<Awaited<ReturnType<typeof deleteGroup>>>
 
-    export type DeleteGroupMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ServiceUnavailableResponse>
+    export type DeleteGroupMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>
     export type DeleteGroupMutationVariables = {groupId: string}
 
     /** Remove the group and its grants. If cleanup fails, retry deletion; removed grants are not restored. */
-export const useDeleteGroup = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ServiceUnavailableResponse>,
+export const useDeleteGroup = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof deleteGroup>>, TError,DeleteGroupMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof deleteGroup>>,
@@ -4346,6 +4363,9 @@ export const getReplaceGroupMembersUrl = (groupId: string,) => {
   return `/api/v1/groups/${encodeURIComponent(String(groupId))}/members`
 }
 
+/**
+ * Replace a local group's members. Membership in linked directory groups is resolved at sign-in.
+ */
 export const replaceGroupMembers = async (groupId: string,
     groupMembersReplaceRequest: GroupMembersReplaceRequest, options?: Parameters<typeof apiFetch>[1]): Promise<Group> => {
 
@@ -4378,7 +4398,7 @@ return apiFetch<Group>(getReplaceGroupMembersUrl(groupId),
 
 export const getReplaceGroupMembersMutationKey = () => ['replaceGroupMembers'] as const;
 
-export const getReplaceGroupMembersMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ServiceUnavailableResponse>,
+export const getReplaceGroupMembersMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | Problem | ServiceUnavailableResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof replaceGroupMembers>>, TError,ReplaceGroupMembersMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof replaceGroupMembers>>, TError,ReplaceGroupMembersMutationVariables, TContext> => {
 
@@ -4407,10 +4427,11 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type ReplaceGroupMembersMutationResult = NonNullable<Awaited<ReturnType<typeof replaceGroupMembers>>>
     export type ReplaceGroupMembersMutationBody = GroupMembersReplaceRequest
-    export type ReplaceGroupMembersMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ServiceUnavailableResponse>
+    export type ReplaceGroupMembersMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | Problem | ServiceUnavailableResponse>
     export type ReplaceGroupMembersMutationVariables = {groupId: string;data: GroupMembersReplaceRequest}
 
-    export const useReplaceGroupMembers = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ServiceUnavailableResponse>,
+    /** Replace a local group's members. Membership in linked directory groups is resolved at sign-in. */
+export const useReplaceGroupMembers = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | Problem | ServiceUnavailableResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof replaceGroupMembers>>, TError,ReplaceGroupMembersMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof replaceGroupMembers>>,

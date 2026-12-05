@@ -76,7 +76,7 @@ func newMachineBootstrapper(t *testing.T, withUser bool) (*Bootstrapper, *bootst
 		password = []byte(rand.Text())
 	}
 	bootstrap, err := NewBootstrapper(store, bootstrapTestAuthority{&bootstrapPasswords{}, machines}, &bootstrapRelationships{}, configuration,
-		password, []byte(rand.Text()+rand.Text()), time.Minute, []Provider{{ID: "local", Kind: "local"}})
+		password, []byte(rand.Text()+rand.Text()), time.Minute, []string{"local"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +92,7 @@ func TestBootstrapperCreatesServiceAccountAndOptionalUser(t *testing.T) {
 			withUser := scenario.withUser
 			bootstrap, store := newMachineBootstrapper(t, withUser)
 			if !withUser {
-				bootstrap.providers = []Provider{{ID: "corporate", Kind: "oidc"}}
+				bootstrap.providers = []string{"oidc"}
 			}
 			if err := bootstrap.Start(t.Context()); err != nil {
 				t.Fatal(err)

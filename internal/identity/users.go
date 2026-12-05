@@ -35,8 +35,6 @@ type UserCredentialRevoker interface {
 	DeleteUserCredentials(context.Context, db.UserRecord) error
 }
 
-type Provider struct{ ID, Kind string }
-
 type UserPage struct {
 	Items  []db.UserRecord
 	Total  int64
@@ -52,11 +50,11 @@ type UserService struct {
 	authorizer    SystemAuthorizer
 	relationships UserRelationships
 	revoker       UserCredentialRevoker
-	providers     []Provider
+	providers     []string
 	locker        locking.Locker
 }
 
-func NewUserService(users Repository, passwords PasswordManager, authorizer SystemAuthorizer, relationships UserRelationships, revoker UserCredentialRevoker, providers []Provider, locker locking.Locker) (*UserService, error) {
+func NewUserService(users Repository, passwords PasswordManager, authorizer SystemAuthorizer, relationships UserRelationships, revoker UserCredentialRevoker, providers []string, locker locking.Locker) (*UserService, error) {
 	if users == nil || passwords == nil || authorizer == nil || relationships == nil || revoker == nil || locker == nil {
 		return nil, ErrInvalidUser
 	}
@@ -67,17 +65,14 @@ func NewUserService(users Repository, passwords PasswordManager, authorizer Syst
 }
 
 func (s *UserService) EnabledProviderKinds() []string {
-	result := make([]string, 0, 3)
-	for _, kind := range []string{"local", "oidc", "ldap"} {
-		if providerEnabled(s.providers, kind) {
-			result = append(result, kind)
-		}
-	}
-	return result
+	providers := []string{"local", "oidc", "ldap"}
+	return slices.DeleteFunc(providers, func(provider string) bool {
+		return !slices.Contains(s.providers, provider)
+	})
 }
 
 func (s *UserService) CreateWithProvider(ctx context.Context, actor authz.Principal, email, displayName, kind string, password []byte) (db.UserRecord, error) {
-	if kind == "local" && !providerEnabled(s.providers, "local") {
+	if kind == "local" && !slices.Contains(s.providers, "local") {
 		return db.UserRecord{}, ErrProviderUnavailable
 	}
 	var result db.UserRecord
@@ -99,14 +94,7 @@ func (s *UserService) createWithProviderLocked(ctx context.Context, actor authz.
 	if kind != "oidc" && kind != "ldap" || len(password) != 0 {
 		return db.UserRecord{}, ErrInvalidUserInput
 	}
-	connectorIDs := make([]string, 0, len(s.providers))
-	for _, provider := range s.providers {
-		if provider.Kind != kind {
-			continue
-		}
-		connectorIDs = append(connectorIDs, provider.ID)
-	}
-	if len(connectorIDs) == 0 {
+	if !slices.Contains(s.providers, kind) {
 		return db.UserRecord{}, ErrProviderUnavailable
 	}
 	normalizedEmail, err := validateUserFields(email, displayName)
@@ -115,13 +103,7 @@ func (s *UserService) createWithProviderLocked(ctx context.Context, actor authz.
 	}
 	return s.users.CreateExternalIdentityReservation(ctx, db.UserRecord{
 		ID: uuid.New(), Email: email, NormalizedEmail: normalizedEmail,
-		DisplayName: displayName, Status: "active", IdentityProviderKind: kind,
-	}, connectorIDs)
-}
-
-func providerEnabled(providers []Provider, kind string) bool {
-	return slices.ContainsFunc(providers, func(provider Provider) bool {
-		return provider.Kind == kind
+		DisplayName: displayName, Status: "active", IdentityProvider: kind,
 	})
 }
 
@@ -164,7 +146,7 @@ func (s *UserService) createLocalUser(ctx context.Context, email, displayName st
 	requested := db.UserRecord{
 		ID: uuid.New(), Email: email, NormalizedEmail: normalizedEmail,
 		DisplayName: displayName, Status: "disabled", MustChangePassword: true,
-		IdentityProvider: "local", IdentityProviderKind: "local",
+		IdentityProvider: "local",
 	}
 	created, err := s.users.CreateUser(ctx, requested)
 	if err != nil {

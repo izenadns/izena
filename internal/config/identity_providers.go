@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/url"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,40 +16,21 @@ import (
 
 // IdentityProvidersConfig configures the embedded Dex connectors.
 type IdentityProvidersConfig struct {
-	Providers           []IdentityProvider `json:"providers"`
-	PasswordMethodOrder []string           `json:"-"`
+	OIDC                *OIDCProvider `json:"oidc,omitempty"`
+	LDAP                *LDAPProvider `json:"ldap,omitempty"`
+	PasswordMethodOrder []string      `json:"-"`
 }
 
 func (c IdentityProvidersConfig) validateStructure(allowLoopback bool) error {
-	if len(c.Providers) > 16 {
-		return configError(EnvIdentityProvidersFile, ErrInvalid)
-	}
 	if !validPasswordMethodOrder(c.PasswordMethodOrder) {
 		return configError(EnvAuthMethodOrder, ErrInvalid)
 	}
-	if c.PasswordMethodOrder != nil && len(c.PasswordMethodOrder) == 0 && !c.hasProviderType("oidc") {
+	if c.PasswordMethodOrder != nil && len(c.PasswordMethodOrder) == 0 && c.OIDC == nil ||
+		slices.Contains(c.PasswordMethodOrder, "ldap") && c.LDAP == nil {
 		return configError(EnvAuthMethodOrder, ErrConflict)
 	}
-	if c.PasswordMethodOrder != nil && slices.Contains(c.PasswordMethodOrder, "ldap") && !c.hasProviderType("ldap") {
-		return configError(EnvAuthMethodOrder, ErrConflict)
-	}
-	seen := make(map[string]bool)
-	oidcCount := 0
-	for _, p := range c.Providers {
-		if !providerID.MatchString(p.ID) || reservedProviderID(p.ID) || seen[p.ID] || !providerText(p.Name, 200) {
-			return configError(EnvIdentityProvidersFile, ErrInvalid)
-		}
-		seen[p.ID] = true
-		if p.Type == "oidc" {
-			oidcCount++
-			if oidcCount > 1 {
-				return configError(EnvIdentityProvidersFile, ErrConflict)
-			}
-		}
-		valid := p.Type == "oidc" && p.OIDC != nil && p.LDAP == nil && validOIDCProvider(*p.OIDC, allowLoopback) || p.Type == "ldap" && p.LDAP != nil && p.OIDC == nil && validLDAPProvider(*p.LDAP)
-		if !valid {
-			return configError(EnvIdentityProvidersFile, ErrInvalid)
-		}
+	if c.OIDC != nil && !validOIDCProvider(*c.OIDC, allowLoopback) || c.LDAP != nil && !validLDAPProvider(*c.LDAP) {
+		return configError(EnvIdentityProvidersFile, ErrInvalid)
 	}
 	return nil
 }
@@ -65,31 +45,25 @@ func (c IdentityProvidersConfig) EffectivePasswordMethodOrder() []string {
 	return append([]string(nil), c.PasswordMethodOrder...)
 }
 
-type IdentityProvider struct {
-	ID   string        `json:"id"`
-	Name string        `json:"name"`
-	Type string        `json:"type"`
-	OIDC *OIDCProvider `json:"oidc,omitempty"`
-	LDAP *LDAPProvider `json:"ldap,omitempty"`
-}
-
 type OIDCProvider struct {
 	Issuer           string   `json:"issuer"`
 	ClientID         string   `json:"client_id"`
 	ClientSecretFile string   `json:"client_secret_file"`
 	RootCAFile       string   `json:"root_ca_file,omitempty"`
 	Scopes           []string `json:"scopes,omitempty"`
+	GroupsClaim      string   `json:"groups_claim,omitempty"`
 	ClientSecret     Secret   `json:"-"`
 }
 
 type LDAPProvider struct {
-	Host             string         `json:"host"`
-	StartTLS         bool           `json:"start_tls,omitempty"`
-	RootCAFile       string         `json:"root_ca_file,omitempty"`
-	BindDN           string         `json:"bind_dn"`
-	BindPasswordFile string         `json:"bind_password_file"`
-	UserSearch       LDAPUserSearch `json:"user_search"`
-	BindPassword     Secret         `json:"-"`
+	Host             string           `json:"host"`
+	StartTLS         bool             `json:"start_tls,omitempty"`
+	RootCAFile       string           `json:"root_ca_file,omitempty"`
+	BindDN           string           `json:"bind_dn"`
+	BindPasswordFile string           `json:"bind_password_file"`
+	UserSearch       LDAPUserSearch   `json:"user_search"`
+	GroupSearch      *LDAPGroupSearch `json:"group_search,omitempty"`
+	BindPassword     Secret           `json:"-"`
 }
 
 type LDAPUserSearch struct {
@@ -100,7 +74,17 @@ type LDAPUserSearch struct {
 	NameAttr  string `json:"name_attr"`
 }
 
-var providerID = regexp.MustCompile(`^[a-z][a-z0-9-]{0,63}$`)
+type LDAPGroupSearch struct {
+	BaseDN       string                 `json:"base_dn"`
+	Filter       string                 `json:"filter,omitempty"`
+	NameAttr     string                 `json:"name_attr"`
+	UserMatchers []LDAPGroupUserMatcher `json:"user_matchers"`
+}
+
+type LDAPGroupUserMatcher struct {
+	UserAttr  string `json:"user_attr"`
+	GroupAttr string `json:"group_attr"`
+}
 
 func loadIdentityProviders(get lookupEnv, read readFile, devMode bool) (IdentityProvidersConfig, error) {
 	providers := IdentityProvidersConfig{PasswordMethodOrder: loadPasswordMethodOrder(get)}
@@ -129,13 +113,14 @@ func loadIdentityProviders(get lookupEnv, read readFile, devMode bool) (Identity
 	if err := providers.validateStructure(devMode); err != nil {
 		return providers, err
 	}
-	for index := range providers.Providers {
-		provider := &providers.Providers[index]
-		if provider.Type == "oidc" {
-			provider.OIDC.ClientSecret, err = readCredential(provider.OIDC.ClientSecretFile, EnvIdentityProvidersFile, read, 1, maxSecretFileBytes)
-		} else {
-			provider.LDAP.BindPassword, err = readCredential(provider.LDAP.BindPasswordFile, EnvIdentityProvidersFile, read, 1, maxSecretFileBytes)
+	if providers.OIDC != nil {
+		providers.OIDC.ClientSecret, err = readCredential(providers.OIDC.ClientSecretFile, EnvIdentityProvidersFile, read, 1, maxSecretFileBytes)
+		if err != nil {
+			return providers, err
 		}
+	}
+	if providers.LDAP != nil && slices.Contains(providers.EffectivePasswordMethodOrder(), "ldap") {
+		providers.LDAP.BindPassword, err = readCredential(providers.LDAP.BindPasswordFile, EnvIdentityProvidersFile, read, 1, maxSecretFileBytes)
 		if err != nil {
 			return providers, err
 		}
@@ -169,19 +154,6 @@ func validPasswordMethodOrder(methods []string) bool {
 	return true
 }
 
-func (c IdentityProvidersConfig) hasProviderType(kind string) bool {
-	return slices.ContainsFunc(c.Providers, func(provider IdentityProvider) bool { return provider.Type == kind })
-}
-
-func reservedProviderID(id string) bool {
-	switch id {
-	case "local", "login", "callback", "logout":
-		return true
-	default:
-		return false
-	}
-}
-
 func providerText(value string, max int) bool {
 	return value != "" && len(value) <= max && utf8.ValidString(value) && strings.TrimSpace(value) == value && !strings.ContainsFunc(value, unicode.IsControl)
 }
@@ -197,11 +169,11 @@ func validOIDCProvider(p OIDCProvider, devMode bool) bool {
 			return false
 		}
 	}
-	if !providerText(p.ClientID, 256) || !filepath.IsAbs(p.ClientSecretFile) || p.RootCAFile != "" && !filepath.IsAbs(p.RootCAFile) || len(p.Scopes) > 16 {
+	if !providerText(p.ClientID, 256) || !filepath.IsAbs(p.ClientSecretFile) || p.RootCAFile != "" && !filepath.IsAbs(p.RootCAFile) || len(p.Scopes) > 16 || p.GroupsClaim != "" && !providerText(p.GroupsClaim, 128) {
 		return false
 	}
 	for _, scope := range p.Scopes {
-		if !providerText(scope, 128) || strings.Contains(scope, " ") {
+		if !providerText(scope, 128) || strings.Contains(scope, " ") || scope == "offline_access" {
 			return false
 		}
 	}
@@ -218,5 +190,16 @@ func validLDAPProvider(p LDAPProvider) bool {
 		return false
 	}
 	search := p.UserSearch
-	return providerText(search.BaseDN, 2048) && providerText(search.IDAttr, 128) && providerText(search.EmailAttr, 128) && providerText(search.NameAttr, 128) && (search.Filter == "" || providerText(search.Filter, 2048))
+	if !providerText(search.BaseDN, 2048) || !providerText(search.IDAttr, 128) || !providerText(search.EmailAttr, 128) || !providerText(search.NameAttr, 128) || search.Filter != "" && !providerText(search.Filter, 2048) {
+		return false
+	}
+	groups := p.GroupSearch
+	if groups == nil {
+		return true
+	}
+	return providerText(groups.BaseDN, 2048) && providerText(groups.NameAttr, 128) &&
+		(groups.Filter == "" || providerText(groups.Filter, 2048)) && len(groups.UserMatchers) > 0 &&
+		!slices.ContainsFunc(groups.UserMatchers, func(matcher LDAPGroupUserMatcher) bool {
+			return !providerText(matcher.UserAttr, 128) || !providerText(matcher.GroupAttr, 128)
+		})
 }

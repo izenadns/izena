@@ -384,6 +384,8 @@ Quick and mechanical. Hover ≈ 100ms; control border/background ≈ 120ms. Live
 
 **Sign-in.** One email/password form for local and LDAP; optional OIDC action below.
 
+**Directory groups.** Show Group source (and Directory group when applicable) on create/edit; disable after creation. Groups table Source column uses the same Local / LDAP / OIDC labels as Users.
+
 **Telemetry.** Area chart: 2px primary line, ~35%→0 area fade, 28px grid. Bars: square ends, ~2px gaps. Meters: 6px tracks. Stat blocks: label-caps over metric value. Hatch/grid textures are sparse technical backgrounds only.
 
 **Iconography.** Text-first and nearly iconless. Add an icon only when it removes ambiguity.

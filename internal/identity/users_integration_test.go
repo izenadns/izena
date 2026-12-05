@@ -94,7 +94,7 @@ func TestUserServiceUsesDatabaseAndDexStorage(t *testing.T) {
 		email := userID.String() + "@example.test"
 		_, err := p.CreateUser(t.Context(), db.UserRecord{
 			ID: userID, Email: email, NormalizedEmail: email, DisplayName: "Activation test",
-			Status: "disabled", IdentityProvider: "local", IdentityProviderKind: "local",
+			Status: "disabled", IdentityProvider: "local",
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -142,7 +142,7 @@ func TestUserServiceUsesDatabaseAndDexStorage(t *testing.T) {
 	}
 	projected, err := directory.ResolveIdentity(ctx, claims.Identity{
 		AccountID: created.ID.String(), Issuer: "https://izena.example.test/" + uniqueID.String(),
-		ConnectorID: "local", ProviderKind: "local",
+		Provider: "local",
 	})
 	if err != nil || projected.DisplayName != updated.DisplayName || projected.Email != oldEmail {
 		t.Fatalf("delayed callback undid a local profile change: %v", err)

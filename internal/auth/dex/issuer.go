@@ -25,23 +25,26 @@ func (i *Runtime) startIssuer(lockContext, serverContext context.Context, pendin
 	}
 	store := pending.store
 	providers := i.EnabledProviders()
+	if len(providers) == 0 {
+		return ErrProviderConfiguration
+	}
 	client := dexstorage.Client{
 		ID: clientID, Name: "Izena", LogoURL: clientLogoURL, Secret: i.browserClientSecret,
-		RedirectURIs: []string{i.issuerURL + "/auth/callback"},
+		RedirectURIs:      []string{i.issuerURL + "/auth/callback"},
+		AllowedConnectors: providers,
 	}
 	webOptions := make(map[string]string)
 	for _, provider := range providers {
-		client.AllowedConnectors = append(client.AllowedConnectors, provider.ID)
-		if provider.Kind == "oidc" {
-			webOptions["primary_oidc_connector_id"] = provider.ID
+		if provider == "oidc" {
+			webOptions["primary_oidc_connector_id"] = provider
 		} else {
-			pending.passwordConnectors = append(pending.passwordConnectors, provider.ID)
+			pending.passwordConnectors = append(pending.passwordConnectors, provider)
 		}
 	}
 	if len(pending.passwordConnectors) > 0 {
 		webOptions["preferred_password_id"] = pending.passwordConnectors[0]
 	}
-	providerStore, err := i.providerStorage(lockContext, store)
+	providerStore, err := i.providerStorage(lockContext, store, providers)
 	if err != nil {
 		return err
 	}
@@ -87,7 +90,7 @@ func (i *Runtime) startIssuer(lockContext, serverContext context.Context, pendin
 	pending.oidcConfig = oauth2.Config{
 		ClientID: clientID, ClientSecret: client.Secret, RedirectURL: client.RedirectURIs[0],
 		Endpoint: oauth2.Endpoint{AuthURL: issuer.AbsURL("/auth", client.AllowedConnectors[0]), TokenURL: issuer.AbsURL(dexTokenPath)},
-		Scopes:   []string{tokens.ScopeOpenID, tokens.ScopeEmail, tokens.ScopeProfile, tokens.ScopeFederatedID},
+		Scopes:   []string{tokens.ScopeOpenID, tokens.ScopeEmail, tokens.ScopeProfile, tokens.ScopeFederatedID, tokens.ScopeGroups},
 	}
 	return nil
 }
@@ -111,7 +114,7 @@ func (i *Runtime) Handler() (http.Handler, error) {
 	if current == nil {
 		return nil, ErrIssuerUnavailable
 	}
-	return i.passwordLogin(current.server, current.passwordConnectors), nil
+	return i.passwordLogin(current.server, current.passwordConnectors, len(i.DirectoryGroupProviders()) > 0), nil
 }
 
 // Dex's Ent storage requires client display metadata even when the client

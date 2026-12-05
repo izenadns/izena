@@ -14,8 +14,7 @@ import (
 // ExternalIdentity is the validated directory projection of a federated login.
 type ExternalIdentity struct {
 	UpstreamKey     [sha256.Size]byte
-	ConnectorID     string
-	ProviderKind    string
+	Provider        string
 	Email           string
 	NormalizedEmail string
 	DisplayName     string
@@ -38,7 +37,7 @@ func (p *Pool) ResolveExternalIdentity(ctx context.Context, identity ExternalIde
 	if err != nil {
 		return UserRecord{}, queryError("load verified identity", err)
 	}
-	if user.IdentityProvider != identity.ConnectorID || user.IdentityProviderKind != identity.ProviderKind {
+	if user.IdentityProvider != identity.Provider {
 		return UserRecord{}, ErrUserConflict
 	}
 	if user.Email != identity.Email || user.DisplayName != identity.DisplayName {
@@ -59,14 +58,14 @@ func (p *Pool) bindExternalUser(ctx context.Context, queries bun.IDB, identity E
 	if identity.EmailVerified {
 		var user UserRecord
 		err := p.updateExternalProfile(queries, identity).
-			Set("identity_provider = ?", identity.ConnectorID).Set("upstream_key = ?", identity.UpstreamKey[:]).
-			Where("identity_provider IS NULL AND identity_provider_kind = ? AND normalized_email = ?", identity.ProviderKind, identity.NormalizedEmail).
+			Set("upstream_key = ?", identity.UpstreamKey[:]).
+			Where("upstream_key IS NULL AND identity_provider = ? AND normalized_email = ?", identity.Provider, identity.NormalizedEmail).
 			Returning("?Columns").Scan(ctx, &user)
 		if !errors.Is(err, sql.ErrNoRows) {
 			return recordResult("bind reserved identity provider", user, err, ErrUserNotFound, ErrUserConflict)
 		}
 	}
-	exists, err := externalUserExists(ctx, queries, []string{identity.ConnectorID}, identity.NormalizedEmail, identity.ProviderKind)
+	exists, err := externalUserExists(ctx, queries, identity.Provider, identity.NormalizedEmail)
 	if err != nil {
 		return UserRecord{}, err
 	}
@@ -75,13 +74,12 @@ func (p *Pool) bindExternalUser(ctx context.Context, queries bun.IDB, identity E
 	}
 	return p.createUser(ctx, UserRecord{
 		ID: uuid.New(), Email: identity.Email, NormalizedEmail: identity.NormalizedEmail,
-		DisplayName: identity.DisplayName, Status: "active", IdentityProvider: identity.ConnectorID, IdentityProviderKind: identity.ProviderKind,
+		DisplayName: identity.DisplayName, Status: "active", IdentityProvider: identity.Provider,
 	}, identity.UpstreamKey[:])
 }
 
-func externalUserExists(ctx context.Context, queries bun.IDB, connectorIDs []string, email, pendingKind string) (bool, error) {
+func externalUserExists(ctx context.Context, queries bun.IDB, provider, email string) (bool, error) {
 	exists, err := queries.NewSelect().Model((*userRow)(nil)).
-		Where("normalized_email = ? AND (identity_provider IN (?) OR (identity_provider IS NULL AND identity_provider_kind = ?))",
-			email, bun.List(connectorIDs), pendingKind).Exists(ctx)
+		Where("identity_provider = ? AND normalized_email = ?", provider, email).Exists(ctx)
 	return exists, queryError("check existing external identity", err)
 }

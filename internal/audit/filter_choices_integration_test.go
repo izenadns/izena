@@ -55,7 +55,7 @@ func TestAuditFilterChoicesHistoryAndContext(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := pool.CreateUser(ctx, db.UserRecord{ID: actorID, Email: actorID.String() + "@example.test", NormalizedEmail: actorID.String() + "@example.test", DisplayName: "Deleted actor", Status: "active", IdentityProvider: "local", IdentityProviderKind: "local"}); err != nil {
+	if _, err := pool.CreateUser(ctx, db.UserRecord{ID: actorID, Email: actorID.String() + "@example.test", NormalizedEmail: actorID.String() + "@example.test", DisplayName: "Deleted actor", Status: "active", IdentityProvider: "local"}); err != nil {
 		t.Fatal(err)
 	}
 	authorizer, err := authz.NewRequestAuthorizer(allowEnvironmentChecker{allowed: true}.ResourceRole, allowEnvironmentChecker{}.AllowsBrowserPrincipal, pool.ActiveAPIToken, nil)
@@ -333,7 +333,7 @@ func TestAuditChoiceAuthorizationUsesRealCredentialCeiling(t *testing.T) {
 	})
 	userID := principal.ID
 	email := principal.ID.String() + "@example.test"
-	if _, err := pool.CreateUser(t.Context(), db.UserRecord{ID: userID, Email: email, NormalizedEmail: email, DisplayName: "Scope owner", Status: "active", IdentityProvider: "local", IdentityProviderKind: "local"}); err != nil {
+	if _, err := pool.CreateUser(t.Context(), db.UserRecord{ID: userID, Email: email, NormalizedEmail: email, DisplayName: "Scope owner", Status: "active", IdentityProvider: "local"}); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = pool.DeleteUser(context.Background(), userID) })

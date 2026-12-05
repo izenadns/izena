@@ -109,10 +109,10 @@ type userLifecycleFixture struct {
 func newUserLifecycleFixture(t *testing.T) *userLifecycleFixture {
 	t.Helper()
 	f := &userLifecycleFixture{first: uuid.New(), second: uuid.New(), actor: authz.User(uuid.New()), credentials: &userSessionRevokerFake{}}
-	f.users = &userRepositoryFake{users: []db.UserRecord{{ID: f.first, IdentityProvider: "local", Status: "active"}, {ID: f.second, IdentityProvider: "local", Status: "active"}}}
+	f.users = &userRepositoryFake{users: []db.UserRecord{{ID: f.first, IdentityProvider: "local", Status: "active"}, {ID: f.second, Status: "active"}}}
 	f.relationships = newUserRelationshipsFake()
 	var err error
-	f.service, err = NewUserService(f.users, &userPasswordFake{}, userAuthorizerFake{}, f.relationships, f.credentials, []Provider{{ID: "local", Kind: "local"}}, &testPasswordLocker{})
+	f.service, err = NewUserService(f.users, &userPasswordFake{}, userAuthorizerFake{}, f.relationships, f.credentials, []string{"local"}, &testPasswordLocker{})
 	if err != nil {
 		t.Fatal(err)
 	}

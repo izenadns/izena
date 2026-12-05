@@ -26,7 +26,7 @@ func TestPrincipalEnvironmentZoneGrantsExcludeInheritedAndUnrelatedTuples(t *tes
 			}
 			if principal.Kind == PrincipalUser {
 				inherited := Group(uuid.New())
-				if err := adapter.replaceTestGroupMembers(ctx, inherited.ID, activeGroupMembers(principal)); err != nil {
+				if err := adapter.ReplaceGroupMembers(ctx, inherited.ID, activeGroupMembers(principal)); err != nil {
 					t.Fatal(err)
 				}
 				if err := adapter.ChangeEnvironmentGrant(ctx, inherited, "", RelationViewer, production, nil, []ZoneTarget{{ServerID: target.ServerID, ZoneID: "inherited.example."}}); err != nil {

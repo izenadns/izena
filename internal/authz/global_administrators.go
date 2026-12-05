@@ -46,24 +46,24 @@ func (a *RelationshipAdapter) DeleteGlobalAdministrator(ctx context.Context, pri
 	return a.changeTuples(ctx, nil, []*openfgav1.TupleKeyWithoutCondition{{Object: systemObject, Relation: string(RelationAdmin), User: user}})
 }
 
-// checkGlobalAdminRemoval uses the direct grants to find a usable survivor.
-// Removing an identity also excludes its memberships in administrator groups.
+// checkGlobalAdminRemoval protects the last usable direct administrator.
 func (a *RelationshipAdapter) checkGlobalAdminRemoval(ctx context.Context, principal Principal, revokingGrant bool) (string, error) {
 	user, err := principal.tupleValue()
-	if err != nil && !revokingGrant {
+	if err != nil {
 		return "", err
 	}
 	admins, err := a.ListGlobalAdministrators(ctx)
 	if err != nil {
 		return "", err
 	}
-	if !revokingGrant {
-		principal = principal.Identity()
+	if !slices.Contains(admins, principal) {
+		if revokingGrant {
+			return "", ErrInvalidPrincipal
+		}
+		return user, nil
 	}
-	if !revokingGrant && principal.Kind == PrincipalUser || slices.Contains(admins, principal) {
-		_, err = a.hasEligiblePrincipal(ctx, admins, principal, !revokingGrant, ErrLastGlobalAdmin)
-	} else if revokingGrant {
-		return "", ErrInvalidPrincipal
+	if principal.Kind == PrincipalGroup {
+		return user, nil
 	}
-	return user, err
+	return user, a.requireDirectSurvivor(ctx, admins, principal, ErrLastGlobalAdmin)
 }

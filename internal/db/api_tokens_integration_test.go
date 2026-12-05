@@ -21,7 +21,7 @@ func TestOwnerCredentialDisablePreservesOtherOwnersAndExistingState(t *testing.T
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	earlier := now.Add(-time.Hour)
 	for _, id := range []uuid.UUID{ownerID, otherID} {
-		if _, err := p.CreateUser(ctx, db.UserRecord{ID: id, Email: id.String() + "@example.test", NormalizedEmail: id.String() + "@example.test", DisplayName: "Credential owner", Status: "active", IdentityProvider: "local", IdentityProviderKind: "local"}); err != nil {
+		if _, err := p.CreateUser(ctx, db.UserRecord{ID: id, Email: id.String() + "@example.test", NormalizedEmail: id.String() + "@example.test", DisplayName: "Credential owner", Status: "active", IdentityProvider: "local"}); err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = p.DeleteUser(ctx, id) })

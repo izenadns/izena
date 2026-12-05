@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/google/uuid"
+
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/db"
 )
@@ -34,18 +35,4 @@ func (a Administration) EnsureAdministrationRetainedAfterRemoval(ctx context.Con
 		live = append(live, environment.ID)
 	}
 	return a.CheckEnvironmentOwnersAfterRemoval(ctx, principal, live)
-}
-
-func (a Administration) ReplaceGroupMembers(ctx context.Context, groupID uuid.UUID, desired map[authz.Principal]bool, hasUsableMember bool) error {
-	return a.RelationshipAdapter.ReplaceGroupMembers(ctx, groupID, desired, hasUsableMember, func() error {
-		return a.EnsureAdministrationRetainedAfterRemoval(ctx, authz.Group(groupID), new(true))
-	})
-}
-
-func (a Administration) DeleteGroupRelationships(ctx context.Context, groupID uuid.UUID) error {
-	principal := authz.Group(groupID)
-	if err := a.EnsureAdministrationRetainedAfterRemoval(ctx, principal, nil); err != nil {
-		return err
-	}
-	return a.DeletePrincipalGrants(ctx, principal)
 }
