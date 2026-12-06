@@ -30,6 +30,9 @@ processes:
           "Primary: $IZENA_PDNS_PRIMARY_URL" \
           "Secondary: $IZENA_PDNS_SECONDARY_URL" ;;
       esac
+      if [ "$TELEMETRY" = lgtm ]; then
+        printf '%s\n' "Grafana LGTM: http://127.0.0.1:$IZENA_GRAFANA_HOST_PORT"
+      fi
 
   idpf-oidc:
     command: docker compose up --no-deps --exit-code-from idpf-oidc idpf-oidc
@@ -41,6 +44,13 @@ processes:
     command: docker compose up --no-deps --exit-code-from idpf-ldap idpf-ldap
     shutdown:
       command: docker compose stop --timeout 35 idpf-ldap
+      timeout_seconds: 40
+
+  lgtm:
+    namespace: telemetry
+    command: docker compose up --no-deps --exit-code-from lgtm lgtm
+    shutdown:
+      command: docker compose stop --timeout 35 lgtm
       timeout_seconds: 40
 
   pdns:

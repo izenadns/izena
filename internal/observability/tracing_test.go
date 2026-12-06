@@ -1,145 +1,164 @@
 package observability
 
 import (
-	"context"
-	"io"
+	"bytes"
+	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/izenadns/izena/internal/config"
-	"go.opentelemetry.io/otel/propagation"
-	tracesdk "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 )
 
-func TestTracingDisabledDoesNotRequireCollector(t *testing.T) {
-	tracing, err := NewTracing(context.Background(), config.TracingConfig{Enabled: false})
-	if err != nil {
-		t.Fatalf("NewTracing() error = %v", err)
+func TestRequestSignalsUseTemplatesAndTraceContext(t *testing.T) {
+	ctx := t.Context()
+	telemetry := newPrometheusTelemetry(t)
+	spans := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans), sdktrace.WithSampler(sdktrace.AlwaysSample()))
+	defer func() { _ = provider.Shutdown(ctx) }()
+	telemetry.tracer = provider.Tracer(instrumentationName)
+	var logs bytes.Buffer
+	logger := NewLogger(slog.NewJSONHandler(&logs, nil), slog.LevelInfo, telemetry)
+	router := chi.NewRouter()
+	router.Use(RouteScope)
+	router.Get("/example/{id}", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadGateway) })
+	handler := telemetry.HTTPMiddleware(RequestLogger(logger, telemetry.Metrics())(router))
+	matched := map[string]string{
+		"http.request.method": "GET", "http.route": "/example/{id}", "url.scheme": "http",
+		"http.response.status_code": "502", "error.type": "502",
 	}
-	if tracing == nil || tracing.Tracer() == nil {
-		t.Fatal("disabled tracing did not provide a no-op tracer")
-	}
-	if span := trace.SpanFromContext(context.Background()); span.SpanContext().IsValid() {
-		t.Fatal("disabled tracing installed an active span")
-	}
-	if err := tracing.Shutdown(context.Background()); err != nil {
-		t.Fatalf("disabled tracing shutdown error = %v", err)
-	}
-}
-
-func TestTracingRejectsCredentialBearingOrNonHTTPCollectorEndpoints(t *testing.T) {
-	for _, endpoint := range []string{
-		"https://user:password@collector.test",
-		"https://collector.test/v1/traces?token=secret",
-		"file:///tmp/traces",
+	for _, request := range []struct {
+		method, path, name string
+		status             codes.Code
+		attrs              map[string]string
+	}{
+		{"GET", "/example/private-value?code=private-value", "GET /example/{id}", codes.Error, matched},
+		{"GET", "/example/another", "GET /example/{id}", codes.Error, matched},
+		{"GET", "/private-value", "GET", codes.Unset, map[string]string{
+			"http.request.method": "GET", "http.response.status_code": "404", "url.scheme": "http",
+		}},
+		{"PROPFIND", "/private-value", "HTTP", codes.Unset, map[string]string{
+			"http.request.method": "_OTHER", "http.response.status_code": "405", "url.scheme": "http",
+		}},
 	} {
-		t.Run(endpoint, func(t *testing.T) {
-			_, err := NewTracing(context.Background(), config.TracingConfig{
-				Enabled:          true,
-				ExporterEndpoint: endpoint,
-				ExporterProtocol: "http/protobuf",
-				SampleRatio:      1,
-			})
-			if err == nil {
-				t.Fatal("credential-bearing or non-HTTP endpoint was accepted")
-			}
-		})
+		req := httptest.NewRequestWithContext(ctx, request.method, request.path, nil)
+		req.Header.Set("Authorization", "private-value")
+		handler.ServeHTTP(httptest.NewRecorder(), req)
+		ended := spans.Ended()
+		if len(ended) != 1 {
+			t.Fatalf("recorded %d spans, want one per request", len(ended))
+		}
+		span := ended[0]
+		attrs := make(map[string]string)
+		for _, attribute := range span.Attributes() {
+			attrs[string(attribute.Key)] = attribute.Value.String()
+		}
+		if span.Name() != request.name || span.SpanKind() != trace.SpanKindServer || span.Status().Code != request.status || !maps.Equal(attrs, request.attrs) {
+			t.Errorf("server span %q status %v attributes %v, want %q with %v", span.Name(), span.Status().Code, attrs, request.name, request.attrs)
+		}
+		if !strings.Contains(logs.String(), span.SpanContext().TraceID().String()) {
+			t.Error("request log lost the server trace ID")
+		}
+		spans.Reset()
+	}
+	metrics := scrape(t, telemetry)
+	if strings.Contains(metrics+logs.String(), "private-value") {
+		t.Fatal("private request input appeared in metrics or logs")
+	}
+	for _, sample := range []string{
+		`http_server_request_duration_seconds_count{http_request_method="GET",http_response_status_code="502",http_route="/example/{id}",url_scheme="http"} 2`,
+		`http_server_request_duration_seconds_count{http_request_method="GET",http_response_status_code="404",url_scheme="http"} 1`,
+		`http_server_request_duration_seconds_count{http_request_method="_OTHER",http_response_status_code="405",url_scheme="http"} 1`,
+	} {
+		if !strings.Contains(metrics, sample) {
+			t.Errorf("metrics missing %s", sample)
+		}
 	}
 }
 
-func TestTracingMiddlewareStoresActiveSpanIDs(t *testing.T) {
-	tracing, err := NewTracing(context.Background(), config.TracingConfig{Enabled: false})
-	if err != nil {
-		t.Fatalf("NewTracing() error = %v", err)
-	}
-	var got trace.SpanContext
-	handler := tracing.HTTPMiddleware(http.HandlerFunc(func(_ http.ResponseWriter, request *http.Request) {
-		got = trace.SpanContextFromContext(request.Context())
-	}))
-	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/", nil))
-	if got.IsValid() {
-		t.Fatal("no-op tracing middleware unexpectedly created a valid span")
-	}
-}
-
-func TestTracingMiddlewarePropagatesInboundContextAndCorrelatesState(t *testing.T) {
+func TestTracingCorrelatesLocalSpansAndTrustsOnlyConfiguredPeers(t *testing.T) {
+	const incoming = "4bf92f3577b34da6a3ce929d0e0e4736"
+	const parent = "00f067aa0ba902b7"
 	recorder := tracetest.NewSpanRecorder()
-	provider := tracesdk.NewTracerProvider(
-		tracesdk.WithSpanProcessor(recorder),
-		tracesdk.WithSampler(tracesdk.AlwaysSample()),
+	provider := sdktrace.NewTracerProvider(
+		sdktrace.WithSpanProcessor(recorder),
+		sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.AlwaysSample())),
 	)
-	tracing := &Tracing{provider: provider, tracer: provider.Tracer("test")}
-	t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
-
-	traceID, err := trace.TraceIDFromHex("4bf92f3577b34da6a3ce929d0e0e4736")
-	if err != nil {
-		t.Fatal(err)
+	defer func() { _ = provider.Shutdown(t.Context()) }()
+	telemetry := &Telemetry{tracer: provider.Tracer("test")}
+	next := http.HandlerFunc(func(_ http.ResponseWriter, req *http.Request) {
+		span := trace.SpanContextFromContext(req.Context())
+		state := RequestStateFromContext(req.Context()).snapshot()
+		if !span.IsValid() || span.IsRemote() || state.traceID != span.TraceID().String() || state.spanID != span.SpanID().String() {
+			t.Error("request state is not correlated with the local span")
+		}
+	})
+	send := func(peer, flags string, trusted ...netip.Prefix) {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
+		req.RemoteAddr = peer
+		req.Header.Set("traceparent", "00-"+incoming+"-"+parent+"-"+flags)
+		telemetry.HTTPMiddleware(next, trusted...).ServeHTTP(httptest.NewRecorder(), req)
 	}
-	parentID, err := trace.SpanIDFromHex("00f067aa0ba902b7")
-	if err != nil {
-		t.Fatal(err)
-	}
-	parent := trace.NewSpanContext(trace.SpanContextConfig{TraceID: traceID, SpanID: parentID, TraceFlags: trace.FlagsSampled, Remote: true})
-	request := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/", nil)
-	propagation.TraceContext{}.Inject(trace.ContextWithRemoteSpanContext(context.Background(), parent), propagation.HeaderCarrier(request.Header))
-	var gotState *RequestState
-	var gotContext trace.SpanContext
-	handler := tracing.HTTPMiddleware(http.HandlerFunc(func(_ http.ResponseWriter, request *http.Request) {
-		gotContext = trace.SpanContextFromContext(request.Context())
-		gotState = RequestStateFromContext(request.Context())
-	}))
-	handler.ServeHTTP(httptest.NewRecorder(), request)
-
-	if !gotContext.IsValid() || gotContext.TraceID() != traceID || gotContext.IsRemote() {
-		t.Fatalf("inbound span context = %v, want local child on trace %s", gotContext, traceID)
-	}
-	stateTraceID, stateSpanID := "", ""
-	if gotState != nil {
-		snapshot := gotState.snapshot()
-		stateTraceID, stateSpanID = snapshot.traceID, snapshot.spanID
-	}
-	if stateTraceID != traceID.String() || stateSpanID != gotContext.SpanID().String() {
-		t.Fatalf("request state did not correlate active span: trace=%q span=%q", stateTraceID, stateSpanID)
-	}
+	trusted := netip.MustParsePrefix("192.0.2.0/24")
+	send("192.0.2.2:1234", "01", trusted)
+	// An untrusted peer must not suppress sampling by clearing the sampled flag.
+	send("198.51.100.2:1234", "00", trusted)
+	send("192.0.2.2:1234", "00")
 	spans := recorder.Ended()
-	if len(spans) != 1 || spans[0].SpanContext().TraceID() != traceID || spans[0].Parent().SpanID() != parentID {
-		t.Fatalf("recorded spans = %d, parent = %v; want one child of %s", len(spans), spans[0].Parent(), parentID)
+	if len(spans) != 3 {
+		t.Fatalf("got %d spans, want a trusted child and two independent roots", len(spans))
+	}
+	child := spans[0]
+	if child.SpanContext().TraceID().String() != incoming || child.Parent().SpanID().String() != parent {
+		t.Error("lost trusted parent")
+	}
+	for _, root := range spans[1:] {
+		if root.SpanContext().TraceID().String() == incoming || root.Parent().IsValid() || len(root.Links()) != 1 || root.Links()[0].SpanContext.TraceID().String() != incoming {
+			t.Error("expected a fresh root with a link to the untrusted trace")
+		}
 	}
 }
 
-func TestHTTPTracingExportsProtobuf(t *testing.T) {
-	for _, test := range []struct{ path, wantPath string }{
-		{"", "/v1/traces"},
-		{"/otlp", "/otlp/v1/traces"},
-		{"/v1/traces/", "/v1/traces"},
-	} {
-		t.Run(test.path, func(t *testing.T) {
-			var gotPath, gotType string
-			var payload []byte
-			collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				gotPath, gotType = r.URL.Path, r.Header.Get("Content-Type")
-				payload, _ = io.ReadAll(r.Body)
-				w.Header().Set("Content-Type", "application/x-protobuf")
-			}))
-			defer collector.Close()
-			tracing, err := NewTracing(context.Background(), config.TracingConfig{
-				Enabled: true, ExporterEndpoint: collector.URL + test.path,
-				ExporterProtocol: "http/protobuf", SampleRatio: 1,
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, span := tracing.Tracer().Start(context.Background(), "test")
-			span.End()
-			if err := tracing.Shutdown(context.Background()); err != nil {
-				t.Fatal(err)
-			}
-			if gotPath != test.wantPath || gotType != "application/x-protobuf" || len(payload) == 0 {
-				t.Fatalf("export = path %q, type %q, %d bytes", gotPath, gotType, len(payload))
-			}
-		})
+func TestTracingExportDoesNotFollowRedirects(t *testing.T) {
+	var redirected atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		redirected.Add(1)
+	}))
+	defer target.Close()
+	var gotHeader atomic.Bool
+	var received atomic.Int32
+	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received.Add(1)
+		gotHeader.Store(r.Header.Get("api-key") == "sentinel")
+		http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+	}))
+	defer collector.Close()
+	clearOTELEnv(t)
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", collector.URL)
+	t.Setenv("OTEL_EXPORTER_OTLP_HEADERS", "api-key=sentinel")
+	var logs bytes.Buffer
+
+	telemetry, err := NewTelemetry(t.Context(), config.TelemetryConfig{
+		Traces: config.SignalConfig{Enabled: true, Protocol: "http/protobuf"},
+	}, testBuild, slog.New(slog.NewTextHandler(&logs, nil)))
+	if err != nil {
+		t.Fatalf("NewTelemetry() error = %v", err)
+	}
+	_, span := telemetry.Tracer().Start(t.Context(), "test")
+	span.End()
+	if err := telemetry.Shutdown(t.Context()); err != nil {
+		t.Fatalf("telemetry shutdown error = %v", err)
+	}
+	if received.Load() == 0 || redirected.Load() != 0 || !gotHeader.Load() || !strings.Contains(logs.String(), "telemetry_failed") || strings.Contains(logs.String(), "sentinel") {
+		t.Fatalf("collector requests = %d, redirect requests = %d, got expected header = %v", received.Load(), redirected.Load(), gotHeader.Load())
 	}
 }

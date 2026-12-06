@@ -22,10 +22,10 @@ type RequestAuthorizer struct {
 	checker        RelationshipChecker
 	browser        BrowserAdmission
 	loadCredential func(context.Context, uuid.UUID, bool) (db.APITokenRecord, error)
-	observeAuthz   func(operation, decision string, duration time.Duration)
+	observeAuthz   func(ctx context.Context, operation, decision string, duration time.Duration)
 }
 
-func NewRequestAuthorizer(checker RelationshipChecker, browser BrowserAdmission, loadCredential func(context.Context, uuid.UUID, bool) (db.APITokenRecord, error), observeAuthz func(string, string, time.Duration)) (*RequestAuthorizer, error) {
+func NewRequestAuthorizer(checker RelationshipChecker, browser BrowserAdmission, loadCredential func(context.Context, uuid.UUID, bool) (db.APITokenRecord, error), observeAuthz func(context.Context, string, string, time.Duration)) (*RequestAuthorizer, error) {
 	if checker == nil || browser == nil || loadCredential == nil {
 		return nil, ErrAuthorizationStore
 	}
@@ -64,7 +64,7 @@ func (a *RequestAuthorizer) Authorize(ctx context.Context, principal Principal, 
 func (a *RequestAuthorizer) authorize(ctx context.Context, principal Principal, relation Relation, resource Resource, choices ...Relation) (_ Relation, err error) {
 	started := time.Now()
 	operation, err := authorizationOperation(resource.Kind, relation)
-	defer a.observe(operation, started, &err)
+	defer a.observe(ctx, operation, started, &err)
 	if err != nil {
 		return "", err
 	}
@@ -82,7 +82,7 @@ func (a *RequestAuthorizer) authorize(ctx context.Context, principal Principal, 
 	return role, nil
 }
 
-func (a *RequestAuthorizer) observe(operation string, started time.Time, err *error) {
+func (a *RequestAuthorizer) observe(ctx context.Context, operation string, started time.Time, err *error) {
 	if a.observeAuthz == nil {
 		return
 	}
@@ -93,7 +93,7 @@ func (a *RequestAuthorizer) observe(operation string, started time.Time, err *er
 	case *err == nil:
 		decision = "allow"
 	}
-	a.observeAuthz(operation, decision, time.Since(started))
+	a.observeAuthz(ctx, operation, decision, time.Since(started))
 }
 
 // AuthorizeHidden applies the API policy used for environment and server lookups:

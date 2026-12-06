@@ -1,174 +1,264 @@
 package observability
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/izenadns/izena/internal/audit"
-	"github.com/izenadns/izena/internal/buildinfo"
+	"github.com/izenadns/izena/internal/config"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/collectors"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/prometheus/otlptranslator"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
+	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
+	otelprometheus "go.opentelemetry.io/otel/exporters/prometheus"
+	"go.opentelemetry.io/otel/metric"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/resource"
+	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
 )
 
 // DBPoolStats is the small database health projection needed by metrics. It
 // deliberately contains no driver or pool implementation types.
 type DBPoolStats struct {
-	Acquired float64
-	Idle     float64
+	Acquired int64
+	Idle     int64
 }
 
-// Metrics owns one isolated Prometheus registry. Isolated registries make
-// tests and multiple in-process instances duplicate-safe without mutating the
-// process-global default registry.
-type Metrics struct {
-	registry *prometheus.Registry
+var (
+	// requestDurationBuckets are the advisory boundaries of the HTTP duration
+	// conventions, shared by every request-shaped histogram.
+	requestDurationBuckets = []float64{0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10}
+	// authzDurationBuckets resolve the sub-millisecond checks of the embedded
+	// authorization engine.
+	authzDurationBuckets = []float64{0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1}
+)
 
-	httpRequests        *prometheus.CounterVec
-	httpDuration        *prometheus.HistogramVec
-	dnsProviderRequests *prometheus.CounterVec
-	dnsProviderDuration *prometheus.HistogramVec
-	authzChecks         *prometheus.CounterVec
-	authzDuration       *prometheus.HistogramVec
-
-	dbMu    sync.RWMutex
-	dbStats func() DBPoolStats
-}
-
-func NewMetrics(info buildinfo.Info) *Metrics {
-	m := &Metrics{registry: prometheus.NewRegistry()}
-	m.httpRequests = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "izena_http_requests_total", Help: "Total HTTP requests handled by Izena."}, []string{"route", "method", "status_class"})
-	m.httpDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "izena_http_request_duration_seconds", Help: "HTTP request duration in seconds.", Buckets: prometheus.DefBuckets}, []string{"route", "method"})
-	m.dnsProviderRequests = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "izena_dns_provider_requests_total", Help: "Total DNS provider requests issued by Izena."}, []string{"provider", "operation", "status_class"})
-	m.dnsProviderDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "izena_dns_provider_request_duration_seconds", Help: "DNS provider request duration in seconds.", Buckets: prometheus.DefBuckets}, []string{"provider", "operation"})
-	m.authzChecks = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "izena_authz_checks_total", Help: "Total authorization checks performed by Izena."}, []string{"decision", "operation"})
-	m.authzDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "izena_authz_check_duration_seconds", Help: "Authorization check duration in seconds.", Buckets: prometheus.DefBuckets}, []string{"operation"})
-	// Build labels are attached to a dedicated constant collector so the
-	// documented metric remains available without relying on the global
-	// registry. The values are bounded before entering Prometheus labels.
-	build := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "izena_build_info", Help: "Build metadata for the running Izena process."}, []string{"version", "commit"})
-	build.WithLabelValues(metricLabel(info.Version, 128), metricLabel(info.Commit, 128)).Set(1)
-	m.registry.MustRegister(build)
-	m.registry.MustRegister(m.httpRequests, m.httpDuration, m.dnsProviderRequests, m.dnsProviderDuration, m.authzChecks, m.authzDuration)
-	m.registry.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "izena_audit_finalize_failures_total", Help: "Audit finalization failures observed by Izena."}, func() float64 { return float64(audit.FinalizationFailureCount()) }))
-	m.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "izena_db_pool_acquired_conns", Help: "Currently acquired PostgreSQL connections."}, func() float64 { return m.dbPoolStats().Acquired }))
-	m.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "izena_db_pool_idle_conns", Help: "Currently idle PostgreSQL connections."}, func() float64 { return m.dbPoolStats().Idle }))
-	// These collectors expose the standard process/runtime health surface on
-	// the isolated registry without sharing registration state with tests.
-	m.registry.MustRegister(collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}), collectors.NewGoCollector())
-	return m
-}
-
-func (m *Metrics) Handler() http.Handler {
-	if m == nil || m.registry == nil {
-		return http.NotFoundHandler()
+// newMeterProvider feeds the Prometheus exposition through an isolated registry
+// and, when enabled, pushes to the OTLP exporter. The SDK reads the export
+// interval and the exporter's endpoint and headers from the standard variables.
+// The HTTP client refuses redirects and applies the timeout and certificate
+// variables, which WithHTTPClient would otherwise replace. Preserve every
+// census series: an overflow gauge loses both the labels and individual values.
+// Prometheus takes the provider limit. OTLP can cap other instruments separately.
+func newMeterProvider(ctx context.Context, otlp config.SignalConfig, prometheusEnabled bool, res *resource.Resource) (*sdkmetric.MeterProvider, *prometheus.Registry, error) {
+	options := []sdkmetric.Option{
+		sdkmetric.WithResource(res),
+		sdkmetric.WithCardinalityLimit(0),
 	}
-	return promhttp.HandlerFor(m.registry, promhttp.HandlerOpts{})
+	var registry *prometheus.Registry
+	if prometheusEnabled {
+		registry = prometheus.NewRegistry()
+		reader, err := otelprometheus.New(
+			otelprometheus.WithRegisterer(registry),
+			otelprometheus.WithTranslationStrategy(otlptranslator.UnderscoreEscapingWithSuffixes),
+			otelprometheus.WithoutScopeInfo(),
+		)
+		if err != nil {
+			return nil, nil, fmt.Errorf("start prometheus exporter: %w", err)
+		}
+		options = append(options, sdkmetric.WithReader(reader))
+	}
+	if otlp.Enabled {
+		var exporter sdkmetric.Exporter
+		var err error
+		switch otlp.Protocol {
+		case "grpc":
+			exporter, err = otlpmetricgrpc.New(ctx)
+		case "http/protobuf":
+			exporter, err = otlpmetrichttp.New(ctx, otlpmetrichttp.WithHTTPClient(otlpHTTPClient(otlp)))
+		default:
+			err = errors.New("invalid metrics exporter protocol")
+		}
+		if err != nil {
+			return nil, nil, fmt.Errorf("start metrics exporter: %w", err)
+		}
+		options = append(options, sdkmetric.WithReader(sdkmetric.NewPeriodicReader(
+			exporter,
+			sdkmetric.WithCardinalityLimitSelector(func(kind sdkmetric.InstrumentKind) (int, bool) {
+				if kind == sdkmetric.InstrumentKindObservableGauge {
+					return 0, false
+				}
+				return 2000, false
+			}),
+		)))
+	}
+	return sdkmetric.NewMeterProvider(options...), registry, nil
+}
+
+// Metrics records application activity on one OpenTelemetry meter.
+// Duration histogram counts give the number of operations.
+type Metrics struct {
+	httpDuration        metric.Float64Histogram
+	dnsProviderDuration metric.Float64Histogram
+	authzDuration       metric.Float64Histogram
+
+	mu            sync.RWMutex
+	dbStats       func() DBPoolStats
+	auditFailures func() uint64
+}
+
+func newMetrics(meter metric.Meter) (*Metrics, error) {
+	m := &Metrics{}
+	var err error
+	if m.httpDuration, err = meter.Float64Histogram("http.server.request.duration",
+		metric.WithUnit("s"), metric.WithDescription("Duration of HTTP server requests."),
+		metric.WithExplicitBucketBoundaries(requestDurationBuckets...)); err != nil {
+		return nil, err
+	}
+	if m.dnsProviderDuration, err = meter.Float64Histogram("izena.dns_provider.request.duration",
+		metric.WithUnit("s"), metric.WithDescription("Duration of requests from DNS connectors to their providers."),
+		metric.WithExplicitBucketBoundaries(requestDurationBuckets...)); err != nil {
+		return nil, err
+	}
+	if m.authzDuration, err = meter.Float64Histogram("izena.authz.check.duration",
+		metric.WithUnit("s"), metric.WithDescription("Duration of authorization checks."),
+		metric.WithExplicitBucketBoundaries(authzDurationBuckets...)); err != nil {
+		return nil, err
+	}
+	auditFailures, err := meter.Float64ObservableCounter("izena.audit.finalization.failures",
+		metric.WithUnit("{failure}"), metric.WithDescription("Audit events that could not be finalized."))
+	if err != nil {
+		return nil, err
+	}
+	connections, err := meter.Int64ObservableUpDownCounter("db.client.connection.count",
+		metric.WithUnit("{connection}"), metric.WithDescription("Database connections by state."))
+	if err != nil {
+		return nil, err
+	}
+
+	pool := semconv.DBClientConnectionPoolName("izena")
+	used := metric.WithAttributes(pool, semconv.DBClientConnectionStateUsed)
+	idle := metric.WithAttributes(pool, semconv.DBClientConnectionStateIdle)
+	if _, err := meter.RegisterCallback(func(_ context.Context, observer metric.Observer) error {
+		observer.ObserveFloat64(auditFailures, float64(m.auditFinalizationFailures()))
+		if stats, ok := m.dbPoolStats(); ok {
+			observer.ObserveInt64(connections, stats.Acquired, used)
+			observer.ObserveInt64(connections, stats.Idle, idle)
+		}
+		return nil
+	}, auditFailures, connections); err != nil {
+		return nil, err
+	}
+	return m, nil
 }
 
 func (m *Metrics) SetDBPoolStats(provider func() DBPoolStats) {
 	if m == nil {
 		return
 	}
-	m.dbMu.Lock()
+	m.mu.Lock()
 	m.dbStats = provider
-	m.dbMu.Unlock()
+	m.mu.Unlock()
 }
 
-func (m *Metrics) dbPoolStats() DBPoolStats {
+func (m *Metrics) SetAuditFinalizationFailures(provider func() uint64) {
 	if m == nil {
-		return DBPoolStats{}
+		return
 	}
-	m.dbMu.RLock()
+	m.mu.Lock()
+	m.auditFailures = provider
+	m.mu.Unlock()
+}
+
+func (m *Metrics) dbPoolStats() (DBPoolStats, bool) {
+	m.mu.RLock()
 	provider := m.dbStats
-	m.dbMu.RUnlock()
+	m.mu.RUnlock()
 	if provider == nil {
-		return DBPoolStats{}
+		return DBPoolStats{}, false
+	}
+	return provider(), true
+}
+
+func (m *Metrics) auditFinalizationFailures() uint64 {
+	m.mu.RLock()
+	provider := m.auditFailures
+	m.mu.RUnlock()
+	if provider == nil {
+		return 0
 	}
 	return provider()
 }
 
-func (m *Metrics) ObserveHTTP(route, method string, status int, duration time.Duration) {
+func (m *Metrics) ObserveHTTP(ctx context.Context, method, scheme, route string, status int, duration time.Duration) {
 	if m == nil {
 		return
 	}
-	route, method = normalizeMetricRoute(route), normalizeMetricMethod(method)
-	statusClass := statusClass(status)
-	m.httpRequests.WithLabelValues(route, method, statusClass).Inc()
-	m.httpDuration.WithLabelValues(route, method).Observe(duration.Seconds())
+	attributes := []attribute.KeyValue{
+		httpMethod(method),
+		semconv.URLScheme(scheme),
+		semconv.HTTPResponseStatusCode(status),
+	}
+	if route = httpRoute(route); route != "" {
+		attributes = append(attributes, semconv.HTTPRoute(route))
+	}
+	m.httpDuration.Record(ctx, duration.Seconds(), metric.WithAttributes(attributes...))
 }
 
-func (m *Metrics) ObserveDNSProvider(provider, operation, class string, duration time.Duration) {
+// ObserveDNSProvider records one provider request. The status is zero when no
+// response arrived, and errorType names the failure, or is empty on success.
+func (m *Metrics) ObserveDNSProvider(ctx context.Context, provider, operation string, status int, errorType string, duration time.Duration) {
 	if m == nil {
 		return
 	}
-	operation = metricLabel(operation, 64)
-	if operation == "" {
-		operation = "unknown"
+	attributes := []attribute.KeyValue{
+		attribute.String("izena.dns_provider.id", boundedLabel(provider, 100, "unknown")),
+		attribute.String("izena.dns_provider.operation", boundedLabel(operation, 64, "unknown")),
 	}
-	if class == "" {
-		class = "error"
+	if status > 0 {
+		attributes = append(attributes, semconv.HTTPResponseStatusCode(status))
 	}
-	provider = metricLabel(provider, 100)
-	m.dnsProviderRequests.WithLabelValues(provider, operation, metricLabel(class, 16)).Inc()
-	m.dnsProviderDuration.WithLabelValues(provider, operation).Observe(duration.Seconds())
+	if errorType != "" {
+		attributes = append(attributes, semconv.ErrorTypeKey.String(boundedLabel(errorType, 64, semconv.ErrorTypeOther.Value.AsString())))
+	}
+	m.dnsProviderDuration.Record(ctx, duration.Seconds(), metric.WithAttributes(attributes...))
 }
 
-func (m *Metrics) ObserveAuthz(operation, decision string, duration time.Duration) {
+func (m *Metrics) ObserveAuthz(ctx context.Context, operation, decision string, duration time.Duration) {
 	if m == nil {
 		return
 	}
-	operation = metricLabel(operation, 64)
-	if operation == "" {
-		operation = "unknown"
-	}
-	decision = metricLabel(decision, 16)
-	if decision == "" {
-		decision = "error"
-	}
-	m.authzChecks.WithLabelValues(decision, operation).Inc()
-	m.authzDuration.WithLabelValues(operation).Observe(duration.Seconds())
+	m.authzDuration.Record(ctx, duration.Seconds(), metric.WithAttributes(
+		attribute.String("izena.authz.operation", boundedLabel(operation, 64, "unknown")),
+		attribute.String("izena.authz.decision", boundedLabel(decision, 16, "error")),
+	))
 }
 
-func normalizeMetricRoute(route string) string {
-	if route == "" {
-		return "unmatched"
+// httpRoute returns a matched route template, or nothing when the request
+// matched no route.
+func httpRoute(route string) string {
+	if route == "unmatched" {
+		return ""
 	}
-	if len(route) > 256 || strings.ContainsAny(route, "\r\n") {
-		return "unmatched"
-	}
-	return route
+	return boundedLabel(route, 256, "")
 }
 
-func normalizeMetricMethod(method string) string {
+func httpMethod(method string) attribute.KeyValue {
 	switch method {
 	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions:
-		return method
+		return semconv.HTTPRequestMethodKey.String(method)
 	default:
-		return "OTHER"
+		return semconv.HTTPRequestMethodOther
 	}
 }
 
-func statusClass(status int) string {
-	switch {
-	case status >= 200 && status < 300:
-		return "2xx"
-	case status >= 300 && status < 400:
-		return "3xx"
-	case status >= 400 && status < 500:
-		return "4xx"
-	case status >= 500 && status < 600:
-		return "5xx"
-	default:
-		return "unknown"
+func httpScheme(request *http.Request) string {
+	if request.TLS != nil {
+		return "https"
 	}
+	return "http"
 }
 
-func metricLabel(value string, max int) string {
+// boundedLabel keeps attribute values short and single-line, substituting the
+// fallback for anything else.
+func boundedLabel(value string, max int, fallback string) string {
 	if len(value) == 0 || len(value) > max || strings.ContainsAny(value, "\r\n") {
-		return ""
+		return fallback
 	}
 	return value
 }

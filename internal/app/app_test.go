@@ -31,16 +31,16 @@ func (deadlineClosingComponent) Close(ctx context.Context) error {
 	return ctx.Err()
 }
 
-type recordingTracing struct {
+type recordingTelemetry struct {
 	order       *[]string
 	context     context.Context
 	shutdownErr error
 }
 
-func (tracing *recordingTracing) Shutdown(ctx context.Context) error {
-	tracing.context = ctx
-	*tracing.order = append(*tracing.order, "shutdown:tracing")
-	return tracing.shutdownErr
+func (telemetry *recordingTelemetry) Shutdown(ctx context.Context) error {
+	telemetry.context = ctx
+	*telemetry.order = append(*telemetry.order, "shutdown:telemetry")
+	return telemetry.shutdownErr
 }
 
 func (component recordingComponent) Start(context.Context) error {
@@ -206,13 +206,13 @@ func TestRunCancelsBlockedStartupWithoutOpeningHTTP(t *testing.T) {
 
 func TestRunShutsDownAndClosesInReverseOrder(t *testing.T) {
 	order := []string{}
-	tracing := &recordingTracing{order: &order}
+	telemetry := &recordingTelemetry{order: &order}
 	shutdownDeadline := make(chan time.Duration, 1)
 	shutdownDeadlineAt := make(chan time.Time, 1)
 	closeDeadlineAt := make(chan time.Time, 1)
 	server := &recordingServer{order: &order, started: make(chan struct{}), stopped: make(chan struct{}), shutdownDeadline: shutdownDeadline, shutdownDeadlineAt: shutdownDeadlineAt, shutdownDelay: 50 * time.Millisecond}
 	dependencies := Dependencies{
-		Tracing: tracing,
+		Telemetry: telemetry,
 		Infrastructure: []Component{
 			recordingComponent{name: "database", order: &order, closeDeadlineAt: closeDeadlineAt},
 			recordingComponent{name: "migrations", order: &order},
@@ -254,16 +254,16 @@ func TestRunShutsDownAndClosesInReverseOrder(t *testing.T) {
 	if delta := closeAt.Sub(shutdownAt); delta < -20*time.Millisecond || delta > 20*time.Millisecond {
 		t.Fatalf("shutdown and close deadlines differ by %s", delta)
 	}
-	if tracing.context == nil {
-		t.Fatal("tracing was not shut down")
+	if telemetry.context == nil {
+		t.Fatal("telemetry was not shut down")
 	}
-	if tracingAt, ok := tracing.context.Deadline(); !ok || !tracingAt.Equal(closeAt) {
-		t.Fatalf("tracing shutdown deadline = %s, want existing deadline %s", tracingAt, closeAt)
+	if telemetryAt, ok := telemetry.context.Deadline(); !ok || !telemetryAt.Equal(closeAt) {
+		t.Fatalf("telemetry shutdown deadline = %s, want existing deadline %s", telemetryAt, closeAt)
 	}
 
 	want := []string{
 		"start:database", "start:migrations", "start:authorization", "start:authentication", "build:services", "start:bootstrap", "start:cleanup",
-		"listen", "shutdown", "close:cleanup", "close:bootstrap", "close:authentication", "close:authorization", "close:migrations", "close:database", "shutdown:tracing",
+		"listen", "shutdown", "close:cleanup", "close:bootstrap", "close:authentication", "close:authorization", "close:migrations", "close:database", "shutdown:telemetry",
 	}
 	if got := order; !slices.Equal(got, want) {
 		t.Fatalf("lifecycle order = %v, want %v", got, want)
@@ -402,13 +402,13 @@ func (server *stalledDrainServer) Close() error {
 func TestRunForcesHTTPClosedWhenDrainExceedsGrace(t *testing.T) {
 	server := &stalledDrainServer{started: make(chan struct{}), closed: make(chan struct{})}
 	var order []string
-	tracing := &recordingTracing{order: &order}
+	telemetry := &recordingTelemetry{order: &order}
 	t.Cleanup(func() { _ = server.Close() })
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	done := make(chan error, 1)
 	go func() {
-		done <- Run(ctx, config.Config{HTTP: config.HTTPConfig{ShutdownTimeout: time.Millisecond}}, Dependencies{Tracing: tracing, BuildServices: buildTestServices(Services{HTTP: server})})
+		done <- Run(ctx, config.Config{HTTP: config.HTTPConfig{ShutdownTimeout: time.Millisecond}}, Dependencies{Telemetry: telemetry, BuildServices: buildTestServices(Services{HTTP: server})})
 	}()
 	<-server.started
 	cancel()
@@ -420,11 +420,11 @@ func TestRunForcesHTTPClosedWhenDrainExceedsGrace(t *testing.T) {
 	default:
 		t.Fatal("HTTP connections remained open after the grace period")
 	}
-	if tracing.context != server.shutdownContext {
-		t.Fatal("tracing did not receive the exhausted HTTP shutdown context")
+	if telemetry.context != server.shutdownContext {
+		t.Fatal("telemetry did not receive the exhausted HTTP shutdown context")
 	}
-	if tracing.context.Err() != context.DeadlineExceeded {
-		t.Fatalf("tracing context error = %v, want expired shutdown deadline", tracing.context.Err())
+	if telemetry.context.Err() != context.DeadlineExceeded {
+		t.Fatalf("telemetry context error = %v, want expired shutdown deadline", telemetry.context.Err())
 	}
 }
 
@@ -482,7 +482,7 @@ func TestRunDrainsHTTPAfterListenerFailure(t *testing.T) {
 				dependency:      dependency,
 				exhaustGrace:    exhaustGrace,
 			}
-			tracing := &recordingTracing{order: &order}
+			telemetry := &recordingTelemetry{order: &order}
 			cfg := testConfig()
 			if exhaustGrace {
 				cfg.HTTP.ShutdownTimeout = time.Millisecond
@@ -490,12 +490,12 @@ func TestRunDrainsHTTPAfterListenerFailure(t *testing.T) {
 			err := Run(context.Background(), cfg, Dependencies{
 				Infrastructure: []Component{recordingComponent{name: "database", order: &order}, dependency},
 				BuildServices:  buildTestServices(Services{HTTP: server}),
-				Tracing:        tracing,
+				Telemetry:      telemetry,
 			})
 			if !errors.Is(err, failure) {
 				t.Fatalf("Run() error = %v, want original listener failure", err)
 			}
-			want := []string{"start:database", "listen", "drain", "close:database", "shutdown:tracing"}
+			want := []string{"start:database", "listen", "drain", "close:database", "shutdown:telemetry"}
 			if !slices.Equal(order, want) {
 				t.Fatalf("lifecycle order = %v, want %v", order, want)
 			}
@@ -505,8 +505,8 @@ func TestRunDrainsHTTPAfterListenerFailure(t *testing.T) {
 			if dependency.ctx.Err() == nil {
 				t.Fatal("dependency context was not canceled after drain")
 			}
-			if tracing.context != server.shutdownContext {
-				t.Fatal("HTTP drain and tracing did not share the shutdown budget")
+			if telemetry.context != server.shutdownContext {
+				t.Fatal("HTTP drain and telemetry did not share the shutdown budget")
 			}
 			if server.forceClosed != exhaustGrace {
 				t.Fatalf("HTTP force closed = %v, want %v", server.forceClosed, exhaustGrace)
@@ -515,7 +515,7 @@ func TestRunDrainsHTTPAfterListenerFailure(t *testing.T) {
 	}
 }
 
-func TestRunShutsDownTracingOnEarlyExit(t *testing.T) {
+func TestRunShutsDownTelemetryOnEarlyExit(t *testing.T) {
 	failure := errors.New("dependency failed")
 	for _, test := range []struct {
 		name      string
@@ -528,19 +528,24 @@ func TestRunShutsDownTracingOnEarlyExit(t *testing.T) {
 		wantErr   error
 		wantOrder []string
 	}{
-		{name: "cancelled before any dependency", cancelled: true, wantErr: context.Canceled, wantOrder: []string{"shutdown:tracing"}},
-		{name: "cancelled before database", database: true, cancelled: true, wantErr: context.Canceled, wantOrder: []string{"shutdown:tracing"}},
-		{name: "startup failure", database: true, startErr: failure, wantErr: failure, wantOrder: []string{"start:database", "close:database", "shutdown:tracing"}},
-		{name: "service composition fails", database: true, buildErr: failure, wantErr: failure, wantOrder: []string{"start:database", "close:database", "shutdown:tracing"}},
-		{name: "no HTTP server", database: true, wantOrder: []string{"start:database", "close:database", "shutdown:tracing"}},
-		{name: "no other dependencies", wantOrder: []string{"shutdown:tracing"}},
-		{name: "listener failure", database: true, server: true, serverErr: failure, wantErr: failure, wantOrder: []string{"start:database", "listen", "close:database", "shutdown:tracing"}},
-		{name: "server already closed", server: true, serverErr: http.ErrServerClosed, wantOrder: []string{"listen", "shutdown:tracing"}},
+		{name: "cancelled before any dependency", cancelled: true, wantErr: context.Canceled, wantOrder: []string{"report", "shutdown:telemetry"}},
+		{name: "cancelled before database", database: true, cancelled: true, wantErr: context.Canceled, wantOrder: []string{"report", "shutdown:telemetry"}},
+		{name: "startup failure", database: true, startErr: failure, wantErr: failure, wantOrder: []string{"start:database", "close:database", "report", "shutdown:telemetry"}},
+		{name: "service composition fails", database: true, buildErr: failure, wantErr: failure, wantOrder: []string{"start:database", "close:database", "report", "shutdown:telemetry"}},
+		{name: "no HTTP server", database: true, wantOrder: []string{"start:database", "close:database", "shutdown:telemetry"}},
+		{name: "no other dependencies", wantOrder: []string{"shutdown:telemetry"}},
+		{name: "listener failure", database: true, server: true, serverErr: failure, wantErr: failure, wantOrder: []string{"start:database", "listen", "close:database", "report", "shutdown:telemetry"}},
+		{name: "server already closed", server: true, serverErr: http.ErrServerClosed, wantOrder: []string{"listen", "shutdown:telemetry"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var order []string
-			tracing := &recordingTracing{order: &order}
-			dependencies := Dependencies{Tracing: tracing, BuildServices: buildTestServices(Services{})}
+			telemetry := &recordingTelemetry{order: &order}
+			dependencies := Dependencies{Telemetry: telemetry, BuildServices: buildTestServices(Services{})}
+			var reported error
+			dependencies.ReportFailure = func(err error) {
+				reported = err
+				order = append(order, "report")
+			}
 			closeDeadline := make(chan time.Time, 1)
 			if test.database {
 				dependencies.Infrastructure = []Component{recordingComponent{name: "database", order: &order, startErr: test.startErr, closeDeadlineAt: closeDeadline}}
@@ -556,37 +561,41 @@ func TestRunShutsDownTracingOnEarlyExit(t *testing.T) {
 			if test.cancelled {
 				cancel()
 			}
-			if err := Run(ctx, testConfig(), dependencies); !errors.Is(err, test.wantErr) {
+			err := Run(ctx, testConfig(), dependencies)
+			if !errors.Is(err, test.wantErr) {
 				t.Fatalf("Run() error = %v, want %v", err, test.wantErr)
+			}
+			if !errors.Is(reported, err) {
+				t.Fatalf("reported failure = %v, want the returned error %v", reported, err)
 			}
 			if !slices.Equal(order, test.wantOrder) {
 				t.Fatalf("lifecycle order = %v, want %v", order, test.wantOrder)
 			}
-			deadline, ok := tracing.context.Deadline()
+			deadline, ok := telemetry.context.Deadline()
 			if !ok {
-				t.Fatal("tracing shutdown has no deadline")
+				t.Fatal("telemetry shutdown has no deadline")
 			}
 			if test.database && !test.cancelled {
 				if want := <-closeDeadline; !deadline.Equal(want) {
-					t.Fatalf("tracing deadline = %s, want dependency cleanup deadline %s", deadline, want)
+					t.Fatalf("telemetry deadline = %s, want dependency cleanup deadline %s", deadline, want)
 				}
 			}
 		})
 	}
 }
 
-func TestRunLogsTracingShutdownFailureWithoutChangingOutcome(t *testing.T) {
+func TestRunLogsTelemetryShutdownFailureWithoutChangingOutcome(t *testing.T) {
 	var logs bytes.Buffer
 	previousLogger := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(previousLogger) })
 	var order []string
-	tracing := &recordingTracing{order: &order, shutdownErr: errors.New("private exporter diagnostic")}
-	if err := Run(context.Background(), testConfig(), Dependencies{Tracing: tracing, BuildServices: buildTestServices(Services{})}); err != nil {
-		t.Fatalf("Run() error = %v, want tracing failure to remain non-fatal", err)
+	telemetry := &recordingTelemetry{order: &order, shutdownErr: errors.New("private exporter diagnostic")}
+	if err := Run(context.Background(), testConfig(), Dependencies{Telemetry: telemetry, BuildServices: buildTestServices(Services{})}); err != nil {
+		t.Fatalf("Run() error = %v, want telemetry failure to remain non-fatal", err)
 	}
-	if !strings.Contains(logs.String(), "tracing_shutdown_failed") || strings.Contains(logs.String(), "private exporter diagnostic") {
-		t.Fatalf("tracing failure log = %s, want safe diagnostic code without exporter detail", logs.String())
+	if !strings.Contains(logs.String(), "telemetry_shutdown_failed") || strings.Contains(logs.String(), "private exporter diagnostic") {
+		t.Fatalf("telemetry failure log = %s, want safe diagnostic code without exporter detail", logs.String())
 	}
 }
 

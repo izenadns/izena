@@ -36,8 +36,10 @@ exec 3>&-
 database_engine=${selection%%:*}
 selection=${selection#*:}
 DNS_PROVIDERS=${selection%%:*}
-PDNS_VERSION=${selection#*:}
-export DNS_PROVIDERS
+selection=${selection#*:}
+PDNS_VERSION=${selection%%:*}
+TELEMETRY=${selection#*:}
+export DNS_PROVIDERS TELEMETRY
 
 echo "Preparing the development supervisor..."
 process_compose=$(go tool -n process-compose)
@@ -111,6 +113,18 @@ case ",${DNS_PROVIDERS}," in
     export IZENA_PDNS_SECONDARY_URL="http://127.0.0.1:${IZENA_PDNS_SECONDARY_HOST_PORT:-58083}"
     ;;
 esac
+if [ "${TELEMETRY}" = lgtm ]; then
+  COMPOSE_PROFILES="${COMPOSE_PROFILES},lgtm"
+  set -- "$@" --namespace telemetry
+  export IZENA_GRAFANA_HOST_PORT="${IZENA_GRAFANA_HOST_PORT:-23000}"
+  export IZENA_OTLP_HOST_PORT="${IZENA_OTLP_HOST_PORT:-24318}"
+  export OTEL_EXPORTER_OTLP_ENDPOINT="http://127.0.0.1:${IZENA_OTLP_HOST_PORT}"
+  export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+  unset OTEL_EXPORTER_OTLP_TRACES_ENDPOINT OTEL_EXPORTER_OTLP_METRICS_ENDPOINT OTEL_EXPORTER_OTLP_LOGS_ENDPOINT
+  unset OTEL_EXPORTER_OTLP_TRACES_PROTOCOL OTEL_EXPORTER_OTLP_METRICS_PROTOCOL OTEL_EXPORTER_OTLP_LOGS_PROTOCOL
+  export OTEL_TRACES_EXPORTER=otlp OTEL_METRICS_EXPORTER=otlp OTEL_LOGS_EXPORTER=otlp
+  export OTEL_METRIC_EXPORT_INTERVAL=10000
+fi
 export IZENA_HTTP_ADDR="127.0.0.1:${IZENA_HTTP_PORT}"
 export IZENA_PUBLIC_URL="http://127.0.0.1:${IZENA_WEB_PORT}"
 export IZENA_DEV_API_URL="http://127.0.0.1:${IZENA_HTTP_PORT}"

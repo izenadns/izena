@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/url"
@@ -97,6 +98,9 @@ func loadIdentityProviders(get lookupEnv, read readFile, devMode bool) (Identity
 	}
 	data, err := read(path)
 	if err != nil {
+		if errors.Is(err, errSecretFileTooLarge) {
+			return IdentityProvidersConfig{}, configError(EnvIdentityProvidersFile, ErrInvalid)
+		}
 		return IdentityProvidersConfig{}, configError(EnvIdentityProvidersFile, ErrUnreadable)
 	}
 	if len(data) > maxSecretFileBytes {

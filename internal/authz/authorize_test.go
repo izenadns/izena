@@ -18,7 +18,7 @@ type recordingObserver struct {
 	calls     int
 }
 
-func (o *recordingObserver) ObserveAuthz(operation, decision string, duration time.Duration) {
+func (o *recordingObserver) ObserveAuthz(_ context.Context, operation, decision string, duration time.Duration) {
 	o.operation, o.decision, o.duration = operation, decision, duration
 	o.calls++
 }

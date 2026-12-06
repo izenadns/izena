@@ -2,68 +2,78 @@ package observability
 
 import (
 	"context"
-	"io"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/izenadns/izena/internal/buildinfo"
+	"github.com/izenadns/izena/internal/config"
 )
 
-func TestMetricsExposeDocumentedFamilies(t *testing.T) {
-	metrics := NewMetrics(buildinfo.Info{Version: "test", Commit: "commit"})
-	metrics.SetDBPoolStats(func() DBPoolStats { return DBPoolStats{Acquired: 2, Idle: 3} })
-	metrics.ObserveHTTP("/api/v1/environments/{environmentId}/zones/{zoneId}", http.MethodGet, http.StatusOK, 10*time.Millisecond)
-	metrics.ObserveDNSProvider("powerdns-authoritative", "GET zones", "2xx", 20*time.Millisecond)
-	metrics.ObserveAuthz("environment.view", "allow", time.Millisecond)
+func newPrometheusTelemetry(t *testing.T) *Telemetry {
+	t.Helper()
+	clearOTELEnv(t)
+	// A low SDK default must not merge distinct series into an overflow sample.
+	t.Setenv("OTEL_GO_X_CARDINALITY_LIMIT", "2")
+	telemetry, err := NewTelemetry(t.Context(), config.TelemetryConfig{Prometheus: config.PrometheusConfig{Enabled: true}}, testBuild, nil)
+	if err != nil {
+		t.Fatalf("NewTelemetry() error = %v", err)
+	}
+	t.Cleanup(func() { _ = telemetry.Shutdown(context.WithoutCancel(t.Context())) })
+	return telemetry
+}
 
+func scrape(t *testing.T, telemetry *Telemetry) string {
+	t.Helper()
 	recorder := httptest.NewRecorder()
-	metrics.Handler().ServeHTTP(recorder, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/metrics", nil))
+	telemetry.MetricsHandler().ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("metrics status = %d, want 200", recorder.Code)
 	}
-	body := recorder.Body.String()
-	for _, name := range []string{"izena_build_info", "izena_http_requests_total", "izena_dns_provider_requests_total", "izena_authz_checks_total", "izena_db_pool_acquired_conns", "izena_db_pool_idle_conns"} {
-		if !strings.Contains(body, name) {
-			t.Errorf("metrics missing %s", name)
-		}
-	}
+	return recorder.Body.String()
 }
 
-func TestRequestLoggerMetricsUseStableRouteLabels(t *testing.T) {
-	metrics := NewMetrics(buildinfo.Current())
-	handler := RequestLogger(slog.New(slog.NewTextHandler(io.Discard, nil)), metrics)(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		state := RequestStateFromContext(request.Context())
-		state.SetRoute("/api/v1/environments/{environmentId}/zones/{zoneId}")
-		if strings.HasSuffix(request.URL.Path, "/a") {
-			_, _ = io.WriteString(writer, "ok")
-		}
-	}))
-	for _, path := range []string{"/api/v1/environments/one/zones/a", "/api/v1/environments/two/zones/b"} {
-		handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(context.Background(), http.MethodGet, path, nil))
-	}
-	recorder := httptest.NewRecorder()
-	metrics.Handler().ServeHTTP(recorder, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/metrics", nil))
-	body := recorder.Body.String()
-	if !strings.Contains(body, `izena_http_requests_total{method="GET",route="/api/v1/environments/{environmentId}/zones/{zoneId}",status_class="2xx"} 2`) {
-		t.Fatalf("expected both requests to share one route label: %s", body)
-	}
-}
+func TestMetricsExposeDocumentedFamilies(t *testing.T) {
+	telemetry := newPrometheusTelemetry(t)
+	metrics := telemetry.Metrics()
+	ctx := t.Context()
+	metrics.SetAuditFinalizationFailures(func() uint64 { return 3 })
+	metrics.SetDBPoolStats(func() DBPoolStats { return DBPoolStats{Acquired: 2, Idle: 3} })
+	metrics.ObserveHTTP(ctx, http.MethodGet, "http", "/example/{id}", http.StatusOK, 10*time.Millisecond)
+	metrics.ObserveDNSProvider(ctx, "fixture-rrsets", "list_zones_page", http.StatusOK, "", 20*time.Millisecond)
+	metrics.ObserveDNSProvider(ctx, "fixture-rrsets", "list_zones_page", http.StatusServiceUnavailable, "503", 20*time.Millisecond)
+	metrics.ObserveDNSProvider(ctx, "fixture-rrsets", "list_zones_page", 0, "timeout", 20*time.Millisecond)
+	metrics.ObserveAuthz(ctx, "system.manage", "allow", 300*time.Microsecond)
 
-func TestMetricsCanBeConstructedMoreThanOnce(t *testing.T) {
-	first := NewMetrics(buildinfo.Current())
-	second := NewMetrics(buildinfo.Current())
-	if first == nil || second == nil {
-		t.Fatal("NewMetrics returned nil")
+	body := scrape(t, telemetry)
+	for _, sample := range []string{
+		`izena_dns_provider_request_duration_seconds_count{http_response_status_code="200",izena_dns_provider_id="fixture-rrsets",izena_dns_provider_operation="list_zones_page"} 1`,
+		`izena_dns_provider_request_duration_seconds_count{error_type="503",http_response_status_code="503",izena_dns_provider_id="fixture-rrsets",izena_dns_provider_operation="list_zones_page"} 1`,
+		`izena_dns_provider_request_duration_seconds_bucket{error_type="timeout",izena_dns_provider_id="fixture-rrsets",izena_dns_provider_operation="list_zones_page",le="0.025"} 1`,
+		`izena_audit_finalization_failures_total 3`,
+		`db_client_connection_count{db_client_connection_pool_name="izena",db_client_connection_state="used"} 2`,
+		`db_client_connection_count{db_client_connection_pool_name="izena",db_client_connection_state="idle"} 3`,
+		`http_server_request_duration_seconds_bucket{http_request_method="GET",http_response_status_code="200",http_route="/example/{id}",url_scheme="http",le="0.01"} 1`,
+		`izena_authz_check_duration_seconds_bucket{izena_authz_decision="allow",izena_authz_operation="system.manage",le="0.0005"} 1`,
+	} {
+		if !strings.Contains(body, sample+"\n") {
+			t.Errorf("metrics missing %s", sample)
+		}
 	}
-	for index, metrics := range []*Metrics{first, second} {
-		recorder := httptest.NewRecorder()
-		metrics.Handler().ServeHTTP(recorder, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/metrics", nil))
-		if recorder.Code != http.StatusOK {
-			t.Fatalf("registry %d status = %d, want 200", index, recorder.Code)
+	for _, unexpected := range []string{"otel_scope_", "_requests_total", "_checks_total", "izena_build_info"} {
+		if strings.Contains(body, unexpected) {
+			t.Errorf("metrics expose %s", unexpected)
+		}
+	}
+	families := []string{"go_goroutine_count ", "target_info{"}
+	if runtime.GOOS == "linux" {
+		families = append(families, "process_cpu_time_seconds_total ", "process_memory_usage_bytes ", "process_unix_file_descriptor_count ", "process_uptime_seconds ")
+	}
+	for _, family := range families {
+		if !strings.Contains(body, family) {
+			t.Errorf("metrics missing %s", family)
 		}
 	}
 }

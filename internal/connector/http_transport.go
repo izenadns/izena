@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,7 +30,7 @@ type HTTPOptions struct {
 	Timeout, ActionTimeout            time.Duration
 	MaxIdleConns, MaxIdleConnsPerHost int
 	Metrics                           interface {
-		ObserveDNSProvider(provider, operation, statusClass string, duration time.Duration)
+		ObserveDNSProvider(ctx context.Context, provider, operation string, status int, errorType string, duration time.Duration)
 	}
 	Tracer trace.Tracer
 }
@@ -224,19 +225,23 @@ func (c *httpConnection) exchange(ctx context.Context, op abi.Operation, request
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	started := time.Now()
-	status := "error"
+	// errorType follows the error.type convention: empty on success, the HTTP
+	// status for an unsuccessful response, or the connector error code.
+	status, errorType := 0, "_OTHER"
 	if c.options.Tracer != nil {
 		var span trace.Span
 		ctx, span = c.options.Tracer.Start(ctx, "dns.provider "+string(op), trace.WithSpanKind(trace.SpanKindClient))
 		defer func() {
-			if status != "2xx" {
+			if errorType != "" {
 				span.SetStatus(codes.Error, "")
 			}
 			span.End()
 		}()
 	}
 	if c.options.Metrics != nil {
-		defer func() { c.options.Metrics.ObserveDNSProvider(c.provider, string(op), status, time.Since(started)) }()
+		defer func() {
+			c.options.Metrics.ObserveDNSProvider(ctx, c.provider, string(op), status, errorType, time.Since(started))
+		}()
 	}
 	var body io.Reader
 	if len(request.Body) != 0 {
@@ -267,27 +272,27 @@ func (c *httpConnection) exchange(ctx context.Context, op abi.Operation, request
 	maps.Copy(req.Header, c.headers)
 	response, err := c.client.Do(req)
 	if err != nil {
-		return abi.HTTPResponse{}, upstreamFailure(ctx, err)
+		failure := upstreamFailure(ctx, err)
+		errorType = failure.Code
+		return abi.HTTPResponse{}, failure
 	}
 	defer func() { _ = response.Body.Close() }()
+	status = response.StatusCode
 	content, err := io.ReadAll(io.LimitReader(response.Body, int64(request.Limit)+1))
 	if err != nil {
-		return abi.HTTPResponse{}, upstreamFailure(ctx, err)
+		failure := upstreamFailure(ctx, err)
+		errorType = failure.Code
+		return abi.HTTPResponse{}, failure
 	}
 	if len(content) > request.Limit {
-		return abi.HTTPResponse{}, &connector.Error{Kind: connector.ErrResponseTooLarge, StatusCode: response.StatusCode, Code: "response_too_large"}
+		errorType = "response_too_large"
+		return abi.HTTPResponse{}, &connector.Error{Kind: connector.ErrResponseTooLarge, StatusCode: response.StatusCode, Code: errorType}
 	}
-	switch response.StatusCode / 100 {
-	case 2:
-		status = "2xx"
-	case 3:
-		status = "3xx"
-	case 4:
-		status = "4xx"
-	case 5:
-		status = "5xx"
+	errorType = ""
+	if response.StatusCode/100 != 2 {
+		errorType = strconv.Itoa(response.StatusCode)
 	}
-	if status != "2xx" && c.containsCredential(content) {
+	if errorType != "" && c.containsCredential(content) {
 		content = nil
 	}
 	headers := make(http.Header)
@@ -316,7 +321,7 @@ func (c *httpConnection) containsCredential(body []byte) bool {
 	return false
 }
 
-func upstreamFailure(ctx context.Context, err error) error {
+func upstreamFailure(ctx context.Context, err error) *connector.Error {
 	var timeout net.Error
 	switch {
 	case errors.Is(ctx.Err(), context.DeadlineExceeded), errors.Is(err, context.DeadlineExceeded):

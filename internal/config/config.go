@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net/mail"
 	"net/netip"
 	"net/url"
@@ -56,8 +55,7 @@ type Config struct {
 	DNS               DNSConfig               `json:"dns"`
 	UpstreamHTTP      UpstreamHTTPConfig      `json:"upstream_http"`
 	Logging           LoggingConfig           `json:"logging"`
-	Metrics           MetricsConfig           `json:"metrics"`
-	Tracing           TracingConfig           `json:"tracing"`
+	Telemetry         TelemetryConfig         `json:"telemetry"`
 	IdentityProviders IdentityProvidersConfig `json:"identity_providers"`
 
 	databaseURL                   string
@@ -148,22 +146,13 @@ type LoggingConfig struct {
 	Source bool   `json:"source"`
 }
 
-type MetricsConfig struct {
-	Enabled bool `json:"enabled"`
-}
-
-type TracingConfig struct {
-	Enabled          bool    `json:"enabled"`
-	ExporterEndpoint string  `json:"-"`
-	ExporterProtocol string  `json:"exporter_protocol"`
-	ServiceName      string  `json:"service_name"`
-	SampleRatio      float64 `json:"sample_ratio"`
-}
-
 type lookupEnv func(string) (string, bool)
 type readFile func(string) ([]byte, error)
 
-const maxSecretFileBytes = 4096
+const (
+	maxSecretFileBytes    = 4096
+	maxTelemetryFileBytes = 1 << 20
+)
 
 var errSecretFileTooLarge = errors.New("secret file is too large")
 
@@ -240,11 +229,7 @@ func load(get lookupEnv, read readFile) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	metricsConfig, err := loadMetrics(get)
-	if err != nil {
-		return nil, err
-	}
-	tracingConfig, err := loadTracing(get)
+	telemetryConfig, err := loadTelemetry(get, read)
 	if err != nil {
 		return nil, err
 	}
@@ -270,8 +255,7 @@ func load(get lookupEnv, read readFile) (*Config, error) {
 		DNS:                           dnsConfig,
 		UpstreamHTTP:                  upstreamHTTP,
 		Logging:                       loggingConfig,
-		Metrics:                       metricsConfig,
-		Tracing:                       tracingConfig,
+		Telemetry:                     telemetryConfig,
 		IdentityProviders:             identityProviders,
 		databaseURL:                   databaseURL,
 		encryptionKey:                 encryptionKey,
@@ -482,53 +466,6 @@ func loadLogging(get lookupEnv) (LoggingConfig, error) {
 	return LoggingConfig{Level: level, Format: format, Source: source}, nil
 }
 
-func loadMetrics(get lookupEnv) (MetricsConfig, error) {
-	enabled, err := boolean(get, EnvMetricsEnabled, false)
-	if err != nil {
-		return MetricsConfig{}, err
-	}
-	return MetricsConfig{Enabled: enabled}, nil
-}
-
-func loadTracing(get lookupEnv) (TracingConfig, error) {
-	enabled, err := boolean(get, EnvTracingEnabled, false)
-	if err != nil {
-		return TracingConfig{}, err
-	}
-	endpoint, err := optional(get, EnvOTELExporterOTLPEndpoint, "")
-	if err != nil {
-		return TracingConfig{}, err
-	}
-	protocol, err := optional(get, EnvOTELExporterOTLPProtocol, "grpc")
-	if err != nil {
-		return TracingConfig{}, err
-	}
-	if protocol != "grpc" && protocol != "http/protobuf" {
-		return TracingConfig{}, configError(EnvOTELExporterOTLPProtocol, ErrInvalid)
-	}
-	serviceName, err := optional(get, EnvOTELServiceName, "izena")
-	if err != nil {
-		return TracingConfig{}, err
-	}
-	if serviceName == "" {
-		return TracingConfig{}, configError(EnvOTELServiceName, ErrInvalid)
-	}
-	ratio, err := floating(get, EnvOTELSampleRatio, 0.1, 0, 1)
-	if err != nil {
-		return TracingConfig{}, err
-	}
-	if enabled {
-		if endpoint == "" {
-			return TracingConfig{}, configError(EnvOTELExporterOTLPEndpoint, ErrMissing)
-		}
-		u, parseErr := url.Parse(endpoint)
-		if parseErr != nil || u.Scheme == "" || u.Host == "" {
-			return TracingConfig{}, configError(EnvOTELExporterOTLPEndpoint, ErrInvalid)
-		}
-	}
-	return TracingConfig{Enabled: enabled, ExporterEndpoint: endpoint, ExporterProtocol: protocol, ServiceName: serviceName, SampleRatio: ratio}, nil
-}
-
 func required(get lookupEnv, key string) (string, error) {
 	value, ok := get(key)
 	if !ok || strings.TrimSpace(value) == "" {
@@ -567,18 +504,6 @@ func integer(get lookupEnv, key string, fallback, min, max int64) (int64, error)
 	}
 	parsed, err := strconv.ParseInt(value, 10, 64)
 	if err != nil || parsed < min || parsed > max {
-		return 0, configError(key, ErrInvalid)
-	}
-	return parsed, nil
-}
-
-func floating(get lookupEnv, key string, fallback, min, max float64) (float64, error) {
-	value, ok := get(key)
-	if !ok {
-		return fallback, nil
-	}
-	parsed, err := strconv.ParseFloat(value, 64)
-	if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) || parsed < min || parsed > max {
 		return 0, configError(key, ErrInvalid)
 	}
 	return parsed, nil
@@ -651,11 +576,11 @@ func readSecretFile(path string) ([]byte, error) {
 	}
 	defer func() { _ = file.Close() }()
 
-	data, err := io.ReadAll(io.LimitReader(file, maxSecretFileBytes+1))
+	data, err := io.ReadAll(io.LimitReader(file, maxTelemetryFileBytes+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > maxSecretFileBytes {
+	if len(data) > maxTelemetryFileBytes {
 		return nil, errSecretFileTooLarge
 	}
 	return data, nil

@@ -13,6 +13,7 @@ import (
 	"github.com/getkin/kin-openapi/routers/gorillamux"
 	"github.com/izenadns/izena/api"
 	"github.com/izenadns/izena/internal/httpserver"
+	"github.com/izenadns/izena/internal/observability"
 )
 
 type validatedRouteKey struct{}
@@ -46,6 +47,9 @@ func openAPIValidationMiddlewareWithSpec(next http.Handler, spec *openapi3.T) ht
 			return
 		}
 		ctx := request.Context()
+		// Requests rejected below never reach chi, which records the same
+		// template for the requests it routes.
+		observability.RequestStateFromContext(ctx).SetRoute("/api/v1" + route.Path)
 		setRequestOperation(ctx, route, params)
 		input := &openapi3filter.RequestValidationInput{Request: request, PathParams: params, Route: route, Options: options}
 		if err := openapi3filter.ValidateRequest(ctx, input); err != nil {

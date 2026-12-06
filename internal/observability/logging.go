@@ -2,14 +2,71 @@ package observability
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/izenadns/izena/internal/config"
+	"go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc"
+	"go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp"
+	sdklog "go.opentelemetry.io/otel/sdk/log"
+	"go.opentelemetry.io/otel/sdk/resource"
 	"go.opentelemetry.io/otel/trace"
 )
+
+// NewLogger enriches records with request correlation and writes them to the
+// process handler and, when log export is enabled, to the OTLP exporter at the
+// same minimum level.
+func NewLogger(handler slog.Handler, level slog.Leveler, telemetry *Telemetry) *slog.Logger {
+	if telemetry != nil && telemetry.logs != nil {
+		handler = slog.NewMultiHandler(handler, minimumLevel{Handler: telemetry.logs, level: level})
+	}
+	return slog.New(NewContextHandler(handler))
+}
+
+// minimumLevel applies the configured log level to a handler that would
+// otherwise accept every level.
+type minimumLevel struct {
+	slog.Handler
+	level slog.Leveler
+}
+
+func (h minimumLevel) Enabled(ctx context.Context, level slog.Level) bool {
+	return level >= h.level.Level() && h.Handler.Enabled(ctx, level)
+}
+
+func (h minimumLevel) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return minimumLevel{Handler: h.Handler.WithAttrs(attrs), level: h.level}
+}
+
+func (h minimumLevel) WithGroup(name string) slog.Handler {
+	return minimumLevel{Handler: h.Handler.WithGroup(name), level: h.level}
+}
+
+// newLoggerProvider batches log records to the OTLP exporter. The SDK reads the
+// batch settings and the exporter's endpoint and headers from the standard
+// variables. The HTTP client refuses redirects and applies the timeout and
+// certificate variables, which WithHTTPClient would otherwise replace.
+func newLoggerProvider(ctx context.Context, cfg config.SignalConfig, res *resource.Resource) (*sdklog.LoggerProvider, error) {
+	var exporter sdklog.Exporter
+	var err error
+	switch cfg.Protocol {
+	case "grpc":
+		exporter, err = otlploggrpc.New(ctx)
+	case "http/protobuf":
+		exporter, err = otlploghttp.New(ctx, otlploghttp.WithHTTPClient(otlpHTTPClient(cfg)))
+	default:
+		err = errors.New("invalid logs exporter protocol")
+	}
+	if err != nil {
+		return nil, fmt.Errorf("start logs exporter: %w", err)
+	}
+	return sdklog.NewLoggerProvider(sdklog.WithResource(res), sdklog.WithProcessor(sdklog.NewBatchProcessor(exporter))), nil
+}
 
 // ContextHandler enriches slog records with request correlation fields and
 // active OpenTelemetry IDs. It delegates all formatting and level handling to
@@ -82,10 +139,10 @@ func RequestLogger(logger *slog.Logger, metrics *Metrics) func(http.Handler) htt
 				status = http.StatusOK
 			}
 			duration := time.Since(started)
-			metrics.ObserveHTTP(route, request.Method, status, duration)
+			metrics.ObserveHTTP(requestContext, request.Method, httpScheme(request), route, status, duration)
 			attrs := []slog.Attr{
 				slog.String("operation", route),
-				slog.String("http_method", request.Method),
+				slog.String("http_method", httpMethod(request.Method).Value.AsString()),
 				slog.String("http_route", route),
 				slog.Int("http_status", status),
 				slog.Int64("duration_ms", duration.Milliseconds()),

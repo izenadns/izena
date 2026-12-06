@@ -132,7 +132,7 @@ func (s *Service) finishAudit(ctx context.Context, handle audit.Handle, err erro
 	finalizeCtx, cancel := requestcontext.Cleanup(ctx, 2*time.Second)
 	defer cancel()
 	if finalizeErr := s.audit.Finalize(finalizeCtx, handle, status, code, completion); finalizeErr != nil {
-		audit.NoteFinalizationFailure()
+		s.audit.NoteFinalizationFailure()
 		// Keep the original upstream DNS result authoritative while making the
 		// incomplete audit state visible to operators without dependency text.
 		slog.Default().Error("audit finalization failed", "request_id", handle.RequestID, "event_id", handle.ID.String())

@@ -44,6 +44,7 @@ Use the root `Makefile` as the workflow authority (`make help` lists targets):
 - `make ci` — CI-equivalent checks available in the repository
 - `make build`, `make image` — production binary and container image
 - `make dev`, `make dev-api`, `make dev-web` — local development workflows
+  (`make dev TELEMETRY=lgtm` adds a local Grafana LGTM telemetry backend)
 
 Prefer these targets over inventing ad-hoc command lines. Run the nearest
 relevant check before broader suites.
@@ -77,6 +78,10 @@ relevant check before broader suites.
 - Application and domain code do not depend on generated API types or vendor
   implementation packages.
 - Isolate Dex and OpenFGA behind dedicated adapters.
+- Record traces, metrics, and logs through the OpenTelemetry API. Providers and
+  exporters live in `internal/observability`, and telemetry export is configured
+  only through the standard `OTEL_*` variables. Other packages do not import
+  exporter or Prometheus client packages.
 - Izena owns application workflows, authorization, and presentation. Its
   backend uses the shared connector interface for DNS data and operations and
   exposes the results through the public API. Izena bundles versioned Wasm

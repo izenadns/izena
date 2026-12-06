@@ -42,34 +42,35 @@ func run() int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	logger := newLogger(cfg.Logging)
+	stderr, level := newStderrHandler(cfg.Logging)
+	stderrLogger := observability.NewLogger(stderr, level, nil)
+	slog.SetDefault(stderrLogger)
+	info := buildinfo.Current()
+	telemetry, err := observability.NewTelemetry(ctx, cfg.Telemetry, info, stderrLogger)
+	if err != nil {
+		observability.LogStartupFailure(stderrLogger, observability.StartupConfig)
+		return 1
+	}
+	logger := observability.NewLogger(stderr, level, telemetry)
 	slog.SetDefault(logger)
 	if cfg.DevMode {
 		logger.Warn("development mode is enabled; do not use this configuration in production")
 	}
-	info := buildinfo.Current()
 	logger.Info("starting izena", "version", info.Version, "commit", info.Commit, "build_date", info.BuildDate, "addr", cfg.HTTP.Addr)
-	var metrics *observability.Metrics
-	if cfg.Metrics.Enabled {
-		metrics = observability.NewMetrics(info)
-	}
-	tracing, err := observability.NewTracing(ctx, cfg.Tracing)
-	if err != nil {
-		observability.LogStartupFailure(logger, observability.StartupConfig)
-		return 1
-	}
-	dependencies, err := newDependencies(cfg, ctx, metrics, tracing)
+	dependencies, err := newDependencies(cfg, ctx, telemetry)
 	if err != nil {
 		observability.LogStartupFailure(logger, startupCode(err))
 		shutdownContext, cancel := context.WithTimeout(context.Background(), cfg.HTTP.ShutdownTimeout)
 		defer cancel()
-		if shutdownErr := tracing.Shutdown(shutdownContext); shutdownErr != nil {
-			logger.Error("tracing shutdown failed", "code", "tracing_shutdown_failed")
+		if shutdownErr := telemetry.Shutdown(shutdownContext); shutdownErr != nil {
+			logger.Error("telemetry shutdown failed", "code", "telemetry_shutdown_failed")
 		}
 		return 1
 	}
-	if err := app.Run(ctx, *cfg, dependencies); err != nil {
+	dependencies.ReportFailure = func(err error) {
 		observability.LogStartupFailure(logger, startupCode(err))
+	}
+	if err := app.Run(ctx, *cfg, dependencies); err != nil {
 		return 1
 	}
 	return 0
@@ -96,7 +97,7 @@ func startupCode(err error) observability.StartupCode {
 	}
 }
 
-func newLogger(cfg config.LoggingConfig) *slog.Logger {
+func newStderrHandler(cfg config.LoggingConfig) (slog.Handler, slog.Level) {
 	level := slog.LevelInfo
 	switch cfg.Level {
 	case "debug":
@@ -113,5 +114,5 @@ func newLogger(cfg config.LoggingConfig) *slog.Logger {
 	} else {
 		handler = slog.NewJSONHandler(os.Stderr, options)
 	}
-	return slog.New(observability.NewContextHandler(handler))
+	return handler, level
 }

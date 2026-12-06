@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -24,9 +25,16 @@ import (
 	"github.com/izenadns/izena/internal/webassets"
 )
 
+// net/http diagnostics can include arbitrary panic values and request data.
+type serverErrorLog struct{ logger *slog.Logger }
+
+func (w serverErrorLog) Write(message []byte) (int, error) {
+	w.logger.Error("HTTP server error")
+	return len(message), nil
+}
+
 type httpDependencies struct {
-	Metrics          *observability.Metrics
-	Tracing          *observability.Tracing
+	Telemetry        *observability.Telemetry
 	Authentication   http.Handler
 	Readiness        *observability.Readiness
 	Sessions         *session.Service
@@ -62,7 +70,7 @@ func newHTTPServer(cfg *config.Config, ctx context.Context, dependencies httpDep
 		authorizer:     dependencies.Authorizer,
 		passwordPolicy: dependencies.PasswordPolicy,
 	}
-	strictMiddlewares := []api.StrictMiddlewareFunc{strictSessionMiddleware(dependencies.Sessions, cfg.PublicURL, dependencies.Bearer, dependencies.Tracing.Tracer())}
+	strictMiddlewares := []api.StrictMiddlewareFunc{strictSessionMiddleware(dependencies.Sessions, cfg.PublicURL, dependencies.Bearer, dependencies.Telemetry.Tracer())}
 	if dependencies.Audits != nil {
 		strictMiddlewares = []api.StrictMiddlewareFunc{strictAuditMiddleware(dependencies.Audits.Writer()), strictMiddlewares[0]}
 	}
@@ -80,13 +88,6 @@ func newHTTPServer(cfg *config.Config, ctx context.Context, dependencies httpDep
 		router.Get("/health/ready", dependencies.Readiness.Handler().ServeHTTP)
 	} else {
 		router.Get("/health/ready", observability.NewReadiness().Handler().ServeHTTP)
-	}
-	metrics := dependencies.Metrics
-	if !cfg.Metrics.Enabled {
-		metrics = nil
-	}
-	if metrics != nil {
-		router.Handle("/metrics", metrics.Handler())
 	}
 	if dependencies.Authentication != nil {
 		mountDexRoutes(router, dependencies.Authentication)
@@ -114,15 +115,16 @@ func newHTTPServer(cfg *config.Config, ctx context.Context, dependencies httpDep
 	}
 	handler = httpserver.AuthenticationAdmission(handler, dependencies.AdmissionLimiter, cfg.TrustedProxies)
 	handler = httpserver.RequestID(handler)
-	if tracing := dependencies.Tracing; tracing != nil {
-		handler = tracing.HTTPMiddleware(handler)
+	handler = observability.RequestLogger(slog.Default(), dependencies.Telemetry.Metrics())(handler)
+	if telemetry := dependencies.Telemetry; telemetry != nil {
+		handler = telemetry.HTTPMiddleware(handler, cfg.TrustedProxies...)
 	}
-	handler = observability.RequestLogger(slog.Default(), metrics)(handler)
 	handler = httpserver.RequestBudget(handler, cfg.HTTP.WriteTimeout)
 	handler = httpserver.SecurityHeaders(spa.ContentSecurityPolicy(), cfg.PublicURL)(handler)
 	return &http.Server{
-		Addr:    cfg.HTTP.Addr,
-		Handler: handler,
+		Addr:     cfg.HTTP.Addr,
+		ErrorLog: log.New(serverErrorLog{slog.Default()}, "", 0),
+		Handler:  handler,
 		BaseContext: func(net.Listener) context.Context {
 			// Process cancellation initiates graceful shutdown; it must not cancel
 			// requests before http.Server.Shutdown has had a chance to drain them.

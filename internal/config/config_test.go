@@ -79,8 +79,8 @@ func TestLoadDefaultsAndSecretsAreRedacted(t *testing.T) {
 	if cfg.HTTP.Addr != ":8080" || cfg.HTTP.ShutdownTimeout != 30*time.Second {
 		t.Fatalf("unexpected HTTP defaults: %+v", cfg.HTTP)
 	}
-	if cfg.Metrics.Enabled {
-		t.Fatal("metrics must require an explicit opt-in before exposing operational data")
+	if cfg.Telemetry != (TelemetryConfig{}) {
+		t.Fatal("telemetry must require an explicit opt-in before exposing operational data")
 	}
 	if cfg.DatabaseURL() != env[EnvDatabaseURL] {
 		t.Fatalf("database URL was not loaded")
@@ -205,13 +205,14 @@ func TestLoadParsesDocumentedOverrides(t *testing.T) {
 		EnvLogLevel:                        "debug",
 		EnvLogFormat:                       "text",
 		EnvLogSource:                       "true",
-		EnvMetricsEnabled:                  "true",
 		EnvTrustedProxyCIDRs:               "10.0.0.1/32,2001:db8::1/128",
-		EnvTracingEnabled:                  "true",
-		EnvOTELExporterOTLPEndpoint:        "https://otel.example.test:4317",
 		EnvOTELExporterOTLPProtocol:        "grpc",
-		EnvOTELServiceName:                 "izena-test",
-		EnvOTELSampleRatio:                 "0.25",
+		EnvOTELExporterOTLPEndpoint:        "https://otel.example.test:4317",
+		EnvOTELTracesExporter:              "otlp",
+		EnvOTELMetricsExporter:             "otlp,prometheus",
+		EnvOTELExporterPrometheusHost:      "0.0.0.0",
+		EnvOTELTracesSampler:               "parentbased_traceidratio",
+		EnvOTELTracesSamplerArg:            "0.25",
 	}
 	cfg, err := loadFrom(env, func(string) ([]byte, error) { return []byte(key), nil })
 	if err != nil {
@@ -229,8 +230,13 @@ func TestLoadParsesDocumentedOverrides(t *testing.T) {
 	if cfg.Database.MaxConns != 30 || cfg.Database.MinConns != 5 || cfg.Session.PasswordMinLength != 16 || cfg.UpstreamHTTP.MaxIdleConnsPerHost != 4 {
 		t.Fatalf("numeric overrides were not loaded: %+v", cfg)
 	}
-	if !cfg.Logging.Source || cfg.Logging.Level != "debug" || cfg.Logging.Format != "text" || !cfg.Metrics.Enabled || cfg.Tracing.SampleRatio != 0.25 {
+	if !cfg.Logging.Source || cfg.Logging.Level != "debug" || cfg.Logging.Format != "text" {
 		t.Fatalf("boolean/enum overrides were not loaded: %+v", cfg)
+	}
+	grpc := SignalConfig{Enabled: true, Protocol: "grpc"}
+	prometheus := PrometheusConfig{Enabled: true, Address: "0.0.0.0:9464"}
+	if cfg.Telemetry != (TelemetryConfig{Traces: grpc, Metrics: grpc, Prometheus: prometheus}) {
+		t.Fatalf("telemetry overrides were not loaded: %+v", cfg.Telemetry)
 	}
 }
 

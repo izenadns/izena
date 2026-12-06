@@ -21,7 +21,7 @@ RELEASE_ARTIFACTS := \
 SHA256 := $(shell command -v sha256sum 2>/dev/null || printf 'shasum -a 256')
 
 DEV_TUI ?= true
-export DEV_TUI PDNS_VERSION DB_ENGINE PROVIDER PROVIDER_VERSION
+export DEV_TUI PDNS_VERSION DB_ENGINE PROVIDER PROVIDER_VERSION TELEMETRY
 
 .PHONY: help bootstrap generate generate-check
 .PHONY: fmt fmt-backend fmt-frontend fmt-check fmt-check-backend fmt-check-frontend

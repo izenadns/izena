@@ -255,17 +255,25 @@ type QueryStore interface {
 }
 
 type Writer struct {
-	store Store
-	now   func() time.Time
+	store                Store
+	now                  func() time.Time
+	finalizationFailures atomic.Uint64
 }
 
-var finalizationFailures atomic.Uint64
+// NoteFinalizationFailure records an externally visible audit gap on this
+// writer. The metrics registry exports this monotonic counter.
+func (w *Writer) NoteFinalizationFailure() {
+	if w != nil {
+		w.finalizationFailures.Add(1)
+	}
+}
 
-// NoteFinalizationFailure records an externally visible audit gap. The
-// metrics registry exports this monotonic counter.
-func NoteFinalizationFailure() { finalizationFailures.Add(1) }
-
-func FinalizationFailureCount() uint64 { return finalizationFailures.Load() }
+func (w *Writer) FinalizationFailureCount() uint64 {
+	if w == nil {
+		return 0
+	}
+	return w.finalizationFailures.Load()
+}
 
 func NewWriter(store Store) (*Writer, error) {
 	if store == nil {

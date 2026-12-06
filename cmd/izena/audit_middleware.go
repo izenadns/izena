@@ -148,13 +148,13 @@ func strictAuditMiddleware(writer *audit.Writer) api.StrictMiddlewareFunc {
 			if finalizeErr := writer.Finalize(finalizeContext, handle, audit.StatusSucceeded, "", auditCompletion(input.Action, result, input.Actor)); finalizeErr != nil {
 				_ = rollbackAuditTransaction(ctx, tx)
 				transactionDone = true
-				audit.NoteFinalizationFailure()
+				writer.NoteFinalizationFailure()
 				recordAuditFailure(ctx, writer, input, "audit_unavailable")
 				return nil, audit.ErrAuditUnavailable
 			}
 			if commitErr := tx.Commit(finalizeContext); commitErr != nil {
 				transactionDone = true
-				audit.NoteFinalizationFailure()
+				writer.NoteFinalizationFailure()
 				slog.Default().Error("audit transaction commit outcome unknown", "request_id", input.RequestID, "action", input.Action)
 				return nil, audit.ErrAuditUnavailable
 			}
@@ -177,7 +177,7 @@ func strictAuditStandalone(writer *audit.Writer, next api.StrictHandlerFunc, ctx
 	finalizeContext, cancel := auditPersistenceContextWithTimeout(ctx)
 	defer cancel()
 	if finalizeErr := writer.Finalize(finalizeContext, handle, status, errorCode, completion); finalizeErr != nil {
-		audit.NoteFinalizationFailure()
+		writer.NoteFinalizationFailure()
 		slog.Default().Error("audit event finalization failed", "request_id", input.RequestID, "action", input.Action)
 	}
 	return result, callErr

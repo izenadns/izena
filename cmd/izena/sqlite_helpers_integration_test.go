@@ -59,7 +59,7 @@ func startSQLiteApplication(t *testing.T, address string) (string, func()) {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
-	deps, err := newDependencies(cfg, ctx, nil, nil)
+	deps, err := newDependencies(cfg, ctx, nil)
 	if err != nil {
 		cancel()
 		t.Fatal(err)

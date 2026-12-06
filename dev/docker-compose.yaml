@@ -57,6 +57,17 @@ services:
       interval: 2s
       timeout: 5s
       retries: 30
+  lgtm:
+    profiles: [lgtm]
+    image: grafana/otel-lgtm:0.42.0@sha256:4985d774edb38c05314eb517b929af7464340d8e025e4aff789d395ca74281f1
+    ports:
+      - "127.0.0.1:${IZENA_GRAFANA_HOST_PORT:-23000}:3000"
+      - "127.0.0.1:${IZENA_OTLP_HOST_PORT:-24318}:4318"
+    healthcheck:
+      test: ["CMD", "/otel-lgtm/docker/healthcheck.sh"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
 
   pdns:
     <<: *pdns

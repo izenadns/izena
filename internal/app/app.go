@@ -18,9 +18,9 @@ type Component interface {
 	Close(context.Context) error
 }
 
-// Tracing is initialized before application composition and flushes only after
-// requests and other dependencies have stopped producing spans.
-type Tracing interface {
+// Telemetry is initialized before application composition and flushes only
+// after requests and other dependencies have stopped producing signals.
+type Telemetry interface {
 	Shutdown(context.Context) error
 }
 
@@ -39,10 +39,13 @@ type Readiness interface {
 }
 
 type Dependencies struct {
-	Tracing        Tracing
+	Telemetry      Telemetry
 	Infrastructure []Component
 	// BuildServices runs once, after all infrastructure components start.
 	BuildServices func() (Services, error)
+	// ReportFailure records the error of a failed run while telemetry can
+	// still export it.
+	ReportFailure func(error)
 }
 
 // Services are constructed after infrastructure starts. Components start in
@@ -66,7 +69,7 @@ func Run(ctx context.Context, cfg config.Config, deps Dependencies) error {
 	var started []Component
 	failStartup := func(err error) error {
 		cancel()
-		return errors.Join(err, closeStarted(started, deps.Tracing, cfg.HTTP.ShutdownTimeout))
+		return closeStarted(started, deps, cfg.HTTP.ShutdownTimeout, err)
 	}
 	start := func(components []Component) error {
 		for _, component := range components {
@@ -103,7 +106,7 @@ func Run(ctx context.Context, cfg config.Config, deps Dependencies) error {
 	}
 	if services.HTTP == nil {
 		cancel()
-		return closeStarted(started, deps.Tracing, cfg.HTTP.ShutdownTimeout)
+		return closeStarted(started, deps, cfg.HTTP.ShutdownTimeout, nil)
 	}
 	if services.Readiness != nil {
 		services.Readiness.SetReady()
@@ -127,20 +130,21 @@ func Run(ctx context.Context, cfg config.Config, deps Dependencies) error {
 	defer cancelShutdown()
 	drainErr := drainHTTP(services.HTTP, serveDone, shutdownContext)
 	cancel()
-	closeErr := closeComponents(started, deps.Tracing, shutdownContext)
+	closeErr := closeComponents(started, shutdownContext)
 	var serverErr error
 	select {
 	case <-serveDone:
 		serverErr = normalizeServerError(serveErr)
 	default:
 	}
+	err = errors.Join(serverErr, normalizeShutdownError(drainErr), closeErr)
 	if shutdownContext.Err() != nil {
 		// Exhausting the shutdown budget is expected after a signal, but must
 		// not hide the listener failure that initiated shutdown.
 		slog.Default().Warn("shutdown grace period exceeded; forced cleanup may still be running")
-		return serverErr
+		err = serverErr
 	}
-	return errors.Join(serverErr, normalizeShutdownError(drainErr), closeErr)
+	return finish(deps, shutdownContext, err)
 }
 
 func drainHTTP(server HTTPServer, serveDone <-chan struct{}, shutdownContext context.Context) error {
@@ -157,25 +161,34 @@ func drainHTTP(server HTTPServer, serveDone <-chan struct{}, shutdownContext con
 	return shutdownErr
 }
 
-func closeStarted(components []Component, tracing Tracing, timeout time.Duration) error {
+func closeStarted(components []Component, deps Dependencies, timeout time.Duration, cause error) error {
 	closeContext, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	return closeComponents(components, tracing, closeContext)
+	return finish(deps, closeContext, errors.Join(cause, closeComponents(components, closeContext)))
 }
 
-func closeComponents(components []Component, tracing Tracing, closeContext context.Context) error {
+func closeComponents(components []Component, closeContext context.Context) error {
 	errs := make([]error, 0, len(components))
 	for index := len(components) - 1; index >= 0; index-- {
 		if err := components[index].Close(closeContext); err != nil {
 			errs = append(errs, err)
 		}
 	}
-	if tracing != nil {
-		if err := tracing.Shutdown(closeContext); err != nil {
-			slog.Default().Error("tracing shutdown failed", "code", "tracing_shutdown_failed")
+	return errors.Join(errs...)
+}
+
+// finish reports a failed run and then flushes telemetry, which stops last so
+// that the report is exported.
+func finish(deps Dependencies, closeContext context.Context, err error) error {
+	if err != nil && deps.ReportFailure != nil {
+		deps.ReportFailure(err)
+	}
+	if deps.Telemetry != nil {
+		if shutdownErr := deps.Telemetry.Shutdown(closeContext); shutdownErr != nil {
+			slog.Default().Error("telemetry shutdown failed", "code", "telemetry_shutdown_failed")
 		}
 	}
-	return errors.Join(errs...)
+	return err
 }
 
 func normalizeShutdownError(err error) error {

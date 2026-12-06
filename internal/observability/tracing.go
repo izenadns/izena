@@ -5,109 +5,119 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
-	"path"
-	"strings"
-	"time"
+	"net/netip"
+	"strconv"
 
+	"github.com/go-chi/chi/v5/middleware"
 	"github.com/izenadns/izena/internal/config"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/sdk/resource"
 	tracesdk "go.opentelemetry.io/otel/sdk/trace"
+	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
 	"go.opentelemetry.io/otel/trace"
-	"go.opentelemetry.io/otel/trace/noop"
 )
 
-// Tracing owns the optional OpenTelemetry provider and its exporter lifecycle.
-// A disabled instance uses the SDK no-op provider and performs no collector
-// connections or background work.
-type Tracing struct {
-	tracer   trace.Tracer
-	provider *tracesdk.TracerProvider
-}
-
-func NewTracing(ctx context.Context, cfg config.TracingConfig) (*Tracing, error) {
-	if !cfg.Enabled {
-		return &Tracing{tracer: noop.NewTracerProvider().Tracer("github.com/izenadns/izena")}, nil
-	}
-	endpoint, err := url.Parse(cfg.ExporterEndpoint)
-	if err != nil || endpoint.Host == "" || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" {
-		return nil, errors.New("invalid tracing exporter endpoint")
-	}
-	if !strings.EqualFold(endpoint.Scheme, "http") && !strings.EqualFold(endpoint.Scheme, "https") {
-		return nil, errors.New("invalid tracing exporter endpoint")
-	}
-	ratio := cfg.SampleRatio
-	if ratio < 0 || ratio > 1 {
-		return nil, errors.New("invalid tracing sample ratio")
-	}
-	serviceName := cfg.ServiceName
-	if serviceName == "" {
-		serviceName = "izena"
-	}
-	resourceValue := resource.NewSchemaless(attribute.String("service.name", serviceName))
+// newTracerProvider batches spans to the OTLP exporter. The SDK reads the
+// sampler and the exporter's endpoint and headers from the standard variables.
+// The HTTP client refuses redirects and applies the validated timeout and
+// certificate settings, which WithHTTPClient would otherwise replace.
+func newTracerProvider(ctx context.Context, cfg config.SignalConfig, res *resource.Resource) (*tracesdk.TracerProvider, error) {
 	var exporter tracesdk.SpanExporter
-	switch cfg.ExporterProtocol {
+	var err error
+	switch cfg.Protocol {
 	case "grpc":
-		grpcExporter, err := otlptracegrpc.New(ctx, otlptracegrpc.WithEndpointURL(cfg.ExporterEndpoint))
-		if err != nil {
-			return nil, fmt.Errorf("start tracing exporter: %w", err)
-		}
-		exporter = grpcExporter
+		exporter, err = otlptracegrpc.New(ctx)
 	case "http/protobuf":
-		endpoint.Path = strings.TrimRight(endpoint.Path, "/")
-		if !strings.HasSuffix(endpoint.Path, "/v1/traces") {
-			endpoint.Path = path.Join(endpoint.Path, "/v1/traces")
-		}
-		httpExporter, err := otlptracehttp.New(ctx,
-			otlptracehttp.WithEndpointURL(endpoint.String()),
-			otlptracehttp.WithTimeout(10*time.Second),
-		)
-		if err != nil {
-			return nil, fmt.Errorf("start tracing exporter: %w", err)
-		}
-		exporter = httpExporter
+		exporter, err = otlptracehttp.New(ctx, otlptracehttp.WithHTTPClient(otlpHTTPClient(cfg)))
 	default:
-		return nil, errors.New("invalid tracing exporter protocol")
+		err = errors.New("invalid tracing exporter protocol")
 	}
-	provider := tracesdk.NewTracerProvider(
+	if err != nil {
+		return nil, fmt.Errorf("start tracing exporter: %w", err)
+	}
+	return tracesdk.NewTracerProvider(
 		tracesdk.WithBatcher(exporter),
-		tracesdk.WithResource(resourceValue),
-		tracesdk.WithSampler(tracesdk.ParentBased(tracesdk.TraceIDRatioBased(ratio))),
-	)
-	return &Tracing{provider: provider, tracer: provider.Tracer("github.com/izenadns/izena")}, nil
+		tracesdk.WithResource(res),
+		tracesdk.WithoutPanicRecording(), // Panic values can contain private request data.
+	), nil
 }
 
-func (t *Tracing) Tracer() trace.Tracer {
-	if t == nil || t.tracer == nil {
-		return noop.NewTracerProvider().Tracer("github.com/izenadns/izena")
-	}
-	return t.tracer
-}
-
-func (t *Tracing) Shutdown(ctx context.Context) error {
-	if t == nil || t.provider == nil {
-		return nil
-	}
-	return t.provider.Shutdown(ctx)
-}
-
-// HTTPMiddleware creates one inbound server span and propagates W3C trace
-// context. Span attributes are intentionally bounded and omit request data.
-func (t *Tracing) HTTPMiddleware(next http.Handler) http.Handler {
+// HTTPMiddleware creates one inbound server span named after the matched route.
+// Inbound W3C traceparent headers are adopted as parent context only when the
+// socket peer belongs to trustedProxies; untrusted peers start a new root trace
+// with a span link to any valid remote context so callers cannot suppress
+// ParentBased sampling or spoof trace_id correlation.
+func (t *Telemetry) HTTPMiddleware(next http.Handler, trustedProxies ...netip.Prefix) http.Handler {
 	tracer := t.Tracer()
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		state, requestContext := EnsureRequestState(request.Context())
-		requestContext = propagation.TraceContext{}.Extract(requestContext, propagation.HeaderCarrier(request.Header))
-		requestContext, span := tracer.Start(requestContext, "http.request", trace.WithSpanKind(trace.SpanKindServer), trace.WithAttributes(attribute.String("http.request.method", request.Method)))
+		method := httpMethod(request.Method)
+		startOptions := []trace.SpanStartOption{
+			trace.WithSpanKind(trace.SpanKindServer),
+			trace.WithAttributes(method, semconv.URLScheme(httpScheme(request))),
+		}
+		extracted := propagation.TraceContext{}.Extract(requestContext, propagation.HeaderCarrier(request.Header))
+		if peerTrusted(request.RemoteAddr, trustedProxies) {
+			requestContext = extracted
+		} else {
+			startOptions = append(startOptions, trace.WithNewRoot())
+			if remote := trace.SpanContextFromContext(extracted); remote.IsValid() {
+				startOptions = append(startOptions, trace.WithLinks(trace.Link{SpanContext: remote}))
+			}
+		}
+		requestContext, span := tracer.Start(requestContext, serverSpanName(method, ""), startOptions...)
 		defer span.End()
 		spanContext := span.SpanContext()
 		if spanContext.IsValid() {
 			state.SetTrace(spanContext.TraceID().String(), spanContext.SpanID().String())
 		}
-		next.ServeHTTP(writer, request.WithContext(requestContext))
+		recorder := middleware.NewWrapResponseWriter(writer, request.ProtoMajor)
+		next.ServeHTTP(recorder, request.WithContext(requestContext))
+
+		status := recorder.Status()
+		if status == 0 {
+			status = http.StatusOK
+		}
+		span.SetAttributes(semconv.HTTPResponseStatusCode(status))
+		if route := httpRoute(state.Route()); route != "" {
+			span.SetName(serverSpanName(method, route))
+			span.SetAttributes(semconv.HTTPRoute(route))
+		}
+		if status >= http.StatusInternalServerError {
+			span.SetAttributes(semconv.ErrorTypeKey.String(strconv.Itoa(status)))
+			span.SetStatus(codes.Error, "")
+		}
 	})
+}
+
+func peerTrusted(remoteAddr string, trusted []netip.Prefix) bool {
+	if len(trusted) == 0 {
+		return false
+	}
+	peer, err := netip.ParseAddrPort(remoteAddr)
+	if err != nil {
+		return false
+	}
+	address := peer.Addr().Unmap().WithZone("")
+	for _, prefix := range trusted {
+		if prefix.Contains(address) {
+			return true
+		}
+	}
+	return false
+}
+
+func serverSpanName(method attribute.KeyValue, route string) string {
+	name := method.Value.AsString()
+	if name == semconv.HTTPRequestMethodOther.Value.AsString() {
+		name = "HTTP"
+	}
+	if route != "" {
+		name += " " + route
+	}
+	return name
 }

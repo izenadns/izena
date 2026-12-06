@@ -37,13 +37,42 @@ const (
 	EnvLogLevel                          = "IZENA_LOG_LEVEL"
 	EnvLogFormat                         = "IZENA_LOG_FORMAT"
 	EnvLogSource                         = "IZENA_LOG_SOURCE"
-	EnvMetricsEnabled                    = "IZENA_METRICS_ENABLED"
-	EnvTracingEnabled                    = "IZENA_TRACING_ENABLED"
-	EnvOTELExporterOTLPEndpoint          = "IZENA_OTEL_EXPORTER_OTLP_ENDPOINT"
-	EnvOTELExporterOTLPProtocol          = "IZENA_OTEL_EXPORTER_OTLP_PROTOCOL"
-	EnvOTELServiceName                   = "IZENA_OTEL_SERVICE_NAME"
-	EnvOTELSampleRatio                   = "IZENA_OTEL_SAMPLE_RATIO"
 	EnvDevMode                           = "IZENA_DEV_MODE"
 	EnvIdentityProvidersFile             = "IZENA_IDENTITY_PROVIDERS_FILE"
 	EnvAuthMethodOrder                   = "IZENA_AUTH_METHOD_ORDER"
+)
+
+// Standard OpenTelemetry variables that Izena validates. The SDK reads these
+// and the remaining OTEL_EXPORTER_OTLP_* variables directly.
+const (
+	EnvOTELSDKDisabled                   = "OTEL_SDK_DISABLED"
+	EnvOTELExporterOTLPEndpoint          = "OTEL_EXPORTER_OTLP_ENDPOINT"
+	EnvOTELExporterOTLPProtocol          = "OTEL_EXPORTER_OTLP_PROTOCOL"
+	EnvOTELExporterOTLPTimeout           = "OTEL_EXPORTER_OTLP_TIMEOUT"
+	EnvOTELExporterOTLPInsecure          = "OTEL_EXPORTER_OTLP_INSECURE"
+	EnvOTELExporterOTLPCertificate       = "OTEL_EXPORTER_OTLP_CERTIFICATE"
+	EnvOTELExporterOTLPClientCertificate = "OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE"
+	EnvOTELExporterOTLPClientKey         = "OTEL_EXPORTER_OTLP_CLIENT_KEY"
+
+	EnvOTELTracesExporter        = "OTEL_TRACES_EXPORTER"
+	EnvOTELTracesSampler         = "OTEL_TRACES_SAMPLER"
+	EnvOTELTracesSamplerArg      = "OTEL_TRACES_SAMPLER_ARG"
+	EnvOTELBSPScheduleDelay      = "OTEL_BSP_SCHEDULE_DELAY"
+	EnvOTELBSPExportTimeout      = "OTEL_BSP_EXPORT_TIMEOUT"
+	EnvOTELBSPMaxQueueSize       = "OTEL_BSP_MAX_QUEUE_SIZE"
+	EnvOTELBSPMaxExportBatchSize = "OTEL_BSP_MAX_EXPORT_BATCH_SIZE"
+	otlpTracesPrefix             = "OTEL_EXPORTER_OTLP_TRACES_"
+
+	EnvOTELMetricsExporter        = "OTEL_METRICS_EXPORTER"
+	EnvOTELMetricExportInterval   = "OTEL_METRIC_EXPORT_INTERVAL"
+	otlpMetricsPrefix             = "OTEL_EXPORTER_OTLP_METRICS_"
+	EnvOTELExporterPrometheusHost = "OTEL_EXPORTER_PROMETHEUS_HOST"
+	EnvOTELExporterPrometheusPort = "OTEL_EXPORTER_PROMETHEUS_PORT"
+
+	EnvOTELLogsExporter           = "OTEL_LOGS_EXPORTER"
+	EnvOTELBLRPScheduleDelay      = "OTEL_BLRP_SCHEDULE_DELAY"
+	EnvOTELBLRPExportTimeout      = "OTEL_BLRP_EXPORT_TIMEOUT"
+	EnvOTELBLRPMaxQueueSize       = "OTEL_BLRP_MAX_QUEUE_SIZE"
+	EnvOTELBLRPMaxExportBatchSize = "OTEL_BLRP_MAX_EXPORT_BATCH_SIZE"
+	otlpLogsPrefix                = "OTEL_EXPORTER_OTLP_LOGS_"
 )

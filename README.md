@@ -134,6 +134,26 @@ under Identities. Membership updates when the user signs in. Keep at least one
 direct global administrator and one direct environment owner; group grants do
 not count toward those minimums.
 
+### Observability
+
+Logs go to stderr as JSON. Set `IZENA_LOG_FORMAT=text` for plain text and
+`IZENA_LOG_LEVEL` to change the log level. Telemetry export is off by default.
+Set `OTEL_SDK_DISABLED=true` to disable both OTLP and Prometheus.
+
+- **OTLP** — Set `OTEL_EXPORTER_OTLP_ENDPOINT` and choose `otlp` for
+  `OTEL_TRACES_EXPORTER`, `OTEL_METRICS_EXPORTER` or `OTEL_LOGS_EXPORTER`.
+  Pass collector credentials in `OTEL_EXPORTER_OTLP_HEADERS`. Certificates
+  require HTTPS. If set, `OTEL_EXPORTER_OTLP_INSECURE` must match the URL scheme.
+- **Prometheus** — Set `OTEL_METRICS_EXPORTER=prometheus` or `otlp,prometheus`.
+  Keep `http://localhost:9464/metrics` private. The listener has no TLS or
+  authentication. Use `OTEL_EXPORTER_PROMETHEUS_HOST` and
+  `OTEL_EXPORTER_PROMETHEUS_PORT` to change the listener address.
+
+Prometheus keeps every series. OTLP keeps every observable gauge series
+and limits other instruments to 2,000 series per instrument. This policy
+overrides `OTEL_GO_X_CARDINALITY_LIMIT` so distinct audit counts retain
+their labels.
+
 ## Develop
 
 Toolchains: Go 1.27.4, Node.js 26.13.1, pnpm 12.18.0, and Python 3.10+.
@@ -143,9 +163,10 @@ make bootstrap
 make dev
 ```
 
-`make dev` can pick the database and DNS fixtures interactively; set
-`DB_ENGINE=sqlite` or `DNS_PROVIDERS=...` to skip the menu. In a second
-terminal, `make dev-seed` loads demo data into the running session.
+`make dev` can pick the database, DNS fixtures, and telemetry interactively;
+set `DB_ENGINE=sqlite`, `DNS_PROVIDERS=...`, or `TELEMETRY=lgtm` to skip the
+menu. In a second terminal, `make dev-seed` loads demo data into the running
+session.
 
 ### DNS connectors
 

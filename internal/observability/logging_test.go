@@ -2,17 +2,15 @@ package observability
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
-
-	"github.com/go-chi/chi/v5"
 )
 
-func TestRequestLoggerIncludesCorrelationAndSafeScope(t *testing.T) {
+func TestRequestLoggerIncludesCorrelation(t *testing.T) {
 	for _, test := range []struct {
 		name    string
 		respond func(http.ResponseWriter)
@@ -28,11 +26,12 @@ func TestRequestLoggerIncludesCorrelationAndSafeScope(t *testing.T) {
 			handler := RequestLogger(logger, nil)(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 				state := RequestStateFromContext(request.Context())
 				state.SetRequestID("request-123")
-				state.SetPrincipal("user", "user-123")
+				SetPrincipal(request.Context(), "user", "user-123")
 				state.SetScope("11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222")
+				SetErrorCode(request.Context(), "stable_code")
 				test.respond(writer)
 			}))
-			request := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/api/v1/environments/environment-123/servers/server-123/zones", nil)
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/example/private-value", nil)
 			handler.ServeHTTP(httptest.NewRecorder(), request)
 
 			var record map[string]any
@@ -41,7 +40,8 @@ func TestRequestLoggerIncludesCorrelationAndSafeScope(t *testing.T) {
 			}
 			for key, want := range map[string]string{
 				"request_id": "request-123", "principal_kind": "user", "principal_id": "user-123",
-				"environment_id": "11111111-1111-4111-8111-111111111111", "server_id": "22222222-2222-4222-8222-222222222222", "http_method": "GET",
+				"environment_id": "11111111-1111-4111-8111-111111111111", "server_id": "22222222-2222-4222-8222-222222222222",
+				"error_code": "stable_code", "http_method": "GET",
 			} {
 				if got := record[key]; got != want {
 					t.Errorf("%s = %v, want %q", key, got, want)
@@ -54,36 +54,35 @@ func TestRequestLoggerIncludesCorrelationAndSafeScope(t *testing.T) {
 	}
 }
 
+func TestRequestLoggerBoundsUnknownMethods(t *testing.T) {
+	var output bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&output, nil))
+	handler := RequestLogger(logger, nil)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
+	request.Method = strings.Repeat("X", 4096)
+	handler.ServeHTTP(httptest.NewRecorder(), request)
+
+	var record map[string]any
+	if err := json.Unmarshal(output.Bytes(), &record); err != nil {
+		t.Fatalf("log = %q: %v", output.String(), err)
+	}
+	if record["http_method"] != "_OTHER" {
+		t.Fatalf("http_method = %v, want _OTHER", record["http_method"])
+	}
+}
+
 func TestContextHandlerPreservesAttributesAndCorrelationThroughGroups(t *testing.T) {
 	var output bytes.Buffer
 	logger := slog.New(NewContextHandler(slog.NewJSONHandler(&output, nil)))
-	state, ctx := EnsureRequestState(context.Background())
+	state, ctx := EnsureRequestState(t.Context())
 	state.SetRequestID("request-123")
-	logger.WithGroup("event").With("token_id", "token-123").InfoContext(ctx, "token disabled", "enabled", false)
+	logger.WithGroup("event").With("component", "http").InfoContext(ctx, "request completed", "enabled", false)
 	var record map[string]any
 	if err := json.Unmarshal(output.Bytes(), &record); err != nil {
 		t.Fatal(err)
 	}
 	event, ok := record["event"].(map[string]any)
-	if !ok || event["token_id"] != "token-123" || event["enabled"] != false || event["request_id"] != "request-123" {
+	if !ok || event["component"] != "http" || event["enabled"] != false || event["request_id"] != "request-123" {
 		t.Fatalf("grouped event lost its explicit fields or correlation: %v", record)
-	}
-}
-
-func TestRouteScopeUsesChiTemplate(t *testing.T) {
-	router := chi.NewRouter()
-	router.Use(RouteScope)
-	var state *RequestState
-	router.Get("/environments/{environmentId}/servers/{serverId}", http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		state = RequestStateFromContext(request.Context())
-		writer.WriteHeader(http.StatusNoContent)
-	}))
-	router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/environments/environment-secret/servers/server-secret", nil))
-	got := ""
-	if state != nil {
-		got = state.Route()
-	}
-	if got != "/environments/{environmentId}/servers/{serverId}" {
-		t.Fatalf("route = %q, want chi template", got)
 	}
 }

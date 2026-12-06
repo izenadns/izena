@@ -1,10 +1,11 @@
 import contextlib
+import curses
 import io
 import os
 import unittest
 from unittest.mock import Mock, call, patch
 
-from configure import configured_database
+from configure import configure, configured_database, configured_telemetry
 from providers import parse_provider_selection, seed_configuration_errors
 from seed import APIError, Demo, cloudflare_settings, main
 
@@ -257,6 +258,28 @@ class DevSeedSelectionTests(unittest.TestCase):
         client.assert_not_called()
 
 
+class MenuScreen:
+    def __init__(self, keys):
+        self.keys = iter(keys)
+        self.frame = {}
+        self.frames = []
+
+    def erase(self):
+        self.frame = {}
+
+    def getmaxyx(self):
+        return 24, 80
+
+    def addnstr(self, row, column, text, width, attr=0):
+        self.frame[row] = (text[:width], attr)
+
+    def refresh(self):
+        self.frames.append(dict(self.frame))
+
+    def getch(self):
+        return next(self.keys)
+
+
 class SessionConfigurationTests(unittest.TestCase):
     def test_database_url_pins_the_engine(self):
         with patch.dict(os.environ, {"IZENA_DATABASE_URL": "file:///tmp/dev-db"}, clear=True):
@@ -267,6 +290,56 @@ class SessionConfigurationTests(unittest.TestCase):
         }, clear=True):
             with self.assertRaisesRegex(ValueError, "select different backends"):
                 configured_database()
+
+    def test_telemetry_selects_only_the_lgtm_fixture(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(configured_telemetry(), "")
+        with patch.dict(os.environ, {"TELEMETRY": "lgtm"}, clear=True):
+            self.assertEqual(configured_telemetry(), "lgtm")
+        with patch.dict(os.environ, {"TELEMETRY": "jaeger"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "TELEMETRY must be lgtm or empty"):
+                configured_telemetry()
+
+    def open_menu(self, keys, telemetry="", telemetry_configured=False):
+        screen = MenuScreen([*keys, 10])
+        with patch("configure.curses.curs_set"), patch("configure.curses.set_escdelay"):
+            result = configure(
+                screen, "postgresql", False, "", ["4.9.1"], {}, telemetry, telemetry_configured,
+            )
+        return result, screen.frames
+
+    def test_menu_groups_telemetry_with_the_database(self):
+        result, frames = self.open_menu([curses.KEY_DOWN, curses.KEY_RIGHT, curses.KEY_DOWN, ord(" ")])
+
+        self.assertEqual(result, ("postgresql", ["powerdns"], "4.9.1", "lgtm"))
+        rows = frames[0]
+        self.assertEqual(rows[3], ("Infrastructure", curses.A_BOLD))
+        self.assertIn("< PostgreSQL >", rows[4][0])
+        self.assertIn("< Off >", rows[5][0])
+        self.assertNotIn("[ ]", rows[5][0])
+        self.assertNotIn(6, rows)
+        self.assertEqual(rows[7], ("DNS providers", curses.A_BOLD))
+        self.assertIn("[ ] PowerDNS", rows[8][0])
+        self.assertIn("< Grafana LGTM >", frames[2][5][0])
+
+    def test_space_leaves_the_telemetry_switch_unchanged(self):
+        result, frames = self.open_menu([curses.KEY_DOWN, ord(" ")])
+
+        self.assertEqual(result[3], "")
+        self.assertIn("< Off >", frames[-1][5][0])
+
+    def test_configured_telemetry_does_not_change(self):
+        result, frames = self.open_menu([curses.KEY_DOWN, curses.KEY_LEFT], "lgtm", True)
+
+        self.assertEqual(result[3], "lgtm")
+        self.assertIn("Grafana LGTM (configured)", frames[0][5][0])
+
+    def test_up_from_the_database_skips_the_section_headings(self):
+        _, frames = self.open_menu([curses.KEY_UP])
+
+        self.assertIn("[ ] Cloudflare", frames[1][9][0])
+        self.assertEqual(frames[1][9][1] & curses.A_REVERSE, curses.A_REVERSE)
+        self.assertEqual(frames[1][7][1], curses.A_BOLD)
 
     def test_provider_settings_share_a_single_selection(self):
         providers = parse_provider_selection("cloudflare,powerdns,cloudflare")

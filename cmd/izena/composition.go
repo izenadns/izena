@@ -26,20 +26,15 @@ import (
 	"github.com/izenadns/izena/internal/serviceaccount"
 )
 
-func newDependencies(cfg *config.Config, ctx context.Context, metrics *observability.Metrics, tracing *observability.Tracing) (app.Dependencies, error) {
+func newDependencies(cfg *config.Config, ctx context.Context, telemetry *observability.Telemetry) (app.Dependencies, error) {
 	pool, err := db.NewPool(cfg.DatabaseURL(), cfg.Database)
 	if err != nil {
 		return app.Dependencies{}, err
 	}
-	if tracing != nil {
-		pool.SetTracer(tracing.Tracer())
+	if telemetry != nil {
+		pool.SetTracer(telemetry.Tracer())
 	}
-	if metrics != nil {
-		metrics.SetDBPoolStats(func() observability.DBPoolStats {
-			stats := pool.Stats()
-			return observability.DBPoolStats{Acquired: float64(stats.Acquired), Idle: float64(stats.Idle)}
-		})
-	}
+	metrics := telemetry.Metrics()
 	masterKey, err := cfg.EncryptionMasterKey()
 	if err != nil {
 		return app.Dependencies{}, err
@@ -66,16 +61,18 @@ func newDependencies(cfg *config.Config, ctx context.Context, metrics *observabi
 	if metrics != nil {
 		upstreamHTTP.Metrics = metrics
 	}
-	if tracing != nil {
-		upstreamHTTP.Tracer = tracing.Tracer()
+	if telemetry != nil {
+		upstreamHTTP.Tracer = telemetry.Tracer()
 	}
 	bundled, err := connectorhost.Bundled(upstreamHTTP)
 	if err != nil {
 		return app.Dependencies{}, err
 	}
-	infrastructure := []app.Component{
-		migratedDatabase{pool}, authorization, authentication,
+	var infrastructure []app.Component
+	if cfg.Telemetry.Prometheus.Enabled {
+		infrastructure = append(infrastructure, newMetricsServer(cfg.Telemetry.Prometheus.Address, telemetry.MetricsHandler(), cfg.HTTP))
 	}
+	infrastructure = append(infrastructure, migratedDatabase{pool}, authorization, authentication)
 	bundledProviders := make([]connector.Provider, 0, len(bundled))
 	for _, provider := range bundled {
 		bundledProviders = append(bundledProviders, provider)
@@ -83,7 +80,7 @@ func newDependencies(cfg *config.Config, ctx context.Context, metrics *observabi
 	}
 
 	return app.Dependencies{
-		Tracing:        tracing,
+		Telemetry:      telemetry,
 		Infrastructure: infrastructure,
 		BuildServices: func() (app.Services, error) {
 			relationships, err := authorization.Adapter()
@@ -97,6 +94,15 @@ func newDependencies(cfg *config.Config, ctx context.Context, metrics *observabi
 			auditService, err := audit.NewService(pool, requestAuthorizer)
 			if err != nil {
 				return app.Services{}, err
+			}
+			if metrics != nil {
+				// Pool startup holds its mutex while retrying. Keep scrapes responsive
+				// until the database is ready to report its connection counts.
+				metrics.SetDBPoolStats(func() observability.DBPoolStats {
+					stats := pool.Stats()
+					return observability.DBPoolStats{Acquired: int64(stats.Acquired), Idle: int64(stats.Idle)}
+				})
+				metrics.SetAuditFinalizationFailures(auditService.Writer().FinalizationFailureCount)
 			}
 			sessions, err := session.NewService(pool, directory, authentication, session.Config{
 				AdmissionLocker:   pool,
@@ -203,8 +209,7 @@ func newDependencies(cfg *config.Config, ctx context.Context, metrics *observabi
 				return app.Services{}, err
 			}
 			server := newHTTPServer(cfg, ctx, httpDependencies{
-				Metrics:          metrics,
-				Tracing:          tracing,
+				Telemetry:        telemetry,
 				Authentication:   dexHandler,
 				Readiness:        readiness,
 				Sessions:         sessions,

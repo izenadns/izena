@@ -681,6 +681,22 @@ func TestMalformedAPIRequestNeverReachesHandler(t *testing.T) {
 	}
 }
 
+func TestRejectedAPIRequestKeepsItsRouteTemplate(t *testing.T) {
+	handler := openAPIValidationMiddlewareWithSpec(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("handler was called for an invalid request")
+	}), loadOpenAPIContract())
+	state, ctx := observability.EnsureRequestState(context.Background())
+	request := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v1/users", strings.NewReader(`{"unexpected":true}`))
+	request.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+
+	handler.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusBadRequest || state.Route() != "/api/v1/users" {
+		t.Fatalf("status = %d with route %q, want 400 with the OpenAPI route template", recorder.Code, state.Route())
+	}
+}
+
 func TestOpenAPIValidationHonorsMaxRequestBodyBytes(t *testing.T) {
 	server := newHTTPServer(&config.Config{HTTP: config.HTTPConfig{MaxRequestBodyBytes: 32}}, context.Background(), httpDependencies{})
 	body := `{"email":"user@example.test","display_name":"` + strings.Repeat("x", 128) + `","identity_provider":"local","password":"correct horse battery staple"}`

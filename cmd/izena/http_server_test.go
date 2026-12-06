@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -18,38 +19,65 @@ import (
 	"github.com/izenadns/izena/internal/observability"
 )
 
-func TestMetricsRequireExplicitOptIn(t *testing.T) {
-	for _, test := range []struct {
-		name    string
-		enabled bool
-		status  int
-	}{
-		{name: "default", status: http.StatusNotFound},
-		{name: "explicit opt-in", enabled: true, status: http.StatusOK},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			cfg := &config.Config{Metrics: config.MetricsConfig{Enabled: test.enabled}}
-			metrics := observability.NewMetrics(buildinfo.Current())
-			metrics.ObserveDNSProvider("powerdns-authoritative", "GET zones", "2xx", time.Millisecond)
-			handler := newHTTPServer(cfg, context.Background(), httpDependencies{Metrics: metrics}).Handler
-			for _, path := range []string{"/metrics", "/metrics/unknown"} {
-				response := httptest.NewRecorder()
-				handler.ServeHTTP(response, httptest.NewRequestWithContext(context.Background(), http.MethodGet, path, nil))
-				want := test.status
-				if path != "/metrics" {
-					want = http.StatusNotFound
-				}
-				if response.Code != want || strings.Contains(response.Body.String(), "<!doctype html>") {
-					t.Fatalf("GET %s: status %d, want %d without SPA fallback", path, response.Code, want)
-				}
-				if want == http.StatusOK && !strings.Contains(response.Body.String(), "izena_build_info") {
-					t.Fatal("explicit metrics opt-in did not expose the registry")
-				}
-				if want == http.StatusOK && !strings.Contains(response.Body.String(), `izena_dns_provider_requests_total{operation="GET zones",provider="powerdns-authoritative",status_class="2xx"} 1`) {
-					t.Fatal("metrics endpoint did not expose the shared PowerDNS observations")
-				}
-			}
-		})
+func TestPrometheusMetricsStayOffTheApplicationListener(t *testing.T) {
+	cfg := &config.Config{Telemetry: config.TelemetryConfig{Prometheus: config.PrometheusConfig{Enabled: true, Address: "127.0.0.1:0"}}}
+	telemetry, err := observability.NewTelemetry(context.Background(), cfg.Telemetry, buildinfo.Current(), nil)
+	if err != nil {
+		t.Fatalf("NewTelemetry() error = %v", err)
+	}
+	t.Cleanup(func() { _ = telemetry.Shutdown(context.Background()) })
+	telemetry.Metrics().ObserveDNSProvider(context.Background(), "powerdns-authoritative", "list_zones_page", http.StatusOK, "", time.Millisecond)
+
+	application := newHTTPServer(cfg, context.Background(), httpDependencies{Telemetry: telemetry}).Handler
+	for _, path := range []string{"/metrics", "/metrics/unknown"} {
+		response := httptest.NewRecorder()
+		application.ServeHTTP(response, httptest.NewRequestWithContext(context.Background(), http.MethodGet, path, nil))
+		if response.Code != http.StatusNotFound || strings.Contains(response.Body.String(), "<!doctype html>") {
+			t.Fatalf("application GET %s: status %d, want 404 without SPA fallback", path, response.Code)
+		}
+	}
+
+	metrics := newMetricsServer(cfg.Telemetry.Prometheus.Address, telemetry.MetricsHandler(), cfg.HTTP)
+	if err := metrics.Start(t.Context()); err != nil {
+		t.Fatalf("metrics server start error = %v", err)
+	}
+	t.Cleanup(func() { _ = metrics.Close(context.Background()) })
+	base := "http://" + metrics.listener.Addr().String()
+	for path, want := range map[string]int{"/metrics": http.StatusOK, "/": http.StatusNotFound, "/api/v1/environments": http.StatusNotFound} {
+		request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, base+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatalf("metrics GET %s error = %v", path, err)
+		}
+		body, _ := io.ReadAll(response.Body)
+		_ = response.Body.Close()
+		if response.StatusCode != want {
+			t.Fatalf("metrics GET %s: status %d, want %d", path, response.StatusCode, want)
+		}
+		if want == http.StatusOK && !strings.Contains(string(body), `izena_dns_provider_request_duration_seconds_count{http_response_status_code="200",izena_dns_provider_id="powerdns-authoritative",izena_dns_provider_operation="list_zones_page"} 1`) {
+			t.Fatal("metrics listener did not expose the shared PowerDNS observations")
+		}
+	}
+}
+
+func TestHTTPServerDoesNotForwardPanicDetails(t *testing.T) {
+	var output strings.Builder
+	server := newHTTPServer(&config.Config{}, t.Context(), httpDependencies{})
+	if server.ErrorLog == nil {
+		t.Fatal("default HTTP logger would expose diagnostics")
+	}
+	writer, ok := server.ErrorLog.Writer().(serverErrorLog)
+	if !ok {
+		t.Fatal("server error logger missing")
+	}
+	writer.logger = slog.New(slog.NewTextHandler(&output, nil))
+	server.ErrorLog.SetOutput(writer)
+	server.ErrorLog.Print("http: panic serving client: private-handler-detail")
+	if !strings.Contains(output.String(), "HTTP server error") || strings.Contains(output.String(), "private-handler-detail") {
+		t.Error("expected only the fixed HTTP server diagnostic")
 	}
 }
 

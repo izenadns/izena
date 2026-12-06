@@ -111,11 +111,11 @@ func TestAuditFinalizationFailureKeepsPowerDNSSuccessAndIncrementsCounter(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	before := audit.FinalizationFailureCount()
+	before := writer.FinalizationFailureCount()
 	if _, err := service.CreateZone(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), ZoneCreateInput{Name: "example.org.", Kind: "primary"}); err != nil {
 		t.Fatalf("CreateZone() error = %v, want upstream success despite finalization failure", err)
 	}
-	if got := audit.FinalizationFailureCount(); got != before+1 {
+	if got := writer.FinalizationFailureCount(); got != before+1 {
 		t.Fatalf("finalization failures = %d, want %d", got, before+1)
 	}
 }
