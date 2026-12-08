@@ -8,6 +8,7 @@ import {
 import { useMemo, useState } from 'react'
 
 import { ErrorState } from '@/components/feedback/error-state'
+import { ForbiddenState } from '@/components/feedback/forbidden-state'
 import { LoadingState } from '@/components/feedback/loading-state'
 import { MutationErrorAlert } from '@/components/feedback/mutation-error-alert'
 import { DataPageShell } from '@/components/layout/data-page-shell'
@@ -147,10 +148,20 @@ export function EnvironmentAuditPage({
   }
 
   const setFilter = (key: 'action' | 'server' | 'status', value: string) => {
-    onSearchChange({
+    const normalized = value === 'all' || value === '' ? undefined : value
+    const next: EnvironmentAuditSearch = {
       ...search,
-      [key]: value === 'all' || value === '' ? undefined : value,
-    })
+      [key]: normalized,
+    }
+    if (key === 'server') {
+      delete next.zone
+    }
+    onSearchChange(next)
+  }
+  const clearZoneFilter = () => {
+    const next = { ...search }
+    delete next.zone
+    onSearchChange(next)
   }
   const setPageSize = (nextPageSize: number) => {
     onSearchChange({ ...search, pageSize: nextPageSize })
@@ -192,6 +203,15 @@ export function EnvironmentAuditPage({
       choices[dimension]?.isFetching ? 'Loading choices…' : label,
     )
 
+  if (
+    resultsError &&
+    !auditQuery.isFetchNextPageError &&
+    isApiError(auditQuery.error) &&
+    auditQuery.error.status === 403
+  ) {
+    return <ForbiddenState />
+  }
+
   return (
     <PageViewport>
       <DataPageShell
@@ -211,6 +231,23 @@ export function EnvironmentAuditPage({
         }
         notices={
           <>
+            {search.zone ? (
+              <div className="border-border bg-surface-muted px-page-gutter flex flex-wrap items-center justify-between gap-2 border-b py-2.5 text-[12px]">
+                <span className="text-text-muted">
+                  Filtered to zone{' '}
+                  <span className="mono text-foreground font-medium">
+                    {search.zone}
+                  </span>
+                </span>
+                <Button
+                  variant="outline"
+                  size="compact"
+                  onClick={clearZoneFilter}
+                >
+                  Clear zone filter
+                </Button>
+              </div>
+            ) : null}
             <AuditFilterNotice
               failed={choices.failed}
               error={choices.error}

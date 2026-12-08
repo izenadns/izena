@@ -13,7 +13,7 @@ only offer what that connector reports for a connection.
 
 ## Features
 
-- Environments that hold DNS connections and bound access
+- Environments with separate DNS connections, access controls and dashboards
 - Bundled DNS connectors; credentials are encrypted and write-only after save
 - Local users, plus optional OIDC and LDAP sign-in through Dex
 - Local groups, and directory groups mapped from OIDC or LDAP at sign-in
@@ -133,6 +133,20 @@ groups (local, OIDC, or LDAP) and assign roles there. For directory groups, set
 under Identities. Membership updates when the user signs in. Keep at least one
 direct global administrator and one direct environment owner; group grants do
 not count toward those minimums.
+
+### Audit history
+
+System administrators can query `GET /api/v1/audit-events` for
+identity, credential, grant, sign-out and DNS events across all environments.
+Use `action=identity.group.create&status=succeeded` to find successful
+group creations. The filter choices endpoint requires a `dimension`.
+To list actors for those same events, request
+`GET /api/v1/audit-filter-choices?dimension=actor&action=identity.group.create&status=succeeded`.
+
+Historical identifiers survive deletion. For bearer requests, `actor_id`
+identifies the owner and `details.credential_id` identifies the credential
+used. An event that remains `started` has an unknown outcome. Check the
+current resource state before repeating an operation.
 
 ### Observability
 

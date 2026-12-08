@@ -1,0 +1,93 @@
+[
+  {
+    "name": "rrsets model deduplicates published DNSKEY case-insensitively on owner and type",
+    "record_model": "rrsets",
+    "rrsets": [
+      {
+        "name": "example.test.",
+        "type": "DNSKEY",
+        "ttl": 300,
+        "records": [{ "content": "existing", "disabled": false }]
+      },
+      {
+        "name": "example.test.",
+        "type": "SOA",
+        "ttl": 3600,
+        "records": [{ "content": "ns1.example.test. hostmaster.example.test. 1 3600 600 86400 60" }]
+      }
+    ],
+    "records": [],
+    "published_rrsets": [
+      {
+        "name": "Example.Test.",
+        "type": "dnskey",
+        "records": ["existing", "published", "published"]
+      },
+      {
+        "name": "example.test.",
+        "type": "SOA",
+        "records": ["ns1.example.test. hostmaster.example.test. 1 3600 600 86400 60"]
+      }
+    ],
+    "want_record_count": 3,
+    "want_rrset_count": 3,
+    "want_records_by_type": {
+      "DNSKEY": 2,
+      "SOA": 1
+    },
+    "want_rrsets_by_type": {
+      "DNSKEY": 2,
+      "SOA": 1
+    }
+  },
+  {
+    "name": "individual records model includes published SOA and NS while keeping rrset_count null",
+    "record_model": "records",
+    "rrsets": [],
+    "records": [
+      {
+        "id": "rec-1",
+        "name": "example.test.",
+        "type": "A",
+        "content": "192.0.2.10",
+        "ttl": 300
+      },
+      {
+        "id": "rec-2",
+        "name": "example.test.",
+        "type": "A",
+        "content": "192.0.2.11",
+        "ttl": 300
+      },
+      {
+        "id": "rec-3",
+        "name": "sub.example.test.",
+        "type": "NS",
+        "content": "ns1.provider.test.",
+        "ttl": 3600
+      }
+    ],
+    "published_rrsets": [
+      {
+        "name": "example.test.",
+        "type": "SOA",
+        "ttl": 3600,
+        "records": ["ns1.provider.test. dns.provider.test. 2026120901 10000 2400 604800 1800"]
+      },
+      {
+        "name": "example.test.",
+        "type": "NS",
+        "ttl": 86400,
+        "records": ["ns1.provider.test.", "ns2.provider.test."]
+      }
+    ],
+    "want_record_count": 6,
+    "want_rrset_count": null,
+    "want_records_by_type": {
+      "A": 2,
+      "NS": 3,
+      "SOA": 1
+    },
+    "want_rrsets_by_type": null
+  }
+]

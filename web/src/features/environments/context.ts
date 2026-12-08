@@ -4,15 +4,6 @@ export type EnvironmentSummary = Pick<api.Environment, 'id' | 'name' | 'role'>
 
 const rememberedEnvironmentKey = 'izena.selected-environment'
 
-/** Scoped-only access has a DNS workspace, not an environment-wide overview. */
-export function environmentEntryRoute(
-  environment: Pick<EnvironmentSummary, 'role'>,
-) {
-  return environment.role
-    ? '/environments/$environmentId'
-    : '/environments/$environmentId/zones'
-}
-
 /**
  * Resolve navigation preference against the server-provided choices. The
  * result is only a route preference; every environment API request is authorized

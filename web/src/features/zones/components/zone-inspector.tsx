@@ -17,7 +17,6 @@ export function ZoneInspector({
   entry,
   canManage,
   canDelete,
-  showAudit,
   onRetryDNSSEC,
   dnssecMutation,
   onToggleDNSSEC,
@@ -35,7 +34,6 @@ export function ZoneInspector({
   entry: ZoneEntry
   canManage: boolean
   canDelete: boolean
-  showAudit: boolean
   onRetryDNSSEC: () => void
   dnssecMutation: ReturnType<typeof useUpdateDNSSEC>
   onToggleDNSSEC: (enabled: boolean) => void
@@ -173,55 +171,35 @@ export function ZoneInspector({
           )}
         </InspectorSection>
       ) : null}
-      {showAudit ? (
-        <RecentActivityPanel
-          action={
-            <AuditTrailLink
-              environmentId={environmentId}
-              serverId={server.id}
-              zoneId={zone.id}
-              size="compact"
-              variant="outline"
-            />
-          }
-          loading={
-            auditLoading ? (
-              <p className="text-text-faint text-[12px]">Loading activity…</p>
-            ) : undefined
-          }
-          error={
-            auditError ? (
-              <div className="space-y-3">
-                <p className="text-text-muted text-[12px]">
-                  Activity is unavailable.
-                </p>
-                <Button
-                  variant="outline"
-                  size="compact"
-                  onClick={onRetryActivity}
-                >
-                  Retry activity
-                </Button>
-              </div>
-            ) : undefined
-          }
-          empty="No recent changes on this zone."
-        >
-          {auditItems.length > 0 ? (
-            <div className="space-y-3">
-              {auditItems.slice(0, 4).map((item) => (
-                <RecentActivityEntry
-                  key={item.id}
-                  timestamp={item.created_at}
-                  action={item.action}
-                  resource={auditResourceLabel(item)}
-                  tone={auditStatusTone(item.status)}
-                />
-              ))}
-            </div>
-          ) : null}
-        </RecentActivityPanel>
-      ) : null}
+      <RecentActivityPanel
+        action={
+          <AuditTrailLink
+            environmentId={environmentId}
+            serverId={server.id}
+            zoneId={zone.id}
+            size="compact"
+            variant="outline"
+          />
+        }
+        isLoading={auditLoading}
+        isError={auditError}
+        onRetry={onRetryActivity}
+        empty="No recent changes on this zone."
+      >
+        {auditItems.length > 0 ? (
+          <div>
+            {auditItems.slice(0, 4).map((item) => (
+              <RecentActivityEntry
+                key={item.id}
+                timestamp={item.created_at}
+                action={item.action}
+                resource={auditResourceLabel(item)}
+                tone={auditStatusTone(item.status)}
+              />
+            ))}
+          </div>
+        ) : null}
+      </RecentActivityPanel>
       {canDelete ? (
         <InspectorSection title="Delete zone">
           <p className="text-text-faint text-[11px] leading-relaxed">

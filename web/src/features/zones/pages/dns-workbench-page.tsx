@@ -267,7 +267,7 @@ function DnsWorkbenchContent({
     ? deleteRecordMutation.isPending
     : deleteRRsetMutation.isPending
   const auditQuery = useEnvironmentAudit(
-    environmentRole ? environmentId : '',
+    selected ? environmentId : '',
     selected
       ? { serverId: selected.server.id, zoneId: selected.zone.id, limit: 5 }
       : { limit: 5 },
@@ -502,10 +502,12 @@ function DnsWorkbenchContent({
     features: rrsetTableFeatures,
     data: filteredRRsets,
     columns: rrsetColumns,
-    getRowId: (rrset) =>
+    getRowId: (rrset, index) =>
       'recordId' in rrset && rrset.recordId
         ? `record:${rrset.recordId}`
-        : `${rrset.name}\u0000${rrset.type}`,
+        : 'published' in rrset
+          ? `published:${rrset.name.toLowerCase()}\u0000${rrset.type.toUpperCase()}\u0000${index}\u0000${rrset.records.map((r) => r.content).join('\u0000')}`
+          : `rrset:${rrset.name.toLowerCase()}\u0000${rrset.type.toUpperCase()}`,
     state: {
       sorting: rrsetSorting,
       pagination: rrsetPagination,
@@ -822,8 +824,9 @@ function DnsWorkbenchContent({
                   value={
                     projectionReady
                       ? individual
-                        ? countRecordValues(listedRRsets)
-                        : listedRRsets.length
+                        ? (zoneQuery.data?.record_count ??
+                          countRecordValues(listedRRsets))
+                        : (zoneQuery.data?.rrset_count ?? listedRRsets.length)
                       : '—'
                   }
                   compact
@@ -995,7 +998,6 @@ function DnsWorkbenchContent({
               zoneQuery.isSuccess &&
               capabilities?.delete_zone === true
             }
-            showAudit={Boolean(environmentRole)}
             onRetryDNSSEC={() => void zoneQuery.refetch()}
             dnssecMutation={dnssecMutation}
             onToggleDNSSEC={(enabled) =>
@@ -1015,7 +1017,13 @@ function DnsWorkbenchContent({
                 ? undefined
                 : () => operations.edit(target, soa ?? 'soa-new')
             }
-            auditItems={auditQuery.data?.items ?? []}
+            auditItems={
+              auditQuery.isError &&
+              isApiError(auditQuery.error) &&
+              auditQuery.error.status === 403
+                ? []
+                : (auditQuery.data?.items ?? [])
+            }
             auditLoading={auditQuery.isPending}
             auditError={auditQuery.isError}
             onRetryActivity={() => void auditQuery.refetch()}

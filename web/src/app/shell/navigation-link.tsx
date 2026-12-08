@@ -6,6 +6,7 @@ export type NavigationItem = {
     | '/'
     | '/identities'
     | '/environments'
+    | '/environments/$environmentId'
     | '/environments/$environmentId/zones'
     | '/environments/$environmentId/access'
     | '/environments/$environmentId/servers'

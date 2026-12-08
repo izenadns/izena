@@ -40,6 +40,7 @@ type httpDependencies struct {
 	Sessions         *session.Service
 	Users            *identity.UserService
 	Environments     environmentService
+	Census           environmentCensusService
 	Servers          *server.Service
 	Zones            *dns.Service
 	Audits           *audit.Service
@@ -62,6 +63,7 @@ func newHTTPServer(cfg *config.Config, ctx context.Context, dependencies httpDep
 		servers:        dependencies.Servers,
 		zones:          dependencies.Zones,
 		environments:   dependencies.Environments,
+		census:         dependencies.Census,
 		audits:         dependencies.Audits,
 		groups:         dependencies.Groups,
 		globalAccounts: dependencies.GlobalAccounts,

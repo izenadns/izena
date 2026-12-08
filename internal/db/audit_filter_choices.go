@@ -60,7 +60,7 @@ func (p *Pool) auditActorChoices(ctx context.Context, dbConn bun.IDB, arg AuditF
 			query.Where("actor_kind > ?", kind)
 		}
 	}
-	snapshot := p.auditChoiceSnapshot(dbConn, scope.EnvironmentID, "actor_name", "actor_email").
+	snapshot := p.auditChoiceSnapshot(dbConn, scope.EnvironmentID, scope.Scope, "actor_name", "actor_email").
 		Where("actor_kind = choices.actor_kind AND actor_id = choices.actor_id")
 	var identities []struct {
 		ActorKind string
@@ -118,7 +118,7 @@ func (p *Pool) auditServerChoices(ctx context.Context, dbConn bun.IDB, arg Audit
 		query.Where("server_id > ?", key)
 	}
 	query.Distinct().Column("server_id").Order("server_id").Limit(int64(arg.Limit))
-	snapshot := p.auditChoiceSnapshot(dbConn, scope.EnvironmentID, "server_name").
+	snapshot := p.auditChoiceSnapshot(dbConn, scope.EnvironmentID, scope.Scope, "server_name").
 		Where("server_id = choices.server_id")
 	var servers []struct {
 		ServerID uuid.UUID
@@ -138,11 +138,11 @@ func (p *Pool) auditServerChoices(ctx context.Context, dbConn bun.IDB, arg Audit
 	return result, nil
 }
 
-// Select the newest usable snapshot within the environment for each choice.
-func (p *Pool) auditChoiceSnapshot(dbConn bun.IDB, environmentID *uuid.UUID, keys ...string) *bun.SelectQuery {
+// Select the newest usable snapshot within the authorized scope for each choice.
+func (p *Pool) auditChoiceSnapshot(dbConn bun.IDB, environmentID *uuid.UUID, scope EnvironmentTargets, keys ...string) *bun.SelectQuery {
 	// The Unicode White_Space set used by strings.TrimSpace.
 	const whitespace = "\t\n\v\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
-	query := p.auditQuery(dbConn, AuditEventFilter{EnvironmentID: environmentID})
+	query := p.auditQuery(dbConn, AuditEventFilter{EnvironmentID: environmentID, Scope: scope})
 	return query.Column("details").Order("created_at DESC", "id DESC").Limit(1).
 		WhereGroup(" AND ", func(group *bun.SelectQuery) *bun.SelectQuery {
 			for _, key := range keys {

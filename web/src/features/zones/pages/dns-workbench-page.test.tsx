@@ -282,4 +282,169 @@ describe('DnsWorkbenchPage', () => {
     expect(screen.getByText('3 13 2 CHILD')).toBeVisible()
     expect(screen.getByText('257 3 13 child-key')).toBeVisible()
   })
+
+  it('keeps distinct row IDs for overlapping published RRsets and expands individual-record published values one-per-row', () => {
+    const overlappingZone = {
+      id: 'example.test.',
+      name: 'example.test.',
+      kind: 'native',
+      role: 'owner',
+      record_count: 2,
+      rrset_count: 2,
+      capabilities: {
+        update_zone_kinds: [],
+        record_types: ['A'],
+        custom_record_types: false,
+        managed_record_types: ['DNSKEY'],
+        record_model: 'rrsets',
+        ttl: { automatic: false, minimum: 0, maximum: 2147483647 },
+        write_rrsets: true,
+        view_soa: true,
+        edit_soa: false,
+        record_comments: false,
+        dnssec: { inspect: true, key_metadata: true, signing: 'unknown' },
+        actions: [],
+      },
+      rrsets: [
+        {
+          name: 'example.test.',
+          type: 'DNSKEY',
+          ttl: 300,
+          records: [{ content: '257 3 13 stored-key', disabled: false }],
+          comments: [],
+        },
+      ],
+      published_rrsets: [
+        {
+          name: 'example.test.',
+          type: 'DNSKEY',
+          records: ['257 3 13 stored-key', '256 3 13 published-zsk'],
+        },
+      ],
+    }
+    vi.mocked(useEnvironmentZoneWorkspace).mockReturnValue({
+      serversQuery: queryState(),
+      zonesPartial: false,
+      servers: [server],
+      availableServers: [server],
+      zoneQueries: [],
+      pagination: () => ({
+        hasMore: false,
+        pending: false,
+        error: false,
+        loadMore: vi.fn(),
+      }),
+      entries: [
+        {
+          key: `${server.id}:${overlappingZone.id}`,
+          server,
+          zone: overlappingZone,
+        },
+      ],
+      zonesPending: false,
+      zonesError: null,
+      unreachableServers: [],
+      hasServers: true,
+    } as never)
+    vi.mocked(useZone).mockReturnValue({
+      ...queryState(),
+      data: overlappingZone,
+      isSuccess: true,
+    } as never)
+
+    render(
+      <DnsWorkbenchPage
+        search={dnsSearchDefaults}
+        onSearchChange={vi.fn()}
+        environmentId={environmentId}
+        onSelectionChange={vi.fn()}
+      />,
+    )
+    expect(screen.getByText('257 3 13 stored-key')).toBeVisible()
+    expect(screen.getByText('256 3 13 published-zsk')).toBeVisible()
+    expect(screen.getByText('Showing 1–2 of 2 entries')).toBeVisible()
+    cleanup()
+
+    const recordsZone = {
+      id: 'records.test.',
+      name: 'records.test.',
+      kind: 'primary',
+      role: 'owner',
+      record_count: 3,
+      capabilities: {
+        update_zone_kinds: [],
+        record_types: ['A', 'NS'],
+        custom_record_types: false,
+        managed_record_types: ['SOA'],
+        record_model: 'records',
+        ttl: { automatic: true, minimum: 60, maximum: 86400 },
+        write_records: true,
+        view_soa: true,
+        edit_soa: false,
+        record_comments: false,
+        dnssec: { inspect: false, key_metadata: false, signing: 'unknown' },
+        actions: [],
+      },
+      rrsets: [],
+      records: [
+        {
+          id: 'rec-1',
+          name: 'www.records.test.',
+          type: 'A',
+          ttl: 300,
+          content: '192.0.2.10',
+          disabled: false,
+          comments: [],
+        },
+      ],
+      published_rrsets: [
+        {
+          name: 'records.test.',
+          type: 'NS',
+          ttl: 3600,
+          records: ['ns1.provider.test.', 'ns2.provider.test.'],
+        },
+      ],
+    }
+    vi.mocked(useEnvironmentZoneWorkspace).mockReturnValue({
+      serversQuery: queryState(),
+      zonesPartial: false,
+      servers: [server],
+      availableServers: [server],
+      zoneQueries: [],
+      pagination: () => ({
+        hasMore: false,
+        pending: false,
+        error: false,
+        loadMore: vi.fn(),
+      }),
+      entries: [
+        { key: `${server.id}:${recordsZone.id}`, server, zone: recordsZone },
+      ],
+      zonesPending: false,
+      zonesError: null,
+      unreachableServers: [],
+      hasServers: true,
+    } as never)
+    vi.mocked(useZone).mockReturnValue({
+      ...queryState(),
+      data: recordsZone,
+      isSuccess: true,
+    } as never)
+
+    render(
+      <DnsWorkbenchPage
+        search={dnsSearchDefaults}
+        onSearchChange={vi.fn()}
+        environmentId={environmentId}
+        onSelectionChange={vi.fn()}
+      />,
+    )
+    expect(
+      screen.getByText('Records', { exact: true }).parentElement,
+    ).toHaveTextContent('3')
+    expect(screen.getByText('Showing 1–3 of 3 entries')).toBeVisible()
+    expect(screen.getByText('ns1.provider.test.')).toBeVisible()
+    expect(screen.getByText('ns2.provider.test.')).toBeVisible()
+  })
 })

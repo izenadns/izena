@@ -93,6 +93,74 @@ async function layoutFixture(
       return route.fulfill({
         json: { items: [], total: 0, limit: 20, offset: 0 },
       })
+    if (/^\/api\/v1\/environments\/[^/]+\/census$/.test(path))
+      return route.fulfill({
+        json:
+          path === `${prefix}/census`
+            ? {
+                collected_at: '2026-01-01T00:00:00Z',
+                servers: [
+                  {
+                    id: serverId,
+                    name: 'Primary',
+                    provider: 'powerdns-authoritative',
+                    test_status: 'passed',
+                    test_code: 'ok',
+                    zones_read: true,
+                    incomplete: false,
+                    zone_count: zones.length,
+                    record_count: zones.length * rrsets.length,
+                    record_model: 'rrsets',
+                  },
+                ],
+                zones: {
+                  complete: true,
+                  dnssec: { signed: 0, unsigned: zones.length, unknown: 0 },
+                  by_provider: zones.length
+                    ? [{ key: 'powerdns-authoritative', count: zones.length }]
+                    : [],
+                  by_kind: [{ key: 'native', count: zones.length }],
+                },
+                records: {
+                  complete: true,
+                  models: ['rrsets'],
+                  by_type: [
+                    { type: 'A', count: zones.length * rrsets.length - 41 },
+                    { type: 'TXT', count: 35 },
+                    { type: 'CAA', count: 5 },
+                    { type: 'PTR', count: 1 },
+                  ],
+                },
+                audit_activity: Array.from({ length: 20 }, (_, index) => ({
+                  day: `2025-12-${String(index + 12).padStart(2, '0')}`,
+                  succeeded: index === 18 ? 16 : index === 19 ? 3 : 0,
+                  failed: index === 19 ? 1 : 0,
+                  started: 0,
+                  total: index === 18 ? 16 : index === 19 ? 4 : 0,
+                })),
+                audit_by_resource: [
+                  { key: 'zones', count: 16 },
+                  { key: 'records', count: 4 },
+                ],
+              }
+            : {
+                collected_at: '2026-01-01T00:00:00Z',
+                servers: [],
+                zones: {
+                  complete: true,
+                  dnssec: { signed: 0, unsigned: 0, unknown: 0 },
+                  by_provider: [],
+                  by_kind: [],
+                },
+                records: {
+                  complete: true,
+                  models: [],
+                  by_type: [],
+                },
+                audit_activity: [],
+                audit_by_resource: [],
+              },
+      })
     if (/^\/api\/v1\/environments\/[^/]+\/servers$/.test(path))
       return route.fulfill({
         json: {
@@ -633,9 +701,106 @@ test('roomy desktop keeps table headers and page controls fixed while rows scrol
   expect(await page.evaluate(() => window.scrollY)).toBe(0)
 })
 
-for (const viewport of [
-  { width: 1440, height: 1000 },
-  { width: 375, height: 667 },
+test('tooltips follow the pointer within a single DNS tile or ring slice', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 1000 })
+  await layoutFixture(page)
+  await page.goto(`/environments/${environmentId}`)
+  for (const [name, shape] of [
+    [/Proportional treemap/, '[data-treemap-tile="A"] rect'],
+    [/Zone distribution by DNS provider/, '.recharts-sector'],
+  ] as const) {
+    const chart = page.getByRole('img', { name })
+    const target = chart.locator(shape).first()
+    await target.scrollIntoViewIfNeeded()
+    const box = (await target.boundingBox())!
+    const x = box.x + box.width / 2 - 16
+    await page.mouse.move(x, box.y + 8)
+    const tooltip = chart.locator('.recharts-tooltip-wrapper')
+    await expect(tooltip).toBeVisible()
+    const before = (await tooltip.boundingBox())!
+    await page.mouse.move(x + 12, box.y + 11)
+    await expect
+      .poll(async () => (await tooltip.boundingBox())?.x)
+      .toBeCloseTo(before.x + 12, 0)
+    expect((await tooltip.boundingBox())!.y).toBeCloseTo(before.y + 3, 0)
+  }
+})
+
+test('write charts preview the whole band and shade matches from the legend', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 1000 })
+  await layoutFixture(page)
+  await page.goto(`/environments/${environmentId}`)
+  const daily = page.getByRole('application', {
+    name: /Daily administrative writes/,
+  })
+  const succeeded = page.getByRole('button', { name: /^Succeeded/ })
+  const failed = page.getByRole('button', { name: /^Failed/ })
+  const bars = daily.locator('.recharts-bar-rectangle path')
+  await expect(bars).toHaveCount(3)
+  await daily.scrollIntoViewIfNeeded()
+  const tooltip = page.getByRole('status').filter({ hasText: 'UTC' })
+  await daily.focus()
+  await expect(tooltip).toContainText('2025-12-12')
+  await daily.press('ArrowRight')
+  await expect(tooltip).toContainText('2025-12-13')
+  await daily.press('ArrowLeft')
+  await expect(tooltip).toContainText('2025-12-12')
+  const last = (await bars.last().boundingBox())!
+  await page.mouse.move(last.x + last.width / 2, last.y - 10)
+  await expect(tooltip).toContainText('2025-12-31')
+  await expect(bars.first()).toHaveAttribute('fill-opacity', '0.22')
+  await expect(succeeded).not.toContainClass('bg-surface-muted')
+  await expect(failed).not.toContainClass('bg-surface-muted')
+  await bars.last().hover()
+  await expect(failed).not.toContainClass('bg-surface-muted')
+  await bars.first().hover()
+  await expect(bars.last()).toHaveAttribute('fill-opacity', '0.22')
+  await expect(succeeded).not.toContainClass('bg-surface-muted')
+  await succeeded.hover()
+  await expect(succeeded).toContainClass('bg-surface-muted')
+  await expect(daily.locator('.recharts-reference-area-rect')).toHaveCount(2)
+  await failed.hover()
+  await expect(daily.locator('.recharts-reference-area-rect')).toHaveCount(1)
+
+  const resources = page.getByRole('img', {
+    name: /grouped by target resource/,
+  })
+  const records = resources.locator('[data-category-bar="records"]')
+  const zones = resources.locator('[data-category-bar="zones"]')
+  const row = (await records.boundingBox())!
+  await page.mouse.move(row.x + row.width + 10, row.y + row.height / 2)
+  await expect(resources.locator('.recharts-tooltip-wrapper')).toContainText(
+    'Records',
+  )
+  await expect(page.getByRole('button', { name: /^Records 4/ })).toContainClass(
+    'bg-surface-muted',
+  )
+  await expect(zones).toHaveAttribute('fill-opacity', '0.22')
+  await records.hover()
+  await expect(resources.locator('.recharts-tooltip-wrapper')).toContainText(
+    'Writes',
+  )
+  await expect(zones).toHaveAttribute('fill-opacity', '0.22')
+  await page.getByRole('button', { name: /^Zones 16/ }).hover()
+  const band = resources.locator('.recharts-reference-area-rect')
+  await expect(band).toBeVisible()
+  const zone = (await zones.boundingBox())!
+  const shade = (await band.boundingBox())!
+  expect(shade.y + shade.height / 2).toBeCloseTo(zone.y + zone.height / 2, 0)
+})
+
+for (const { layout, ...viewport } of [
+  { width: 1920, height: 1080, layout: 'wide' },
+  { width: 1440, height: 1000, layout: 'desktop' },
+  { width: 1280, height: 900, layout: 'desktop' },
+  { width: 1024, height: 900, layout: 'desktop' },
+  { width: 768, height: 900, layout: 'tablet' },
+  { width: 375, height: 667, layout: 'phone' },
+  { width: 320, height: 667, layout: 'phone' },
 ]) {
   test(`dashboard has one operational summary and bounded layout at ${viewport.width}px`, async ({
     page,
@@ -646,31 +811,159 @@ for (const viewport of [
     await expect(
       page.getByRole('heading', { name: 'Environment 1', exact: true }),
     ).toBeVisible()
-    await expect(page.getByText('Reachable', { exact: true })).toHaveCount(1)
     await expect(
       page.getByRole('link', { name: 'View audit', exact: true }),
     ).toHaveCount(1)
     await expect(
       page.getByRole('link', { name: 'Open DNS workbench', exact: true }),
     ).toHaveAttribute('href', `/environments/${environmentId}/zones`)
-    await expect(page.getByText(/Administrative writes/)).toHaveCount(0)
     await expect(
-      page.getByText('Zones by configured server', { exact: true }),
-    ).toHaveCount(0)
+      page.getByRole('heading', {
+        name: 'Administrative writes',
+        exact: true,
+      }),
+    ).toBeVisible()
+    await expect(
+      page.getByRole('heading', {
+        name: 'Administrative writes by resource',
+        exact: true,
+      }),
+    ).toBeVisible()
+    await expect(
+      page.getByRole('heading', {
+        name: 'Zones by configured server',
+        exact: true,
+      }),
+    ).toBeVisible()
+    await expect(
+      page.getByRole('heading', { name: 'Records by DNS type', exact: true }),
+    ).toBeVisible()
+    await expect(
+      page.getByRole('heading', { name: 'Zones by provider', exact: true }),
+    ).toBeVisible()
+    await expect(
+      page.getByRole('heading', { name: 'Zone kinds', exact: true }),
+    ).toBeVisible()
+    await expect(
+      page.getByRole('heading', { name: 'DNSSEC posture', exact: true }),
+    ).toBeVisible()
+    const treemap = page.getByRole('img', {
+      name: 'Proportional treemap of DNS records by type',
+      exact: true,
+    })
+    const treemapBox = (await treemap.boundingBox())!
+    const tiles = await treemap.locator('[data-treemap-tile] rect').all()
+    expect(tiles.length).toBeGreaterThanOrEqual(3)
+    for (const tile of tiles) {
+      const box = (await tile.boundingBox())!
+      expect(box.x).toBeGreaterThanOrEqual(treemapBox.x - 0.5)
+      expect(box.y).toBeGreaterThanOrEqual(treemapBox.y - 0.5)
+      expect(box.x + box.width).toBeLessThanOrEqual(
+        treemapBox.x + treemapBox.width + 0.5,
+      )
+      expect(box.y + box.height).toBeLessThanOrEqual(
+        treemapBox.y + treemapBox.height + 0.5,
+      )
+    }
+    const aBox = (await treemap
+      .locator('[data-treemap-tile="A"] rect')
+      .boundingBox())!
+    const txtBox = (await treemap
+      .locator('[data-treemap-tile="TXT"] rect')
+      .boundingBox())!
+    const caaBox = (await treemap
+      .locator('[data-treemap-tile="CAA"] rect')
+      .boundingBox())!
+    expect(aBox.width * aBox.height).toBeGreaterThan(
+      txtBox.width * txtBox.height,
+    )
+    expect(txtBox.width * txtBox.height).toBeGreaterThan(
+      caaBox.width * caaBox.height,
+    )
+    if (viewport.width >= 1280) {
+      await treemap.locator('[data-treemap-tile="TXT"] rect').hover()
+      const tooltipWrapper = treemap.locator('.recharts-tooltip-wrapper')
+      await expect(tooltipWrapper).toContainText('TXT')
+      await expect(tooltipWrapper).toContainText('Records')
+      await expect(
+        tooltipWrapper.getByText('35', { exact: true }),
+      ).toBeVisible()
+
+      const providerDonut = page.getByRole('img', {
+        name: 'Zone distribution by DNS provider',
+      })
+      const providerSector = providerDonut.locator('.recharts-sector').first()
+      const providerSectorBox = (await providerSector.boundingBox())!
+      await providerSector.hover({
+        position: { x: Math.round(providerSectorBox.width / 2), y: 8 },
+      })
+      await expect(
+        providerDonut.locator('.recharts-tooltip-wrapper'),
+      ).toContainText('Zones')
+    }
+
+    const sectionLayout = (name: string) =>
+      page.getByRole('heading', { name, exact: true }).evaluate((heading) => {
+        const section = heading.closest('section')!
+        const bounds = heading.getBoundingClientRect()
+        const plot = section
+          .querySelector('[role="img"], [role="application"]')!
+          .getBoundingClientRect()
+        const { left, width } = section.getBoundingClientRect()
+        return {
+          top: bounds.top,
+          width,
+          style: {
+            height: bounds.height,
+            fontSize: getComputedStyle(heading).fontSize,
+            titleInset: bounds.left - left,
+            plotInset: plot.left - left,
+          },
+        }
+      })
+    const writes = await sectionLayout('Administrative writes')
+    const resources = await sectionLayout('Administrative writes by resource')
+    expect(writes.width).toBeCloseTo(resources.width, 0)
+    expect(writes.top === resources.top).toBe(
+      layout === 'wide' || layout === 'desktop',
+    )
+
+    const records = await sectionLayout('Records by DNS type')
+    const provider = await sectionLayout('Zones by provider')
+    expect(provider.style).toEqual(records.style)
+    if (layout === 'wide') {
+      expect(records.top).toBe(provider.top)
+      expect(records.width).toBeCloseTo(writes.width, 0)
+    } else {
+      expect(provider.top).toBeGreaterThan(records.top)
+    }
+    for (const name of ['Zone kinds', 'DNSSEC posture']) {
+      const ring = await sectionLayout(name)
+      expect(ring.style).toEqual(records.style)
+      expect(ring.width).toBeCloseTo(provider.width, 0)
+      expect(ring.top === provider.top).toBe(layout !== 'phone')
+    }
+
+    const truncatedLegends = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('button span.truncate'))
+        .filter((el) => el.scrollWidth > el.clientWidth + 1)
+        .map((el) => el.textContent),
+    )
+    expect(truncatedLegends).toEqual([])
     expect(
       await page.evaluate(() => document.documentElement.scrollWidth),
     ).toBe(viewport.width)
     const rail = page.getByRole('complementary')
     const railLeft = (await rail.boundingBox())!.x
-    for (const label of [
-      rail.getByText('Authoritative zones', { exact: true }),
-      rail.getByRole('heading', { name: 'Recent activity', exact: true }),
-    ])
-      expect((await label.boundingBox())!.x - railLeft).toBe(16)
+    const activityHeading = rail.getByRole('heading', {
+      name: 'Recent activity',
+      exact: true,
+    })
+    expect((await activityHeading.boundingBox())!.x - railLeft).toBe(16)
     if (viewport.width >= 1280) {
       const aside = await page.getByRole('complementary').boundingBox()
       expect(aside!.y).toBe(44)
-      expect(aside!.y + aside!.height).toBe(1000)
+      expect(aside!.y + aside!.height).toBe(viewport.height)
     }
   })
 }

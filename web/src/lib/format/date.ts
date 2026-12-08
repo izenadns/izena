@@ -4,6 +4,12 @@ const utcTimeFormatter = new Intl.DateTimeFormat(undefined, {
   timeZone: 'UTC',
 })
 
+const utcActivityDateFormatter = new Intl.DateTimeFormat('en-US', {
+  month: 'short',
+  day: 'numeric',
+  timeZone: 'UTC',
+})
+
 const utcTimestampFormatter = new Intl.DateTimeFormat(undefined, {
   dateStyle: 'medium',
   timeStyle: 'short',
@@ -27,6 +33,12 @@ export function formatUTCTime(value: string): string {
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return '—'
   return utcTimeFormatter.format(date) + ' UTC'
+}
+
+export function formatUTCActivityDate(value: string): string {
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return ''
+  return utcActivityDateFormatter.format(date)
 }
 
 export function formatUTCTimestamp(value: string): string {

@@ -25,7 +25,6 @@ import (
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/db/connection"
-
 	"github.com/izenadns/izena/internal/dns"
 	"github.com/izenadns/izena/internal/environment"
 	"github.com/izenadns/izena/internal/group"
@@ -177,7 +176,7 @@ func newEnvironmentHTTPFixture(t *testing.T, providers ...connector.Provider) *e
 	}
 	t.Cleanup(func() { _ = authorization.DeletePrincipalGrants(ctx, adminPrincipal) })
 
-	auditService, err := audit.NewService(pool, requestAuthorizer)
+	auditService, err := audit.NewService(pool, requestAuthorizer, authorization.ListEnvironmentPaths)
 	if err != nil {
 		t.Fatalf("audit.NewService() error = %v", err)
 	}

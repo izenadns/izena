@@ -311,13 +311,14 @@ it.each([false, true])(
       const refreshedKeys = invalidate.mock.calls.map(
         ([filters]) => filters?.queryKey,
       )
-      expect(refreshedKeys).toHaveLength(serverIds.length + 2)
+      expect(refreshedKeys).toHaveLength(serverIds.length + 3)
       expect(refreshedKeys).toEqual(
         expect.arrayContaining([
           ...serverIds.map((serverId) =>
             queryKeys.servers.detail('environment', serverId),
           ),
           queryKeys.servers.inventories('environment'),
+          queryKeys.environments.census('environment'),
           queryKeys.audit.all('environment'),
         ]),
       )

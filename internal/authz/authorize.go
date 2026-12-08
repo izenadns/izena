@@ -15,7 +15,57 @@ var (
 )
 
 type RelationshipChecker func(context.Context, Principal, Resource, ...Relation) (Relation, error)
+type EnvironmentPathLister func(context.Context, Principal, uuid.UUID, ...Relation) (map[Resource]Relation, error)
 type BrowserAdmission func(context.Context, Principal) bool
+
+// EnvironmentReadScope describes the resources a principal may view inside one environment.
+// Unrestricted is true when the principal holds whole-environment viewer access.
+type EnvironmentReadScope struct {
+	Unrestricted bool
+	Paths        map[Resource]Relation
+}
+
+// Resolve checks current registration ownership. A detached grant cannot
+// expose either inventory or historical activity.
+func (s EnvironmentReadScope) Resolve(ctx context.Context, env uuid.UUID, serverParents func(context.Context, []uuid.UUID) (map[uuid.UUID]uuid.UUID, error)) (db.EnvironmentTargets, error) {
+	if s.Unrestricted {
+		return nil, nil
+	}
+	targets := make(db.EnvironmentTargets)
+	for path := range s.Paths {
+		if path.EnvironmentID != env || path.ServerID == uuid.Nil {
+			continue
+		}
+		switch path.Kind {
+		case ResourceServer:
+			targets[path.ServerID] = nil
+		case ResourceZone:
+			if targets.WholeServer(path.ServerID) {
+				continue
+			}
+			if targets[path.ServerID] == nil {
+				targets[path.ServerID] = map[string]bool{}
+			}
+			targets[path.ServerID][path.ZoneID] = true
+		}
+	}
+	if len(targets) == 0 {
+		return nil, ErrForbidden
+	}
+	parents, err := serverParents(ctx, targets.ServerIDs())
+	if err != nil {
+		return nil, err
+	}
+	for id := range targets {
+		if parents[id] != env {
+			delete(targets, id)
+		}
+	}
+	if len(targets) == 0 {
+		return nil, ErrForbidden
+	}
+	return targets, nil
+}
 
 // RequestAuthorizer admits active request principals before checking OpenFGA relations.
 type RequestAuthorizer struct {
@@ -115,6 +165,38 @@ func (a *RequestAuthorizer) RequireGlobalAdministrator(ctx context.Context, prin
 // AuthorizeZoneRead returns the role that authorizes the detail response.
 func (a *RequestAuthorizer) AuthorizeZoneRead(ctx context.Context, principal Principal, environmentID uuid.UUID, target ZoneTarget) (Relation, error) {
 	return a.authorize(ctx, principal, RelationViewer, Zone(environmentID, target))
+}
+
+// AuthorizeEnvironmentView admits the principal and resolves either whole-environment
+// viewer access or scoped server/zone viewer paths within the environment.
+func (a *RequestAuthorizer) AuthorizeEnvironmentView(ctx context.Context, principal Principal, environmentID uuid.UUID, listPaths EnvironmentPathLister) (_ EnvironmentReadScope, err error) {
+	started := time.Now()
+	defer a.observe(ctx, "environment.view", started, &err)
+	if listPaths == nil {
+		return EnvironmentReadScope{}, ErrAuthorizationStore
+	}
+	ctx, err = a.Admit(ctx, principal)
+	if err != nil {
+		return EnvironmentReadScope{}, err
+	}
+	if environmentID == uuid.Nil {
+		return EnvironmentReadScope{}, ErrInvalidResource
+	}
+	role, err := a.checker(ctx, principal, Environment(environmentID), RelationViewer)
+	if err != nil {
+		return EnvironmentReadScope{}, err
+	}
+	if role != "" {
+		return EnvironmentReadScope{Unrestricted: true}, nil
+	}
+	paths, err := listPaths(ctx, principal, environmentID, RelationViewer)
+	if err != nil {
+		return EnvironmentReadScope{}, err
+	}
+	if len(paths) == 0 {
+		return EnvironmentReadScope{}, ErrForbidden
+	}
+	return EnvironmentReadScope{Paths: paths}, nil
 }
 
 func authorizationOperation(kind ResourceKind, relation Relation) (string, error) {

@@ -85,6 +85,9 @@ function invalidateServerInventoryAndActivity(
       queryKey: queryKeys.servers.inventories(environmentId),
     }),
     queryClient.invalidateQueries({
+      queryKey: queryKeys.environments.census(environmentId),
+    }),
+    queryClient.invalidateQueries({
       queryKey: queryKeys.audit.all(environmentId),
     }),
   ]).then(() => undefined)

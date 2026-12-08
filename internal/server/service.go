@@ -66,8 +66,10 @@ type ServerPage struct {
 // server's zone collection.
 type Zone struct {
 	connector.Zone
-	Role    authz.Relation
-	Records []connector.IndividualRecord
+	Role        authz.Relation
+	Records     []connector.IndividualRecord
+	RecordCount *int64
+	RRsetCount  *int64
 }
 
 type CreateInput struct {

@@ -31,6 +31,8 @@ export const queryKeys = {
         { search, limit, offset },
       ] as const,
     detail: (environmentId: string) => ['environments', environmentId] as const,
+    census: (environmentId: string) =>
+      ['environments', environmentId, 'census'] as const,
     grants: (environmentId: string) =>
       ['environments', environmentId, 'grants'] as const,
   },

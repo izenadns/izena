@@ -152,25 +152,28 @@ func TestReactorReservesCapacityDuringHealthChecks(t *testing.T) {
 		cancel()
 		probes.Wait()
 	})
-	for range maxInstances {
+	for range maxInstances / 2 {
 		probes.Go(func() { _, _ = background.Probe(requestcontext.WithBackgroundProbe(ctx, 5*time.Second)) })
+		probes.Go(func() { _, _ = background.GetZone(requestcontext.WithBackgroundWork(ctx), "example.test.") })
 	}
 	for range maxBackgroundInstances {
 		select {
 		case <-entered:
 		case <-ctx.Done():
-			t.Fatal("health checks did not reach the upstream")
+			t.Fatal("background work did not reach the upstream")
 		}
 	}
 
 	readContext, endRead := context.WithTimeout(t.Context(), time.Second)
 	defer endRead()
-	if zone, err := foreground.GetZone(readContext, "example.test."); err != nil || zone.ID != "example.test." {
-		t.Fatalf("foreground GetZone() = %q, %v", zone.ID, err)
+	for range maxInstances - mutationInstances - maxBackgroundInstances {
+		if zone, err := foreground.GetZone(readContext, "example.test."); err != nil || zone.ID != "example.test." {
+			t.Fatalf("foreground GetZone() = %q, %v", zone.ID, err)
+		}
 	}
 	select {
 	case <-entered:
-		t.Fatal("a health probe used capacity reserved for foreground operations")
+		t.Fatal("background probes or census reads used capacity reserved for foreground operations")
 	default:
 	}
 }

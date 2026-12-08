@@ -43,20 +43,21 @@ type FilterChoicePage struct {
 
 // FilterChoices shares the event-list authorization boundary.
 func (s *Service) FilterChoices(ctx context.Context, actor authz.Principal, environmentID uuid.UUID, filter ChoiceFilter) (FilterChoicePage, error) {
-	if err := s.authorizeEnvironmentHistory(ctx, actor, environmentID); err != nil {
+	scope, err := s.authorizeEnvironmentHistory(ctx, actor, environmentID)
+	if err != nil {
 		return FilterChoicePage{}, err
 	}
-	return s.filterChoices(ctx, filter, &environmentID)
+	return s.filterChoices(ctx, filter, &environmentID, scope)
 }
 
 func (s *Service) SystemFilterChoices(ctx context.Context, actor authz.Principal, filter ChoiceFilter) (FilterChoicePage, error) {
 	if err := s.authorizer.RequireGlobalAdministrator(ctx, actor); err != nil {
 		return FilterChoicePage{}, err
 	}
-	return s.filterChoices(ctx, filter, nil)
+	return s.filterChoices(ctx, filter, nil, nil)
 }
 
-func (s *Service) filterChoices(ctx context.Context, filter ChoiceFilter, environmentID *uuid.UUID) (FilterChoicePage, error) {
+func (s *Service) filterChoices(ctx context.Context, filter ChoiceFilter, environmentID *uuid.UUID, scope db.EnvironmentTargets) (FilterChoicePage, error) {
 	if !validChoiceDimension(filter.Dimension) {
 		return FilterChoicePage{}, ErrInvalidEvent
 	}
@@ -79,7 +80,7 @@ func (s *Service) filterChoices(ctx context.Context, filter ChoiceFilter, enviro
 		}
 	}
 	rows, err := s.store.ListAuditFilterChoices(ctx, db.AuditFilterChoiceFilter{
-		Filter: databaseFilter(normalized, environmentID), Dimension: string(filter.Dimension),
+		Filter: databaseFilter(normalized, environmentID, scope), Dimension: string(filter.Dimension),
 		AfterValue: after, Limit: limit + 1,
 	})
 	if err != nil {

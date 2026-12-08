@@ -92,6 +92,7 @@ func TestProtectedAPIRequiresAuthentication(t *testing.T) {
 	environment := "/environments/" + id
 	for _, operation := range []struct{ method, path string }{
 		{http.MethodGet, "/environments"},
+		{http.MethodGet, environment + "/census"},
 		{http.MethodGet, environment + "/grants"},
 		{http.MethodGet, environment + "/servers/" + id + "/zones"},
 		{http.MethodGet, "/users"},

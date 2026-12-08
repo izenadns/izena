@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import '@testing-library/jest-dom/vitest'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 
+import { ApiError } from '@/lib/api/errors'
 import type { AuditEvent } from '../api'
 import { EnvironmentAuditPage } from './environment-audit-page'
 import { useAuditFilterChoices } from '../hooks/use-audit-filter-choices'
@@ -121,12 +122,13 @@ describe('EnvironmentAuditPage', () => {
     expect(onSearchChange).toHaveBeenLastCalledWith({})
   })
 
-  it('passes a server drill-down through to the environment audit API', () => {
+  it('passes a server drill-down through to the environment audit API, displays a clearable zone notice, and clears zone when server changes', () => {
+    const onSearchChange = vi.fn()
     render(
       <EnvironmentAuditPage
         environmentId={environmentId}
         search={{ server: serverId, zone: 'example.test.' }}
-        onSearchChange={vi.fn()}
+        onSearchChange={onSearchChange}
       />,
     )
 
@@ -135,7 +137,38 @@ describe('EnvironmentAuditPage', () => {
       zoneId: 'example.test.',
       limit: 20,
     })
-    expect(screen.getByText('zones.update')).toBeInTheDocument()
+    expect(screen.getByText(/Filtered to zone/)).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'Clear zone filter' }))
+    expect(onSearchChange).toHaveBeenLastCalledWith({ server: serverId })
+  })
+
+  it('renders ForbiddenState when the audit endpoint returns 403', () => {
+    vi.mocked(useEnvironmentAuditTrail).mockReturnValue({
+      data: undefined,
+      isPending: false,
+      isError: true,
+      error: new ApiError(403, {
+        detail: 'Access denied',
+        errors: [],
+      }),
+      hasNextPage: false,
+      isFetchingNextPage: false,
+      fetchNextPage: vi.fn(),
+      refetch: vi.fn(),
+    } as never)
+
+    render(
+      <EnvironmentAuditPage
+        environmentId={environmentId}
+        search={{}}
+        onSearchChange={vi.fn()}
+      />,
+    )
+
+    expect(screen.getByText('Access denied')).toBeVisible()
+    expect(
+      screen.queryByText('Audit trail is unavailable'),
+    ).not.toBeInTheDocument()
   })
   it('resets pagination when distinct accepted filters share a delimiter signature', async () => {
     vi.useFakeTimers()

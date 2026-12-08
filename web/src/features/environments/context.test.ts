@@ -4,7 +4,6 @@ import {
   readRememberedEnvironment,
   rememberEnvironmentSelection,
   resolveEnvironmentSelection,
-  environmentEntryRoute,
 } from '@/features/environments/context'
 
 const environments = [
@@ -13,12 +12,6 @@ const environments = [
 ]
 
 describe('environment context', () => {
-  it('opens selected-zone-only environments in DNS without inferring an environment role', () => {
-    expect(environmentEntryRoute({})).toBe('/environments/$environmentId/zones')
-    expect(environmentEntryRoute({ role: 'viewer' })).toBe(
-      '/environments/$environmentId',
-    )
-  })
   it('continues without a preference when browser storage rejects access', () => {
     const denied = () => {
       throw new Error('Storage unavailable')

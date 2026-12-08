@@ -1,9 +1,12 @@
 package db
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -12,6 +15,28 @@ import (
 	"modernc.org/sqlite"
 	sqlitelib "modernc.org/sqlite/lib"
 )
+
+// EnvironmentTargets is nil for unrestricted access. Otherwise only listed
+// registrations are visible. A nil zone set selects the whole registration.
+type EnvironmentTargets map[uuid.UUID]map[string]bool
+
+func (t EnvironmentTargets) WholeServer(id uuid.UUID) bool {
+	zones, ok := t[id]
+	return t == nil || ok && zones == nil
+}
+
+func (t EnvironmentTargets) Allows(server uuid.UUID, zone string) bool {
+	return t.WholeServer(server) || t[server][zone]
+}
+
+func (t EnvironmentTargets) ServerIDs() []uuid.UUID {
+	if t == nil {
+		return nil
+	}
+	ids := slices.AppendSeq(make([]uuid.UUID, 0, len(t)), maps.Keys(t))
+	slices.SortFunc(ids, func(a, b uuid.UUID) int { return bytes.Compare(a[:], b[:]) })
+	return ids
+}
 
 type EnvironmentRecord struct {
 	ID        uuid.UUID
@@ -29,6 +54,7 @@ var (
 	ErrEnvironmentNotFound     = errors.New("environment not found")
 	ErrEnvironmentIDConflict   = errors.New("environment id already exists")
 	ErrEnvironmentDependencies = errors.New("environment has dependent resources")
+	ErrInvalidEnvironment      = errors.New("invalid environment persistence input")
 )
 
 func (p *Pool) EnvironmentByID(ctx context.Context, id uuid.UUID) (EnvironmentRecord, error) {
@@ -68,6 +94,23 @@ func (p *Pool) ListEnvironments(ctx context.Context, search string, allowedIDs [
 		return nil, 0, queryError("list environments", err)
 	}
 	return items, total, nil
+}
+
+// ListEnvironmentBatch uses an exclusive primary-key cursor for a full census.
+func (p *Pool) ListEnvironmentBatch(ctx context.Context, after uuid.UUID, limit int) ([]EnvironmentRecord, error) {
+	if limit <= 0 || limit > 128 {
+		return nil, ErrInvalidEnvironment
+	}
+	records := make([]EnvironmentRecord, 0)
+	dbConn, err := p.queries(ctx)
+	if err != nil {
+		return nil, err
+	}
+	err = dbConn.NewSelect().Model((*environmentRow)(nil)).Where("id > ?", after).Order("id").Limit(int64(limit)).Scan(ctx, &records)
+	if err != nil {
+		return nil, queryError("list environment batch", err)
+	}
+	return records, nil
 }
 
 func (p *Pool) UpdateEnvironment(ctx context.Context, record EnvironmentRecord) (EnvironmentRecord, error) {

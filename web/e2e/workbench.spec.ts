@@ -437,7 +437,7 @@ test('record category filters include named records from the complete taxonomy',
   }
 })
 
-test('selected-zone-only users enter DNS without environment administration links', async ({
+test('selected-zone-only users view scoped overview and audit while hiding environment administration controls', async ({
   page,
 }) => {
   await page.setViewportSize({ width: 1280, height: 900 })
@@ -453,6 +453,40 @@ test('selected-zone-only users enter DNS without environment administration link
         identity_provider: 'local',
         password_change_required: false,
         csrf_token: 'csrf',
+      },
+    }),
+  )
+  await page.route(`**${prefix}/census`, (route) =>
+    route.fulfill({
+      json: {
+        collected_at: '2026-01-01T00:00:00Z',
+        servers: [
+          {
+            id: serverId,
+            name: server.name,
+            provider: server.provider,
+            test_status: 'passed',
+            test_code: 'ok',
+            zones_read: true,
+            incomplete: false,
+            zone_count: 1,
+            record_count: 1,
+            record_model: 'rrsets',
+          },
+        ],
+        zones: {
+          complete: true,
+          dnssec: { signed: 0, unsigned: 1, unknown: 0 },
+          by_provider: [{ key: server.provider, count: 1 }],
+          by_kind: [{ key: 'native', count: 1 }],
+        },
+        records: {
+          complete: true,
+          models: ['rrsets'],
+          by_type: [{ type: 'A', count: 1 }],
+        },
+        audit_activity: [],
+        audit_by_resource: [{ key: 'records', count: 1 }],
       },
     }),
   )
@@ -475,32 +509,63 @@ test('selected-zone-only users enter DNS without environment administration link
   )
 
   let auditReads = 0
+  const scopedAuditItem = {
+    id: '55555555-5555-4555-8555-555555555555',
+    environment_id: environmentId,
+    server_id: serverId,
+    server_name: server.name,
+    actor_kind: 'user',
+    actor_id: environmentId,
+    actor_name: 'Operator',
+    action: 'rrset.replace',
+    resource_type: 'rrset',
+    resource_id: zoneId,
+    zone_id: zoneId,
+    status: 'succeeded',
+    request_id: 'scoped-req-1',
+    details: {},
+    created_at: '2026-01-01T00:00:00Z',
+  }
   await page.route(`**${prefix}/audit-events?*`, (route) => {
     auditReads++
-    return route.abort('blockedbyclient')
+    return route.fulfill({
+      json: { items: [scopedAuditItem], next_cursor: null },
+    })
   })
   await page.route(
     `**${prefix}/servers/${serverId}/audit-events?*`,
     (route) => {
       auditReads++
-      return route.abort('blockedbyclient')
+      return route.fulfill({
+        json: { items: [scopedAuditItem], next_cursor: null },
+      })
     },
   )
+
   await page.goto('/')
-  await expect(page).toHaveURL(`/environments/${environmentId}/zones`)
+  await expect(page).toHaveURL('/')
   await expect(
-    page.getByRole('heading', { name: zoneId, exact: true }),
+    page.getByRole('heading', { name: environment.name, exact: true }),
   ).toBeVisible()
+  await expect(page.getByText('Scoped access', { exact: true })).toBeVisible()
   const navigation = page.getByRole('navigation', {
     name: 'Primary navigation',
   })
+  await expect(navigation.getByRole('link')).toHaveText([
+    'Overview',
+    'Servers',
+    'DNS',
+    'Audit',
+  ])
   await expect(
-    navigation.getByRole('link', { name: 'DNS', exact: true }),
+    navigation.getByRole('link', { name: 'Access', exact: true }),
+  ).toHaveCount(0)
+
+  await navigation.getByRole('link', { name: 'DNS', exact: true }).click()
+  await expect(
+    page.getByRole('heading', { name: zoneId, exact: true }),
   ).toBeVisible()
-  for (const name of ['Overview', 'Access', 'Audit'])
-    await expect(
-      navigation.getByRole('link', { name, exact: true }),
-    ).toHaveCount(0)
+  await expect(page.getByText('192.0.2.10', { exact: true })).toBeVisible()
   await expect(
     page.getByRole('button', { name: '+ New zone', exact: true }),
   ).toHaveCount(0)
@@ -510,6 +575,10 @@ test('selected-zone-only users enter DNS without environment administration link
   await expect(
     page.getByRole('button', { name: 'Delete zone', exact: true }),
   ).toHaveCount(0)
+  await expect(
+    page.getByRole('heading', { name: 'Recent activity', exact: true }),
+  ).toBeVisible()
+
   await navigation.getByRole('link', { name: 'Servers', exact: true }).click()
   await expect(
     page.getByRole('heading', { name: server.name, exact: true }),
@@ -523,25 +592,33 @@ test('selected-zone-only users enter DNS without environment administration link
   ])
     await expect(page.getByRole('button', { name, exact: true })).toHaveCount(0)
 
-  await expect(page.getByText('Recent activity', { exact: true })).toHaveCount(
-    0,
-  )
+  await expect(
+    page.getByRole('heading', { name: 'Recent activity', exact: true }),
+  ).toBeVisible()
   await expect(
     page.getByRole('link', { name: 'View audit', exact: true }),
-  ).toHaveCount(0)
-  expect(auditReads).toBe(0)
+  ).toBeVisible()
 
-  await page.goto(`/environments/${environmentId}`)
-  await expect(page).toHaveURL(`/environments/${environmentId}/zones`)
-  await expect(page.getByText('192.0.2.10', { exact: true })).toBeVisible()
+  await navigation.getByRole('link', { name: 'Audit', exact: true }).click()
+  await expect(
+    page.getByRole('heading', { name: 'Audit trail', exact: true }),
+  ).toBeVisible()
+  await expect(
+    page.getByRole('row').filter({ hasText: 'rrset.replace' }),
+  ).toBeVisible()
+  expect(auditReads).toBeGreaterThan(0)
+
   await page.setViewportSize({ width: 375, height: 812 })
   await page.getByRole('button', { name: 'Open primary navigation' }).click()
   const sheet = page.getByRole('dialog', { name: 'Navigation' })
   await expect(
-    sheet.getByRole('link', { name: 'DNS', exact: true }),
-  ).toBeVisible()
-  for (const name of ['Overview', 'Access', 'Audit'])
-    await expect(sheet.getByRole('link', { name, exact: true })).toHaveCount(0)
+    sheet
+      .getByRole('navigation', { name: 'Primary navigation' })
+      .getByRole('link'),
+  ).toHaveText(['Overview', 'Servers', 'DNS', 'Audit'])
+  await expect(
+    sheet.getByRole('link', { name: 'Access', exact: true }),
+  ).toHaveCount(0)
 })
 
 test('uses effective zone permissions alongside a weaker environment role', async ({

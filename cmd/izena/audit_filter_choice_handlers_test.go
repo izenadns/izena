@@ -22,7 +22,7 @@ func auditChoiceHandler(t *testing.T, allowed bool) (apiHandler, *auditHTTPStore
 	if err != nil {
 		t.Fatal(err)
 	}
-	service, err := audit.NewService(store, authorizer)
+	service, err := audit.NewService(store, authorizer, auditHTTPChecker{}.ListEnvironmentPaths)
 	if err != nil {
 		t.Fatal(err)
 	}

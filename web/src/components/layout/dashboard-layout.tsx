@@ -13,9 +13,7 @@ export function DashboardLayout({
       <div className="border-border min-w-0 border-b xl:border-r xl:border-b-0">
         {children}
       </div>
-      <aside className="bg-surface min-w-0 [--metric-cell-padding:1rem]">
-        {inspector}
-      </aside>
+      <aside className="dashboard-rail bg-surface min-w-0">{inspector}</aside>
     </section>
   )
 }

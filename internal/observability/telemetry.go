@@ -16,6 +16,7 @@ import (
 	"go.opentelemetry.io/contrib/bridges/otelslog"
 	otelruntime "go.opentelemetry.io/contrib/instrumentation/runtime"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
 	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
 	"go.opentelemetry.io/otel/trace"
@@ -32,6 +33,7 @@ type Telemetry struct {
 	metrics        *Metrics
 	metricsHandler http.Handler
 	logs           slog.Handler
+	meter          metric.Meter
 	shutdowns      []func(context.Context) error
 }
 
@@ -81,6 +83,7 @@ func (t *Telemetry) start(ctx context.Context, cfg config.TelemetryConfig, res *
 			t.metricsHandler = promhttp.HandlerFor(registry, promhttp.HandlerOpts{})
 		}
 		meter := provider.Meter(instrumentationName)
+		t.meter = meter
 		if t.metrics, err = newMetrics(meter); err != nil {
 			return err
 		}

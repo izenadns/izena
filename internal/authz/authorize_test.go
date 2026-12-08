@@ -217,3 +217,47 @@ func TestRequestAuthorizerObservesAllowDenyAndError(t *testing.T) {
 		})
 	}
 }
+
+func TestAuthorizeEnvironmentViewResolvesWholeOrScopedAccess(t *testing.T) {
+	environmentID := uuid.New()
+	serverID := testID("server-1")
+	zoneResource := Zone(environmentID, ZoneTarget{ServerID: serverID, ZoneID: "example.test."})
+	actor := User(testID("scoped-user"))
+
+	observer := &recordingObserver{}
+	checker := &requestTestChecker{allowed: true}
+	authorizer, err := NewRequestAuthorizer(checker.ResourceRole, activeTestPrincipals{}.AllowsBrowserPrincipal, unavailableTestCredential, observer.ObserveAuthz)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pathCalls := 0
+	whole, err := authorizer.AuthorizeEnvironmentView(t.Context(), actor, environmentID, func(context.Context, Principal, uuid.UUID, ...Relation) (map[Resource]Relation, error) {
+		pathCalls++
+		return nil, nil
+	})
+	if err != nil || !whole.Unrestricted || pathCalls != 0 || observer.operation != "environment.view" || observer.decision != "allow" {
+		t.Fatalf("whole-environment view = %+v, err=%v, pathCalls=%d, obs=%+v", whole, err, pathCalls, observer)
+	}
+
+	checker.allowed = false
+	scoped, err := authorizer.AuthorizeEnvironmentView(t.Context(), actor, environmentID, func(context.Context, Principal, uuid.UUID, ...Relation) (map[Resource]Relation, error) {
+		pathCalls++
+		return map[Resource]Relation{zoneResource: RelationViewer}, nil
+	})
+	if err != nil || scoped.Unrestricted || scoped.Paths[zoneResource] != RelationViewer || pathCalls != 1 || observer.decision != "allow" {
+		t.Fatalf("scoped view = %+v, err=%v, pathCalls=%d, obs=%+v", scoped, err, pathCalls, observer)
+	}
+
+	if _, err := authorizer.AuthorizeEnvironmentView(t.Context(), actor, environmentID, func(context.Context, Principal, uuid.UUID, ...Relation) (map[Resource]Relation, error) {
+		return map[Resource]Relation{}, nil
+	}); !errors.Is(err, ErrForbidden) || observer.decision != "deny" {
+		t.Fatalf("empty scoped paths err = %v, obs = %+v; want forbidden", err, observer)
+	}
+
+	if _, err := authorizer.AuthorizeEnvironmentView(t.Context(), actor, environmentID, func(context.Context, Principal, uuid.UUID, ...Relation) (map[Resource]Relation, error) {
+		return nil, ErrAuthorizationStore
+	}); !errors.Is(err, ErrAuthorizationStore) || observer.decision != "error" {
+		t.Fatalf("store error err = %v, obs = %+v; want authorization store error", err, observer)
+	}
+}

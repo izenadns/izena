@@ -1,3 +1,4 @@
+import { isApiError } from '@/lib/api/errors'
 import * as generated from '@/lib/api/openapi.gen'
 import { queryKeys } from '@/lib/query/query-keys'
 import {
@@ -17,6 +18,7 @@ import { auditChoiceContext, collectAuditChoices } from './filter-choices'
 export function useEnvironmentAudit(
   environmentId: string,
   filters: AuditFilters = {},
+  options?: { refetchInterval?: number | false },
 ) {
   return generated.useListAuditEvents(
     environmentId,
@@ -29,6 +31,22 @@ export function useEnvironmentAudit(
         ),
         enabled: Boolean(environmentId),
         staleTime: 5_000,
+        ...(options?.refetchInterval !== undefined
+          ? {
+              refetchInterval: (query) => {
+                if (
+                  query.state.status === 'error' &&
+                  isApiError(query.state.error) &&
+                  (query.state.error.status === 401 ||
+                    query.state.error.status === 403 ||
+                    query.state.error.status === 404)
+                ) {
+                  return false
+                }
+                return options.refetchInterval ?? false
+              },
+            }
+          : {}),
       },
     },
   )

@@ -30,6 +30,40 @@ export function problem(status: number) {
 export async function mockPowerDNSReads(page: Page, role = 'owner') {
   const serverId = '77777777-7777-4777-8777-777777777777'
   const prefix = `/api/v1/environments/${environmentId}`
+  await page.route(`**${prefix}/census`, (route) =>
+    route.fulfill({
+      json: {
+        collected_at: '2026-01-01T00:00:00Z',
+        servers: [
+          {
+            id: serverId,
+            name: 'Primary DNS',
+            provider: 'powerdns-authoritative',
+            test_status: 'passed',
+            test_code: 'ok',
+            zones_read: true,
+            incomplete: false,
+            zone_count: 1,
+            record_count: 0,
+            record_model: 'rrsets',
+          },
+        ],
+        zones: {
+          complete: true,
+          dnssec: { signed: 0, unsigned: 1, unknown: 0 },
+          by_provider: [{ key: 'powerdns-authoritative', count: 1 }],
+          by_kind: [{ key: 'native', count: 1 }],
+        },
+        records: {
+          complete: true,
+          models: ['rrsets'],
+          by_type: [],
+        },
+        audit_activity: [],
+        audit_by_resource: [],
+      },
+    }),
+  )
   await page.route(`**${prefix}/servers?*`, (route) =>
     route.fulfill({
       json: {
@@ -114,13 +148,33 @@ export async function mockApplicationReads(page: Page, isSystemAdmin = false) {
   await page.route(
     (url) => {
       const pathname = new URL(url).pathname
-      return /^\/api\/v1\/environments\/[^/]+\/(servers|audit-events)$/.test(
+      return /^\/api\/v1\/environments\/[^/]+\/(census|servers|audit-events|servers\/[^/]+\/audit-events)$/.test(
         pathname,
       )
     },
     (route) => {
       if (route.request().method() !== 'GET') return route.fallback()
       const pathname = new URL(route.request().url()).pathname
+      if (pathname.endsWith('/census'))
+        return route.fulfill({
+          json: {
+            collected_at: '2026-01-01T00:00:00Z',
+            servers: [],
+            zones: {
+              complete: true,
+              dnssec: { signed: 0, unsigned: 0, unknown: 0 },
+              by_provider: [],
+              by_kind: [],
+            },
+            records: {
+              complete: true,
+              models: [],
+              by_type: [],
+            },
+            audit_activity: [],
+            audit_by_resource: [],
+          },
+        })
       if (pathname.endsWith('/audit-events'))
         return route.fulfill({ json: { items: [], next_cursor: null } })
       return route.fulfill({

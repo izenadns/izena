@@ -76,6 +76,53 @@ async function telemetryFixture(page: Page, zoneCount: number, total = 1) {
         },
       })
     }
+    if (url.pathname.endsWith('/census')) {
+      const signed = zones.filter((zone) => zone.dnssec === true).length
+      const unsigned = zones.filter((zone) => zone.dnssec === false).length
+      const unknown = zones.length - signed - unsigned
+      return route.fulfill({
+        json: {
+          collected_at: '2026-01-01T00:00:00Z',
+          servers: [
+            {
+              id: serverId,
+              name: 'Primary',
+              provider: 'powerdns-authoritative',
+              test_status: 'passed',
+              test_code: 'ok',
+              zones_read: true,
+              incomplete: false,
+              zone_count: zones.length,
+              record_count: 0,
+              record_model: 'rrsets',
+            },
+          ],
+          zones: {
+            complete: true,
+            dnssec: { signed, unsigned, unknown },
+            by_provider: zones.length
+              ? [{ key: 'powerdns-authoritative', count: zones.length }]
+              : [],
+            by_kind: zones.length
+              ? [{ key: 'native', count: zones.length }]
+              : [],
+          },
+          records: {
+            complete: true,
+            models: ['rrsets'],
+            by_type: [],
+          },
+          audit_activity: Array.from({ length: 20 }, (_, index) => ({
+            day: `2025-12-${String(index + 12).padStart(2, '0')}`,
+            succeeded: 0,
+            failed: 0,
+            started: 0,
+            total: 0,
+          })),
+          audit_by_resource: [],
+        },
+      })
+    }
     if (url.pathname.endsWith('/servers'))
       return route.fulfill({
         json: {
@@ -166,13 +213,14 @@ for (const zones of [10, 100, 1000]) {
     ).toBeVisible()
     await page.waitForLoadState('networkidle')
     expect(requests.filter((path) => path.endsWith('/dnssec')).length).toBe(0)
+    expect(requests.filter((path) => path.includes('/servers'))).toEqual([])
     expect(requests.length).toBeLessThanOrEqual(6)
     await expect(
-      page
-        .getByText('Authoritative zones', { exact: true })
-        .locator('..')
-        .getByText(String(zones), { exact: true }),
-    ).toBeVisible()
+      page.getByRole('img', {
+        name: 'Zone distribution by kind',
+        exact: true,
+      }),
+    ).toContainText(String(zones))
     requests.length = 0
     await page.goto(`/environments/${environmentId}/zones`)
     await expect(
@@ -280,41 +328,42 @@ test('directory pagination reads only environment metadata', async ({
   ).toBeDisabled()
 })
 
-test('overview caps live server reads and does not report a sample as a complete fleet', async ({
+test('overview reads census without live server fan-out and keeps incomplete totals unknown', async ({
   page,
 }) => {
   const requests = await telemetryFixture(page, 10)
-  const serverLimits: number[] = []
   const auditLimits: number[] = []
-  await page.route(
-    `**/api/v1/environments/${environmentId}/servers?*`,
-    (route) => {
-      const query = new URL(route.request().url()).searchParams
-      const limit = Number(query.get('limit'))
-      const offset = Number(query.get('offset'))
-      serverLimits.push(limit)
-      return route.fulfill({
-        json: {
-          items: Array.from({ length: 100 }, (_, index) => ({
-            role: 'owner',
-            id: `22222222-2222-4222-8222-${String(index).padStart(12, '0')}`,
-            name: `Server ${index}`,
-            provider: 'powerdns-authoritative',
-            provider_name: 'PowerDNS Authoritative',
-            settings: {
-              base_url: 'https://dns.example.test',
-              server_id: 'localhost',
-            },
-            credential_configured: true,
-            configured_fields: ['base_url', 'server_id', 'api_key'],
-            last_test_status: 'passed',
-          })).slice(offset, offset + limit),
-          total: 1000,
-          limit,
-          offset,
+  await page.route(`**/api/v1/environments/${environmentId}/census`, (route) =>
+    route.fulfill({
+      json: {
+        collected_at: '2026-01-01T00:00:00Z',
+        servers: Array.from({ length: 1000 }, (_, index) => ({
+          id: `22222222-2222-4222-8222-${String(index).padStart(12, '0')}`,
+          name: `Server ${index}`,
+          provider: 'powerdns-authoritative',
+          test_status: index === 999 ? 'failed' : 'passed',
+          test_code: index === 999 ? 'timeout' : 'ok',
+          zones_read: index !== 999,
+          incomplete: false,
+          zone_count: index === 999 ? null : 10,
+          record_count: index === 999 ? null : 50,
+          record_model: index === 999 ? null : 'rrsets',
+        })),
+        zones: {
+          complete: false,
+          dnssec: { signed: 5000, unsigned: 4990, unknown: 0 },
+          by_provider: [{ key: 'powerdns-authoritative', count: 9990 }],
+          by_kind: [{ key: 'native', count: 9990 }],
         },
-      })
-    },
+        records: {
+          complete: false,
+          models: ['rrsets'],
+          by_type: [{ type: 'A', count: 49950 }],
+        },
+        audit_activity: [],
+        audit_by_resource: [],
+      },
+    }),
   )
   await page.route(
     `**/api/v1/environments/${environmentId}/audit-events?*`,
@@ -326,33 +375,68 @@ test('overview caps live server reads and does not report a sample as a complete
     },
   )
   await page.goto(`/environments/${environmentId}`)
+  const serversPanel = page
+    .locator('section')
+    .filter({
+      has: page.getByRole('heading', {
+        name: 'Zones by configured server',
+        exact: true,
+      }),
+    })
+    .last()
   await expect(
-    page.getByText('10 of 1000 shown · 10 reachable', { exact: true }),
+    serversPanel.getByText('+940 more configured connections', { exact: true }),
   ).toBeVisible()
+  await expect(
+    serversPanel.getByText('Server 999', { exact: true }),
+  ).toBeVisible()
+  await expect(serversPanel.getByText('Unreachable')).toBeVisible()
+  await expect(serversPanel.getByRole('link')).toHaveCount(0)
   await page.waitForLoadState('networkidle')
-  expect(serverLimits).toEqual([10])
-  expect(auditLimits).toEqual([6])
-  expect(requests.filter((path) => path.endsWith('/zones'))).toHaveLength(10)
+  expect(auditLimits).toEqual([12])
+  expect(requests.filter((path) => path.includes('/servers'))).toEqual([])
+  expect(requests.filter((path) => path.endsWith('/zones'))).toHaveLength(0)
   expect(requests.filter((path) => path.endsWith('/dnssec')).length).toBe(0)
-  await expect(
-    page
-      .getByText('Authoritative zones', { exact: true })
-      .locator('..')
-      .getByText('—', { exact: true }),
-  ).toBeVisible()
-  await expect(
-    page
-      .getByRole('complementary')
-      .getByText('Configured servers', { exact: true })
-      .locator('..')
-      .getByText('1000', { exact: true }),
-  ).toBeVisible()
 })
 
 test('unknown signing metadata remains unknown rather than unsigned or zero coverage', async ({
   page,
 }) => {
   await telemetryFixture(page, 1)
+  await page.route(`**/api/v1/environments/${environmentId}/census`, (route) =>
+    route.fulfill({
+      json: {
+        collected_at: '2026-01-01T00:00:00Z',
+        servers: [
+          {
+            id: serverId,
+            name: 'Primary',
+            provider: 'powerdns-authoritative',
+            test_status: 'passed',
+            test_code: 'ok',
+            zones_read: true,
+            incomplete: false,
+            zone_count: 1,
+            record_count: 0,
+            record_model: 'rrsets',
+          },
+        ],
+        zones: {
+          complete: true,
+          dnssec: { signed: 0, unsigned: 0, unknown: 1 },
+          by_provider: [{ key: 'powerdns-authoritative', count: 1 }],
+          by_kind: [{ key: 'native', count: 1 }],
+        },
+        records: {
+          complete: true,
+          models: ['rrsets'],
+          by_type: [],
+        },
+        audit_activity: [],
+        audit_by_resource: [],
+      },
+    }),
+  )
   await page.route(
     `**/api/v1/environments/${environmentId}/servers/${serverId}/zones`,
     (route) =>
@@ -399,11 +483,14 @@ test('unknown signing metadata remains unknown rather than unsigned or zero cove
       route.fulfill({ status: 422, json: { code: 'dnssec_unsupported' } }),
   )
   await page.goto(`/environments/${environmentId}`)
+  const dnssecRing = page.getByRole('img', {
+    name: 'Zone distribution by DNSSEC signing state',
+    exact: true,
+  })
+  await expect(dnssecRing).toContainText('0')
+  await expect(dnssecRing).not.toContainText('0%')
   await expect(
-    page
-      .getByText('DNSSEC configured', { exact: true })
-      .locator('..')
-      .getByText('—', { exact: true }),
+    page.getByRole('button', { name: /Unknown.*1.*100%/ }),
   ).toBeVisible()
   await page.goto(`/environments/${environmentId}/zones`)
   const entry = page.getByRole('button', {

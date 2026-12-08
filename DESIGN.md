@@ -328,7 +328,7 @@ Desktop-first, responsive stacking for dense inner panes. No left chrome strip.
 
 **Page families**
 
-- Overview: fluid main + 320px status rail (`DashboardLayout`)
+- Overview: fluid main + 320px status rail (`DashboardLayout`); sticky rail on desktop, stacked below `xl`, shared 64px hatch terminus
 - Workbench: 300px index + fluid main + 260px inspector (`WorkbenchLayout`); sticky panes on desktop, stack on small screens
 - Directory / audit / access / identities: `DataPageShell` — title, optional summary band, filters/pagination, independently scrolling results, shared 64px hatch terminus
 - Secondary panels: fluid primary + ~360px inspector when needed
@@ -336,6 +336,10 @@ Desktop-first, responsive stacking for dense inner panes. No left chrome strip.
 **Gutters and rhythm.** Page gutter 20px compact / 32px from `md` up. Align title, metrics, filters, pagination, and first table column to that gutter. Index/inspector columns use 16px internal gutter. Common stack: 4–20px; hero 28–36px. Fine-grained spacing — large gaps only for major sections.
 
 **Scroll.** On capable desktop heights, directory/audit keep heading/filters/pagination fixed while results scroll; table heads stick inside that viewport. Short/narrow viewports return to document flow so controls cannot consume the results area. Horizontal table overflow stays inside the results region.
+
+**Overview content.** The environment hero (role or `Scoped access` badge, plain-language freshness note, primary actions) sits above a bounded multi-column `Zones by configured server` row. Use static telemetry cells without navigation links and sort errors first without a separate alert band. Measure DNS volume in records. The status rail holds `RecentActivityPanel` without duplicating chart metrics. Keep `census` out of UI copy.
+
+**Overview charts.** Use equal columns for each `DashboardGrid` row. Pair the writes histogram with writes by resource, then the record-type treemap with the three rings (`Zones by provider` for providers with at least one zone, `Zone kinds`, and `DNSSEC posture`). As the available space narrows, move the rings below the treemap, then stack the writes charts, then stack the rings.
 
 **Workbench content.** Servers and DNS share the Server connection inspector lead-in, three-line index rows (name + 8px status square, metadata line, muted detail), and one data-page shell. Order DNS header actions: More actions, configuration, primary create. Order Servers: Configure, Test connection.
 
@@ -386,7 +390,9 @@ Quick and mechanical. Hover ≈ 100ms; control border/background ≈ 120ms. Live
 
 **Directory groups.** Show Group source (and Directory group when applicable) on create/edit; disable after creation. Groups table Source column uses the same Local / LDAP / OIDC labels as Users.
 
-**Telemetry.** Area chart: 2px primary line, ~35%→0 area fade, 28px grid. Bars: square ends, ~2px gaps. Meters: 6px tracks. Stat blocks: label-caps over metric value. Hatch/grid textures are sparse technical backgrounds only.
+**Telemetry.** Shared `data-display/` primitives (`BarChart`, `CategoryBarChart`, `TreemapChart`, `DonutChart`, `ChartTooltip`, `ChartLegend`, `MeterBar`) own plots using CSS tokens, zero radius, and no animation, framed by `DashboardGrid` and `DashboardSection`. Legends use hairline `surface` cells with tabulated count + share, separating hover/focus preview from click-pinned selection (`aria-pressed`); partial snapshots (`complete: false`) withhold environment-wide `%` shares and unread zero counts as `—` with an explicit partial-coverage note. Tooltip rows flow inline (never in columns) as 6px indicator square, capitalized muted label, mono count, and mono share. Area: 2px primary line, ~35%→0 fade, 28px grid; bars: square ends, ~2px gaps; treemap: ~12% `rrColor` tint, 1px border, mnemonic labels when they fit; rings: 176px height; meters: 6px track, hatched when unknown. Stat blocks: label-caps over metric value. Hatch/grid textures stay sparse backgrounds.
+
+**Chart interaction.** Ring panels use the same heading style and gutters as the other charts. Tooltips follow the pointer across bars, treemap tiles and ring slices. Hovering a date dims other dates and leaves the outcome legend unchanged. Hovering a resource row dims other rows and highlights its legend item. Hovering or focusing a legend item shades every matching column or row.
 
 **Iconography.** Text-first and nearly iconless. Add an icon only when it removes ambiguity.
 
@@ -394,7 +400,7 @@ Quick and mechanical. Hover ≈ 100ms; control border/background ≈ 120ms. Live
 
 - **Pending:** disable editable controls together while submitting; keep drafts on failure.
 - **Empty / unavailable:** operational empty state or restrained hatch; unknown values as em dash, never zero.
-- **Error:** recoverable errors at the action boundary; confirmation/request errors stay inside the open dialog.
+- **Error:** recoverable errors at the action boundary; confirmation/request errors stay inside the open dialog. Background telemetry or activity poll failures retain the last loaded snapshot with an inline retry notice unless authorization was revoked (`403`).
 - **Toast:** viewport-bounded completion notices; wrap long names; do not carry toasts across authenticated ↔ standalone boundaries.
 - **Destructive:** shared confirmation with in-dialog pending/error; guard repeat submit until settled.
 - **One-time secrets:** keep the dialog open until explicit acknowledgment; never put secrets in URLs or persistent browser storage.

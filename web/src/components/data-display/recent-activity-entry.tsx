@@ -1,4 +1,8 @@
-import { formatUTCTime } from '@/lib/format/date'
+import {
+  formatUTCActivityDate,
+  formatUTCTime,
+  formatUTCTimestamp,
+} from '@/lib/format/date'
 import type { ReactNode } from 'react'
 
 import {
@@ -18,6 +22,7 @@ export function RecentActivityEntry({
   resource: ReactNode
   tone?: StatusTone
 }) {
+  const activityDate = formatUTCActivityDate(timestamp)
   return (
     <div className="recent-activity-entry relative pl-3">
       <span
@@ -25,8 +30,22 @@ export function RecentActivityEntry({
         aria-hidden="true"
       />
       <div className="text-text-muted text-[11.5px]">
-        <span className="mono text-text-faint">{formatUTCTime(timestamp)}</span>{' '}
+        <time
+          dateTime={timestamp}
+          title={formatUTCTimestamp(timestamp)}
+          className="mono text-text-faint"
+        >
+          {activityDate ? `${activityDate}, ` : null}
+          <span>{formatUTCTime(timestamp)}</span>
+        </time>{' '}
         {action}
+        {tone === 'error' ? (
+          <span className="text-error font-medium"> · failed</span>
+        ) : tone === 'warning' ? (
+          <span className="text-text-muted"> · unconfirmed</span>
+        ) : tone === 'success' ? (
+          <span className="sr-only"> (succeeded)</span>
+        ) : null}
       </div>
       <div className="activity-resource-label">{resource}</div>
     </div>

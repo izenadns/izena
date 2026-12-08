@@ -116,6 +116,98 @@ export interface EnvironmentPatch {
   name: string;
 }
 
+export type EnvironmentCensusServerTestStatus = 'passed' | 'failed' | 'untested' | 'unknown';
+export type EnvironmentCensusServerRecordModel = 'rrsets' | 'records' | null;
+export interface EnvironmentCensusServer {
+  id: string;
+  name: string;
+  provider: string;
+  test_status: EnvironmentCensusServerTestStatus;
+  /**
+     * @maxLength 100
+     * @nullable
+     */
+  test_code?: string | null;
+  zones_read: boolean;
+  incomplete: boolean;
+  /**
+     * @minimum 0
+     * @nullable
+     */
+  zone_count?: number | null;
+  /**
+     * DNS record count across readable zones on this server (stored entries plus deduplicated connector-published values), expanding RRsets into individual record values.
+     * @minimum 0
+     * @nullable
+     */
+  record_count?: number | null;
+  record_model?: EnvironmentCensusServerRecordModel;
+}
+
+export interface EnvironmentCensusDNSSEC {
+  /** @minimum 0 */
+  signed: number;
+  /** @minimum 0 */
+  unsigned: number;
+  /** @minimum 0 */
+  unknown: number;
+}
+
+export interface EnvironmentCensusCount {
+  key: string;
+  /** @minimum 0 */
+  count: number;
+}
+
+export interface EnvironmentCensusZones {
+  complete: boolean;
+  dnssec: EnvironmentCensusDNSSEC;
+  /** Observed zone counts grouped by DNS provider identifier across readable servers, including only providers with at least one zone. */
+  by_provider: EnvironmentCensusCount[];
+  by_kind: EnvironmentCensusCount[];
+}
+
+export type EnvironmentCensusRecordsModelsItem = 'rrsets' | 'records';
+export interface EnvironmentCensusRecordType {
+  type: string;
+  /** @minimum 0 */
+  count: number;
+}
+
+export interface EnvironmentCensusRecords {
+  complete: boolean;
+  models: EnvironmentCensusRecordsModelsItem[];
+  /** Stored DNS record counts grouped by uppercase DNS type across readable servers, expanding RRsets into individual record values. */
+  by_type: EnvironmentCensusRecordType[];
+}
+
+export interface EnvironmentCensusAuditDay {
+  day: string;
+  /** @minimum 0 */
+  succeeded: number;
+  /** @minimum 0 */
+  failed: number;
+  /** @minimum 0 */
+  started: number;
+  /** @minimum 0 */
+  total: number;
+}
+
+export interface EnvironmentCensus {
+  /**
+     * Timestamp of the completed census pass that observed this environment. Absent or null until a census pass includes this environment.
+     * @nullable
+     */
+  collected_at?: string | null;
+  servers: EnvironmentCensusServer[];
+  zones: EnvironmentCensusZones;
+  records: EnvironmentCensusRecords;
+  /** Contiguous 20-day UTC administrative write counts (excluding connection health checks) ending on the collection day, or empty before the first census pass. */
+  audit_activity: EnvironmentCensusAuditDay[];
+  /** 20-day UTC administrative write counts (excluding connection health checks) grouped by target resource category, or empty before the first census pass. */
+  audit_by_resource: EnvironmentCensusCount[];
+}
+
 export interface PasswordChangeRequest {
   /**
      * @minLength 1
@@ -985,6 +1077,18 @@ export interface Zone {
   published_rrsets?: PublishedRRset[];
   /** Some expected records could not be read. */
   record_inventory_incomplete?: boolean;
+  /**
+     * Total DNS record values in this zone (stored entries plus deduplicated connector-published values) when a complete zone detail is loaded.
+     * @minimum 0
+     * @nullable
+     */
+  record_count?: number | null;
+  /**
+     * Total RRsets in this zone (stored RRsets plus deduplicated connector-published RRsets) when the provider uses RRsets and a complete zone detail is loaded.
+     * @minimum 0
+     * @nullable
+     */
+  rrset_count?: number | null;
 }
 
 export interface ZonePage {
@@ -1179,7 +1283,7 @@ export type AuditEventStatus = 'started' | 'succeeded' | 'failed';
 export type AuditEventDetails = {[key: string]: string};
 
 /**
- * Historical identifiers and captured names are snapshots, independent of live resources and retained after their deletion.
+ * Identifiers and captured names survive resource deletion. Multiline names are omitted from audit events.
  */
 export interface AuditEvent {
   id: string;
@@ -2604,6 +2708,107 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
       > => {
       return useMutation(getDeleteEnvironmentMutationOptions(options), queryClient);
     }
+
+export const getGetEnvironmentCensusUrl = (environmentId: string,) => {
+
+
+
+
+  return `/api/v1/environments/${encodeURIComponent(String(environmentId))}/census`
+}
+
+/**
+ * Returns the latest completed platform census slice for an environment, including connection health, signing and record-type distributions, and 20-day administrative activity. Principals with server- or selected-zone access receive counts restricted to their live authorized servers and zones.
+ */
+export const getEnvironmentCensus = async (environmentId: string, options?: Parameters<typeof apiFetch>[1]): Promise<EnvironmentCensus> => {
+
+  return apiFetch<EnvironmentCensus>(getGetEnvironmentCensusUrl(environmentId),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+);}
+
+
+
+
+
+export const getGetEnvironmentCensusQueryKey = (environmentId: string,) => {
+    return [
+    `/api/v1/environments/${environmentId}/census`
+    ] as const;
+    }
+
+
+export const getGetEnvironmentCensusQueryOptions = <TData = Awaited<ReturnType<typeof getEnvironmentCensus>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(environmentId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getEnvironmentCensus>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
+) => {
+
+const {query: queryOptions, request: requestOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getGetEnvironmentCensusQueryKey(environmentId);
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getEnvironmentCensus>>> = ({ signal }) => getEnvironmentCensus(environmentId, { signal, ...requestOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, enabled: environmentId !== null && environmentId !== undefined, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getEnvironmentCensus>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+}
+
+export type GetEnvironmentCensusQueryResult = NonNullable<Awaited<ReturnType<typeof getEnvironmentCensus>>>
+export type GetEnvironmentCensusQueryError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>
+
+
+/** Returns the latest completed platform census slice for an environment, including connection health, signing and record-type distributions, and 20-day administrative activity. Principals with server- or selected-zone access receive counts restricted to their live authorized servers and zones. */
+export function useGetEnvironmentCensus<TData = Awaited<ReturnType<typeof getEnvironmentCensus>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
+ environmentId: string, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getEnvironmentCensus>>, TError, TData>> & Pick<
+        DefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getEnvironmentCensus>>,
+          TError,
+          Awaited<ReturnType<typeof getEnvironmentCensus>>
+        > , 'initialData'
+      >, request?: SecondParameter<typeof apiFetch>}
+ , queryClient?: QueryClient
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/** Returns the latest completed platform census slice for an environment, including connection health, signing and record-type distributions, and 20-day administrative activity. Principals with server- or selected-zone access receive counts restricted to their live authorized servers and zones. */
+export function useGetEnvironmentCensus<TData = Awaited<ReturnType<typeof getEnvironmentCensus>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
+ environmentId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getEnvironmentCensus>>, TError, TData>> & Pick<
+        UndefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getEnvironmentCensus>>,
+          TError,
+          Awaited<ReturnType<typeof getEnvironmentCensus>>
+        > , 'initialData'
+      >, request?: SecondParameter<typeof apiFetch>}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/** Returns the latest completed platform census slice for an environment, including connection health, signing and record-type distributions, and 20-day administrative activity. Principals with server- or selected-zone access receive counts restricted to their live authorized servers and zones. */
+export function useGetEnvironmentCensus<TData = Awaited<ReturnType<typeof getEnvironmentCensus>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
+ environmentId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getEnvironmentCensus>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/** Returns the latest completed platform census slice for an environment, including connection health, signing and record-type distributions, and 20-day administrative activity. Principals with server- or selected-zone access receive counts restricted to their live authorized servers and zones. */
+export function useGetEnvironmentCensus<TData = Awaited<ReturnType<typeof getEnvironmentCensus>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
+ environmentId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getEnvironmentCensus>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
+ , queryClient?: QueryClient
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+
+  const queryOptions = getGetEnvironmentCensusQueryOptions(environmentId,options)
+
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
 
 export const getChangeMyPasswordUrl = () => {
 
@@ -8484,6 +8689,9 @@ export const getListAuditEventsUrl = (environmentId: string,
   return stringifiedParams.length > 0 ? `/api/v1/environments/${encodeURIComponent(String(environmentId))}/audit-events?${stringifiedParams}` : `/api/v1/environments/${encodeURIComponent(String(environmentId))}/audit-events`
 }
 
+/**
+ * Returns environment audit events. Whole-environment readers receive environment-wide and detached-server history; principals with server- or selected-zone access receive events restricted to their live authorized servers or zones.
+ */
 export const listAuditEvents = async (environmentId: string,
     params?: ListAuditEventsParams, options?: Parameters<typeof apiFetch>[1]): Promise<AuditPage> => {
 
@@ -8538,6 +8746,7 @@ export type ListAuditEventsInfiniteQueryResult = NonNullable<Awaited<ReturnType<
 export type ListAuditEventsInfiniteQueryError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>
 
 
+/** Returns environment audit events. Whole-environment readers receive environment-wide and detached-server history; principals with server- or selected-zone access receive events restricted to their live authorized servers or zones. */
 export function useListAuditEventsInfinite<TData = InfiniteData<Awaited<ReturnType<typeof listAuditEvents>>, ListAuditEventsParams['cursor']>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
  environmentId: string,
     params: undefined |  ListAuditEventsParams, options: { query:Partial<UseInfiniteQueryOptions<Awaited<ReturnType<typeof listAuditEvents>>, TError, TData, QueryKey, ListAuditEventsParams['cursor']>> & Pick<
@@ -8549,6 +8758,7 @@ export function useListAuditEventsInfinite<TData = InfiniteData<Awaited<ReturnTy
       >, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
   ):  DefinedUseInfiniteQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/** Returns environment audit events. Whole-environment readers receive environment-wide and detached-server history; principals with server- or selected-zone access receive events restricted to their live authorized servers or zones. */
 export function useListAuditEventsInfinite<TData = InfiniteData<Awaited<ReturnType<typeof listAuditEvents>>, ListAuditEventsParams['cursor']>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
  environmentId: string,
     params?: ListAuditEventsParams, options?: { query?:Partial<UseInfiniteQueryOptions<Awaited<ReturnType<typeof listAuditEvents>>, TError, TData, QueryKey, ListAuditEventsParams['cursor']>> & Pick<
@@ -8560,11 +8770,13 @@ export function useListAuditEventsInfinite<TData = InfiniteData<Awaited<ReturnTy
       >, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
   ):  UseInfiniteQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/** Returns environment audit events. Whole-environment readers receive environment-wide and detached-server history; principals with server- or selected-zone access receive events restricted to their live authorized servers or zones. */
 export function useListAuditEventsInfinite<TData = InfiniteData<Awaited<ReturnType<typeof listAuditEvents>>, ListAuditEventsParams['cursor']>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
  environmentId: string,
     params?: ListAuditEventsParams, options?: { query?:Partial<UseInfiniteQueryOptions<Awaited<ReturnType<typeof listAuditEvents>>, TError, TData, QueryKey, ListAuditEventsParams['cursor']>>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
   ):  UseInfiniteQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/** Returns environment audit events. Whole-environment readers receive environment-wide and detached-server history; principals with server- or selected-zone access receive events restricted to their live authorized servers or zones. */
 export function useListAuditEventsInfinite<TData = InfiniteData<Awaited<ReturnType<typeof listAuditEvents>>, ListAuditEventsParams['cursor']>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
  environmentId: string,
     params?: ListAuditEventsParams, options?: { query?:Partial<UseInfiniteQueryOptions<Awaited<ReturnType<typeof listAuditEvents>>, TError, TData, QueryKey, ListAuditEventsParams['cursor']>>, request?: SecondParameter<typeof apiFetch>}
@@ -8606,6 +8818,7 @@ export type ListAuditEventsQueryResult = NonNullable<Awaited<ReturnType<typeof l
 export type ListAuditEventsQueryError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>
 
 
+/** Returns environment audit events. Whole-environment readers receive environment-wide and detached-server history; principals with server- or selected-zone access receive events restricted to their live authorized servers or zones. */
 export function useListAuditEvents<TData = Awaited<ReturnType<typeof listAuditEvents>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
  environmentId: string,
     params: undefined |  ListAuditEventsParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof listAuditEvents>>, TError, TData>> & Pick<
@@ -8617,6 +8830,7 @@ export function useListAuditEvents<TData = Awaited<ReturnType<typeof listAuditEv
       >, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
   ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/** Returns environment audit events. Whole-environment readers receive environment-wide and detached-server history; principals with server- or selected-zone access receive events restricted to their live authorized servers or zones. */
 export function useListAuditEvents<TData = Awaited<ReturnType<typeof listAuditEvents>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
  environmentId: string,
     params?: ListAuditEventsParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listAuditEvents>>, TError, TData>> & Pick<
@@ -8628,11 +8842,13 @@ export function useListAuditEvents<TData = Awaited<ReturnType<typeof listAuditEv
       >, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/** Returns environment audit events. Whole-environment readers receive environment-wide and detached-server history; principals with server- or selected-zone access receive events restricted to their live authorized servers or zones. */
 export function useListAuditEvents<TData = Awaited<ReturnType<typeof listAuditEvents>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
  environmentId: string,
     params?: ListAuditEventsParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listAuditEvents>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/** Returns environment audit events. Whole-environment readers receive environment-wide and detached-server history; principals with server- or selected-zone access receive events restricted to their live authorized servers or zones. */
 export function useListAuditEvents<TData = Awaited<ReturnType<typeof listAuditEvents>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
  environmentId: string,
     params?: ListAuditEventsParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listAuditEvents>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
@@ -8790,6 +9006,9 @@ export const getListServerAuditEventsUrl = (environmentId: string,
   return stringifiedParams.length > 0 ? `/api/v1/environments/${encodeURIComponent(String(environmentId))}/servers/${encodeURIComponent(String(serverId))}/audit-events?${stringifiedParams}` : `/api/v1/environments/${encodeURIComponent(String(environmentId))}/servers/${encodeURIComponent(String(serverId))}/audit-events`
 }
 
+/**
+ * Returns audit events for one server in an environment. Whole-environment readers receive full server history including detached servers; principals with server- or selected-zone access must hold live access on the requested server and receive events restricted to their authorized server or zones.
+ */
 export const listServerAuditEvents = async (environmentId: string,
     serverId: string,
     params?: ListServerAuditEventsParams, options?: Parameters<typeof apiFetch>[1]): Promise<AuditPage> => {
@@ -8840,6 +9059,7 @@ export type ListServerAuditEventsQueryResult = NonNullable<Awaited<ReturnType<ty
 export type ListServerAuditEventsQueryError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>
 
 
+/** Returns audit events for one server in an environment. Whole-environment readers receive full server history including detached servers; principals with server- or selected-zone access must hold live access on the requested server and receive events restricted to their authorized server or zones. */
 export function useListServerAuditEvents<TData = Awaited<ReturnType<typeof listServerAuditEvents>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
  environmentId: string,
     serverId: string,
@@ -8852,6 +9072,7 @@ export function useListServerAuditEvents<TData = Awaited<ReturnType<typeof listS
       >, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
   ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/** Returns audit events for one server in an environment. Whole-environment readers receive full server history including detached servers; principals with server- or selected-zone access must hold live access on the requested server and receive events restricted to their authorized server or zones. */
 export function useListServerAuditEvents<TData = Awaited<ReturnType<typeof listServerAuditEvents>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
  environmentId: string,
     serverId: string,
@@ -8864,12 +9085,14 @@ export function useListServerAuditEvents<TData = Awaited<ReturnType<typeof listS
       >, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/** Returns audit events for one server in an environment. Whole-environment readers receive full server history including detached servers; principals with server- or selected-zone access must hold live access on the requested server and receive events restricted to their authorized server or zones. */
 export function useListServerAuditEvents<TData = Awaited<ReturnType<typeof listServerAuditEvents>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
  environmentId: string,
     serverId: string,
     params?: ListServerAuditEventsParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listServerAuditEvents>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/** Returns audit events for one server in an environment. Whole-environment readers receive full server history including detached servers; principals with server- or selected-zone access must hold live access on the requested server and receive events restricted to their authorized server or zones. */
 export function useListServerAuditEvents<TData = Awaited<ReturnType<typeof listServerAuditEvents>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
  environmentId: string,
     serverId: string,
@@ -8914,7 +9137,9 @@ export const getListEnvironmentAuditFilterChoicesUrl = (environmentId: string,
  * All other audit filters, including q, resource_type, zone_id and date
  * bounds, still apply.
  * Authorization is identical to the corresponding audit event list, including
- * bearer credential ceilings; server history does not require a live server.
+ * bearer credential ceilings; whole-environment readers include detached-server
+ * history, while server- or selected-zone readers are restricted to their live
+ * authorized servers or zones.
  * Labels use the latest known safe historical audit snapshots, so deleted
  * actors and detached servers remain available without live directory joins.
  * Choices are ordered by their stable value, not by a mutable display label.
@@ -8979,7 +9204,9 @@ export type ListEnvironmentAuditFilterChoicesQueryError = ErrorType<BadRequestRe
  * All other audit filters, including q, resource_type, zone_id and date
  * bounds, still apply.
  * Authorization is identical to the corresponding audit event list, including
- * bearer credential ceilings; server history does not require a live server.
+ * bearer credential ceilings; whole-environment readers include detached-server
+ * history, while server- or selected-zone readers are restricted to their live
+ * authorized servers or zones.
  * Labels use the latest known safe historical audit snapshots, so deleted
  * actors and detached servers remain available without live directory joins.
  * Choices are ordered by their stable value, not by a mutable display label.
@@ -9008,7 +9235,9 @@ export function useListEnvironmentAuditFilterChoices<TData = Awaited<ReturnType<
  * All other audit filters, including q, resource_type, zone_id and date
  * bounds, still apply.
  * Authorization is identical to the corresponding audit event list, including
- * bearer credential ceilings; server history does not require a live server.
+ * bearer credential ceilings; whole-environment readers include detached-server
+ * history, while server- or selected-zone readers are restricted to their live
+ * authorized servers or zones.
  * Labels use the latest known safe historical audit snapshots, so deleted
  * actors and detached servers remain available without live directory joins.
  * Choices are ordered by their stable value, not by a mutable display label.
@@ -9037,7 +9266,9 @@ export function useListEnvironmentAuditFilterChoices<TData = Awaited<ReturnType<
  * All other audit filters, including q, resource_type, zone_id and date
  * bounds, still apply.
  * Authorization is identical to the corresponding audit event list, including
- * bearer credential ceilings; server history does not require a live server.
+ * bearer credential ceilings; whole-environment readers include detached-server
+ * history, while server- or selected-zone readers are restricted to their live
+ * authorized servers or zones.
  * Labels use the latest known safe historical audit snapshots, so deleted
  * actors and detached servers remain available without live directory joins.
  * Choices are ordered by their stable value, not by a mutable display label.
@@ -9060,7 +9291,9 @@ export function useListEnvironmentAuditFilterChoices<TData = Awaited<ReturnType<
  * All other audit filters, including q, resource_type, zone_id and date
  * bounds, still apply.
  * Authorization is identical to the corresponding audit event list, including
- * bearer credential ceilings; server history does not require a live server.
+ * bearer credential ceilings; whole-environment readers include detached-server
+ * history, while server- or selected-zone readers are restricted to their live
+ * authorized servers or zones.
  * Labels use the latest known safe historical audit snapshots, so deleted
  * actors and detached servers remain available without live directory joins.
  * Choices are ordered by their stable value, not by a mutable display label.

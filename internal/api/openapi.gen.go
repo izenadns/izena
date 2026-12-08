@@ -124,19 +124,19 @@ func (e DNSAction) Valid() bool {
 
 // Defines values for DNSSECCapabilitiesSigning.
 const (
-	Supported   DNSSECCapabilitiesSigning = "supported"
-	Unknown     DNSSECCapabilitiesSigning = "unknown"
-	Unsupported DNSSECCapabilitiesSigning = "unsupported"
+	DNSSECCapabilitiesSigningSupported   DNSSECCapabilitiesSigning = "supported"
+	DNSSECCapabilitiesSigningUnknown     DNSSECCapabilitiesSigning = "unknown"
+	DNSSECCapabilitiesSigningUnsupported DNSSECCapabilitiesSigning = "unsupported"
 )
 
 // Valid indicates whether the value is a known member of the DNSSECCapabilitiesSigning enum.
 func (e DNSSECCapabilitiesSigning) Valid() bool {
 	switch e {
-	case Supported:
+	case DNSSECCapabilitiesSigningSupported:
 		return true
-	case Unknown:
+	case DNSSECCapabilitiesSigningUnknown:
 		return true
-	case Unsupported:
+	case DNSSECCapabilitiesSigningUnsupported:
 		return true
 	default:
 		return false
@@ -176,6 +176,66 @@ func (e DirectoryGroupProvider) Valid() bool {
 	case DirectoryGroupProviderLdap:
 		return true
 	case DirectoryGroupProviderOidc:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for EnvironmentCensusRecordsModels.
+const (
+	EnvironmentCensusRecordsModelsRecords EnvironmentCensusRecordsModels = "records"
+	EnvironmentCensusRecordsModelsRrsets  EnvironmentCensusRecordsModels = "rrsets"
+)
+
+// Valid indicates whether the value is a known member of the EnvironmentCensusRecordsModels enum.
+func (e EnvironmentCensusRecordsModels) Valid() bool {
+	switch e {
+	case EnvironmentCensusRecordsModelsRecords:
+		return true
+	case EnvironmentCensusRecordsModelsRrsets:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for EnvironmentCensusServerRecordModel.
+const (
+	EnvironmentCensusServerRecordModelRecords EnvironmentCensusServerRecordModel = "records"
+	EnvironmentCensusServerRecordModelRrsets  EnvironmentCensusServerRecordModel = "rrsets"
+)
+
+// Valid indicates whether the value is a known member of the EnvironmentCensusServerRecordModel enum.
+func (e EnvironmentCensusServerRecordModel) Valid() bool {
+	switch e {
+	case EnvironmentCensusServerRecordModelRecords:
+		return true
+	case EnvironmentCensusServerRecordModelRrsets:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for EnvironmentCensusServerTestStatus.
+const (
+	EnvironmentCensusServerTestStatusFailed   EnvironmentCensusServerTestStatus = "failed"
+	EnvironmentCensusServerTestStatusPassed   EnvironmentCensusServerTestStatus = "passed"
+	EnvironmentCensusServerTestStatusUnknown  EnvironmentCensusServerTestStatus = "unknown"
+	EnvironmentCensusServerTestStatusUntested EnvironmentCensusServerTestStatus = "untested"
+)
+
+// Valid indicates whether the value is a known member of the EnvironmentCensusServerTestStatus enum.
+func (e EnvironmentCensusServerTestStatus) Valid() bool {
+	switch e {
+	case EnvironmentCensusServerTestStatusFailed:
+		return true
+	case EnvironmentCensusServerTestStatusPassed:
+		return true
+	case EnvironmentCensusServerTestStatusUnknown:
+		return true
+	case EnvironmentCensusServerTestStatusUntested:
 		return true
 	default:
 		return false
@@ -809,7 +869,7 @@ type ActionResult struct {
 // ActionResultStatus defines model for ActionResult.Status.
 type ActionResultStatus string
 
-// AuditEvent Historical identifiers and captured names are snapshots, independent of live resources and retained after their deletion.
+// AuditEvent Identifiers and captured names survive resource deletion. Multiline names are omitted from audit events.
 type AuditEvent struct {
 	Action             string              `json:"action"`
 	ActorEmail         *string             `json:"actor_email,omitempty"`
@@ -978,6 +1038,92 @@ type Environment struct {
 	// Role The caller's environment-wide role. Omitted when visibility comes only from a server or zone scope.
 	Role      *EnvironmentRole `json:"role,omitempty"`
 	UpdatedAt time.Time        `json:"updated_at"`
+}
+
+// EnvironmentCensus defines model for EnvironmentCensus.
+type EnvironmentCensus struct {
+	// AuditActivity Contiguous 20-day UTC administrative write counts (excluding connection health checks) ending on the collection day, or empty before the first census pass.
+	AuditActivity []EnvironmentCensusAuditDay `json:"audit_activity"`
+
+	// AuditByResource 20-day UTC administrative write counts (excluding connection health checks) grouped by target resource category, or empty before the first census pass.
+	AuditByResource []EnvironmentCensusCount `json:"audit_by_resource"`
+
+	// CollectedAt Timestamp of the completed census pass that observed this environment. Absent or null until a census pass includes this environment.
+	CollectedAt *time.Time                `json:"collected_at,omitempty"`
+	Records     EnvironmentCensusRecords  `json:"records"`
+	Servers     []EnvironmentCensusServer `json:"servers"`
+	Zones       EnvironmentCensusZones    `json:"zones"`
+}
+
+// EnvironmentCensusAuditDay defines model for EnvironmentCensusAuditDay.
+type EnvironmentCensusAuditDay struct {
+	Day       openapi_types.Date `json:"day"`
+	Failed    int64              `json:"failed"`
+	Started   int64              `json:"started"`
+	Succeeded int64              `json:"succeeded"`
+	Total     int64              `json:"total"`
+}
+
+// EnvironmentCensusCount defines model for EnvironmentCensusCount.
+type EnvironmentCensusCount struct {
+	Count int64  `json:"count"`
+	Key   string `json:"key"`
+}
+
+// EnvironmentCensusDNSSEC defines model for EnvironmentCensusDNSSEC.
+type EnvironmentCensusDNSSEC struct {
+	Signed   int64 `json:"signed"`
+	Unknown  int64 `json:"unknown"`
+	Unsigned int64 `json:"unsigned"`
+}
+
+// EnvironmentCensusRecordType defines model for EnvironmentCensusRecordType.
+type EnvironmentCensusRecordType struct {
+	Count int64  `json:"count"`
+	Type  string `json:"type"`
+}
+
+// EnvironmentCensusRecords defines model for EnvironmentCensusRecords.
+type EnvironmentCensusRecords struct {
+	// ByType Stored DNS record counts grouped by uppercase DNS type across readable servers, expanding RRsets into individual record values.
+	ByType   []EnvironmentCensusRecordType    `json:"by_type"`
+	Complete bool                             `json:"complete"`
+	Models   []EnvironmentCensusRecordsModels `json:"models"`
+}
+
+// EnvironmentCensusRecordsModels defines model for EnvironmentCensusRecords.Models.
+type EnvironmentCensusRecordsModels string
+
+// EnvironmentCensusServer defines model for EnvironmentCensusServer.
+type EnvironmentCensusServer struct {
+	Id         openapi_types.UUID `json:"id"`
+	Incomplete bool               `json:"incomplete"`
+	Name       string             `json:"name"`
+	Provider   string             `json:"provider"`
+
+	// RecordCount DNS record count across readable zones on this server (stored entries plus deduplicated connector-published values), expanding RRsets into individual record values.
+	RecordCount *int64                              `json:"record_count,omitempty"`
+	RecordModel *EnvironmentCensusServerRecordModel `json:"record_model,omitempty"`
+	TestCode    *string                             `json:"test_code,omitempty"`
+	TestStatus  EnvironmentCensusServerTestStatus   `json:"test_status"`
+	ZoneCount   *int64                              `json:"zone_count,omitempty"`
+	ZonesRead   bool                                `json:"zones_read"`
+}
+
+// EnvironmentCensusServerRecordModel defines model for EnvironmentCensusServer.RecordModel.
+type EnvironmentCensusServerRecordModel string
+
+// EnvironmentCensusServerTestStatus defines model for EnvironmentCensusServer.TestStatus.
+type EnvironmentCensusServerTestStatus string
+
+// EnvironmentCensusZones defines model for EnvironmentCensusZones.
+type EnvironmentCensusZones struct {
+	ByKind []EnvironmentCensusCount `json:"by_kind"`
+
+	// ByProvider Observed zone counts grouped by DNS provider identifier across readable servers, including only providers with at least one zone.
+	ByProvider []EnvironmentCensusCount `json:"by_provider"`
+	Complete   bool                     `json:"complete"`
+	Dnssec     EnvironmentCensusDNSSEC  `json:"dnssec"`
 }
 
 // EnvironmentCreateRequest defines model for EnvironmentCreateRequest.
@@ -1543,6 +1689,9 @@ type Zone struct {
 	// PublishedRrsets Read-only published values supplied by the connector alongside stored records.
 	PublishedRrsets *[]PublishedRRset `json:"published_rrsets,omitempty"`
 
+	// RecordCount Total DNS record values in this zone (stored entries plus deduplicated connector-published values) when a complete zone detail is loaded.
+	RecordCount *int64 `json:"record_count,omitempty"`
+
 	// RecordInventoryIncomplete Some expected records could not be read.
 	RecordInventoryIncomplete *bool `json:"record_inventory_incomplete,omitempty"`
 
@@ -1550,9 +1699,12 @@ type Zone struct {
 	Records *[]DNSRecord `json:"records,omitempty"`
 
 	// Role Effective role on read/list responses, combining current environment, server and selected-zone grants within credential scope.
-	Role   *ZoneRole `json:"role,omitempty"`
-	Rrsets []RRset   `json:"rrsets"`
-	Serial *int64    `json:"serial,omitempty"`
+	Role *ZoneRole `json:"role,omitempty"`
+
+	// RrsetCount Total RRsets in this zone (stored RRsets plus deduplicated connector-published RRsets) when the provider uses RRsets and a complete zone detail is loaded.
+	RrsetCount *int64  `json:"rrset_count,omitempty"`
+	Rrsets     []RRset `json:"rrsets"`
+	Serial     *int64  `json:"serial,omitempty"`
 }
 
 // ZoneRole Effective role on read/list responses, combining current environment, server and selected-zone grants within credential scope.
@@ -2103,6 +2255,9 @@ type ServerInterface interface {
 	// (GET /environments/{environment_id}/audit-filter-choices)
 	ListEnvironmentAuditFilterChoices(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, params ListEnvironmentAuditFilterChoicesParams)
 
+	// (GET /environments/{environment_id}/census)
+	GetEnvironmentCensus(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId)
+
 	// (GET /environments/{environment_id}/grantable-identities)
 	ListGrantableIdentities(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, params ListGrantableIdentitiesParams)
 
@@ -2372,6 +2527,11 @@ func (_ Unimplemented) ListAuditEvents(w http.ResponseWriter, r *http.Request, e
 // ListEnvironmentAuditFilterChoices List contextual environment audit filter choices
 // (GET /environments/{environment_id}/audit-filter-choices)
 func (_ Unimplemented) ListEnvironmentAuditFilterChoices(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, params ListEnvironmentAuditFilterChoicesParams) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// (GET /environments/{environment_id}/census)
+func (_ Unimplemented) GetEnvironmentCensus(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -3641,6 +3801,32 @@ func (siw *ServerInterfaceWrapper) ListEnvironmentAuditFilterChoices(w http.Resp
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.ListEnvironmentAuditFilterChoices(w, r, environmentId, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetEnvironmentCensus operation middleware
+func (siw *ServerInterfaceWrapper) GetEnvironmentCensus(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "environment_id" -------------
+	var environmentId EnvironmentId
+
+	err = runtime.BindStyledParameterWithOptions("simple", "environment_id", chi.URLParam(r, "environment_id"), &environmentId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "uuid", ValueIsUnescaped: r.URL.RawPath == ""})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "environment_id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetEnvironmentCensus(w, r, environmentId)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -6422,6 +6608,9 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 		r.Patch(options.BaseURL+"/environments/{environment_id}", wrapper.UpdateEnvironment)
 	})
 	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/environments/{environment_id}/census", wrapper.GetEnvironmentCensus)
+	})
+	r.Group(func(r chi.Router) {
 		r.Post(options.BaseURL+"/users/me/password", wrapper.ChangeMyPassword)
 	})
 	r.Group(func(r chi.Router) {
@@ -7474,6 +7663,108 @@ type ListEnvironmentAuditFilterChoices503ApplicationProblemPlusJSONResponse stru
 }
 
 func (response ListEnvironmentAuditFilterChoices503ApplicationProblemPlusJSONResponse) VisitListEnvironmentAuditFilterChoicesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetEnvironmentCensusRequestObject struct {
+	EnvironmentId EnvironmentId `json:"environment_id"`
+}
+
+type GetEnvironmentCensusResponseObject interface {
+	VisitGetEnvironmentCensusResponse(w http.ResponseWriter) error
+}
+
+type GetEnvironmentCensus200JSONResponse EnvironmentCensus
+
+func (response GetEnvironmentCensus200JSONResponse) VisitGetEnvironmentCensusResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetEnvironmentCensus400ApplicationProblemPlusJSONResponse struct {
+	BadRequestApplicationProblemPlusJSONResponse
+}
+
+func (response GetEnvironmentCensus400ApplicationProblemPlusJSONResponse) VisitGetEnvironmentCensusResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetEnvironmentCensus401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response GetEnvironmentCensus401ApplicationProblemPlusJSONResponse) VisitGetEnvironmentCensusResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetEnvironmentCensus403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response GetEnvironmentCensus403ApplicationProblemPlusJSONResponse) VisitGetEnvironmentCensusResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetEnvironmentCensus404ApplicationProblemPlusJSONResponse struct {
+	NotFoundApplicationProblemPlusJSONResponse
+}
+
+func (response GetEnvironmentCensus404ApplicationProblemPlusJSONResponse) VisitGetEnvironmentCensusResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(404)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetEnvironmentCensus503ApplicationProblemPlusJSONResponse struct {
+	ServiceUnavailableApplicationProblemPlusJSONResponse
+}
+
+func (response GetEnvironmentCensus503ApplicationProblemPlusJSONResponse) VisitGetEnvironmentCensusResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
 	if err := json.NewEncoder(&buf).Encode(response); err != nil {
@@ -16038,6 +16329,9 @@ type StrictServerInterface interface {
 	// (GET /environments/{environment_id}/audit-filter-choices)
 	ListEnvironmentAuditFilterChoices(ctx context.Context, request ListEnvironmentAuditFilterChoicesRequestObject) (ListEnvironmentAuditFilterChoicesResponseObject, error)
 
+	// (GET /environments/{environment_id}/census)
+	GetEnvironmentCensus(ctx context.Context, request GetEnvironmentCensusRequestObject) (GetEnvironmentCensusResponseObject, error)
+
 	// (GET /environments/{environment_id}/grantable-identities)
 	ListGrantableIdentities(ctx context.Context, request ListGrantableIdentitiesRequestObject) (ListGrantableIdentitiesResponseObject, error)
 
@@ -16538,6 +16832,32 @@ func (sh *strictHandler) ListEnvironmentAuditFilterChoices(w http.ResponseWriter
 		sh.options.ResponseErrorHandlerFunc(w, r, err)
 	} else if validResponse, ok := response.(ListEnvironmentAuditFilterChoicesResponseObject); ok {
 		if err := validResponse.VisitListEnvironmentAuditFilterChoicesResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// GetEnvironmentCensus operation middleware
+func (sh *strictHandler) GetEnvironmentCensus(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId) {
+	var request GetEnvironmentCensusRequestObject
+
+	request.EnvironmentId = environmentId
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.GetEnvironmentCensus(ctx, request.(GetEnvironmentCensusRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "GetEnvironmentCensus")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(GetEnvironmentCensusResponseObject); ok {
+		if err := validResponse.VisitGetEnvironmentCensusResponse(w); err != nil {
 			sh.options.ResponseErrorHandlerFunc(w, r, err)
 		}
 	} else if response != nil {

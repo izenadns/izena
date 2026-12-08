@@ -92,7 +92,8 @@ func (r *reactor) run(ctx context.Context, transport *httpConnection, request ab
 	if request.Operation == abi.Probe {
 		probeTimeout = requestcontext.BackgroundProbeTimeout(ctx)
 	}
-	if probeTimeout > 0 {
+	background := probeTimeout > 0 || requestcontext.IsBackgroundWork(ctx)
+	if background {
 		select {
 		case r.backgroundSlots <- struct{}{}:
 			defer func() { <-r.backgroundSlots }()
@@ -123,10 +124,14 @@ func (r *reactor) run(ctx context.Context, transport *httpConnection, request ab
 	case <-ctx.Done():
 		return nil, interrupted(ctx)
 	}
-	if probeTimeout > 0 {
-		// Only the sweep deadline applies while a background probe awaits admission.
+	if background {
+		// Only the sweep deadline applies while background work awaits admission.
+		callTimeout := r.timeout
+		if probeTimeout > 0 {
+			callTimeout = probeTimeout
+		}
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, probeTimeout)
+		ctx, cancel = context.WithTimeout(ctx, callTimeout)
 		defer cancel()
 	}
 	call := &invocation{request: request, transport: transport, input: raw}

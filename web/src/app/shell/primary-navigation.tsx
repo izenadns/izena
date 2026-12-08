@@ -28,7 +28,7 @@ function NavigationLinks({
   layout: 'horizontal' | 'vertical'
 }) {
   const isActive = (item: NavigationItem) => {
-    if (item.to === '/') {
+    if (item.to === '/' || item.to === '/environments/$environmentId') {
       return (
         pathname === '/' ||
         pathname === environmentRoot ||
@@ -85,11 +85,24 @@ export function PrimaryNavigation({
     select: (state) => state.location.pathname,
   })
   const environmentId = selectedEnvironment?.id
-  const wholeEnvironment =
-    !selectedEnvironment || Boolean(selectedEnvironment.role)
-  const items: NavigationItem[] = wholeEnvironment
-    ? [{ to: '/', label: 'Overview' }]
-    : []
+  const environmentRoot = environmentId
+    ? `/environments/${environmentId}`
+    : undefined
+  const inEnvironmentRoute = Boolean(
+    environmentRoot &&
+    (pathname === environmentRoot ||
+      pathname.startsWith(`${environmentRoot}/`)),
+  )
+  const wholeEnvironment = Boolean(selectedEnvironment?.role)
+  const items: NavigationItem[] = [
+    environmentId && inEnvironmentRoute
+      ? {
+          to: '/environments/$environmentId',
+          params: { environmentId },
+          label: 'Overview',
+        }
+      : { to: '/', label: 'Overview' },
+  ]
 
   if (environmentId) {
     items.push({
@@ -102,24 +115,19 @@ export function PrimaryNavigation({
       params: { environmentId },
       label: 'DNS',
     })
-    if (wholeEnvironment)
-      items.push(
-        {
-          to: '/environments/$environmentId/access',
-          params: { environmentId },
-          label: 'Access',
-        },
-        {
-          to: '/environments/$environmentId/audit',
-          params: { environmentId },
-          label: 'Audit',
-        },
-      )
+    if (wholeEnvironment) {
+      items.push({
+        to: '/environments/$environmentId/access',
+        params: { environmentId },
+        label: 'Access',
+      })
+    }
+    items.push({
+      to: '/environments/$environmentId/audit',
+      params: { environmentId },
+      label: 'Audit',
+    })
   }
-
-  const environmentRoot = environmentId
-    ? `/environments/${environmentId}`
-    : undefined
 
   return (
     <>

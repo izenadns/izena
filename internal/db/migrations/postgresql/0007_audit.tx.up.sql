@@ -28,6 +28,9 @@ create table audit_events (
             or (status in ('succeeded', 'failed') and completed_at is not null))
 );
 
+create index audit_events_created_idx
+    on audit_events (created_at desc, id desc);
+
 create index audit_events_environment_created_idx
     on audit_events (environment_id, created_at desc, id desc);
 
@@ -37,8 +40,14 @@ create index audit_events_server_created_idx
 create index audit_events_zone_created_idx
     on audit_events (zone_id, created_at desc, id desc);
 
+create index audit_events_scope_created_idx
+    on audit_events (environment_id, server_id, zone_id, created_at desc, id desc);
+
 create index audit_events_actor_created_idx
     on audit_events (actor_id, created_at desc, id desc);
 
 create index audit_events_request_idx
     on audit_events (request_id);
+
+create index audit_events_census_counts_idx
+    on audit_events (environment_id, action, resource_type, status);

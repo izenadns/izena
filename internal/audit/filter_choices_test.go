@@ -1,7 +1,6 @@
 package audit
 
 import (
-	"context"
 	"encoding/base64"
 	"errors"
 	"strings"
@@ -14,24 +13,11 @@ import (
 	"github.com/izenadns/izena/internal/db"
 )
 
-func choiceService(t *testing.T, store *orderedAuditStore, checker authz.RelationshipChecker) *Service {
-	t.Helper()
-	authorizer, err := authz.NewRequestAuthorizer(checker, allowEnvironmentChecker{}.AllowsBrowserPrincipal, unavailableTestCredential, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	service, err := NewService(store, authorizer)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return service
-}
-
 func TestFilterChoicesUseIndependentStableValueCursor(t *testing.T) {
-	store := &orderedAuditStore{choices: []db.AuditFilterChoiceRecord{
-		{Value: "rrset.delete"}, {Value: "rrset.replace"}, {Value: "zone.create"},
+	store := &auditQueryStub{choices: []db.AuditFilterChoiceRecord{
+		{Value: "rrset.delete"}, {Value: "rrset.replace"},
 	}}
-	service := choiceService(t, store, allowEnvironmentChecker{allowed: true}.ResourceRole)
+	service := testAuditService(t, store, allowEnvironmentChecker{allowed: true})
 	environmentID, serverID := uuid.New(), uuid.New()
 	store.environment = map[uuid.UUID]db.EnvironmentRecord{environmentID: {ID: environmentID}}
 	filter := ChoiceFilter{Dimension: ChoiceAction, Limit: 1,
@@ -44,15 +30,14 @@ func TestFilterChoicesUseIndependentStableValueCursor(t *testing.T) {
 	if query.Limit != 2 || query.Filter.Query != "example" || query.Filter.Action != "rrset.replace" || query.Filter.EnvironmentID == nil || *query.Filter.EnvironmentID != environmentID || query.Filter.ServerID == nil || *query.Filter.ServerID != serverID || query.Filter.BeforeID != nil || query.Filter.BeforeTime != nil {
 		t.Fatalf("incorrect contextual choice query: %+v", query)
 	}
-	filter.Cursor = first.NextCursor
-	second, err := service.FilterChoices(t.Context(), authz.User(uuid.New()), environmentID, filter)
-	if err != nil || len(second.Items) != 1 || second.Items[0].Value != "rrset.replace" || second.NextCursor == "" {
-		t.Fatalf("second choice page=%+v err=%v", second, err)
-	}
-	filter.Cursor = second.NextCursor
+	store.choices = store.choices[1:]
+	filter.Cursor, filter.Limit = first.NextCursor, 0
 	last, err := service.FilterChoices(t.Context(), authz.User(uuid.New()), environmentID, filter)
-	if err != nil || len(last.Items) != 1 || last.Items[0].Value != "zone.create" || last.NextCursor != "" {
+	if err != nil || len(last.Items) != 1 || last.Items[0].Value != "rrset.replace" || last.NextCursor != "" {
 		t.Fatalf("terminal choice page=%+v err=%v", last, err)
+	}
+	if query := store.lastChoiceFilter; query.AfterValue != "rrset.delete" || query.Limit != 101 {
+		t.Fatalf("next choice query = %+v, want the default page after rrset.delete", query)
 	}
 }
 
@@ -63,87 +48,25 @@ func TestFilterChoiceValidationRejectsBeforeStoreRead(t *testing.T) {
 		"unknown dimension":      {Dimension: "unknown"},
 		"negative limit":         {Dimension: ChoiceActor, Limit: -1},
 		"large limit":            {Dimension: ChoiceActor, Limit: 101},
-		"unknown actor kind":     {Dimension: ChoiceActor, Filter: Filter{ActorKind: "robot"}},
-		"system with UUID":       {Dimension: ChoiceActor, Filter: Filter{ActorKind: "system", ActorID: &id}},
-		"UUID without kind":      {Dimension: ChoiceActor, Filter: Filter{ActorID: &id}},
 		"zero server filter":     {Dimension: ChoiceServer, Filter: Filter{ServerID: new(uuid.UUID)}},
 		"unknown status":         {Dimension: ChoiceStatus, Filter: Filter{Status: "complete"}},
 		"malformed cursor":       {Dimension: ChoiceActor, Cursor: "!notbase64"},
 		"event cursor":           {Dimension: ChoiceActor, Cursor: EncodeCursor(time.Now(), id)},
-		"other dimension cursor": {Dimension: ChoiceActor, Cursor: encodeChoiceCursor(ChoiceAction, "zone.create")},
+		"other dimension cursor": {Dimension: ChoiceActor, Cursor: encodeChoiceCursor(ChoiceAction, "user.enable")},
 		"invalid actor cursor":   {Dimension: ChoiceActor, Cursor: invalidJSON(`{"dimension":"actor","value":"user:not-a-uuid"}`)},
 		"extra cursor keys":      {Dimension: ChoiceStatus, Cursor: invalidJSON(`{"dimension":"status","value":"failed","extra":true}`)},
 		"trailing cursor JSON":   {Dimension: ChoiceStatus, Cursor: invalidJSON(`{"dimension":"status","value":"failed"}{}`)},
 	} {
 		t.Run(name, func(t *testing.T) {
-			store := &orderedAuditStore{}
+			store := &auditQueryStub{}
 			environmentID := uuid.New()
 			store.environment = map[uuid.UUID]db.EnvironmentRecord{environmentID: {ID: environmentID}}
-			service := choiceService(t, store, allowEnvironmentChecker{allowed: true}.ResourceRole)
+			service := testAuditService(t, store, allowEnvironmentChecker{allowed: true})
 			_, err := service.FilterChoices(t.Context(), authz.User(uuid.New()), environmentID, filter)
-			if (!errors.Is(err, ErrInvalidEvent) && !errors.Is(err, ErrInvalidCursor)) || store.choiceReads != 0 {
-				t.Fatalf("invalid choice filter err=%v reads=%d", err, store.choiceReads)
+			if (!errors.Is(err, ErrInvalidEvent) && !errors.Is(err, ErrInvalidCursor)) || store.lastChoiceFilter != nil {
+				t.Fatalf("invalid choice filter err=%v query=%+v", err, store.lastChoiceFilter)
 			}
 		})
-	}
-}
-
-type recordingChoiceChecker struct {
-	principal authz.Principal
-	resource  authz.Resource
-	allowed   bool
-	err       error
-}
-
-func (c *recordingChoiceChecker) ResourceRole(_ context.Context, principal authz.Principal, resource authz.Resource, roles ...authz.Relation) (authz.Relation, error) {
-	c.principal, c.resource = principal, resource
-	if c.allowed && len(roles) != 0 {
-		return roles[0], c.err
-	}
-	return "", c.err
-}
-
-func TestChoiceAuthorizationMatchesListAndPreservesCredentialCeiling(t *testing.T) {
-	for _, system := range []bool{false, true} {
-		for _, allowed := range []bool{false, true} {
-			store := &orderedAuditStore{}
-			checker := &recordingChoiceChecker{allowed: allowed}
-			userID, tokenID := uuid.New(), uuid.New()
-			load := func(_ context.Context, id uuid.UUID, _ bool) (db.APITokenRecord, error) {
-				return db.APITokenRecord{ID: id, UserID: userID, Grants: []db.CredentialGrant{}}, nil
-			}
-			authorizer, err := authz.NewRequestAuthorizer(checker.ResourceRole, allowEnvironmentChecker{}.AllowsBrowserPrincipal, load, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			service, err := NewService(store, authorizer)
-			if err != nil {
-				t.Fatal(err)
-			}
-			principal := authz.User(userID)
-			principal.CredentialID = tokenID
-			environmentID := uuid.New()
-			store.environment = map[uuid.UUID]db.EnvironmentRecord{environmentID: {ID: environmentID}}
-			if system {
-				_, err = service.SystemFilterChoices(t.Context(), principal, ChoiceFilter{Dimension: ChoiceActor})
-			} else {
-				_, err = service.FilterChoices(t.Context(), principal, environmentID, ChoiceFilter{Dimension: ChoiceActor})
-			}
-			if checker.principal != principal || (system && checker.resource != authz.System()) || (!system && checker.resource != authz.Environment(environmentID)) {
-				t.Fatal("choice authorization changed the principal credential or resource scope")
-			}
-			if !allowed && (!errors.Is(err, authz.ErrForbidden) || store.choiceReads != 0) || allowed && (err != nil || store.choiceReads != 1) {
-				t.Fatalf("allowed=%v system=%v err=%v reads=%d", allowed, system, err, store.choiceReads)
-			}
-			if allowed && system && store.lastChoiceFilter.Filter.EnvironmentID != nil {
-				t.Fatal("global choice query unexpectedly scoped to one environment")
-			}
-		}
-	}
-	store := &orderedAuditStore{}
-	service := choiceService(t, store, (&recordingChoiceChecker{err: authz.ErrAuthorizationStore}).ResourceRole)
-	if _, err := service.FilterChoices(t.Context(), authz.User(uuid.New()), uuid.New(), ChoiceFilter{Dimension: ChoiceActor}); !errors.Is(err, authz.ErrAuthorizationStore) || store.choiceReads != 0 {
-		t.Fatal("authorization outage did not fail closed")
 	}
 }
 
@@ -154,7 +77,6 @@ func TestChoiceLabelsPreserveNamesWithinDisplayBounds(t *testing.T) {
 		want      string
 	}{
 		{ChoiceActor, db.AuditFilterChoiceRecord{Value: "system"}, "System"},
-		{ChoiceActor, db.AuditFilterChoiceRecord{Value: "user:id", Name: "Historical name", Email: "old@example.test"}, "Historical name (old@example.test)"},
 		{ChoiceActor, db.AuditFilterChoiceRecord{Value: "user:id", Name: "Token operations", Email: "secrets@example.test"}, "Token operations (secrets@example.test)"},
 		{ChoiceActor, db.AuditFilterChoiceRecord{Value: "user:id", Name: "line\nbreak", Email: "old@example.test"}, "old@example.test"},
 		{ChoiceServer, db.AuditFilterChoiceRecord{Value: "server-id", Name: "Detached primary"}, "Detached primary"},

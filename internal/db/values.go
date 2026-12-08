@@ -11,14 +11,6 @@ func isUniqueViolation(err error) bool { return errors.Is(err, ErrUnique) }
 
 func storageTime(value time.Time) time.Time { return value.UTC().Truncate(time.Microsecond) }
 
-func optionalValue[T any](value *T) T {
-	if value != nil {
-		return *value
-	}
-	var zero T
-	return zero
-}
-
 func optionalUUID(value *uuid.UUID) *uuid.UUID {
 	if value != nil && *value == uuid.Nil {
 		return nil

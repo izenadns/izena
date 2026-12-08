@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vite-plus/test'
+import sharedVectors from '../../../../internal/server/testdata/zone_projection_cases.json'
 import {
   countRecordValues,
   projectZoneRRsets,
@@ -58,5 +59,41 @@ describe('zone record presentation', () => {
       ],
     })
     expect(rows).toMatchObject([{ recordId: 'opaque', automatic_ttl: true }])
+  })
+
+  it('matches the shared backend ProjectZoneCounts vectors across record models', () => {
+    for (const vector of sharedVectors) {
+      const projected = projectZoneRRsets({
+        capabilities: {
+          record_model: vector.record_model as 'rrsets' | 'records',
+        },
+        rrsets: vector.rrsets.map((rrset) => ({
+          ...rrset,
+          comments: [],
+        })),
+        records: vector.records.map((rec) => ({
+          ...rec,
+          disabled: false,
+          comments: [],
+        })),
+        published_rrsets: vector.published_rrsets,
+      })
+
+      expect(countRecordValues(projected), vector.name).toBe(
+        vector.want_record_count,
+      )
+      if (vector.want_rrset_count !== null) {
+        expect(projected.length, vector.name).toBe(vector.want_rrset_count)
+      } else {
+        expect(projected.length, vector.name).toBe(vector.want_record_count)
+      }
+
+      const byType: Record<string, number> = {}
+      for (const row of projected) {
+        const typ = row.type.trim().toUpperCase() || 'unknown'
+        byType[typ] = (byType[typ] ?? 0) + row.records.length
+      }
+      expect(byType, vector.name).toEqual(vector.want_records_by_type)
+    }
   })
 })

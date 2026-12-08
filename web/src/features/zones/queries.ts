@@ -97,6 +97,9 @@ export function invalidateZones(
       exact: true,
     }),
     queryClient.invalidateQueries({
+      queryKey: queryKeys.environments.census(environmentId),
+    }),
+    queryClient.invalidateQueries({
       queryKey: queryKeys.audit.all(environmentId),
     }),
     queryClient.invalidateQueries({

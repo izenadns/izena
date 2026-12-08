@@ -10,6 +10,7 @@ import (
 	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/audit"
 	"github.com/izenadns/izena/internal/authz"
+	"github.com/izenadns/izena/internal/census"
 	"github.com/izenadns/izena/internal/dns"
 	"github.com/izenadns/izena/internal/environment"
 	"github.com/izenadns/izena/internal/group"
@@ -32,11 +33,16 @@ type environmentService interface {
 	Delete(context.Context, authz.Principal, uuid.UUID) error
 }
 
+type environmentCensusService interface {
+	Environment(context.Context, authz.Principal, uuid.UUID) (census.EnvironmentSummary, error)
+}
+
 type apiHandler struct {
 	users          *identity.UserService
 	servers        *server.Service
 	zones          *dns.Service
 	environments   environmentService
+	census         environmentCensusService
 	audits         *audit.Service
 	globalAccounts *serviceaccount.GlobalService
 	personalTokens *serviceaccount.PersonalTokenService

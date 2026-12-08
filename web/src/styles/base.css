@@ -37,6 +37,11 @@
     color: var(--text);
     background: color-mix(in oklab, var(--primary) 22%, transparent);
   }
+
+  .recharts-wrapper,
+  .recharts-wrapper *:focus:not(:focus-visible) {
+    outline: none;
+  }
 }
 
 .choice-row {
@@ -144,6 +149,16 @@
 
 @utility workbench-pane {
   @media (min-width: 1024px) and (min-height: 704px) {
+    position: sticky;
+    top: 2.75rem;
+    height: calc(100dvh - 2.75rem);
+    overflow-y: auto;
+  }
+}
+
+@utility dashboard-rail {
+  @media (min-width: 1280px) and (min-height: 704px) {
+    align-self: start;
     position: sticky;
     top: 2.75rem;
     height: calc(100dvh - 2.75rem);

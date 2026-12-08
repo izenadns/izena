@@ -13,10 +13,10 @@ import (
 	"github.com/izenadns/izena/internal/auth/dex"
 	"github.com/izenadns/izena/internal/auth/session"
 	"github.com/izenadns/izena/internal/authz"
+	"github.com/izenadns/izena/internal/census"
 	"github.com/izenadns/izena/internal/config"
 	connectorhost "github.com/izenadns/izena/internal/connector"
 	"github.com/izenadns/izena/internal/db"
-
 	"github.com/izenadns/izena/internal/dns"
 	"github.com/izenadns/izena/internal/environment"
 	"github.com/izenadns/izena/internal/group"
@@ -91,7 +91,7 @@ func newDependencies(cfg *config.Config, ctx context.Context, telemetry *observa
 			if err != nil {
 				return app.Services{}, err
 			}
-			auditService, err := audit.NewService(pool, requestAuthorizer)
+			auditService, err := audit.NewService(pool, requestAuthorizer, relationships.ListEnvironmentPaths)
 			if err != nil {
 				return app.Services{}, err
 			}
@@ -150,6 +150,20 @@ func newDependencies(cfg *config.Config, ctx context.Context, telemetry *observa
 				return app.Services{}, err
 			}
 			serverHealth, err := server.NewHealthMonitor(serverService, pool, server.DefaultHealthCheckInterval, cfg.DNS.HealthTimeout)
+			if err != nil {
+				return app.Services{}, err
+			}
+			platformCensus, err := census.New(
+				pool, pool, serverService, pool, census.DefaultInterval,
+				census.WithAuditMetrics(cfg.Telemetry.Metrics.Enabled || cfg.Telemetry.Prometheus.Enabled),
+			)
+			if err != nil {
+				return app.Services{}, err
+			}
+			if err := telemetry.RegisterCensus(platformCensus); err != nil {
+				return app.Services{}, err
+			}
+			censusService, err := census.NewService(platformCensus, pool, requestAuthorizer, relationships)
 			if err != nil {
 				return app.Services{}, err
 			}
@@ -215,6 +229,7 @@ func newDependencies(cfg *config.Config, ctx context.Context, telemetry *observa
 				Sessions:         sessions,
 				Users:            userService,
 				Environments:     environmentService,
+				Census:           censusService,
 				Servers:          serverService,
 				Zones:            zoneService,
 				Audits:           auditService,
@@ -229,7 +244,7 @@ func newDependencies(cfg *config.Config, ctx context.Context, telemetry *observa
 			})
 
 			return app.Services{
-				Components: []app.Component{bootstrap, serverHealth},
+				Components: []app.Component{bootstrap, serverHealth, platformCensus},
 				Readiness:  readiness,
 				HTTP:       server,
 			}, nil

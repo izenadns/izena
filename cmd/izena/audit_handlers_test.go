@@ -27,7 +27,10 @@ import (
 	openapi_types "github.com/oapi-codegen/runtime/types"
 )
 
-type auditHTTPChecker struct{ allowed bool }
+type auditHTTPChecker struct {
+	allowed bool
+	paths   map[authz.Resource]authz.Relation
+}
 
 func (auditHTTPChecker) AllowsBrowserPrincipal(context.Context, authz.Principal) bool {
 	return true
@@ -38,6 +41,10 @@ func (c auditHTTPChecker) ResourceRole(_ context.Context, _ authz.Principal, _ a
 		return roles[0], nil
 	}
 	return "", nil
+}
+
+func (c auditHTTPChecker) ListEnvironmentPaths(context.Context, authz.Principal, uuid.UUID, ...authz.Relation) (map[authz.Resource]authz.Relation, error) {
+	return c.paths, nil
 }
 
 func unavailableTestCredential(context.Context, uuid.UUID, bool) (db.APITokenRecord, error) {
@@ -60,6 +67,9 @@ func (s *auditHTTPStore) BeginLocked(context.Context) (*db.Transaction, error) {
 }
 func (s *auditHTTPStore) EnvironmentByID(_ context.Context, id uuid.UUID) (db.EnvironmentRecord, error) {
 	return db.EnvironmentRecord{ID: id}, nil
+}
+func (s *auditHTTPStore) ServerParents(context.Context, []uuid.UUID) (map[uuid.UUID]uuid.UUID, error) {
+	return map[uuid.UUID]uuid.UUID{}, nil
 }
 func (s *auditHTTPStore) ServerByID(context.Context, uuid.UUID) (db.ServerRecord, error) {
 	return db.ServerRecord{}, db.ErrServerNotFound
@@ -135,7 +145,7 @@ func TestListAuditEventsHandlerAppliesCursorAndFilters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	service, err := audit.NewService(store, checker)
+	service, err := audit.NewService(store, checker, auditHTTPChecker{}.ListEnvironmentPaths)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +153,9 @@ func TestListAuditEventsHandlerAppliesCursorAndFilters(t *testing.T) {
 	ctx := withRequestPrincipal(context.Background(), authz.User(principalID))
 	action := api.AuditAction(audit.ActionEnvironmentCreate)
 	server := api.AuditServerID(serverID)
-	response, err := (apiHandler{audits: service}).ListAuditEvents(ctx, api.ListAuditEventsRequestObject{EnvironmentId: api.EnvironmentId(environmentID), Params: api.ListAuditEventsParams{Action: &action, ServerId: &server}})
+	cursorTime, cursorID := time.Now().UTC(), uuid.New()
+	cursor := audit.EncodeCursor(cursorTime, cursorID)
+	response, err := (apiHandler{audits: service}).ListAuditEvents(ctx, api.ListAuditEventsRequestObject{EnvironmentId: api.EnvironmentId(environmentID), Params: api.ListAuditEventsParams{Cursor: &cursor, Action: &action, ServerId: &server}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +163,10 @@ func TestListAuditEventsHandlerAppliesCursorAndFilters(t *testing.T) {
 	if !ok || len(page.Items) != 1 || uuid.UUID(page.Items[0].Id) != eventID {
 		t.Fatalf("response = %#v (%T), want one audit event", response, response)
 	}
-	if store.lastFilter == nil || store.lastFilter.ServerID == nil || *store.lastFilter.ServerID != serverID {
+	if filter := store.lastFilter; filter == nil || filter.BeforeID == nil || *filter.BeforeID != cursorID || filter.BeforeTime == nil || !filter.BeforeTime.Equal(cursorTime) {
+		t.Fatalf("audit cursor not forwarded: %+v", filter)
+	}
+	if store.lastFilter.ServerID == nil || *store.lastFilter.ServerID != serverID {
 		t.Fatalf("audit filter server_id = %#v, want %s", store.lastFilter, serverID)
 	}
 }
@@ -162,7 +177,7 @@ func TestListAuditEventsHandlerDeniesCrossEnvironmentWithoutStoreRead(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	service, err := audit.NewService(store, checker)
+	service, err := audit.NewService(store, checker, auditHTTPChecker{}.ListEnvironmentPaths)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +195,7 @@ func TestListSystemAuditEventsHandlerAllowsOnlySystemScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	service, err := audit.NewService(store, checker)
+	service, err := audit.NewService(store, checker, auditHTTPChecker{}.ListEnvironmentPaths)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,7 +273,7 @@ func TestAuditRecordsRejectedDNSWritesWithPathContext(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			audits, err := audit.NewService(store, checker)
+			audits, err := audit.NewService(store, checker, auditHTTPChecker{}.ListEnvironmentPaths)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -338,7 +353,7 @@ func TestAuditKeepsPublicRRsetRejectionDetail(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			audits, err := audit.NewService(store, checker)
+			audits, err := audit.NewService(store, checker, auditHTTPChecker{}.ListEnvironmentPaths)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -683,7 +698,7 @@ func TestAuditAuthenticatesMutationOnce(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			service, err := audit.NewService(store, checker)
+			service, err := audit.NewService(store, checker, auditHTTPChecker{}.ListEnvironmentPaths)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -732,7 +747,7 @@ func TestAuditRespectsBrowserOnlyAuthentication(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		service, err := audit.NewService(store, checker)
+		service, err := audit.NewService(store, checker, auditHTTPChecker{}.ListEnvironmentPaths)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -756,7 +771,7 @@ func TestAuditRecordsAuthenticatedCSRFDenial(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	service, err := audit.NewService(store, checker)
+	service, err := audit.NewService(store, checker, auditHTTPChecker{}.ListEnvironmentPaths)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -62,7 +62,6 @@ func (s *Service) GetZone(ctx context.Context, actor authz.Principal, environmen
 	}
 	switch zone.Capabilities.RecordModel {
 	case connector.RecordModelRRsets:
-		return result, nil
 	case connector.RecordModelIndividual:
 		reader, ok := client.(connector.IndividualRecordOperations)
 		if !ok {
@@ -73,10 +72,15 @@ func (s *Service) GetZone(ctx context.Context, actor authz.Principal, environmen
 			return Zone{}, err
 		}
 		result.Records = append([]connector.IndividualRecord{}, records...)
-		return result, nil
 	default:
 		return Zone{}, connector.ErrMalformed
 	}
+	if !result.RecordInventoryIncomplete {
+		counts := ProjectZoneCounts(zone.Capabilities.RecordModel, result.RRsets, result.Records, result.PublishedRRsets)
+		result.RecordCount = &counts.RecordCount
+		result.RRsetCount = counts.RRsetCount
+	}
+	return result, nil
 }
 
 func (s *Service) GetZoneMetadata(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (Zone, error) {

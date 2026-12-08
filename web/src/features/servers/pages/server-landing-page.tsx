@@ -36,6 +36,7 @@ import { ZoneRecordCount } from '@/features/zones/components/zone-record-count'
 import { useZonePages } from '@/features/zones/hooks/use-zone-pages'
 import { availableZoneKinds } from '@/features/zones/zone-kinds'
 import { useToast } from '@/components/feedback/use-toast'
+import { useNow } from '@/hooks/use-now'
 import { isApiError } from '@/lib/api/errors'
 import {
   sortingSearch,
@@ -128,11 +129,7 @@ function ServerLandingContent({
   const zoneKind = view.kind
   const zonePagination = tablePagination(view)
   const zoneSorting = tableSorting(view.sort)
-  const [now, setNow] = useState(Date.now)
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 30_000)
-    return () => window.clearInterval(timer)
-  }, [])
+  const now = useNow()
   const [serverToRemove, setServerToRemove] = useState<{
     server: Server
     environmentId: string
@@ -183,7 +180,7 @@ function ServerLandingContent({
   ])[0]!
   const zonesQuery = zonePages.first
   const auditQuery = useServerAudit(
-    environment?.role ? (environmentId ?? '') : '',
+    environment ? (environmentId ?? '') : '',
     active?.id ?? '',
     {
       limit: 5,
@@ -201,7 +198,11 @@ function ServerLandingContent({
     (server) => server.role === 'owner' || server.role === 'admin',
   )
 
-  const auditEvents = auditQuery.data?.items ?? []
+  const auditForbidden =
+    auditQuery.isError &&
+    isApiError(auditQuery.error) &&
+    auditQuery.error.status === 403
+  const auditEvents = auditForbidden ? [] : (auditQuery.data?.items ?? [])
   const activeZones = zonesQuery.data ? zonePages.items : emptyZones
   const zonesIncomplete = zonePages.pagination.hasMore
   const zoneInventoryUnavailable =
@@ -787,43 +788,34 @@ function ServerLandingContent({
 
         <WorkbenchInspector>
           <ServerConnectionSection server={active} testError={testError} />
-          {environment?.role ? (
-            <RecentActivityPanel
-              action={
-                <AuditTrailLink
-                  environmentId={environmentId}
-                  serverId={active.id}
-                  size="compact"
-                  variant="outline"
-                />
-              }
-              loading={
-                auditQuery.isPending ? (
-                  <p className="text-text-faint">Loading activity…</p>
-                ) : undefined
-              }
-              error={
-                auditQuery.isError ? (
-                  <p className="text-text-faint">Activity is unavailable.</p>
-                ) : undefined
-              }
-              empty="No recorded activity."
-            >
-              {auditEvents.length > 0 ? (
-                <div className="space-y-3">
-                  {auditEvents.slice(0, 5).map((event) => (
-                    <RecentActivityEntry
-                      key={event.id}
-                      timestamp={event.created_at}
-                      action={event.action}
-                      resource={auditResourceLabel(event)}
-                      tone={auditStatusTone(event.status)}
-                    />
-                  ))}
-                </div>
-              ) : null}
-            </RecentActivityPanel>
-          ) : null}
+          <RecentActivityPanel
+            action={
+              <AuditTrailLink
+                environmentId={environmentId}
+                serverId={active.id}
+                size="compact"
+                variant="outline"
+              />
+            }
+            isLoading={auditQuery.isPending}
+            isError={auditQuery.isError}
+            onRetry={() => void auditQuery.refetch()}
+            empty="No recorded activity."
+          >
+            {auditEvents.length > 0 ? (
+              <div>
+                {auditEvents.slice(0, 5).map((event) => (
+                  <RecentActivityEntry
+                    key={event.id}
+                    timestamp={event.created_at}
+                    action={event.action}
+                    resource={auditResourceLabel(event)}
+                    tone={auditStatusTone(event.status)}
+                  />
+                ))}
+              </div>
+            ) : null}
+          </RecentActivityPanel>
           {canManage ? (
             <InspectorSection title="Remove server">
               <p className="text-text-muted text-[11px] leading-relaxed">

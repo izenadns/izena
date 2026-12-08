@@ -33,6 +33,9 @@ func (h apiHandler) readAuditFilterChoices(ctx context.Context, environmentID *u
 	var serverID *uuid.UUID
 	if params.ServerId != nil {
 		value := uuid.UUID(*params.ServerId)
+		if value == uuid.Nil {
+			return audit.FilterChoicePage{}, audit.ErrInvalidEvent
+		}
 		serverID = &value
 	}
 	contextual, err := auditFilterValues(nil, nil, params.Actor, params.ActorKind, params.Action, params.ResourceType, params.ZoneId, params.Status, params.From, params.To, params.Q, serverID)

@@ -250,6 +250,7 @@ type Store interface {
 
 type QueryStore interface {
 	Store
+	ServerParents(context.Context, []uuid.UUID) (map[uuid.UUID]uuid.UUID, error)
 	ListAuditEvents(context.Context, db.AuditEventFilter) ([]db.AuditEventRecord, error)
 	ListAuditFilterChoices(context.Context, db.AuditFilterChoiceFilter) ([]db.AuditFilterChoiceRecord, error)
 }
@@ -453,17 +454,13 @@ func (w *Writer) Record(ctx context.Context, input Input, status Status, errorCo
 	if err != nil {
 		return Event{}, err
 	}
-	detailValues := make(map[string]string, len(input.Details)+1)
-	if input.Actor.UsesPersonalCredential() {
-		detailValues["credential_id"] = input.Actor.CredentialID.String()
-	}
-	for key, value := range input.Details {
-		detailValues[key] = value
+	if input.Actor.CredentialID != uuid.Nil {
+		input.Details["credential_id"] = input.Actor.CredentialID.String()
 	}
 	if input.ServerID != nil {
-		detailValues["server_id"] = input.ServerID.String()
+		input.Details["server_id"] = input.ServerID.String()
 	}
-	details := Details(detailValues).json()
+	details := Details(input.Details).json()
 	id := uuid.New()
 	createdAt := w.now()
 	var completedAt *time.Time
@@ -545,7 +542,7 @@ func knownAction(action Action) bool {
 }
 
 func actorFields(principal authz.Principal) (string, *uuid.UUID, error) {
-	if principal.Kind == authz.PrincipalSystem && principal.ID == uuid.Nil {
+	if principal.Kind == authz.PrincipalSystem && principal.ID == uuid.Nil && principal.CredentialID == uuid.Nil {
 		return "system", nil, nil
 	}
 	if principal.ID == uuid.Nil || principal.Kind != authz.PrincipalUser && principal.Kind != authz.PrincipalServiceAccount {
@@ -566,7 +563,14 @@ func eventFromRecord(record db.AuditEventRecord) Event {
 	if !safeAuditErrorCode(errorCode) {
 		errorCode = ""
 	}
-	return Event{ID: record.ID, EnvironmentID: record.EnvironmentID, ActorKind: record.ActorKind, ActorID: record.ActorID, Action: Action(record.Action), ResourceType: record.ResourceType, ResourceID: valueOrEmpty(record.ResourceID), ServerID: record.ServerID, ZoneID: valueOrEmpty(record.ZoneID), RRsetName: valueOrEmpty(record.RRsetName), RRsetType: valueOrEmpty(record.RRsetType), Status: Status(record.Status), RequestID: record.RequestID, Details: decodeDetails(record.Details), ErrorCode: errorCode, CreatedAt: record.CreatedAt, CompletedAt: record.CompletedAt}
+	return Event{
+		ID: record.ID, ActorKind: record.ActorKind, ActorID: record.ActorID,
+		Action: Action(record.Action), ResourceType: record.ResourceType, ResourceID: valueOrEmpty(record.ResourceID),
+		EnvironmentID: record.EnvironmentID, ServerID: record.ServerID, ZoneID: valueOrEmpty(record.ZoneID),
+		RRsetName: valueOrEmpty(record.RRsetName), RRsetType: valueOrEmpty(record.RRsetType),
+		Status: Status(record.Status), RequestID: record.RequestID, Details: decodeDetails(record.Details),
+		ErrorCode: errorCode, CreatedAt: record.CreatedAt, CompletedAt: record.CompletedAt,
+	}
 }
 
 func decodeDetails(value json.RawMessage) Details {

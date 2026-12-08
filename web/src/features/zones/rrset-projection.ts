@@ -24,6 +24,7 @@ export function projectZoneRRsets(
       records.map(({ content }) => key(name, type, content)),
     ),
   )
+  const individual = zone.capabilities?.record_model === 'records'
   const published = (zone.published_rrsets ?? []).flatMap(
     ({ name, type, ttl, records }) => {
       const values = records.flatMap((content) => {
@@ -32,18 +33,27 @@ export function projectZoneRRsets(
         seen.add(identity)
         return [{ content }]
       })
-      return values.length
-        ? [
-            {
-              name,
-              type,
-              ttl: ttl ?? null,
-              records: values,
-              comments: [],
-              published: true as const,
-            },
-          ]
-        : []
+      if (!values.length) return []
+      if (individual) {
+        return values.map((value) => ({
+          name,
+          type,
+          ttl: ttl ?? null,
+          records: [value],
+          comments: [],
+          published: true as const,
+        }))
+      }
+      return [
+        {
+          name,
+          type,
+          ttl: ttl ?? null,
+          records: values,
+          comments: [],
+          published: true as const,
+        },
+      ]
     },
   )
   return [...stored, ...published]

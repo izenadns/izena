@@ -251,7 +251,8 @@ func auditCompletion(action audit.Action, result any, actor authz.Principal) aud
 	details := make(map[string]string)
 	completion := audit.Completion{Details: details}
 	if action == audit.ActionPasswordChange && actor.Kind == authz.PrincipalUser {
-		details["user_id"] = actor.ID.String()
+		completion.ResourceID = actor.ID.String()
+		details["user_id"] = completion.ResourceID
 	}
 	switch response := result.(type) {
 	case api.CreateEnvironment201JSONResponse:
@@ -261,12 +262,14 @@ func auditCompletion(action audit.Action, result any, actor authz.Principal) aud
 		details["environment_name"] = response.Name
 		details["resource_name"] = response.Name
 	case api.CreateUser201JSONResponse:
-		details["user_id"] = uuid.UUID(response.Id).String()
+		completion.ResourceID = response.Id.String()
+		details["user_id"] = completion.ResourceID
 		details["user_name"] = response.DisplayName
 		details["user_email"] = string(response.Email)
 		details["resource_name"] = response.DisplayName
 	case api.CreateGlobalServiceAccount201JSONResponse:
-		details["service_account_id"] = uuid.UUID(response.Id).String()
+		completion.ResourceID = response.Id.String()
+		details["service_account_id"] = completion.ResourceID
 		details["service_account_name"] = response.Name
 		details["resource_name"] = response.Name
 	case api.UpdateGlobalServiceAccount200JSONResponse:
@@ -282,7 +285,8 @@ func auditCompletion(action audit.Action, result any, actor authz.Principal) aud
 		details["service_account_name"] = response.Name
 		details["resource_name"] = response.Name
 	case api.CreateGroup201JSONResponse:
-		details["group_id"] = uuid.UUID(response.Id).String()
+		completion.ResourceID = response.Id.String()
+		details["group_id"] = completion.ResourceID
 		details["group_name"] = response.Name
 		details["resource_name"] = response.Name
 	case api.UpdateGroup200JSONResponse:
@@ -296,7 +300,8 @@ func auditCompletion(action audit.Action, result any, actor authz.Principal) aud
 	case api.EnableGlobalServiceAccountToken200JSONResponse:
 		details["token_id"] = uuid.UUID(response.Id).String()
 	case api.CreatePersonalToken201JSONResponse:
-		details["token_id"] = uuid.UUID(response.Id).String()
+		completion.ResourceID = response.Id.String()
+		details["token_id"] = completion.ResourceID
 	case api.ReplacePersonalTokenGrants200JSONResponse:
 		details["token_id"] = uuid.UUID(response.Id).String()
 	case api.DisablePersonalToken200JSONResponse:

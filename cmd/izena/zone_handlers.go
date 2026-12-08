@@ -125,6 +125,8 @@ func zoneResponse(value dns.Zone) api.Zone {
 	if value.RecordInventoryIncomplete {
 		result.RecordInventoryIncomplete = &value.RecordInventoryIncomplete
 	}
+	result.RecordCount = value.RecordCount
+	result.RrsetCount = value.RRsetCount
 	if value.Records != nil {
 		records := make([]api.DNSRecord, 0, len(value.Records))
 		for _, record := range value.Records {

@@ -6,7 +6,6 @@ import {
   readRememberedEnvironment,
   rememberEnvironmentSelection,
   resolveEnvironmentSelection,
-  environmentEntryRoute,
 } from '../context'
 import { environmentCatalogQueryOptions } from '../queries'
 
@@ -40,7 +39,7 @@ export function useEnvironmentContext(enabled: boolean) {
     if (!invalidSelection) return
     if (selectedEnvironment) {
       void navigate({
-        to: environmentEntryRoute(selectedEnvironment),
+        to: '/environments/$environmentId',
         params: { environmentId: selectedEnvironment.id },
         replace: true,
       })
@@ -64,7 +63,7 @@ export function useEnvironmentContext(enabled: boolean) {
       )
       if (!environment) return
       await navigate({
-        to: environmentEntryRoute(environment),
+        to: '/environments/$environmentId',
         params: { environmentId },
       })
     },

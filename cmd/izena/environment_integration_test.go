@@ -18,7 +18,6 @@ import (
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
-
 	"github.com/izenadns/izena/internal/environment"
 	"github.com/izenadns/izena/internal/httpserver"
 )
@@ -147,7 +146,7 @@ func TestEnvironmentAdministrationUsesOpenFGAAndHTTP(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		failingAudit, err := audit.NewService(auditFinalizeFailureStore{pool}, dependencies.Authorizer)
+		failingAudit, err := audit.NewService(auditFinalizeFailureStore{pool}, dependencies.Authorizer, authorization.ListEnvironmentPaths)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -1,14 +1,17 @@
 import { useEnvironmentCatalog } from '@/features/environments/queries'
-import { Link, Navigate } from '@tanstack/react-router'
+import { Link } from '@tanstack/react-router'
 
-import { EmptyState } from '@/components/feedback/empty-state'
-import { ErrorState } from '@/components/feedback/error-state'
-import { LoadingState } from '@/components/feedback/loading-state'
-import { DashboardLayout } from '@/components/layout/dashboard-layout'
-import { MetricCell, MetricStrip } from '@/components/data-display/metric-strip'
 import { RecentActivityEntry } from '@/components/data-display/recent-activity-entry'
 import { RecentActivityPanel } from '@/components/data-display/recent-activity-panel'
-import { StatusMark } from '@/components/feedback/status-mark'
+import { EmptyState } from '@/components/feedback/empty-state'
+import { ErrorState } from '@/components/feedback/error-state'
+import { ForbiddenState } from '@/components/feedback/forbidden-state'
+import { LoadingState } from '@/components/feedback/loading-state'
+import { StatusIndicator } from '@/components/feedback/status-mark'
+import { DashboardLayout } from '@/components/layout/dashboard-layout'
+import { DashboardGrid } from '@/components/layout/dashboard-section'
+import { HatchSeparator } from '@/components/layout/hatch-separator'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { AuditTrailLink } from '@/features/audit/components/audit-trail-link'
@@ -21,36 +24,64 @@ import {
   type EnvironmentSummary,
 } from '@/features/environments/context'
 import { NoServersState } from '@/features/servers/components/no-servers-state'
-import { serverConnectionStatus } from '@/features/servers/status'
+import { useNow } from '@/hooks/use-now'
 import { isApiError } from '@/lib/api/errors'
+import type { EnvironmentCensus } from '../api'
+import { formatMetricsFreshness } from '../census-summary'
+import { AuditActivityPanel } from '../components/audit-activity-panel'
+import { AuditByResourcePanel } from '../components/audit-by-resource-panel'
+import { RecordsByTypePanel } from '../components/records-by-type-panel'
+import { ZonePosturePanel } from '../components/zone-posture-panel'
+import { ZonesByServerPanel } from '../components/zones-by-server-panel'
 import { useEnvironmentOverviewData } from '../hooks/use-environment-overview-data'
+
+function MetricsFreshnessBadge({
+  collectedAt,
+}: {
+  collectedAt: string | null | undefined
+}) {
+  const now = useNow()
+  const freshness = formatMetricsFreshness(collectedAt, now)
+  const indicatorLabel =
+    freshness.tone === 'warning'
+      ? 'Metrics stale'
+      : freshness.tone === 'success'
+        ? 'Metrics current'
+        : undefined
+
+  return (
+    <span
+      className="text-text-muted inline-flex items-center gap-1.5 text-[12px]"
+      title={freshness.fullTimestamp}
+    >
+      <StatusIndicator
+        tone={freshness.tone}
+        size="small"
+        {...(indicatorLabel ? { label: indicatorLabel } : {})}
+      />
+      <span>{freshness.statusLabel}</span>
+    </span>
+  )
+}
 
 function OverviewContent({
   environment,
-  overview,
+  census,
+  auditQuery,
+  refreshFailed = false,
+  onRetryRefresh,
 }: {
   environment: EnvironmentSummary
-  overview: ReturnType<typeof useEnvironmentOverviewData>
+  census: EnvironmentCensus
+  auditQuery: ReturnType<typeof useEnvironmentOverviewData>['auditQuery']
+  refreshFailed?: boolean
+  onRetryRefresh?: () => void
 }) {
-  const { servers } = overview
-  const zones = [...overview.zonesByServer.values()].flat()
-  const zonesTotal = overview.zonesReady ? zones.length : null
-  const healthyServers = servers.filter(
-    (server) => server.last_test_status === 'passed',
-  ).length
-  const serverProblems = servers.filter(
-    (server) => server.last_test_status !== 'passed',
-  )
-  const coverage =
-    overview.signedZones !== null && zonesTotal !== null
-      ? zonesTotal === 0
-        ? 0
-        : Math.round((overview.signedZones / zonesTotal) * 100)
-      : null
-  const events = overview.auditQuery.data?.items ?? []
   const canManage = environment.role === 'owner' || environment.role === 'admin'
+  const servers = census.servers
+  const collected = Boolean(census.collected_at)
 
-  if (servers.length === 0)
+  if (collected && servers.length === 0) {
     return (
       <NoServersState
         canManage={canManage}
@@ -64,86 +95,65 @@ function OverviewContent({
             </Link>
           </Button>
         }
+        readOnlyAction={
+          !environment.role ? (
+            <Button asChild variant="outline">
+              <Link
+                to="/environments/$environmentId/zones"
+                params={{ environmentId: environment.id }}
+              >
+                Open DNS workbench
+              </Link>
+            </Button>
+          ) : undefined
+        }
       />
     )
+  }
+
+  const events = auditQuery.data?.items ?? []
+  const hasReadableServer = servers.some((server) => server.zones_read)
 
   return (
     <DashboardLayout
       inspector={
-        <>
-          <MetricStrip stacked>
-            <MetricCell
-              label="Authoritative zones"
-              value={zonesTotal === null ? '—' : String(zonesTotal)}
+        <RecentActivityPanel
+          action={
+            <AuditTrailLink
+              environmentId={environment.id}
+              size="compact"
+              variant="outline"
             />
-            <MetricCell
-              label="Configured servers"
-              value={
-                overview.totalServers === null
-                  ? '—'
-                  : String(overview.totalServers)
-              }
-            />
-            <MetricCell
-              label="DNSSEC configured"
-              value={coverage === null ? '—' : `${coverage}%`}
-            />
-          </MetricStrip>
-          <RecentActivityPanel
-            action={
-              <AuditTrailLink
-                environmentId={environment.id}
-                size="compact"
-                variant="outline"
-              />
-            }
-            loading={
-              overview.auditQuery.isPending ? (
-                <p className="text-text-faint text-[12.5px]">
-                  Loading activity…
-                </p>
-              ) : undefined
-            }
-            error={
-              overview.auditQuery.isError ? (
-                <div>
-                  <p className="field-error" role="alert">
-                    The audit trail could not be read.
-                  </p>
-                  <Button
-                    variant="outline"
-                    size="compact"
-                    onClick={() => void overview.auditQuery.refetch()}
-                  >
-                    Retry
-                  </Button>
-                </div>
-              ) : undefined
-            }
-            empty="No activity recorded in this environment yet."
-          >
-            {events.length > 0 ? (
-              <div>
-                {events.map((event) => (
-                  <RecentActivityEntry
-                    key={event.id}
-                    timestamp={event.created_at}
-                    action={event.action}
-                    resource={auditResourceLabel(event)}
-                    tone={auditStatusTone(event.status)}
-                  />
-                ))}
-              </div>
-            ) : null}
-          </RecentActivityPanel>
-        </>
+          }
+          isLoading={auditQuery.isPending}
+          isError={auditQuery.isError}
+          onRetry={() => void auditQuery.refetch()}
+          empty="No activity recorded in this environment yet."
+        >
+          {events.length > 0 ? (
+            <div>
+              {events.map((event) => (
+                <RecentActivityEntry
+                  key={event.id}
+                  timestamp={event.created_at}
+                  action={event.action}
+                  resource={auditResourceLabel(event)}
+                  tone={auditStatusTone(event.status)}
+                />
+              ))}
+            </div>
+          ) : null}
+        </RecentActivityPanel>
       }
     >
       <div className="border-border px-page-gutter relative overflow-hidden border-b py-7 md:py-9">
         <div className="gridlines pointer-events-none absolute inset-0 opacity-40" />
         <div className="relative">
-          <Badge>{environment.role}</Badge>
-          <h1 className="font-display mt-3 text-[34px] leading-[1.04] font-semibold tracking-[-0.02em] md:text-[44px]">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+            <Badge>{environment.role ?? 'Scoped access'}</Badge>
+            <MetricsFreshnessBadge collectedAt={census.collected_at} />
+          </div>
+          <h1 className="font-display mt-3 text-[34px] leading-[1.04] font-semibold tracking-[-0.02em] wrap-anywhere md:text-[46px] md:leading-[1.02]">
             {environment.name}
           </h1>
           <div className="mt-5 flex flex-wrap items-center gap-2">
@@ -164,92 +174,48 @@ function OverviewContent({
               </Link>
             </Button>
           </div>
+          {refreshFailed ? (
+            <div className="mt-4">
+              <Alert variant="warn">
+                <AlertDescription>
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <span>
+                      Metrics refresh failed — showing the last available
+                      snapshot.
+                    </span>
+                    {onRetryRefresh ? (
+                      <Button
+                        variant="outline"
+                        size="compact"
+                        onClick={onRetryRefresh}
+                      >
+                        Retry
+                      </Button>
+                    ) : null}
+                  </div>
+                </AlertDescription>
+              </Alert>
+            </div>
+          ) : null}
         </div>
       </div>
-      {serverProblems.length > 0 || overview.zonesError ? (
-        <section className="border-border border-b">
-          <div className="page-section-bar">
-            <h2 className="label">Needs attention</h2>
-          </div>
-          {serverProblems.map((server) => {
-            const status = serverConnectionStatus(
-              server.last_test_status,
-              server.last_test_code,
-            )
-            return (
-              <div
-                key={server.id}
-                className="border-border px-page-gutter flex items-center justify-between gap-4 border-b py-3.5 last:border-b-0"
-              >
-                <div className="min-w-0 text-[13px]">
-                  <span className="font-medium">{server.name}</span>
-                  <span className="text-text-muted"> — {status.label}</span>
-                </div>
-                <Button asChild variant="outline" size="compact">
-                  <Link
-                    to="/environments/$environmentId/servers"
-                    params={{ environmentId: environment.id }}
-                    search={{ server: server.id }}
-                  >
-                    View connection
-                  </Link>
-                </Button>
-              </div>
-            )
-          })}
-          {overview.zonesError ? (
-            <p className="page-body-copy">
-              Zone data is unavailable for one or more connections.
-            </p>
-          ) : null}
-        </section>
-      ) : null}
-      <section>
-        <div className="page-section-bar">
-          <h2 className="label">DNS connections</h2>
-          <span className="text-text-faint text-[11px]">
-            {servers.length} of {overview.totalServers} shown · {healthyServers}{' '}
-            reachable
-          </span>
-        </div>
-        {servers.map((server) => {
-          const status = serverConnectionStatus(
-            server.last_test_status,
-            server.last_test_code,
-          )
-          const serverZones = overview.zonesByServer.get(server.id)
-          return (
-            <Link
-              key={server.id}
-              to="/environments/$environmentId/servers"
-              params={{ environmentId: environment.id }}
-              search={{ server: server.id }}
-              className="border-border hover:bg-surface-muted px-page-gutter flex flex-wrap items-center justify-between gap-4 border-b py-4 transition-colors"
-            >
-              <div className="min-w-0 flex-1">
-                <div className="truncate text-[13px] font-medium">
-                  {server.name}
-                </div>
-                <div className="text-text-muted mt-1 flex flex-wrap gap-x-4 gap-y-1 text-[11px]">
-                  <span>
-                    {server.provider_name ?? 'DNS provider'}{' '}
-                    <span className="mono">
-                      {server.discovered_version ?? '—'}
-                    </span>
-                  </span>
-                </div>
-              </div>
-              <div className="flex items-center gap-4">
-                <span className="text-text-muted text-[12px]">
-                  {serverZones === undefined ? '—' : serverZones.length}{' '}
-                  {serverZones?.length === 1 ? 'zone' : 'zones'}
-                </span>
-                <StatusMark label={status.label} tone={status.variant} shrink />
-              </div>
-            </Link>
-          )
-        })}
-      </section>
+
+      <div className="bg-border grid grid-cols-1 gap-px">
+        <ZonesByServerPanel servers={servers} />
+        <DashboardGrid>
+          <AuditActivityPanel days={census.audit_activity} />
+          <AuditByResourcePanel byResource={census.audit_by_resource} />
+        </DashboardGrid>
+        <DashboardGrid variant="wide">
+          <RecordsByTypePanel
+            records={census.records}
+            hasReadableServer={hasReadableServer}
+          />
+          <ZonePosturePanel zones={census.zones} />
+        </DashboardGrid>
+      </div>
+
+      <HatchSeparator />
     </DashboardLayout>
   )
 }
@@ -257,8 +223,10 @@ function OverviewContent({
 export function OverviewPage({
   environmentId,
 }: { environmentId?: string } = {}) {
-  const canCreate = useSystemAdminCapability()
   const catalog = useEnvironmentCatalog()
+  const canCreate = useSystemAdminCapability({
+    enabled: catalog.isSuccess && catalog.data.items.length === 0,
+  })
   const selectedEnvironmentId =
     environmentId ??
     resolveEnvironmentSelection(
@@ -270,12 +238,12 @@ export function OverviewPage({
     ({ id }) => id === selectedEnvironmentId,
   )
   const overview = useEnvironmentOverviewData(
-    environment?.role ? selectedEnvironmentId : undefined,
+    environment ? selectedEnvironmentId : undefined,
   )
 
-  if (catalog.isPending)
+  if (catalog.isPending && !catalog.data)
     return <LoadingState title="Loading environment overview…" />
-  if (catalog.isError) {
+  if (catalog.isError && !catalog.data) {
     return (
       <ErrorState
         title="Environment overview is unavailable"
@@ -288,29 +256,42 @@ export function OverviewPage({
       />
     )
   }
-  if (environment && !environment.role)
-    return (
-      <Navigate
-        to="/environments/$environmentId/zones"
-        params={{ environmentId: environment.id }}
-        replace
-      />
-    )
-  if (selectedEnvironmentId && !overview.serversReady && !overview.serversError)
+  if (
+    (overview.censusQuery.isError &&
+      isApiError(overview.censusQuery.error) &&
+      overview.censusQuery.error.status === 403) ||
+    (overview.auditQuery.isError &&
+      isApiError(overview.auditQuery.error) &&
+      overview.auditQuery.error.status === 403)
+  ) {
+    return <ForbiddenState />
+  }
+  if (
+    selectedEnvironmentId &&
+    overview.censusQuery.isPending &&
+    !overview.censusQuery.isError
+  )
     return <LoadingState title="Loading environment overview…" />
-  if (overview.serversError)
+  if (
+    overview.censusQuery.isError &&
+    (!overview.censusQuery.data ||
+      (isApiError(overview.censusQuery.error) &&
+        overview.censusQuery.error.status === 404))
+  ) {
     return (
       <ErrorState
         title="Environment overview could not be loaded"
         description={
-          isApiError(overview.serversError)
-            ? overview.serversError.message
-            : 'The server service could not return connections for this environment.'
+          isApiError(overview.censusQuery.error)
+            ? overview.censusQuery.error.message
+            : 'Metrics could not be loaded for this environment.'
         }
+        retry={() => void overview.censusQuery.refetch()}
       />
     )
+  }
 
-  if (catalog.data.items.length === 0)
+  if (!catalog.data || catalog.data.items.length === 0)
     return (
       <NoEnvironmentsState
         canCreate={canCreate}
@@ -321,7 +302,7 @@ export function OverviewPage({
         }
       />
     )
-  if (!environment)
+  if (!environment || !overview.censusQuery.data)
     return (
       <EmptyState
         title="Choose an environment to continue"
@@ -329,5 +310,14 @@ export function OverviewPage({
       />
     )
 
-  return <OverviewContent environment={environment} overview={overview} />
+  return (
+    <OverviewContent
+      key={environment.id}
+      environment={environment}
+      census={overview.censusQuery.data}
+      auditQuery={overview.auditQuery}
+      refreshFailed={overview.censusQuery.isError}
+      onRetryRefresh={() => void overview.censusQuery.refetch()}
+    />
+  )
 }
