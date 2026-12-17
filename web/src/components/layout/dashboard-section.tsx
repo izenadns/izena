@@ -31,16 +31,12 @@ export function DashboardGrid({
 /** Ruled working-surface panel used inside dashboard grids. */
 export function DashboardSection({
   title,
-  pending = false,
-  pendingMessage = 'Gathering initial environment metrics…',
   emptyMessage,
   flush = false,
   onMouseLeave,
   children,
 }: {
   title: ReactNode
-  pending?: boolean
-  pendingMessage?: ReactNode
   emptyMessage?: ReactNode
   flush?: boolean
   onMouseLeave?: () => void
@@ -48,16 +44,13 @@ export function DashboardSection({
 }) {
   return (
     <section
-      aria-busy={pending || undefined}
       onMouseLeave={onMouseLeave}
       className="bg-canvas flex min-w-0 flex-col"
     >
       <div className="page-section-bar">
         <h2 className="label">{title}</h2>
       </div>
-      {pending ? (
-        <p className="page-body-copy">{pendingMessage}</p>
-      ) : emptyMessage ? (
+      {emptyMessage ? (
         <p className="page-body-copy">{emptyMessage}</p>
       ) : (
         <div

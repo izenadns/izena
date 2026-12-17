@@ -1,9 +1,10 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react'
 
 import { ConfirmDialog } from '@/components/feedback/confirm-dialog'
+import { useToast } from '@/components/feedback/use-toast'
 import { useUpdateDNSSEC } from '@/features/dnssec/queries'
 import type { Server } from '@/features/servers/api'
-import { isApiError } from '@/lib/api/errors'
+import { dnsMutationError, dnsNotDispatched } from '../mutation-error'
 import type { DNSAction } from '@/lib/api/openapi.gen'
 import { zoneActionConfirmLabels } from '../zone-actions'
 import type { RecordRow, Zone } from '../api'
@@ -11,6 +12,7 @@ import type { DnsSearch } from '../search'
 import { isManagedRRType } from '../record-types'
 import { CentralZoneFormSheet } from '../components/central-zone-form-sheet'
 import { RRsetEditorSheet } from '../components/rrset-editor-sheet'
+import { useDnsFormSubmission } from './use-dns-form-submission'
 import {
   useDeleteRecord,
   useDeleteRRset,
@@ -30,6 +32,7 @@ type Confirmation = ZoneTarget &
     | { kind: 'dnssec'; enabled: boolean }
   )
 type View = {
+  servers: ReadonlyMap<string, Server>
   environmentId: string
   search: DnsSearch
   onSelectionChange: (serverId: string, zoneId: string) => void
@@ -47,23 +50,17 @@ function viewKey(view: View) {
   ])
 }
 
-function mutationError(error: unknown) {
-  if (!error) return undefined
-  const guidance =
-    'Read the current zone before retrying; the upstream outcome may be unknown.'
-  if (!isApiError(error)) return `The request failed. ${guidance}`
-  return error.kind === 'transient'
-    ? `${error.message} ${guidance}`
-    : error.message
-}
-
 /** Open workflows retain their original resource and drafts across history
  * navigation, including while the newly selected resource is loading. */
-export function useDnsWorkbenchOperations(view: View) {
-  const latestView = useRef(view)
+export function useDnsWorkbenchOperations(
+  view: View,
+  change: (server: Server) => 'scope' | 'inventory' | undefined,
+) {
+  const notify = useToast()
+  const latestView = useRef({ ...view, change })
   useLayoutEffect(() => {
-    latestView.current = view
-  }, [view])
+    latestView.current = { ...view, change }
+  }, [view, change])
   const [editor, setEditor] = useState<{
     target: ZoneTarget
     value: Editor
@@ -74,24 +71,55 @@ export function useDnsWorkbenchOperations(view: View) {
     origin: string
     location: string
   } | null>(null)
-  const [confirmation, setConfirmation] = useState<{
-    target: Confirmation
-    origin: string
-    location: string
-  } | null>(null)
+  const [confirmation, setConfirmation] = useState<
+    | { target: Confirmation; origin: string; location: string }
+    | { submitted: Confirmation['kind'] }
+    | null
+  >(null)
+  const changed = editor && change(editor.target.server)
+  if (changed === 'scope') setEditor(null)
   const dnssecMutation = useUpdateDNSSEC()
   const actionMutation = useZoneAction()
   const deleteZoneMutation = useDeleteZone()
   const deleteRRsetMutation = useDeleteRRset()
   const deleteRecordMutation = useDeleteRecord()
-  const target = confirmation?.target
+  const target =
+    confirmation && 'target' in confirmation ? confirmation.target : undefined
+  const kind =
+    confirmation && 'submitted' in confirmation
+      ? confirmation.submitted
+      : target?.kind
+  const resource = kind === 'zone-delete' ? 'zone list' : 'zone'
+  const submit = useDnsFormSubmission(resource)
+  const mutation =
+    kind === 'dnssec'
+      ? dnssecMutation
+      : kind === 'action'
+        ? actionMutation
+        : kind === 'rrset-delete'
+          ? deleteRRsetMutation
+          : kind === 'record-delete'
+            ? deleteRecordMutation
+            : deleteZoneMutation
+  const pending = mutation.isPending
+  const stale = target && change(target.server)
+  // An unsubmitted confirmation expires. Keep observing a submitted mutation
+  // even when we must discard its original target and provider detail.
+  if (target && stale) {
+    if (mutation.isIdle) setConfirmation(null)
+    else if (stale === 'scope') setConfirmation({ submitted: target.kind })
+  }
+  const current = stale ? undefined : target
   const boundZone = useZone(
-    target?.environmentId ?? '',
-    target?.server.id ?? '',
-    target?.zone.id ?? '',
+    current?.environmentId ?? '',
+    current?.server.id ?? '',
+    current?.zone.id ?? '',
+    current?.server,
   )
   const capabilities = boundZone.data?.capabilities
   const canConfirm =
+    Boolean(current) &&
+    (!mutation.isError || dnsNotDispatched(mutation.error)) &&
     boundZone.isSuccess &&
     (target?.kind !== 'zone-delete' || capabilities?.delete_zone === true) &&
     (target?.kind !== 'rrset-delete' ||
@@ -114,66 +142,57 @@ export function useDnsWorkbenchOperations(view: View) {
         capabilities.dnssec.signing === 'supported',
       ))
 
-  const mutation =
-    target?.kind === 'dnssec'
-      ? dnssecMutation
-      : target?.kind === 'action'
-        ? actionMutation
-        : target?.kind === 'rrset-delete'
-          ? deleteRRsetMutation
-          : target?.kind === 'record-delete'
-            ? deleteRecordMutation
-            : deleteZoneMutation
-  const pending = mutation.isPending
   const closeConfirmation = () => {
     if (pending) return
     mutation.reset()
     setConfirmation(null)
   }
   const confirm = async () => {
-    if (!confirmation || pending || !canConfirm) return
+    if (!confirmation || !('target' in confirmation) || pending || !canConfirm)
+      return
     const { target, origin, location } = confirmation
     const identity = {
       environmentId: target.environmentId,
       serverId: target.server.id,
       zoneId: target.zone.id,
     }
-    switch (target.kind) {
-      case 'dnssec':
-        await dnssecMutation.mutateAsync({
-          environmentId: identity.environmentId,
-          serverId: identity.serverId,
-          zoneId: identity.zoneId,
-          data: { enabled: target.enabled },
-        })
-        break
-      case 'action':
-        await actionMutation.mutateAsync({ ...identity, action: target.action })
-        break
-      case 'rrset-delete':
-        await deleteRRsetMutation.mutateAsync({
-          environmentId: identity.environmentId,
-          serverId: identity.serverId,
-          zoneId: identity.zoneId,
-          params: { name: target.rrset.name, type: target.rrset.type },
-        })
-        break
-      case 'record-delete':
-        await deleteRecordMutation.mutateAsync({
-          ...identity,
-          recordId: target.recordId,
-        })
-        break
-      case 'zone-delete':
-        await deleteZoneMutation.mutateAsync(identity)
-        if (
-          viewKey(latestView.current) === origin &&
-          browserLocation() === location
-        )
-          latestView.current.onSelectionChange(target.server.id, '')
-        break
+    const request = async () => {
+      switch (target.kind) {
+        case 'dnssec':
+          return dnssecMutation.mutateAsync({
+            ...identity,
+            data: { enabled: target.enabled },
+          })
+        case 'action':
+          return actionMutation.mutateAsync({
+            ...identity,
+            action: target.action,
+          })
+        case 'rrset-delete':
+          return deleteRRsetMutation.mutateAsync({
+            ...identity,
+            params: { name: target.rrset.name, type: target.rrset.type },
+          })
+        case 'record-delete':
+          return deleteRecordMutation.mutateAsync({
+            ...identity,
+            recordId: target.recordId,
+          })
+        case 'zone-delete':
+          return deleteZoneMutation.mutateAsync(identity)
+      }
     }
-    setConfirmation(null)
+    await submit(request, () => {
+      if (
+        target.kind === 'zone-delete' &&
+        latestView.current.change(target.server) !== 'scope' &&
+        viewKey(latestView.current) === origin &&
+        browserLocation() === location
+      )
+        latestView.current.onSelectionChange(target.server.id, '')
+      setConfirmation(null)
+      notify({ title: 'DNS request completed' })
+    })
   }
   const title =
     target?.kind === 'zone-delete'
@@ -266,11 +285,13 @@ export function useDnsWorkbenchOperations(view: View) {
       <>
         {editor ? (
           <RRsetEditorSheet
+            inventoryChanged={changed === 'inventory'}
             environmentId={editor.target.environmentId}
-            serverId={editor.target.server.id}
+            server={
+              view.servers.get(editor.target.server.id) ?? editor.target.server
+            }
             zoneId={editor.target.zone.id}
             zoneName={editor.target.zone.name}
-            serverName={editor.target.server.name}
             capabilities={editor.target.zone.capabilities}
             individual={
               editor.target.zone.capabilities?.record_model === 'records'
@@ -287,9 +308,15 @@ export function useDnsWorkbenchOperations(view: View) {
         {creation ? (
           <CentralZoneFormSheet
             environmentId={creation.environmentId}
-            servers={creation.servers}
+            initialServerId={creation.servers[0]!.id}
+            servers={creation.servers.filter(
+              (server) => change(server) !== 'scope',
+            )}
             onClose={() => setCreation(null)}
             onCreated={(serverId, zone) => {
+              const server = creation.servers.find((s) => s.id === serverId)
+              if (!server || latestView.current.change(server) === 'scope')
+                return
               if (
                 viewKey(latestView.current) === creation.origin &&
                 browserLocation() === creation.location
@@ -300,17 +327,17 @@ export function useDnsWorkbenchOperations(view: View) {
           />
         ) : null}
         <ConfirmDialog
-          open={Boolean(target)}
+          open={Boolean(confirmation)}
           onOpenChange={(open) => {
             if (!open) closeConfirmation()
           }}
-          title={title}
-          content={content}
-          confirmLabel={label}
+          title={target ? title : 'DNS request'}
+          content={target ? content : 'Access to the original target changed.'}
+          confirmLabel={target ? label : 'Submitted'}
           pendingLabel={
-            target?.kind === 'action'
+            kind === 'action'
               ? 'Requesting…'
-              : target?.kind === 'dnssec'
+              : kind === 'dnssec'
                 ? 'Updating…'
                 : 'Deleting…'
           }
@@ -322,7 +349,11 @@ export function useDnsWorkbenchOperations(view: View) {
           }
           pending={pending}
           confirmDisabled={!canConfirm}
-          error={mutationError(mutation.error)}
+          error={
+            mutation.isError
+              ? dnsMutationError(mutation.error, resource, !target)
+              : undefined
+          }
           onConfirm={confirm}
         />
       </>

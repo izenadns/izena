@@ -20,13 +20,16 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       {children}
       {createPortal(
         <div
-          className="fixed right-4 bottom-4 z-50 w-[360px] max-w-[calc(100vw-2rem)]"
+          className="fixed right-4 bottom-4 z-60 w-[360px] max-w-[calc(100vw-2rem)]"
           role="status"
           aria-live="polite"
           aria-atomic="true"
         >
           {message ? (
-            <div className="border-primary bg-surface text-foreground flex items-start justify-between gap-3 border p-4">
+            <div
+              className="border-primary bg-surface text-foreground pointer-events-auto flex items-start justify-between gap-3 border p-4"
+              onPointerDown={(event) => event.stopPropagation()}
+            >
               <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
                 <p className="text-[13px] font-semibold">{message.title}</p>
                 {message.description ? (

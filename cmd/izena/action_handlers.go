@@ -58,7 +58,7 @@ func actionProblem(err error) (status int, code, detail string) {
 		return 422, "zone_action_rejected", providerRejectionDetail(err, "the DNS provider rejected the zone action")
 	case errors.Is(err, dns.ErrZoneTimeout):
 		return 504, "zone_action_timeout", "The DNS provider timed out"
-	case errors.Is(err, dns.ErrZoneAuthentication), errors.Is(err, dns.ErrZoneMalformed), errors.Is(err, dns.ErrZoneUnavailable), errors.Is(err, dns.ErrZoneMutationUncertain):
+	case errors.Is(err, dns.ErrZoneAuthentication), errors.Is(err, dns.ErrZoneMalformed), errors.Is(err, dns.ErrZoneUnavailable):
 		return 502, "zone_action_failed", "The DNS provider could not complete the zone action"
 	default:
 		return 503, "action_service_unavailable", "Zone action service is temporarily unavailable"
@@ -66,5 +66,8 @@ func actionProblem(err error) (status int, code, detail string) {
 }
 
 func actionError(err error) error {
+	if problem := dispatchProblem(err, "zone action"); problem != nil {
+		return problem
+	}
 	return problemError(actionProblem(err))
 }

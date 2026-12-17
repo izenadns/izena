@@ -32,35 +32,33 @@ func (s *Service) PatchZoneSettings(ctx context.Context, actor authz.Principal, 
 	}
 	keys := append(slices.Collect(maps.Keys(patch.Set)), patch.Reset...)
 	slices.Sort(keys)
-	return runMutation(ctx, s, func(ctx context.Context) (connector.ZoneSettings, error) {
-		handle, err := s.startAudit(ctx, actor, environmentID, serverID, audit.ActionZoneUpdate, zoneID, zoneID, "", "", map[string]string{"zone_id": zoneID, "setting_keys": strings.Join(keys, ",")})
-		if err != nil {
-			return connector.ZoneSettings{}, err
-		}
-		client, err := s.zoneAdministrationClient(ctx, actor, environmentID, serverID, zoneID)
-		if err != nil {
-			s.finishAudit(ctx, handle, err, audit.Completion{})
-			return connector.ZoneSettings{}, err
-		}
-		settings, ok := client.(connector.ZoneSettingsOperations)
-		if !ok {
-			s.finishAudit(ctx, handle, ErrZoneUnsupported, audit.Completion{})
-			return connector.ZoneSettings{}, ErrZoneUnsupported
-		}
-		if err := settings.PatchZoneSettings(ctx, zoneID, patch); err != nil {
-			err = mapMutationError(err)
-			s.finishAudit(ctx, handle, err, audit.Completion{})
-			return connector.ZoneSettings{}, err
-		}
-		current, err := settings.GetZoneSettings(ctx, zoneID)
-		if err != nil {
-			err = errors.Join(ErrZoneMutationUncertain, mapReaderError(err))
-			s.finishAudit(ctx, handle, err, audit.Completion{})
-			return connector.ZoneSettings{}, err
-		}
-		s.finishAudit(ctx, handle, nil, audit.Completion{})
-		return current, nil
-	})
+	op := s.mutation(ctx, actor, environmentID, serverID, audit.ActionZoneUpdate, zoneID, zoneID, "", "", map[string]string{"zone_id": zoneID, "setting_keys": strings.Join(keys, ",")})
+	return runMutation(ctx, op, func(ctx context.Context) (connector.ZoneSettings, error) { return op.patchZoneSettings(ctx, patch) })
+}
+
+func (s *execution) patchZoneSettings(ctx context.Context, patch connector.ZoneSettingsPatch) (connector.ZoneSettings, error) {
+	zoneID := s.intent.ZoneID
+	client, err := s.zoneAdministrationClient(ctx)
+	if err != nil {
+		return connector.ZoneSettings{}, err
+	}
+	settings, ok := client.(connector.ZoneSettingsOperations)
+	if !ok {
+		return connector.ZoneSettings{}, ErrZoneUnsupported
+	}
+	if err := s.guard(ctx); err != nil {
+		return connector.ZoneSettings{}, err
+	}
+	if err := settings.PatchZoneSettings(ctx, zoneID, patch); err != nil {
+		err = mapMutationError(err)
+		return connector.ZoneSettings{}, err
+	}
+	current, err := settings.GetZoneSettings(ctx, zoneID)
+	if err != nil {
+		err = errors.Join(ErrZoneMutationUncertain, mapReaderError(err))
+		return connector.ZoneSettings{}, err
+	}
+	return current, nil
 }
 
 func validZoneSettingsPatch(patch connector.ZoneSettingsPatch) bool {

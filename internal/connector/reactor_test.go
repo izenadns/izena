@@ -119,9 +119,18 @@ func TestReactorUsesBoundHostTransport(t *testing.T) {
 }
 
 func TestReactorReservesCapacityDuringHealthChecks(t *testing.T) {
-	entered := make(chan struct{}, maxInstances)
+	for _, writers := range []int{1, 2} {
+		t.Run(fmt.Sprintf("writers=%d", writers), func(t *testing.T) {
+			checkReactorCapacity(t, writers)
+		})
+	}
+}
+
+func checkReactorCapacity(t *testing.T, writers int) {
+	t.Helper()
+	entered := make(chan string, maxInstances)
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		entered <- struct{}{}
+		entered <- r.URL.Query().Get("id")
 		<-r.Context().Done()
 	}))
 	t.Cleanup(slow.Close)
@@ -135,7 +144,7 @@ func TestReactorReservesCapacityDuringHealthChecks(t *testing.T) {
 	}))
 	t.Cleanup(healthy.Close)
 
-	provider := startedFixture(t)
+	provider := startedFixtureWithWriters(t, writers)
 	connect := func(baseURL string) connector.Client {
 		t.Helper()
 		client, err := provider.Connect(connector.ConnectionConfig{Settings: map[string]string{"endpoint": baseURL}})
@@ -164,12 +173,30 @@ func TestReactorReservesCapacityDuringHealthChecks(t *testing.T) {
 		}
 	}
 
-	readContext, endRead := context.WithTimeout(t.Context(), time.Second)
-	defer endRead()
-	for range maxInstances - mutationInstances - maxBackgroundInstances {
-		if zone, err := foreground.GetZone(readContext, "example.test."); err != nil || zone.ID != "example.test." {
-			t.Fatalf("foreground GetZone() = %q, %v", zone.ID, err)
+	// Fill the remaining general slots. A single-writer deployment
+	// can admit one more foreground request than a two-writer deployment.
+	block := func(callCtx context.Context, id string) {
+		t.Helper()
+		probes.Go(func() { _, _ = background.GetZone(callCtx, id) })
+		select {
+		case got := <-entered:
+			if got != id {
+				t.Fatalf("admitted %q instead of %q", got, id)
+			}
+		case <-ctx.Done():
+			t.Fatal("reserved capacity unavailable")
 		}
+	}
+	for range maxInstances - maxBackgroundInstances - writers {
+		block(ctx, "read.test.")
+	}
+	for i := 1; i < writers; i++ {
+		block(locking.WithMutationLock(ctx), "write.test.")
+	}
+	write, end := context.WithTimeout(ctx, time.Second)
+	defer end()
+	if _, err := foreground.GetZone(locking.WithMutationLock(write), "example.test."); err != nil {
+		t.Fatalf("mutation preflight with reads saturated: %v", err)
 	}
 	select {
 	case <-entered:
@@ -275,7 +302,12 @@ func TestReactorRejectsRedirectAndDoesNotDiscloseCredentials(t *testing.T) {
 
 func startedFixture(t *testing.T) *Provider {
 	t.Helper()
-	provider := NewProvider(connectortest.Wasm(t), HTTPOptions{Timeout: 30 * time.Second})
+	return startedFixtureWithWriters(t, 1)
+}
+
+func startedFixtureWithWriters(t *testing.T, writers int) *Provider {
+	t.Helper()
+	provider := NewProvider(connectortest.Wasm(t), HTTPOptions{Timeout: 30 * time.Second, MutationSlots: writers})
 	if err := provider.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}

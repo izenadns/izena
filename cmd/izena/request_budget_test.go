@@ -82,7 +82,7 @@ func TestHTTPRequestBudgetIncludesActionAndAudit(t *testing.T) {
 				}
 				mutator := &budgetAction{delay: test.action}
 				provider := budgetServerProvider{mutator: mutator}
-				service, err := dns.NewService(provider, dns.Options{ActionTimeout: test.actionTimeout, Audit: writer, Locker: provider, ZoneGrantCleaner: provider})
+				service, err := dns.NewService(provider, dns.Options{Dispatches: testDispatches{}, ActionTimeout: test.actionTimeout, Audit: writer, ZoneGrantCleaner: provider})
 				if err != nil {
 					t.Fatal(err)
 				}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -95,6 +96,8 @@ func newMeterProvider(ctx context.Context, otlp config.SignalConfig, prometheusE
 type Metrics struct {
 	httpDuration        metric.Float64Histogram
 	dnsProviderDuration metric.Float64Histogram
+	jobWait             metric.Float64Histogram
+	jobDuration         metric.Float64Histogram
 	authzDuration       metric.Float64Histogram
 
 	mu            sync.RWMutex
@@ -113,6 +116,17 @@ func newMetrics(meter metric.Meter) (*Metrics, error) {
 	if m.dnsProviderDuration, err = meter.Float64Histogram("izena.dns_provider.request.duration",
 		metric.WithUnit("s"), metric.WithDescription("Duration of requests from DNS connectors to their providers."),
 		metric.WithExplicitBucketBoundaries(requestDurationBuckets...)); err != nil {
+		return nil, err
+	}
+	jobBuckets := slices.Concat(requestDurationBuckets, []float64{30, 60, 120, 300, 600, 1200})
+	if m.jobWait, err = meter.Float64Histogram("izena.job.wait.duration",
+		metric.WithUnit("s"), metric.WithDescription("Time from insertion to worker pickup of a job."),
+		metric.WithExplicitBucketBoundaries(jobBuckets...)); err != nil {
+		return nil, err
+	}
+	if m.jobDuration, err = meter.Float64Histogram("izena.job.duration",
+		metric.WithUnit("s"), metric.WithDescription("Time spent executing a job."),
+		metric.WithExplicitBucketBoundaries(jobBuckets...)); err != nil {
 		return nil, err
 	}
 	if m.authzDuration, err = meter.Float64Histogram("izena.authz.check.duration",
@@ -217,6 +231,20 @@ func (m *Metrics) ObserveDNSProvider(ctx context.Context, provider, operation st
 		attributes = append(attributes, semconv.ErrorTypeKey.String(boundedLabel(errorType, 64, semconv.ErrorTypeOther.Value.AsString())))
 	}
 	m.dnsProviderDuration.Record(ctx, duration.Seconds(), metric.WithAttributes(attributes...))
+}
+
+// ObserveJob uses only the configured queue name as a workload label.
+func (m *Metrics) ObserveJob(ctx context.Context, queue string, wait, duration time.Duration, failed bool) {
+	if m == nil {
+		return
+	}
+	name := attribute.String("izena.job.queue", boundedLabel(queue, 128, "unknown"))
+	m.jobWait.Record(ctx, max(0, wait.Seconds()), metric.WithAttributes(name))
+	attributes := []attribute.KeyValue{name}
+	if failed {
+		attributes = append(attributes, semconv.ErrorTypeKey.String("worker_failure"))
+	}
+	m.jobDuration.Record(ctx, duration.Seconds(), metric.WithAttributes(attributes...))
 }
 
 func (m *Metrics) ObserveAuthz(ctx context.Context, operation, decision string, duration time.Duration) {

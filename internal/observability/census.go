@@ -14,8 +14,7 @@ type CensusSource interface {
 	Snapshot() (census.Snapshot, bool)
 }
 
-// RegisterCensus publishes the platform snapshot as gauges and counters.
-// The homepage reads the same snapshot; this is only its metrics view.
+// RegisterCensus exports installation gauges only on the current publisher.
 func (t *Telemetry) RegisterCensus(source CensusSource) error {
 	if t == nil || t.meter == nil || source == nil {
 		return nil
@@ -62,8 +61,23 @@ func registerCensusMetrics(meter metric.Meter, source CensusSource) error {
 	if err != nil {
 		return err
 	}
-	collectDuration, err := meter.Float64ObservableGauge("izena.platform.collect.duration",
-		metric.WithUnit("s"), metric.WithDescription("Duration of the latest completed platform census."))
+	epoch, err := meter.Int64ObservableGauge("izena.census.publisher.epoch",
+		metric.WithDescription("Current installation metric publisher epoch."))
+	if err != nil {
+		return err
+	}
+	observed, err := meter.Int64ObservableGauge("izena.census.observed",
+		metric.WithUnit("s"), metric.WithDescription("Unix timestamp of the shared inventory view."))
+	if err != nil {
+		return err
+	}
+	auditObserved, err := meter.Int64ObservableGauge("izena.census.audit.observed",
+		metric.WithUnit("s"), metric.WithDescription("Unix timestamp of the audit counts."))
+	if err != nil {
+		return err
+	}
+	serverObserved, err := meter.Int64ObservableGauge("izena.server.observed",
+		metric.WithUnit("s"), metric.WithDescription("Unix timestamp of the latest eligible inventory read."))
 	if err != nil {
 		return err
 	}
@@ -82,6 +96,9 @@ func registerCensusMetrics(meter metric.Meter, source CensusSource) error {
 			observer.ObserveInt64(serverInfo, 1, metric.WithAttributes(serverAttributes(item)...))
 			observer.ObserveInt64(serverReachable, reachableValue(item.TestStatus), metric.WithAttributes(serverIdentity(item)...))
 			observer.ObserveInt64(serverCollected, collectedValue(item), metric.WithAttributes(serverIdentity(item)...))
+			if !item.ObservedAt.IsZero() {
+				observer.ObserveInt64(serverObserved, item.ObservedAt.Unix(), metric.WithAttributes(serverIdentity(item)...))
+			}
 		}
 		for _, zone := range snapshot.Zones {
 			observer.ObserveInt64(zoneInfo, 1, metric.WithAttributes(append(zoneIdentity(zone),
@@ -110,9 +127,13 @@ func registerCensusMetrics(meter metric.Meter, source CensusSource) error {
 				attribute.String("status", event.Status),
 			))
 		}
-		observer.ObserveFloat64(collectDuration, snapshot.Duration.Seconds())
+		observer.ObserveInt64(epoch, snapshot.PublisherEpoch)
+		observer.ObserveInt64(observed, snapshot.AsOf.Unix())
+		if !snapshot.AuditAsOf.IsZero() {
+			observer.ObserveInt64(auditObserved, snapshot.AuditAsOf.Unix())
+		}
 		return nil
-	}, environmentInfo, serverInfo, serverReachable, serverCollected, zoneInfo, recordCount, auditEvents, collectDuration)
+	}, environmentInfo, serverInfo, serverReachable, serverCollected, zoneInfo, recordCount, auditEvents, epoch, observed, auditObserved, serverObserved)
 	return err
 }
 

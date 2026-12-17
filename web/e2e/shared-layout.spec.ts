@@ -98,6 +98,7 @@ async function layoutFixture(
         json:
           path === `${prefix}/census`
             ? {
+                refresh_pending: false,
                 collected_at: '2026-01-01T00:00:00Z',
                 servers: [
                   {
@@ -144,6 +145,7 @@ async function layoutFixture(
                 ],
               }
             : {
+                refresh_pending: false,
                 collected_at: '2026-01-01T00:00:00Z',
                 servers: [],
                 zones: {

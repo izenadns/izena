@@ -63,6 +63,9 @@ func rrsetResponse(value dns.RRset) api.RRset {
 }
 
 func replaceRRsetError(err error) error {
+	if problem := dispatchProblem(err, "RRset replacement"); problem != nil {
+		return problem
+	}
 	switch {
 	case errors.Is(err, dns.ErrZoneInput):
 		return problemError(400, "invalid_rrset", "The RRset request is invalid")
@@ -70,8 +73,6 @@ func replaceRRsetError(err error) error {
 		return problemError(403, "forbidden", "You are not allowed to replace RRsets")
 	case errors.Is(err, dns.ErrZoneTimeout):
 		return problemError(504, "rrset_upstream_timeout", "The DNS provider timed out")
-	case errors.Is(err, dns.ErrZoneMutationUncertain):
-		return problemError(502, "rrset_upstream_failed", "The DNS provider could not confirm the RRset replacement")
 	case errors.Is(err, dns.ErrServerNotFound), errors.Is(err, authz.ErrNotFound), errors.Is(err, dns.ErrZoneNotFound):
 		return problemError(404, "rrset_not_found", "The zone or RRset was not found")
 	case errors.Is(err, dns.ErrZoneUnsupported), errors.Is(err, dns.ErrZoneValidation):
@@ -85,6 +86,9 @@ func replaceRRsetError(err error) error {
 }
 
 func deleteRRsetError(err error) error {
+	if problem := dispatchProblem(err, "RRset deletion"); problem != nil {
+		return problem
+	}
 	switch {
 	case errors.Is(err, dns.ErrZoneInput):
 		return problemError(400, "invalid_rrset", "The RRset request is invalid")
@@ -92,8 +96,6 @@ func deleteRRsetError(err error) error {
 		return problemError(403, "forbidden", "You are not allowed to delete RRsets")
 	case errors.Is(err, dns.ErrZoneTimeout):
 		return problemError(504, "rrset_upstream_timeout", "The DNS provider timed out")
-	case errors.Is(err, dns.ErrZoneMutationUncertain):
-		return problemError(502, "rrset_upstream_failed", "The DNS provider could not confirm the RRset deletion")
 	case errors.Is(err, dns.ErrServerNotFound), errors.Is(err, authz.ErrNotFound), errors.Is(err, dns.ErrZoneNotFound):
 		return problemError(404, "rrset_not_found", "The zone or RRset was not found")
 	case errors.Is(err, dns.ErrZoneUnsupported), errors.Is(err, dns.ErrZoneValidation):

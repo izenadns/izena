@@ -10,7 +10,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/izenadns/izena/internal/db/connection"
@@ -45,31 +44,6 @@ func dexLifecycleError(kind, cause error) error {
 }
 
 type storageOpener func(context.Context) (dexstorage.Storage, error)
-
-// authenticationGC lets the issuer schedule cleanup of Izena's browser metadata
-// alongside Dex's own sweep. Closing joins any in-flight metadata cleanup.
-type authenticationGC struct {
-	dexstorage.Storage
-	mu      sync.Mutex
-	cleanup func(context.Context, time.Time) error
-}
-
-func (s *authenticationGC) GarbageCollect(ctx context.Context, now time.Time) (dexstorage.GCResult, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return dexstorage.GCResult{}, err
-	}
-	cleanupErr := s.cleanup(ctx, now)
-	result, err := s.Storage.GarbageCollect(ctx, now)
-	return result, errors.Join(cleanupErr, err)
-}
-
-func (s *authenticationGC) Close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.Storage.Close()
-}
 
 // Dex runs its own storage migrations when the runtime opens the backend.
 func storageFor(databaseURL string, startupTimeout time.Duration, logger *slog.Logger) (storageOpener, error) {

@@ -1,6 +1,5 @@
-// Package census keeps the current platform snapshot. Metrics export and the
-// environment overview both read this value. The snapshot stores zone identity
-// and record totals. Record names and contents stay with their provider.
+// Package census projects shared inventory counts for authorized overviews
+// and installation metrics. Record names and contents stay with the provider.
 package census
 
 import (
@@ -10,10 +9,12 @@ import (
 	"github.com/izenadns/izena/internal/server"
 )
 
-// Snapshot is one completed pass over the platform.
+// Snapshot combines live metadata with independently observed server counts.
 type Snapshot struct {
-	CollectedAt  time.Time
-	Duration     time.Duration
+	AsOf           time.Time
+	PublisherEpoch int64
+	AuditAsOf      time.Time
+
 	Environments []Environment
 	Servers      []Server
 	Zones        []Zone
@@ -35,12 +36,16 @@ type Server struct {
 	EnvironmentName string
 	Name            string
 	Provider        string
-	DaemonType      string
-	TestStatus      string
-	TestCode        string
-	RecordModel     string
-	ZonesRead       bool
-	Incomplete      bool
+
+	DaemonType    string
+	TestStatus    string
+	TestCode      string
+	RecordModel   string
+	ZonesRead     bool
+	Incomplete    bool
+	ObservedAt    time.Time
+	RefreshFailed bool
+	Pending       bool
 }
 
 // Zone is one zone on a server.
@@ -91,46 +96,6 @@ type AuditDayCount struct {
 	Day             string
 	Status          string
 	Count           int64
-}
-
-// ForEnvironment returns the part of the census the homepage of one
-// environment can show. Authorization stays with the caller.
-func (s Snapshot) ForEnvironment(id uuid.UUID) Snapshot {
-	out := Snapshot{CollectedAt: s.CollectedAt, Duration: s.Duration}
-	if id == uuid.Nil {
-		return out
-	}
-	for _, environment := range s.Environments {
-		if environment.ID == id {
-			out.Environments = append(out.Environments, environment)
-		}
-	}
-	for _, item := range s.Servers {
-		if item.EnvironmentID == id {
-			out.Servers = append(out.Servers, item)
-		}
-	}
-	for _, item := range s.Zones {
-		if item.EnvironmentID == id {
-			out.Zones = append(out.Zones, item)
-		}
-	}
-	for _, item := range s.Records {
-		if item.EnvironmentID == id {
-			out.Records = append(out.Records, item)
-		}
-	}
-	for _, item := range s.Audit {
-		if item.EnvironmentID == id {
-			out.Audit = append(out.Audit, item)
-		}
-	}
-	for _, item := range s.AuditDays {
-		if item.EnvironmentID == id {
-			out.AuditDays = append(out.AuditDays, item)
-		}
-	}
-	return out
 }
 
 // Zone groups use the server package vocabulary.

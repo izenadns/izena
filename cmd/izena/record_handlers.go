@@ -102,6 +102,9 @@ func recordOptionValueResponse(option connector.SettingValue) api.RecordOptionVa
 }
 
 func recordMutationError(err error) error {
+	if problem := dispatchProblem(err, "record change"); problem != nil {
+		return problem
+	}
 	switch {
 	case errors.Is(err, dns.ErrZoneInput):
 		return problemError(400, "invalid_record", "The DNS record request is invalid")
@@ -109,8 +112,6 @@ func recordMutationError(err error) error {
 		return problemError(403, "forbidden", "You are not allowed to manage DNS records in this zone")
 	case errors.Is(err, dns.ErrZoneTimeout):
 		return problemError(504, "record_upstream_timeout", "The DNS provider timed out")
-	case errors.Is(err, dns.ErrZoneMutationUncertain):
-		return problemError(502, "record_upstream_failed", "The DNS provider could not confirm the record change")
 	case errors.Is(err, dns.ErrServerNotFound), errors.Is(err, authz.ErrNotFound), errors.Is(err, dns.ErrZoneNotFound):
 		return problemError(404, "record_not_found", "The zone or DNS record was not found")
 	case errors.Is(err, dns.ErrZoneConflict):
@@ -120,6 +121,6 @@ func recordMutationError(err error) error {
 	case errors.Is(err, dns.ErrZoneAuthentication), errors.Is(err, dns.ErrZoneMalformed), errors.Is(err, dns.ErrZoneUnavailable):
 		return problemError(502, "record_upstream_failed", "The DNS provider could not change the record")
 	default:
-		return preserveSessionError(err, problemError(503, "record_service_unavailable", "DNS record service is temporarily unavailable"))
+		return problemError(503, "record_service_unavailable", "DNS record service is temporarily unavailable")
 	}
 }

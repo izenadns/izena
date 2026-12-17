@@ -17,9 +17,9 @@ import (
 // ErrUnavailable reports that census dependencies could not satisfy a read.
 var ErrUnavailable = errors.New("census service unavailable")
 
-// Source returns the latest completed platform census pass.
+// Source loads only the registrations included in this authorized view.
 type Source interface {
-	Snapshot() (Snapshot, bool)
+	readEnvironment(context.Context, uuid.UUID, *censusScope) (Snapshot, error)
 }
 
 // EnvironmentLookup verifies live environment and server registrations.
@@ -36,13 +36,19 @@ type EnvironmentPathLister interface {
 // Authorizer enforces whole-environment or server/zone-scoped read access.
 type Authorizer interface {
 	AuthorizeEnvironmentView(context.Context, authz.Principal, uuid.UUID, authz.EnvironmentPathLister) (authz.EnvironmentReadScope, error)
+	CheckBrowser(context.Context, uuid.UUID) error
 }
 
 // censusScope restricts an environment census projection to authorized servers and zones.
 // A nil censusScope denotes whole-environment access; an empty non-nil censusScope matches nothing.
 type censusScope struct {
-	Servers []uuid.UUID
-	Zones   []authz.ZoneTarget
+	// Each visible server occurs once. True grants all of its zones.
+	servers map[uuid.UUID]bool
+	zones   map[authz.ZoneTarget]bool
+}
+
+func (s *censusScope) allows(serverID uuid.UUID, zoneID string) bool {
+	return s == nil || s.servers[serverID] || s.zones[authz.ZoneTarget{ServerID: serverID, ZoneID: zoneID}]
 }
 
 // Service authorizes and summarizes environment slices from the platform census.
@@ -55,7 +61,7 @@ type Service struct {
 
 func NewService(source Source, store EnvironmentLookup, authorizer Authorizer, paths EnvironmentPathLister) (*Service, error) {
 	if source == nil || store == nil || authorizer == nil || paths == nil {
-		return nil, errInvalidCollector
+		return nil, ErrUnavailable
 	}
 	return &Service{source: source, store: store, authorizer: authorizer, paths: paths}, nil
 }
@@ -63,6 +69,7 @@ func NewService(source Source, store EnvironmentLookup, authorizer Authorizer, p
 // EnvironmentSummary is the bounded overview projection of one environment's census.
 type EnvironmentSummary struct {
 	CollectedAt     *time.Time
+	RefreshPending  bool
 	Servers         []ServerSummary
 	Zones           ZoneSummary
 	Records         RecordSummary
@@ -72,16 +79,19 @@ type EnvironmentSummary struct {
 
 // ServerSummary summarizes one configured server in the census.
 type ServerSummary struct {
-	ID          uuid.UUID
-	Name        string
-	Provider    string
-	TestStatus  string
-	TestCode    string
-	ZonesRead   bool
-	Incomplete  bool
-	ZoneCount   *int64
-	RecordCount *int64
-	RecordModel string
+	ID             uuid.UUID
+	Name           string
+	Provider       string
+	TestStatus     string
+	TestCode       string
+	ZonesRead      bool
+	Incomplete     bool
+	ZoneCount      *int64
+	RecordCount    *int64
+	RecordModel    string
+	ObservedAt     *time.Time
+	InventoryState string
+	RefreshFailed  bool
 }
 
 // ZoneSummary summarizes observed zones, signing coverage, providers, and zone kinds.
@@ -128,7 +138,7 @@ type AuditDaySummary struct {
 }
 
 // Environment authorizes whole-environment or server/zone-scoped viewer access
-// and summarizes the latest completed census pass for that scope.
+// and summarizes the eligible reports for that scope.
 func (s *Service) Environment(ctx context.Context, actor authz.Principal, environmentID uuid.UUID) (EnvironmentSummary, error) {
 	readScope, err := s.authorizer.AuthorizeEnvironmentView(ctx, actor, environmentID, s.paths.ListEnvironmentPaths)
 	if errors.Is(err, authz.ErrInvalidResource) {
@@ -151,8 +161,24 @@ func (s *Service) Environment(ctx context.Context, actor authz.Principal, enviro
 	} else if err != nil {
 		return EnvironmentSummary{}, errors.Join(ErrUnavailable, err)
 	}
-	snapshot, ok := s.source.Snapshot()
-	return summarizeScopedEnvironment(snapshot, ok, environmentID, scope), nil
+	snapshot, err := s.source.readEnvironment(ctx, environmentID, scope)
+	if err != nil {
+		return EnvironmentSummary{}, errors.Join(ErrUnavailable, err)
+	}
+	summary := summarizeScopedEnvironment(snapshot, environmentID, scope)
+	if actor.CredentialID == uuid.Nil {
+		if err := s.authorizer.CheckBrowser(ctx, actor.ID); err != nil {
+			return EnvironmentSummary{}, err
+		}
+	}
+	current, err := s.authorizer.AuthorizeEnvironmentView(authz.FreshRead(ctx), actor, environmentID, s.paths.ListEnvironmentPaths)
+	if err != nil {
+		return EnvironmentSummary{}, err
+	}
+	if !current.Unrestricted && (readScope.Unrestricted || !maps.Equal(readScope.Paths, current.Paths)) {
+		return EnvironmentSummary{}, authz.ErrForbidden
+	}
+	return summary, nil
 }
 
 func (s *Service) resolveScope(ctx context.Context, environmentID uuid.UUID, paths map[authz.Resource]authz.Relation) (*censusScope, error) {
@@ -169,28 +195,22 @@ func (s *Service) resolveScope(ctx context.Context, environmentID uuid.UUID, pat
 	if err != nil {
 		return nil, errors.Join(ErrUnavailable, err)
 	}
-	serverSet := make(map[uuid.UUID]struct{})
+	scope := &censusScope{servers: make(map[uuid.UUID]bool), zones: make(map[authz.ZoneTarget]bool)}
 	for path := range paths {
 		if path.Kind == authz.ResourceServer && parents[path.ServerID] == environmentID {
-			serverSet[path.ServerID] = struct{}{}
+			scope.servers[path.ServerID] = true
 		}
 	}
-	zoneSet := make(map[authz.ZoneTarget]struct{})
 	for path := range paths {
-		if path.Kind != authz.ResourceZone || parents[path.ServerID] != environmentID {
-			continue
-		}
-		if _, wholeServer := serverSet[path.ServerID]; !wholeServer {
-			zoneSet[path.ZoneTarget] = struct{}{}
+		if path.Kind == authz.ResourceZone && parents[path.ServerID] == environmentID && !scope.servers[path.ServerID] {
+			scope.servers[path.ServerID] = false
+			scope.zones[path.ZoneTarget] = true
 		}
 	}
-	if len(serverSet) == 0 && len(zoneSet) == 0 {
+	if len(scope.servers) == 0 {
 		return nil, authz.ErrForbidden
 	}
-	return &censusScope{
-		Servers: slices.Collect(maps.Keys(serverSet)),
-		Zones:   slices.Collect(maps.Keys(zoneSet)),
-	}, nil
+	return scope, nil
 }
 
 func uncollectedSummary() EnvironmentSummary {
@@ -203,30 +223,26 @@ func uncollectedSummary() EnvironmentSummary {
 	}
 }
 
-func summarizeScopedEnvironment(snapshot Snapshot, ok bool, environmentID uuid.UUID, scope *censusScope) EnvironmentSummary {
-	if !ok || !containsEnvironment(snapshot.Environments, environmentID) {
+func summarizeScopedEnvironment(view Snapshot, environmentID uuid.UUID, scope *censusScope) EnvironmentSummary {
+	if environmentID == uuid.Nil || !containsEnvironment(view.Environments, environmentID) {
 		return uncollectedSummary()
 	}
-	view := filterEnvironmentSnapshot(snapshot.ForEnvironment(environmentID), scope)
-	if scope != nil && len(view.Servers) == 0 {
-		// Scoped access requires at least one live server or zone grant in this
-		// environment (verified by resolveScope). An empty filtered server slice
-		// means the granted server was registered after CollectedAt and has not
-		// yet been observed by a census pass.
-		return uncollectedSummary()
-	}
-	collectedAt := view.CollectedAt.UTC()
+	asOf := view.AsOf
+	var collectedAt *time.Time
+	var pending bool
 
-	providerByServer := make(map[uuid.UUID]string, len(view.Servers))
-	for _, item := range view.Servers {
-		providerByServer[item.ID] = item.Provider
-	}
-
+	incomplete := make(map[uuid.UUID]bool)
 	zonesPerServer := make(map[uuid.UUID]int64, len(view.Servers))
 	var dnssec DNSSECSummary
 	providerCounts := make(map[string]int64)
 	kindCounts := make(map[string]int64)
 	for _, zone := range view.Zones {
+		if zone.EnvironmentID != environmentID || !scope.allows(zone.ServerID, zone.ZoneID) {
+			continue
+		}
+		if zone.RecordsIncomplete {
+			incomplete[zone.ServerID] = true
+		}
 		zonesPerServer[zone.ServerID]++
 		switch zone.DNSSEC {
 		case DNSSECSigned:
@@ -236,53 +252,60 @@ func summarizeScopedEnvironment(snapshot Snapshot, ok bool, environmentID uuid.U
 		default:
 			dnssec.Unknown++
 		}
-		provider := strings.TrimSpace(zone.Provider)
-		if provider == "" {
-			provider = providerByServer[zone.ServerID]
-		}
-		providerCounts[normalizeBucketKey(provider)]++
+		providerCounts[normalizeBucketKey(zone.Provider)]++
 		kindCounts[normalizeBucketKey(zone.Kind)]++
 	}
 
 	recordsPerServer := make(map[uuid.UUID]int64, len(view.Servers))
-	modelPerServer := make(map[uuid.UUID]string, len(view.Servers))
 	typeCounts := make(map[string]int64)
 	modelsSet := make(map[string]struct{})
 	for _, record := range view.Records {
-		model := strings.TrimSpace(record.Model)
-		if model == "rrsets" {
-			modelPerServer[record.ServerID] = "rrsets"
+		if record.EnvironmentID != environmentID || record.Model != "records" || !scope.allows(record.ServerID, record.ZoneID) {
 			continue
 		}
-		if model == "records" {
-			recordsPerServer[record.ServerID] += record.Count
-			typeCounts[normalizeRecordType(record.Type)] += record.Count
-			if modelPerServer[record.ServerID] == "" {
-				modelPerServer[record.ServerID] = "records"
-			}
-		}
+		recordsPerServer[record.ServerID] += record.Count
+		typeCounts[normalizeRecordType(record.Type)] += record.Count
 	}
 
 	servers := make([]ServerSummary, 0, len(view.Servers))
 	zonesComplete := true
 	recordsComplete := true
 	for _, item := range view.Servers {
-		recordModel := strings.TrimSpace(item.RecordModel)
-		if recordModel == "" {
-			recordModel = modelPerServer[item.ID]
+		if item.EnvironmentID != environmentID {
+			continue
 		}
+		if scope != nil {
+			whole, visible := scope.servers[item.ID]
+			if !visible {
+				continue
+			}
+			if !whole && item.ZonesRead {
+				item.Incomplete = incomplete[item.ID]
+			}
+		}
+		recordModel := item.RecordModel
 		if recordModel != "" {
 			modelsSet[recordModel] = struct{}{}
 		}
 		summary := ServerSummary{
-			ID:          item.ID,
-			Name:        item.Name,
-			Provider:    item.Provider,
-			TestStatus:  item.TestStatus,
-			TestCode:    item.TestCode,
-			ZonesRead:   item.ZonesRead,
-			Incomplete:  item.Incomplete,
-			RecordModel: recordModel,
+			ID:             item.ID,
+			Name:           item.Name,
+			Provider:       item.Provider,
+			TestStatus:     item.TestStatus,
+			TestCode:       item.TestCode,
+			ZonesRead:      item.ZonesRead,
+			Incomplete:     item.Incomplete,
+			RecordModel:    recordModel,
+			InventoryState: inventoryState(item, asOf),
+			RefreshFailed:  item.RefreshFailed,
+		}
+		pending = pending || item.Pending
+		if !item.ObservedAt.IsZero() {
+			observed := item.ObservedAt.UTC()
+			summary.ObservedAt = &observed
+			if collectedAt == nil || observed.Before(*collectedAt) {
+				collectedAt = &observed
+			}
 		}
 		if item.ZonesRead {
 			count := zonesPerServer[item.ID]
@@ -297,6 +320,10 @@ func summarizeScopedEnvironment(snapshot Snapshot, ok bool, environmentID uuid.U
 			recordsComplete = false
 		}
 		servers = append(servers, summary)
+	}
+	if scope != nil && len(servers) == 0 {
+		// A registration can disappear between scope resolution and the read.
+		return uncollectedSummary()
 	}
 	slices.SortFunc(servers, func(a, b ServerSummary) int {
 		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.ID.String(), b.ID.String()))
@@ -316,13 +343,30 @@ func summarizeScopedEnvironment(snapshot Snapshot, ok bool, environmentID uuid.U
 	models := slices.Collect(maps.Keys(modelsSet))
 	slices.Sort(models)
 
+	activity, resources := summarizeAudit(view, environmentID, scope)
 	return EnvironmentSummary{
-		CollectedAt:     &collectedAt,
+		CollectedAt:     collectedAt,
+		RefreshPending:  pending,
 		Servers:         servers,
 		Zones:           ZoneSummary{Complete: zonesComplete, DNSSEC: dnssec, ByProvider: byProvider, ByKind: byKind},
 		Records:         RecordSummary{Complete: recordsComplete, Models: models, ByType: byType},
-		AuditActivity:   buildAuditActivity(collectedAt, view.AuditDays),
-		AuditByResource: buildAuditByResource(collectedAt, view.AuditDays),
+		AuditActivity:   activity,
+		AuditByResource: resources,
+	}
+}
+
+func inventoryState(item Server, now time.Time) string {
+	switch {
+	case item.Pending:
+		return "pending"
+	case !item.ZonesRead:
+		return "unavailable"
+	case !item.ObservedAt.IsZero() && now.Sub(item.ObservedAt) >= 15*time.Minute:
+		return "stale"
+	case item.Incomplete:
+		return "partial"
+	default:
+		return "current"
 	}
 }
 
@@ -333,81 +377,6 @@ func containsEnvironment(environments []Environment, id uuid.UUID) bool {
 		}
 	}
 	return false
-}
-
-func filterEnvironmentSnapshot(view Snapshot, scope *censusScope) Snapshot {
-	if scope == nil {
-		return view
-	}
-	wholeServers := make(map[uuid.UUID]struct{}, len(scope.Servers))
-	visibleServers := make(map[uuid.UUID]struct{}, len(scope.Servers)+len(scope.Zones))
-	for _, id := range scope.Servers {
-		wholeServers[id] = struct{}{}
-		visibleServers[id] = struct{}{}
-	}
-	zones := make(map[authz.ZoneTarget]struct{}, len(scope.Zones))
-	for _, target := range scope.Zones {
-		zones[target] = struct{}{}
-		visibleServers[target.ServerID] = struct{}{}
-	}
-	zoneVisible := func(serverID uuid.UUID, zoneID string) bool {
-		if _, ok := wholeServers[serverID]; ok {
-			return true
-		}
-		_, ok := zones[authz.ZoneTarget{ServerID: serverID, ZoneID: zoneID}]
-		return ok
-	}
-	auditVisible := func(serverID uuid.UUID, zoneID string) bool {
-		if serverID == uuid.Nil {
-			return false
-		}
-		if _, ok := wholeServers[serverID]; ok {
-			return true
-		}
-		if zoneID == "" {
-			return false
-		}
-		_, ok := zones[authz.ZoneTarget{ServerID: serverID, ZoneID: zoneID}]
-		return ok
-	}
-
-	filtered := Snapshot{
-		CollectedAt:  view.CollectedAt,
-		Duration:     view.Duration,
-		Environments: view.Environments,
-		Servers:      make([]Server, 0, len(view.Servers)),
-		Zones:        make([]Zone, 0, len(view.Zones)),
-		Records:      make([]RecordCount, 0, len(view.Records)),
-		AuditDays:    make([]AuditDayCount, 0, len(view.AuditDays)),
-	}
-	zoneIncompleteByServer := make(map[uuid.UUID]bool)
-	for _, item := range view.Zones {
-		if zoneVisible(item.ServerID, item.ZoneID) {
-			filtered.Zones = append(filtered.Zones, item)
-			if item.RecordsIncomplete {
-				zoneIncompleteByServer[item.ServerID] = true
-			}
-		}
-	}
-	for _, item := range view.Servers {
-		if _, ok := visibleServers[item.ID]; ok {
-			if _, whole := wholeServers[item.ID]; !whole && item.ZonesRead {
-				item.Incomplete = zoneIncompleteByServer[item.ID]
-			}
-			filtered.Servers = append(filtered.Servers, item)
-		}
-	}
-	for _, item := range view.Records {
-		if zoneVisible(item.ServerID, item.ZoneID) {
-			filtered.Records = append(filtered.Records, item)
-		}
-	}
-	for _, item := range view.AuditDays {
-		if auditVisible(item.ServerID, item.ZoneID) {
-			filtered.AuditDays = append(filtered.AuditDays, item)
-		}
-	}
-	return filtered
 }
 
 func sortedBuckets(counts map[string]int64) []BucketCount {
@@ -440,9 +409,17 @@ func normalizeRecordType(typ string) string {
 	return strings.ToUpper(trimmed)
 }
 
-func buildAuditActivity(collectedAt time.Time, counts []AuditDayCount) []AuditDaySummary {
-	byDay := make(map[string]AuditDaySummary, len(counts))
-	for _, item := range counts {
+func summarizeAudit(view Snapshot, environmentID uuid.UUID, scope *censusScope) ([]AuditDaySummary, []BucketCount) {
+	endDay := view.AsOf.UTC().Truncate(24 * time.Hour)
+	startKey := endDay.AddDate(0, 0, -(AuditWindowDays - 1)).Format(time.DateOnly)
+	endKey := endDay.Format(time.DateOnly)
+	byDay := make(map[string]AuditDaySummary, AuditWindowDays)
+	byResource := make(map[string]int64)
+	for _, item := range view.AuditDays {
+		if item.EnvironmentID != environmentID || !scope.allows(item.ServerID, item.ZoneID) ||
+			item.Count <= 0 || item.Day < startKey || item.Day > endKey {
+			continue
+		}
 		entry := byDay[item.Day]
 		switch item.Status {
 		case "succeeded":
@@ -451,46 +428,22 @@ func buildAuditActivity(collectedAt time.Time, counts []AuditDayCount) []AuditDa
 			entry.Failed += item.Count
 		case "started":
 			entry.Started += item.Count
+		default:
+			continue
 		}
 		byDay[item.Day] = entry
+		byResource[normalizeAuditResourceKey(item.ResourceType)] += item.Count
 	}
-	endDay := collectedAt.UTC().Truncate(24 * time.Hour)
 	days := make([]AuditDaySummary, 0, AuditWindowDays)
 	for offset := AuditWindowDays - 1; offset >= 0; offset-- {
 		day := endDay.AddDate(0, 0, -offset)
-		key := day.Format("2006-01-02")
+		key := day.Format(time.DateOnly)
 		entry := byDay[key]
 		entry.Day = day
 		entry.Total = entry.Succeeded + entry.Failed + entry.Started
 		days = append(days, entry)
 	}
-	return days
-}
-
-func buildAuditByResource(collectedAt time.Time, counts []AuditDayCount) []BucketCount {
-	endDay := collectedAt.UTC().Truncate(24 * time.Hour)
-	startKey := endDay.AddDate(0, 0, -(AuditWindowDays - 1)).Format("2006-01-02")
-	endKey := endDay.Format("2006-01-02")
-
-	byResource := make(map[string]int64)
-	for _, item := range counts {
-		if item.Count <= 0 || item.Day < startKey || item.Day > endKey {
-			continue
-		}
-		switch item.Status {
-		case "succeeded", "failed", "started":
-			byResource[normalizeAuditResourceKey(item.ResourceType)] += item.Count
-		}
-	}
-
-	out := make([]BucketCount, 0, len(byResource))
-	for key, count := range byResource {
-		out = append(out, BucketCount{Key: key, Count: count})
-	}
-	slices.SortFunc(out, func(a, b BucketCount) int {
-		return cmp.Or(cmp.Compare(b.Count, a.Count), cmp.Compare(a.Key, b.Key))
-	})
-	return out
+	return days, sortedBuckets(byResource)
 }
 
 func normalizeAuditResourceKey(resourceType string) string {

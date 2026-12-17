@@ -22,6 +22,7 @@ import (
 	"github.com/izenadns/izena/internal/audit"
 	"github.com/izenadns/izena/internal/auth/session"
 	"github.com/izenadns/izena/internal/authz"
+	"github.com/izenadns/izena/internal/census"
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/db/connection"
@@ -36,7 +37,23 @@ import (
 	"github.com/jackc/pgx/v5/stdlib"
 )
 
+type fixtureAccess struct {
+	browserMutationLocker
+	before func(context.Context) error
+}
+
+func (a *fixtureAccess) WithDNSAccess(ctx context.Context, actor authz.Principal, check func(context.Context) error) error {
+	if a.before != nil {
+		if err := a.before(ctx); err != nil {
+			return err
+		}
+	}
+	return a.browserMutationLocker.WithDNSAccess(ctx, actor, check)
+}
+
 type environmentHTTPFixture struct {
+	dnsAccess          *fixtureAccess
+	reports            *census.Reports
 	ctx                context.Context
 	adminContext       context.Context
 	pool               *db.Pool
@@ -156,7 +173,8 @@ func newEnvironmentHTTPFixture(t *testing.T, providers ...connector.Provider) *e
 	if err != nil {
 		t.Fatal(err)
 	}
-	serverService, err := server.NewService(pool, requestAuthorizer, authorization, mutationLocker, masterKey, registry)
+	dnsAccess := &fixtureAccess{browserMutationLocker: mutationLocker}
+	serverService, err := server.NewService(pool, requestAuthorizer, authorization, dnsAccess, masterKey, registry)
 	if err != nil {
 		t.Fatalf("server.NewService() error = %v", err)
 	}
@@ -181,14 +199,15 @@ func newEnvironmentHTTPFixture(t *testing.T, providers ...connector.Provider) *e
 		t.Fatalf("audit.NewService() error = %v", err)
 	}
 	zoneService, err := dns.NewService(serverService, dns.Options{
+		Dispatches:       pool,
 		Audit:            auditService.Writer(),
 		ZoneGrantCleaner: authorization,
-		Locker:           mutationLocker,
 	})
 	if err != nil {
 		t.Fatalf("dns.NewService() error = %v", err)
 	}
-	accessService, err := access.NewService(requestAuthorizer, authorization, pool, mutationLocker, serverService)
+	reports := census.NewReports(pool, masterKey, true)
+	accessService, err := access.NewService(requestAuthorizer, authorization, pool, mutationLocker, serverService, reports)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +225,7 @@ func newEnvironmentHTTPFixture(t *testing.T, providers ...connector.Provider) *e
 		Groups:       groupService,
 		Authorizer:   requestAuthorizer,
 	}
-	fixture := &environmentHTTPFixture{httpServer: newHTTPServer(&config.Config{PublicURL: "http://izena.test"}, ctx, dependencies)}
+	fixture := &environmentHTTPFixture{dnsAccess: dnsAccess, reports: reports, httpServer: newHTTPServer(&config.Config{PublicURL: "http://izena.test", HTTP: config.HTTPConfig{WriteTimeout: time.Minute}}, ctx, dependencies)}
 	doAs := func(principal authz.Principal, method, path, body string) *httptest.ResponseRecorder {
 		t.Helper()
 		request := httptest.NewRequestWithContext(ctx, method, "http://izena.test"+path, strings.NewReader(body))
@@ -261,4 +280,8 @@ func newEnvironmentHTTPFixture(t *testing.T, providers ...connector.Provider) *e
 	fixture.dependencies = dependencies
 	fixture.do, fixture.doAs, fixture.assertAuditEvent = do, doAs, assertAuditEvent
 	return fixture
+}
+
+func (f *environmentHTTPFixture) serve() {
+	f.httpServer = newHTTPServer(&config.Config{PublicURL: "http://izena.test", HTTP: config.HTTPConfig{WriteTimeout: time.Minute}}, f.ctx, f.dependencies)
 }

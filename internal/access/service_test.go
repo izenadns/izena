@@ -176,10 +176,7 @@ type accessTestZoneCatalog struct {
 	check func(context.Context) (bool, error)
 }
 
-func (c accessTestZoneCatalog) ValidateZoneTargets(ctx context.Context, _ uuid.UUID, targets []authz.ZoneTarget, authorize func(context.Context) error) (func(context.Context) (bool, error), error) {
-	if err := authorize(ctx); err != nil {
-		return nil, err
-	}
+func (c accessTestZoneCatalog) ValidateZoneTargets(_ context.Context, _ authz.Principal, _ authz.Relation, _ uuid.UUID, targets []authz.ZoneTarget) (func(context.Context) (bool, error), error) {
 	if c.err != nil {
 		return nil, c.err
 	}
@@ -199,7 +196,7 @@ func TestDeleteOwnerRequiresEnvironmentDeletePermission(t *testing.T) {
 	relationships := accessTestRelationships{grants: []authz.Relationship{{
 		Principal: authz.ServiceAccount(accountID), Relation: authz.RelationOwner, Resource: authz.Environment(environmentID),
 	}}}
-	service, err := NewService(accessTestAuthorizer{denyDelete: true}, relationships, accessTestDirectoryWithAccount(accountID), accessTestLocker{}, accessTestZoneCatalog{})
+	service, err := NewService(accessTestAuthorizer{denyDelete: true}, relationships, accessTestDirectoryWithAccount(accountID), accessTestLocker{}, accessTestZoneCatalog{}, nil)
 	if err != nil {
 		t.Fatalf("NewService() error = %v", err)
 	}
@@ -231,7 +228,7 @@ func TestUpdateEmptyOwnerGroupRequiresOwnerAuthority(t *testing.T) {
 		Principal: authz.Group(groupID), Relation: authz.RelationOwner, Resource: authz.Environment(environmentID),
 	}}}
 	directory := &accessTestDirectory{groups: map[uuid.UUID]db.GroupRecord{groupID: {ID: groupID, Name: "empty"}}}
-	service, err := NewService(accessTestAuthorizer{denyDelete: true}, relationships, directory, accessTestLocker{}, accessTestZoneCatalog{})
+	service, err := NewService(accessTestAuthorizer{denyDelete: true}, relationships, directory, accessTestLocker{}, accessTestZoneCatalog{}, nil)
 	if err != nil {
 		t.Fatalf("NewService() error = %v", err)
 	}
@@ -259,7 +256,7 @@ func TestListIdentitiesReadsBoundedDirectoryPageAfterAuthorization(t *testing.T)
 		rows:  []db.GrantIdentityRecord{{ID: identityID, Kind: "user", Name: "Admin", Email: "admin@example.test", Active: true}},
 		total: 1201,
 	}
-	service, err := NewService(accessTestAuthorizer{}, accessTestRelationships{}, directory, accessTestLocker{}, accessTestZoneCatalog{})
+	service, err := NewService(accessTestAuthorizer{}, accessTestRelationships{}, directory, accessTestLocker{}, accessTestZoneCatalog{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -306,6 +303,18 @@ func (r failingPrincipalZoneGrantListing) ReadEnvironmentGrants(context.Context,
 	return nil, r.err
 }
 
+type grantRefreshes struct {
+	calls       int
+	environment uuid.UUID
+	targets     []authz.ZoneTarget
+}
+
+func (g *grantRefreshes) InvalidateUntrackedZones(_ context.Context, environment uuid.UUID, targets []authz.ZoneTarget) {
+	g.calls++
+	g.environment = environment
+	g.targets = targets
+}
+
 func TestScopeReplacementFailurePreservesExistingGrant(t *testing.T) {
 	for _, scope := range []Scope{ScopeAllZones, ScopeSelectedZones} {
 		t.Run(string(scope), func(t *testing.T) {
@@ -323,13 +332,17 @@ func TestScopeReplacementFailurePreservesExistingGrant(t *testing.T) {
 				relationships.zones = []authz.Relationship{original}
 			}
 			unavailable := errors.New("authorization write unavailable")
-			service, err := NewService(accessTestAuthorizer{}, failingScopeReplacement{relationships, unavailable}, accessTestDirectoryWithAccount(accountID).withServer(environmentID, target.ServerID), accessTestLocker{}, accessTestZoneCatalog{ids: []authz.ZoneTarget{target}})
+			var refresh grantRefreshes
+			service, err := NewService(accessTestAuthorizer{}, failingScopeReplacement{relationships, unavailable}, accessTestDirectoryWithAccount(accountID).withServer(environmentID, target.ServerID), accessTestLocker{}, accessTestZoneCatalog{ids: []authz.ZoneTarget{target}}, &refresh)
 			if err != nil {
 				t.Fatal(err)
 			}
 			_, err = service.ChangeGrant(t.Context(), authz.User(uuid.New()), environmentID, principal, new(authz.RelationViewer), new(authz.RelationViewer), scope, targets)
 			if !errors.Is(err, unavailable) {
 				t.Fatalf("replacement error = %v, want unavailable", err)
+			}
+			if refresh.calls != 0 {
+				t.Fatal("failed grant triggered an inventory refresh")
 			}
 			if scope == ScopeSelectedZones {
 				if !slices.Equal(relationships.memberships, []authz.Relationship{original}) || len(relationships.zones) != 0 {
@@ -348,7 +361,7 @@ func TestDeleteRoleDoesNotRevokeGrantWhenScopeReadFails(t *testing.T) {
 	original := authz.Relationship{Principal: principal, Relation: authz.RelationViewer, Resource: authz.Environment(environmentID)}
 	relationships := &scopedAccessRelationships{memberships: []authz.Relationship{original}}
 	unavailable := errors.New("authorization read unavailable")
-	service, err := NewService(accessTestAuthorizer{}, failingPrincipalZoneGrantListing{relationships, unavailable}, accessTestDirectoryWithAccount(accountID), accessTestLocker{}, accessTestZoneCatalog{})
+	service, err := NewService(accessTestAuthorizer{}, failingPrincipalZoneGrantListing{relationships, unavailable}, accessTestDirectoryWithAccount(accountID), accessTestLocker{}, accessTestZoneCatalog{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -465,7 +478,7 @@ func TestGrantMutationsDoNotReadOtherPrincipalsZoneGrants(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			service, err := NewService(accessTestAuthorizer{}, relationships, accessTestDirectoryWithAccount(accountID).withServer(environmentID, target.ServerID), accessTestLocker{}, accessTestZoneCatalog{ids: []authz.ZoneTarget{target}})
+			service, err := NewService(accessTestAuthorizer{}, relationships, accessTestDirectoryWithAccount(accountID).withServer(environmentID, target.ServerID), accessTestLocker{}, accessTestZoneCatalog{ids: []authz.ZoneTarget{target}}, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -501,7 +514,7 @@ func TestCreateGrantChecksEnvironmentAfterAuthorizationAndInsideLock(t *testing.
 	relationships := &scopedAccessRelationships{}
 	store := &accessTestDirectory{}
 	locker := accessTestLocker{before: func() { store.environmentErr = db.ErrEnvironmentNotFound }}
-	service, err := NewService(accessTestAuthorizer{deny: true}, relationships, store, locker, accessTestZoneCatalog{})
+	service, err := NewService(accessTestAuthorizer{deny: true}, relationships, store, locker, accessTestZoneCatalog{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -535,7 +548,7 @@ func TestListResolvesEachPrincipalOnceAcrossGrantScopes(t *testing.T) {
 	store := accessTestDirectoryWithAccount(sharedID).withServer(environmentID, serverID)
 	store.accounts[sharedID] = db.ServiceAccountRecord{ID: sharedID, Name: "bot", Status: "disabled"}
 	store.groups = map[uuid.UUID]db.GroupRecord{sharedID: {Name: "team"}}
-	service, err := NewService(accessTestAuthorizer{}, relationships, store, accessTestLocker{}, accessTestZoneCatalog{})
+	service, err := NewService(accessTestAuthorizer{}, relationships, store, accessTestLocker{}, accessTestZoneCatalog{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -570,7 +583,7 @@ func TestCreateAllZonesConflictsWithExistingSelectedRole(t *testing.T) {
 		Principal: principal, Relation: authz.RelationOperator,
 		Resource: authz.Zone(environmentID, authz.ZoneTarget{ServerID: uuid.MustParse("11111111-1111-4111-8111-111111111111"), ZoneID: "example.org."}),
 	}}}
-	service, err := NewService(accessTestAuthorizer{}, relationships, accessTestDirectoryWithAccount(accountID).withServer(environmentID, relationships.zones[0].Resource.ServerID), accessTestLocker{}, accessTestZoneCatalog{})
+	service, err := NewService(accessTestAuthorizer{}, relationships, accessTestDirectoryWithAccount(accountID).withServer(environmentID, relationships.zones[0].Resource.ServerID), accessTestLocker{}, accessTestZoneCatalog{}, nil)
 	if err != nil {
 		t.Fatalf("NewService() error = %v", err)
 	}
@@ -585,7 +598,7 @@ func TestCreateAllZonesConflictsWithExistingSelectedRole(t *testing.T) {
 func TestCreateScopedRejectsZoneThatIsNotLive(t *testing.T) {
 	environmentID, accountID := uuid.New(), uuid.New()
 	relationships := &scopedAccessRelationships{}
-	service, err := NewService(accessTestAuthorizer{}, relationships, accessTestDirectoryWithAccount(accountID), accessTestLocker{}, accessTestZoneCatalog{ids: []authz.ZoneTarget{{ServerID: uuid.MustParse("11111111-1111-4111-8111-111111111111"), ZoneID: "live.example."}}})
+	service, err := NewService(accessTestAuthorizer{}, relationships, accessTestDirectoryWithAccount(accountID), accessTestLocker{}, accessTestZoneCatalog{ids: []authz.ZoneTarget{{ServerID: uuid.MustParse("11111111-1111-4111-8111-111111111111"), ZoneID: "live.example."}}}, nil)
 	if err != nil {
 		t.Fatalf("NewService() error = %v", err)
 	}
@@ -602,7 +615,8 @@ func TestCreateScopedValidatesServerAndZoneTogether(t *testing.T) {
 	environmentID, accountID, firstServer, secondServer := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	relationships := &scopedAccessRelationships{}
 	live := authz.ZoneTarget{ServerID: firstServer, ZoneID: "opaque/zone?one"}
-	service, err := NewService(accessTestAuthorizer{}, relationships, accessTestDirectoryWithAccount(accountID), accessTestLocker{}, accessTestZoneCatalog{ids: []authz.ZoneTarget{live}})
+	var refresh grantRefreshes
+	service, err := NewService(accessTestAuthorizer{}, relationships, accessTestDirectoryWithAccount(accountID), accessTestLocker{}, accessTestZoneCatalog{ids: []authz.ZoneTarget{live}}, &refresh)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -615,6 +629,9 @@ func TestCreateScopedValidatesServerAndZoneTogether(t *testing.T) {
 	if err != nil || len(grant.ZoneTargets) != 1 || grant.ZoneTargets[0] != live {
 		t.Fatalf("live pair not preserved: %+v, %v", grant, err)
 	}
+	if refresh.calls != 1 || refresh.environment != environmentID || !slices.Equal(refresh.targets, grant.ZoneTargets) {
+		t.Fatal("expected a refresh only for the granted target")
+	}
 }
 
 func TestCreateScopedRejectsTargetsChangedDuringValidation(t *testing.T) {
@@ -622,7 +639,7 @@ func TestCreateScopedRejectsTargetsChangedDuringValidation(t *testing.T) {
 	target := authz.ZoneTarget{ServerID: uuid.New(), ZoneID: "live.example."}
 	relationships := &scopedAccessRelationships{}
 	catalog := accessTestZoneCatalog{ids: []authz.ZoneTarget{target}, check: func(context.Context) (bool, error) { return false, nil }}
-	service, err := NewService(accessTestAuthorizer{}, relationships, accessTestDirectoryWithAccount(accountID), accessTestLocker{}, catalog)
+	service, err := NewService(accessTestAuthorizer{}, relationships, accessTestDirectoryWithAccount(accountID), accessTestLocker{}, catalog, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -640,7 +657,7 @@ func TestUpdateRoleScopedTargetsOneGrantWhenPrincipalHasMultipleRoles(t *testing
 		zones:       []authz.Relationship{{Principal: principal, Relation: authz.RelationOperator, Resource: authz.Zone(environmentID, authz.ZoneTarget{ServerID: uuid.MustParse("11111111-1111-4111-8111-111111111111"), ZoneID: "one.example."})}},
 	}
 	store := accessTestDirectoryWithAccount(accountID)
-	service, err := NewService(accessTestAuthorizer{}, relationships, store, accessTestLocker{}, accessTestZoneCatalog{ids: []authz.ZoneTarget{{ServerID: uuid.MustParse("11111111-1111-4111-8111-111111111111"), ZoneID: "two.example."}}})
+	service, err := NewService(accessTestAuthorizer{}, relationships, store, accessTestLocker{}, accessTestZoneCatalog{ids: []authz.ZoneTarget{{ServerID: uuid.MustParse("11111111-1111-4111-8111-111111111111"), ZoneID: "two.example."}}}, nil)
 	if err != nil {
 		t.Fatalf("NewService() error = %v", err)
 	}
@@ -668,7 +685,7 @@ func TestUpdateRoleScopedConvertsSelectedGrantToAllZones(t *testing.T) {
 	relationships := &scopedAccessRelationships{
 		zones: []authz.Relationship{{Principal: principal, Relation: authz.RelationViewer, Resource: authz.Zone(environmentID, authz.ZoneTarget{ServerID: uuid.MustParse("11111111-1111-4111-8111-111111111111"), ZoneID: "example.org."})}},
 	}
-	service, err := NewService(accessTestAuthorizer{}, relationships, accessTestDirectoryWithAccount(accountID).withServer(environmentID, relationships.zones[0].Resource.ServerID), accessTestLocker{}, accessTestZoneCatalog{})
+	service, err := NewService(accessTestAuthorizer{}, relationships, accessTestDirectoryWithAccount(accountID).withServer(environmentID, relationships.zones[0].Resource.ServerID), accessTestLocker{}, accessTestZoneCatalog{}, nil)
 	if err != nil {
 		t.Fatalf("NewService() error = %v", err)
 	}
@@ -705,7 +722,7 @@ func TestGrantMutationsRecheckActorAfterWaitingForLock(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				service, err := NewService(authorizer, relationships, &accessTestDirectory{}, locker, accessTestZoneCatalog{})
+				service, err := NewService(authorizer, relationships, &accessTestDirectory{}, locker, accessTestZoneCatalog{}, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -748,7 +765,7 @@ func TestGrantMutationsRejectInvalidRoleOrScope(t *testing.T) {
 					original = []authz.Relationship{{Principal: principal, Relation: authz.RelationViewer, Resource: authz.Zone(environmentID, target)}}
 				}
 				relationships := &scopedAccessRelationships{zones: slices.Clone(original)}
-				service, err := NewService(accessTestAuthorizer{}, relationships, accessTestDirectoryWithAccount(accountID), accessTestLocker{}, accessTestZoneCatalog{})
+				service, err := NewService(accessTestAuthorizer{}, relationships, accessTestDirectoryWithAccount(accountID), accessTestLocker{}, accessTestZoneCatalog{}, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -785,7 +802,7 @@ func TestGrantMutationsReadTargetIdentityOnce(t *testing.T) {
 					if operation == "update" || operation == "delete" {
 						relationships.memberships = []authz.Relationship{{Principal: principal, Relation: authz.RelationViewer, Resource: authz.Environment(environmentID)}}
 					}
-					service, err := NewService(accessTestAuthorizer{}, relationships, directory, accessTestLocker{}, accessTestZoneCatalog{})
+					service, err := NewService(accessTestAuthorizer{}, relationships, directory, accessTestLocker{}, accessTestZoneCatalog{}, nil)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -818,7 +835,7 @@ func TestGrantMutationsReadTargetIdentityOnce(t *testing.T) {
 
 func TestGrantableIdentitySearchRejectsInvalidFilters(t *testing.T) {
 	directory := &accessTestDirectory{}
-	service, err := NewService(accessTestAuthorizer{}, accessTestRelationships{}, directory, accessTestLocker{}, accessTestZoneCatalog{})
+	service, err := NewService(accessTestAuthorizer{}, accessTestRelationships{}, directory, accessTestLocker{}, accessTestZoneCatalog{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

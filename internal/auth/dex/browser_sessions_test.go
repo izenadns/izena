@@ -95,7 +95,7 @@ func TestNativeBrowserSessionLimits(t *testing.T) {
 			if !ok {
 				t.Fatal("missing native session proof")
 			}
-			issuer := &Runtime{}
+			issuer := &Runtime{application: memoryLocker{}}
 			issuer.active.Store(&runningIssuer{sessionManager: manager})
 			expectedIdle := start.Add(time.Minute)
 			now = start.Add(20 * time.Second)
@@ -116,14 +116,14 @@ func TestNativeBrowserSessionLimits(t *testing.T) {
 					t.Fatalf("unexpected native deadline after %v: %+v (%v)", elapsed, current, err)
 				}
 			}
-			now = start.Add(scenario.expires - time.Nanosecond)
-			if _, err := issuer.CurrentSession(ctx, cookie.Value, func(string) (bool, error) {
-				now = start.Add(scenario.expires)
-				return false, nil
-			}); !errors.Is(err, session.ErrSessionExpired) {
-				t.Fatal("binding lookup crossed a native expiry deadline", err)
-			}
 			for _, activity := range []bool{true, false} {
+				now = start.Add(scenario.expires - time.Nanosecond)
+				if _, err := issuer.CurrentSession(ctx, cookie.Value, func(string) (bool, error) {
+					now = start.Add(scenario.expires)
+					return activity, nil
+				}); !errors.Is(err, session.ErrSessionExpired) {
+					t.Fatalf("session expired during validation with activity=%t: %v", activity, err)
+				}
 				if _, err := issuer.CurrentSession(ctx, cookie.Value, func(string) (bool, error) { return activity, nil }); !errors.Is(err, session.ErrSessionExpired) {
 					t.Fatalf("expiry was bypassed with activity=%t: %v", activity, err)
 				}

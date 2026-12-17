@@ -82,6 +82,7 @@ async function telemetryFixture(page: Page, zoneCount: number, total = 1) {
       const unknown = zones.length - signed - unsigned
       return route.fulfill({
         json: {
+          refresh_pending: false,
           collected_at: '2026-01-01T00:00:00Z',
           servers: [
             {
@@ -336,6 +337,7 @@ test('overview reads census without live server fan-out and keeps incomplete tot
   await page.route(`**/api/v1/environments/${environmentId}/census`, (route) =>
     route.fulfill({
       json: {
+        refresh_pending: false,
         collected_at: '2026-01-01T00:00:00Z',
         servers: Array.from({ length: 1000 }, (_, index) => ({
           id: `22222222-2222-4222-8222-${String(index).padStart(12, '0')}`,
@@ -406,6 +408,7 @@ test('unknown signing metadata remains unknown rather than unsigned or zero cove
   await page.route(`**/api/v1/environments/${environmentId}/census`, (route) =>
     route.fulfill({
       json: {
+        refresh_pending: false,
         collected_at: '2026-01-01T00:00:00Z',
         servers: [
           {
@@ -586,4 +589,47 @@ test('explicit connection recheck restores failed workbench visibility without w
   expect(
     requests.filter((path) => /\/servers\/[^/]+\/zones$/.test(path)).length,
   ).toBeGreaterThan(0)
+})
+
+test('overview distinguishes pending inventory from an empty or unavailable connection', async ({
+  page,
+}) => {
+  await telemetryFixture(page, 1)
+  await page.route(`**/api/v1/environments/${environmentId}/census`, (route) =>
+    route.fulfill({
+      json: {
+        refresh_pending: true,
+        collected_at: null,
+        servers: [
+          {
+            id: serverId,
+            name: 'Primary',
+            provider: 'powerdns-authoritative',
+            test_status: 'passed',
+            inventory_state: 'pending',
+            zones_read: false,
+            incomplete: true,
+          },
+        ],
+        zones: {
+          complete: false,
+          dnssec: { signed: 0, unsigned: 0, unknown: 0 },
+          by_provider: [],
+          by_kind: [],
+        },
+        records: { complete: false, models: [], by_type: [] },
+        audit_activity: [],
+        audit_by_resource: [{ key: 'zones', count: 3 }],
+      },
+    }),
+  )
+  await page.goto(`/environments/${environmentId}`)
+  await expect(
+    page.getByText('Inventory pending', { exact: true }),
+  ).toBeVisible()
+  await expect(page.getByText('Zone list unavailable')).toHaveCount(0)
+  await expect(page.getByText('No zones configured.')).toHaveCount(0)
+  await expect(
+    page.getByRole('link', { name: 'Configure server', exact: true }),
+  ).toHaveCount(0)
 })

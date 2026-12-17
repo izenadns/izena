@@ -6,22 +6,22 @@ import {
 } from '@/components/forms/form-sheet'
 import { SheetFooter } from '@/components/ui/sheet'
 import { MutationErrorAlert } from '@/components/feedback/mutation-error-alert'
+import { dnsMutationError } from '../mutation-error'
+import { useDnsFormSubmission } from '../hooks/use-dns-form-submission'
 import { useAppForm } from '@/components/forms/use-app-form'
 import { Button } from '@/components/ui/button'
 import {
-  getGetZoneSettingsQueryKey,
-  useGetZoneSettings,
-  usePatchZoneSettings,
   type RecordOptionValue,
   type ZoneSettingField,
 } from '@/lib/api/openapi.gen'
 import { useStore } from '@tanstack/react-form'
-import { useQueryClient } from '@tanstack/react-query'
-import { invalidateZones } from '../queries'
+import type { Server } from '@/features/servers/api'
+import { DnsChangeNotice } from './dns-change-notice'
+import { usePatchZoneSettings, useZoneSettings } from '../queries'
 
 export type ZoneConfigurationTarget = {
   environmentId: string
-  serverId: string
+  server: Server
   zoneId: string
   zoneName: string
   fields: ZoneSettingField[]
@@ -30,15 +30,19 @@ export type ZoneConfigurationTarget = {
 
 export function ZoneConfigurationSheet({
   environmentId,
-  serverId,
+  server,
+  inventoryChanged,
   zoneId,
   zoneName,
   fields,
   canManage,
   onClose,
-}: ZoneConfigurationTarget & { onClose: () => void }) {
-  const queryClient = useQueryClient()
-  const settings = useGetZoneSettings(environmentId, serverId, zoneId)
+}: ZoneConfigurationTarget & {
+  onClose: () => void
+  inventoryChanged: boolean
+}) {
+  const settings = useZoneSettings(environmentId, server, zoneId)
+  const submit = useDnsFormSubmission()
   const mutation = usePatchZoneSettings()
   const form = useAppForm({
     defaultValues: { changes: {} as Record<string, RecordOptionValue | null> },
@@ -53,22 +57,16 @@ export function ZoneConfigurationSheet({
         else if (change) set[field.key] = change
       }
       if (Object.keys(set).length === 0 && reset.length === 0) return
-      try {
-        const current = await mutation.mutateAsync({
-          environmentId,
-          serverId,
-          zoneId,
-          data: { set, reset },
-        })
-        queryClient.setQueryData(
-          getGetZoneSettingsQueryKey(environmentId, serverId, zoneId),
-          current,
-        )
-        await invalidateZones(queryClient, environmentId, serverId, zoneId)
-        onClose()
-      } catch {
-        // The draft stays open with the mutation's error.
-      }
+      await submit(
+        () =>
+          mutation.mutateAsync({
+            environmentId,
+            serverId: server.id,
+            zoneId,
+            data: { set, reset },
+          }),
+        onClose,
+      )
     },
   })
   const changes = useStore(form.store, (state) => state.values.changes)
@@ -88,14 +86,17 @@ export function ZoneConfigurationSheet({
       error={
         <MutationErrorAlert
           failed={mutation.isError}
-          error={mutation.error}
-          title="Zone settings could not be saved"
-          fallback="The connector could not save the settings."
+          error={undefined}
+          title="Zone settings error"
+          fallback={dnsMutationError(mutation.error)}
         />
       }
     >
       <FormSheetForm onSubmit={() => form.handleSubmit()}>
         <FormSheetBody>
+          {inventoryChanged && Object.keys(changes).length > 0 && (
+            <DnsChangeNotice />
+          )}
           {settings.isPending ? (
             <p className="secondary-note" role="status">
               Reading settings…

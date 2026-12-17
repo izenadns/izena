@@ -72,8 +72,12 @@ func dispatch(request abi.Request) abi.Result {
 			return abi.Result{Error: abi.EncodeFailure(connector.ErrValidation)}
 		}
 		query = url.Values{"cursor": {input.Cursor}}
-	case abi.GetZoneMetadata, abi.CheckZoneExists:
+	case abi.GetZone:
+		query = url.Values{"id": {request.ZoneID}}
+	case abi.GetZoneMetadata, abi.CheckZoneExists, abi.GetDNSSEC:
 		parts = append(parts, request.ZoneID)
+	case abi.SetDNSSEC:
+		method, parts, body = "PUT", append(parts, request.ZoneID), request.Input
 	case abi.DeleteZone:
 		method, parts = "DELETE", append(parts, request.ZoneID)
 	case abi.CreateZone, abi.CreateRecord:

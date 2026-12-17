@@ -200,6 +200,33 @@ func (e EnvironmentCensusRecordsModels) Valid() bool {
 	}
 }
 
+// Defines values for EnvironmentCensusServerInventoryState.
+const (
+	Current     EnvironmentCensusServerInventoryState = "current"
+	Partial     EnvironmentCensusServerInventoryState = "partial"
+	Pending     EnvironmentCensusServerInventoryState = "pending"
+	Stale       EnvironmentCensusServerInventoryState = "stale"
+	Unavailable EnvironmentCensusServerInventoryState = "unavailable"
+)
+
+// Valid indicates whether the value is a known member of the EnvironmentCensusServerInventoryState enum.
+func (e EnvironmentCensusServerInventoryState) Valid() bool {
+	switch e {
+	case Current:
+		return true
+	case Partial:
+		return true
+	case Pending:
+		return true
+	case Stale:
+		return true
+	case Unavailable:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for EnvironmentCensusServerRecordModel.
 const (
 	EnvironmentCensusServerRecordModelRecords EnvironmentCensusServerRecordModel = "records"
@@ -1042,17 +1069,20 @@ type Environment struct {
 
 // EnvironmentCensus defines model for EnvironmentCensus.
 type EnvironmentCensus struct {
-	// AuditActivity Contiguous 20-day UTC administrative write counts (excluding connection health checks) ending on the collection day, or empty before the first census pass.
+	// AuditActivity Contiguous 20-day UTC administrative write counts excluding connection health checks and ending on the day of this request.
 	AuditActivity []EnvironmentCensusAuditDay `json:"audit_activity"`
 
-	// AuditByResource 20-day UTC administrative write counts (excluding connection health checks) grouped by target resource category, or empty before the first census pass.
+	// AuditByResource 20-day UTC administrative write counts excluding connection health checks, grouped by target resource category.
 	AuditByResource []EnvironmentCensusCount `json:"audit_by_resource"`
 
-	// CollectedAt Timestamp of the completed census pass that observed this environment. Absent or null until a census pass includes this environment.
-	CollectedAt *time.Time                `json:"collected_at,omitempty"`
-	Records     EnvironmentCensusRecords  `json:"records"`
-	Servers     []EnvironmentCensusServer `json:"servers"`
-	Zones       EnvironmentCensusZones    `json:"zones"`
+	// CollectedAt Start of the oldest visible contributing inventory read, or null when there are no eligible observations.
+	CollectedAt *time.Time               `json:"collected_at,omitempty"`
+	Records     EnvironmentCensusRecords `json:"records"`
+
+	// RefreshPending A visible connection is waiting for its initial or invalidated inventory.
+	RefreshPending bool                      `json:"refresh_pending"`
+	Servers        []EnvironmentCensusServer `json:"servers"`
+	Zones          EnvironmentCensusZones    `json:"zones"`
 }
 
 // EnvironmentCensusAuditDay defines model for EnvironmentCensusAuditDay.
@@ -1098,17 +1128,29 @@ type EnvironmentCensusRecordsModels string
 type EnvironmentCensusServer struct {
 	Id         openapi_types.UUID `json:"id"`
 	Incomplete bool               `json:"incomplete"`
-	Name       string             `json:"name"`
-	Provider   string             `json:"provider"`
+
+	// InventoryState Coverage of the visible inventory. Stale reports can also be incomplete.
+	InventoryState *EnvironmentCensusServerInventoryState `json:"inventory_state,omitempty"`
+	Name           string                                 `json:"name"`
+
+	// ObservedAt Start of this inventory read, or null if no eligible report exists.
+	ObservedAt *time.Time `json:"observed_at,omitempty"`
+	Provider   string     `json:"provider"`
 
 	// RecordCount DNS record count across readable zones on this server (stored entries plus deduplicated connector-published values), expanding RRsets into individual record values.
 	RecordCount *int64                              `json:"record_count,omitempty"`
 	RecordModel *EnvironmentCensusServerRecordModel `json:"record_model,omitempty"`
-	TestCode    *string                             `json:"test_code,omitempty"`
-	TestStatus  EnvironmentCensusServerTestStatus   `json:"test_status"`
-	ZoneCount   *int64                              `json:"zone_count,omitempty"`
-	ZonesRead   bool                                `json:"zones_read"`
+
+	// RefreshFailed The latest refresh failed and an earlier eligible observation is still shown.
+	RefreshFailed *bool                             `json:"refresh_failed,omitempty"`
+	TestCode      *string                           `json:"test_code,omitempty"`
+	TestStatus    EnvironmentCensusServerTestStatus `json:"test_status"`
+	ZoneCount     *int64                            `json:"zone_count,omitempty"`
+	ZonesRead     bool                              `json:"zones_read"`
 }
+
+// EnvironmentCensusServerInventoryState Coverage of the visible inventory. Stale reports can also be incomplete.
+type EnvironmentCensusServerInventoryState string
 
 // EnvironmentCensusServerRecordModel defines model for EnvironmentCensusServer.RecordModel.
 type EnvironmentCensusServerRecordModel string
@@ -1468,22 +1510,28 @@ type RecordOptionValue struct {
 // Server defines model for Server.
 type Server struct {
 	// ConfiguredFields Provider field keys currently set, including write-only fields. Values are never included here.
-	ConfiguredFields     []string              `json:"configured_fields"`
-	CreatedAt            time.Time             `json:"created_at"`
-	CredentialConfigured bool                  `json:"credential_configured"`
-	DiscoveredDaemonType *string               `json:"discovered_daemon_type,omitempty"`
-	DiscoveredVersion    *string               `json:"discovered_version,omitempty"`
-	EnvironmentId        openapi_types.UUID    `json:"environment_id"`
-	Id                   openapi_types.UUID    `json:"id"`
-	LastTestCode         *string               `json:"last_test_code,omitempty"`
-	LastTestStatus       *ServerLastTestStatus `json:"last_test_status,omitempty"`
-	LastTestedAt         *time.Time            `json:"last_tested_at,omitempty"`
-	Name                 string                `json:"name"`
-	Provider             string                `json:"provider"`
-	ProviderName         string                `json:"provider_name"`
+	ConfiguredFields     []string           `json:"configured_fields"`
+	CreatedAt            time.Time          `json:"created_at"`
+	CredentialConfigured bool               `json:"credential_configured"`
+	DiscoveredDaemonType *string            `json:"discovered_daemon_type,omitempty"`
+	DiscoveredVersion    *string            `json:"discovered_version,omitempty"`
+	EnvironmentId        openapi_types.UUID `json:"environment_id"`
+	Id                   openapi_types.UUID `json:"id"`
+
+	// InventoryRevision Opaque revision of known inventory changes on read/list responses. Refresh active provider reads and discard continuation cursors when it changes. External DNS changes may require an explicit refresh.
+	InventoryRevision *string               `json:"inventory_revision,omitempty"`
+	LastTestCode      *string               `json:"last_test_code,omitempty"`
+	LastTestStatus    *ServerLastTestStatus `json:"last_test_status,omitempty"`
+	LastTestedAt      *time.Time            `json:"last_tested_at,omitempty"`
+	Name              string                `json:"name"`
+	Provider          string                `json:"provider"`
+	ProviderName      string                `json:"provider_name"`
 
 	// Role Effective whole-server role on read/list responses. Absent when visible only through selected-zone access.
 	Role *ServerRole `json:"role,omitempty"`
+
+	// ScopeRevision Opaque access revision on read/list responses. Discard cached DNS data and drafts for this connection when it changes or access disappears.
+	ScopeRevision *string `json:"scope_revision,omitempty"`
 
 	// Settings Non-secret settings whose provider fields allow reading.
 	Settings  map[string]string `json:"settings"`

@@ -3,6 +3,7 @@ package authz
 import (
 	"context"
 	"errors"
+	"slices"
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/db"
@@ -29,6 +30,33 @@ func credentialPrincipal(token db.APITokenRecord) Principal {
 }
 
 type credentialScopeKey struct{}
+
+// CredentialCeilings groups the active token's grants for per-server revisions.
+// The zero ID contains grants inherited from the environment.
+func CredentialCeilings(ctx context.Context, actor Principal, env uuid.UUID) map[uuid.UUID][]string {
+	scope, ok := ctx.Value(credentialScopeKey{}).(admittedCredential)
+	if !ok || scope.principal != actor || !actor.UsesPersonalCredential() {
+		return nil
+	}
+	result := make(map[uuid.UUID][]string)
+	for path, grants := range scope.paths {
+		if path.EnvironmentID == env {
+			for _, grant := range grants {
+				result[path.ServerID] = append(result[path.ServerID], grant.GetRelation()+"\x00"+path.ZoneID)
+			}
+		}
+	}
+	for _, roles := range result {
+		slices.Sort(roles)
+	}
+	return result
+}
+
+// FreshRead forces a new active-credential and ceiling lookup before a
+// result can leave a potentially long-running read.
+func FreshRead(ctx context.Context) context.Context {
+	return context.WithValue(ctx, credentialScopeKey{}, admittedCredential{})
+}
 
 type admittedCredential struct {
 	principal Principal

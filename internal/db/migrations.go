@@ -21,7 +21,7 @@ func (p *Pool) Migrate(ctx context.Context) error {
 	if p.engine == enginePostgres && p.config.MaxConns < 2 {
 		return NewError("apply migrations", ErrInvalidConfig, nil)
 	}
-	ctx, cancel := context.WithTimeout(ctx, p.startupTimeout)
+	ctx, cancel := p.StartupContext(ctx)
 	defer cancel()
 	return p.Lock(ctx, func(ctx context.Context) error {
 		err := p.migrate(ctx)
@@ -72,6 +72,8 @@ func (p *Pool) migrate(ctx context.Context) error {
 			return ErrFutureSchema
 		}
 	}
-	_, err = migrator.Migrate(ctx)
-	return err
+	if _, err := migrator.Migrate(ctx); err != nil {
+		return err
+	}
+	return p.migrateRiver(ctx, database.DB)
 }

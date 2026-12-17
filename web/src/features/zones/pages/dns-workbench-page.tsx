@@ -36,6 +36,8 @@ import type { DNSSEC } from '@/features/dnssec/api'
 import { DNSSECKeyDetails } from '@/features/dnssec/components/dnssec-key-details'
 import { useEnvironmentCatalog } from '@/features/environments/queries'
 import { isServerReadEligible } from '@/features/servers/status'
+import type { Server } from '@/features/servers/api'
+import { serverChange } from '@/features/servers/queries'
 import { DnsEmptyState } from '@/features/zones/components/dns-empty-state'
 import { availableZoneKinds } from '../zone-kinds'
 import { ZoneIndex } from '@/features/zones/components/zone-index'
@@ -72,7 +74,7 @@ import {
   useTable,
   type SortingState,
 } from '@tanstack/react-table'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { RRset, Zone } from '../api'
 import { downloadBindZone, renderBindZone } from '../bind-export'
 import { RecordTypeLabel } from '../components/record-type-label'
@@ -132,19 +134,47 @@ type DnsWorkbenchProps = {
 }
 
 export function DnsWorkbenchPage(props: DnsWorkbenchProps) {
-  const operations = useDnsWorkbenchOperations(props)
+  const workspace = useEnvironmentZoneWorkspace(props.environmentId)
+  const servers = useMemo(
+    () => new Map(workspace.servers.map((server) => [server.id, server])),
+    [workspace.servers],
+  )
+  const change = (server: Server) =>
+    workspace.serversQuery.data
+      ? serverChange(server, servers.get(server.id))
+      : undefined
+  const previous = useRef(servers)
+  useLayoutEffect(() => {
+    const id = props.search.server
+    const prior = id && previous.current.get(id)
+    if (prior && change(prior) === 'scope')
+      props.onSearchChange({ server: '', zone: '', page: 1 })
+    previous.current = servers
+  })
+  const operations = useDnsWorkbenchOperations({ ...props, servers }, change)
   const [configuration, setConfiguration] =
     useState<ZoneConfigurationTarget | null>(null)
+  const changed = configuration && change(configuration.server)
+  if (changed === 'scope') setConfiguration(null)
   return (
     <>
       <DnsWorkbenchContent
+        key={JSON.stringify(
+          workspace.servers
+            .map((s) => `${s.id}/${s.scope_revision ?? ''}`)
+            .sort(),
+        )}
+        workspace={workspace}
         {...props}
         operations={operations}
+        change={change}
         onConfigure={setConfiguration}
       />
       {configuration ? (
         <ZoneConfigurationSheet
           {...configuration}
+          server={servers.get(configuration.server.id) ?? configuration.server}
+          inventoryChanged={changed === 'inventory'}
           onClose={() => setConfiguration(null)}
         />
       ) : null}
@@ -154,14 +184,18 @@ export function DnsWorkbenchPage(props: DnsWorkbenchProps) {
 }
 
 function DnsWorkbenchContent({
+  workspace,
   search: view,
   onSearchChange,
   environmentId,
   onSelectionChange,
   operations,
+  change,
   onConfigure,
 }: DnsWorkbenchProps & {
+  workspace: ReturnType<typeof useEnvironmentZoneWorkspace>
   operations: DnsWorkbenchOperations
+  change: (server: Server) => ReturnType<typeof serverChange>
   onConfigure: (target: ZoneConfigurationTarget) => void
 }) {
   const selectedServerId = view.server
@@ -172,7 +206,6 @@ function DnsWorkbenchContent({
   const environmentRole =
     catalog.data?.items.find((environment) => environment.id === environmentId)
       ?.role ?? undefined
-  const workspace = useEnvironmentZoneWorkspace(environmentId)
   const zoneSearch = view.zoneQ
   const serverFilter = view.serverFilter
   const kindFilter = view.kind
@@ -182,11 +215,14 @@ function DnsWorkbenchContent({
   const rrsetPagination = tablePagination(view)
   const { pageIndex: rrsetPageIndex, pageSize: rrsetPageSize } = rrsetPagination
   const rrsetSorting = normalizeRRsetSorting(tableSorting(view.sort))
-  const [bindPreview, setBindPreview] = useState<Zone | null>(null)
-  const [dnssecDetails, setDNSSECDetails] = useState<{
-    zoneName: string
-    dnssec: DNSSEC
-  } | null>(null)
+  const [preview, setPreview] = useState<
+    | { server: Server; zone: Zone; kind: 'bind' }
+    | { server: Server; zoneName: string; dnssec: DNSSEC; kind: 'dnssec' }
+    | null
+  >(null)
+  if (preview && change(preview.server)) setPreview(null)
+  const bindPreview = preview?.kind === 'bind' ? preview.zone : undefined
+  const dnssecDetails = preview?.kind === 'dnssec' ? preview : undefined
 
   const filteredEntries = useMemo(() => {
     const query = zoneSearch.trim().toLowerCase()
@@ -229,7 +265,12 @@ function DnsWorkbenchContent({
     zoneQuery,
     rrsets: listedRRsets,
     projectionReady,
-  } = useZoneRRsets(environmentId, detailServer?.id ?? '', detailTarget)
+  } = useZoneRRsets(
+    environmentId,
+    detailServer?.id ?? '',
+    detailTarget,
+    detailServer,
+  )
   const zoneReadError = isApiError(zoneQuery.error)
     ? zoneQuery.error
     : undefined
@@ -780,7 +821,7 @@ function DnsWorkbenchContent({
                       zone.id,
                     )
                   }}
-                  onExport={() => setBindPreview(zone)}
+                  onExport={() => setPreview({ kind: 'bind', server, zone })}
                   onZoneAction={(action) =>
                     operations.confirm({ ...target, kind: 'action', action })
                   }
@@ -791,7 +832,7 @@ function DnsWorkbenchContent({
                     onClick={() =>
                       onConfigure({
                         environmentId,
-                        serverId: server.id,
+                        server,
                         zoneId: zone.id,
                         zoneName: zone.name,
                         fields: settings,
@@ -1005,7 +1046,9 @@ function DnsWorkbenchContent({
             }
             onViewDNSSEC={() => {
               if (zone.dnssec_details)
-                setDNSSECDetails({
+                setPreview({
+                  kind: 'dnssec',
+                  server,
                   zoneName: zone.name,
                   dnssec: zone.dnssec_details,
                 })
@@ -1036,7 +1079,7 @@ function DnsWorkbenchContent({
       <DialogRoot
         open={Boolean(bindPreview)}
         onOpenChange={(open) => {
-          if (!open) setBindPreview(null)
+          if (!open) setPreview(null)
         }}
       >
         <DialogContent size="medium">
@@ -1052,7 +1095,7 @@ function DnsWorkbenchContent({
             <Button
               type="button"
               variant="secondary"
-              onClick={() => setBindPreview(null)}
+              onClick={() => setPreview(null)}
             >
               Close
             </Button>
@@ -1060,7 +1103,7 @@ function DnsWorkbenchContent({
               type="button"
               onClick={() => {
                 if (bindPreview) downloadBindZone(bindPreview)
-                setBindPreview(null)
+                setPreview(null)
               }}
             >
               Download .zone
@@ -1071,7 +1114,7 @@ function DnsWorkbenchContent({
       <Sheet
         open={Boolean(dnssecDetails)}
         onOpenChange={(open) => {
-          if (!open) setDNSSECDetails(null)
+          if (!open) setPreview(null)
         }}
       >
         <SheetContent>
@@ -1089,7 +1132,7 @@ function DnsWorkbenchContent({
             <Button
               type="button"
               variant="secondary"
-              onClick={() => setDNSSECDetails(null)}
+              onClick={() => setPreview(null)}
             >
               Close
             </Button>

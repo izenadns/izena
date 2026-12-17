@@ -148,9 +148,7 @@ func (p *Pool) CountAuditEvents(ctx context.Context) ([]AuditEventCount, error) 
 	return rows, nil
 }
 
-// CountDailyAuditEvents groups recent administrative events by UTC calendar day
-// and status for the platform census.
-func (p *Pool) CountDailyAuditEvents(ctx context.Context, since time.Time) ([]DailyAuditEventCount, error) {
+func (p *Pool) dailyAuditEvents(ctx context.Context, since time.Time, environmentID uuid.UUID) ([]DailyAuditEventCount, error) {
 	rows := make([]DailyAuditEventCount, 0)
 	dbConn, err := p.queries(ctx)
 	if err != nil {
@@ -160,17 +158,16 @@ func (p *Pool) CountDailyAuditEvents(ctx context.Context, since time.Time) ([]Da
 	if p.engine == engineSQLite {
 		dayExpr = "strftime('%Y-%m-%d', created_at / 1000000, 'unixepoch')"
 	}
-	err = dbConn.NewSelect().Model((*AuditEventRecord)(nil)).
+	query := dbConn.NewSelect().Model((*AuditEventRecord)(nil)).
 		Column("environment_id", "server_id", "zone_id", "resource_type", "status").
 		ColumnExpr(dayExpr+" AS day").
 		ColumnExpr("COUNT(*) AS count").
-		Where("environment_id IS NOT NULL").
+		Where("environment_id = ?", environmentID).
 		Where("environment_id IN (SELECT id FROM environments)").
 		Where("action <> 'server.test'").
 		Where("created_at >= ?", p.dbTime(since)).
-		GroupExpr("environment_id, server_id, zone_id, resource_type, "+dayExpr+", status").
-		Scan(ctx, &rows)
-	if err != nil {
+		GroupExpr("environment_id, server_id, zone_id, resource_type, " + dayExpr + ", status")
+	if err := query.Scan(ctx, &rows); err != nil {
 		return nil, queryError("count daily audit events", err)
 	}
 	return rows, nil
@@ -196,7 +193,7 @@ func (p *Pool) CreateAuditEvent(ctx context.Context, event AuditEventRecord) (Au
 
 func (p *Pool) FinalizeAuditEvent(ctx context.Context, id uuid.UUID, finalization AuditEventFinalization) (AuditEventRecord, error) {
 	var record AuditEventRecord
-	err := p.inTransaction(ctx, func(ctx context.Context) error {
+	err := p.InTransaction(ctx, func(ctx context.Context) error {
 		q, err := p.queries(ctx)
 		if err != nil {
 			return err

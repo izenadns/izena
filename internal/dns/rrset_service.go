@@ -22,33 +22,32 @@ func (s *Service) ReplaceRRset(ctx context.Context, actor authz.Principal, envir
 	if validated.Type != "SOA" && !canCreateRecordType(validated.Type) {
 		return RRset{}, ErrZoneUnsupported
 	}
-	return runMutation(ctx, s, func(ctx context.Context) (RRset, error) {
-		auditHandle, err := s.startAudit(ctx, actor, environmentID, serverID, audit.ActionRRsetReplace, rrsetAuditResourceID(validated.Name, validated.Type), zoneID, validated.Name, validated.Type, map[string]string{"rrset_name": validated.Name, "rrset_type": validated.Type, "zone_id": zoneID})
-		if err != nil {
-			return RRset{}, err
-		}
-		mutator, err := s.zoneMutationClient(ctx, actor, environmentID, serverID, zoneID)
-		if err != nil {
-			s.finishAudit(ctx, auditHandle, err, audit.Completion{})
-			return RRset{}, err
-		}
-		if err := mutator.ReplaceRRset(ctx, zoneID, connector.RRsetReplaceInput{
-			Name: validated.Name, Type: validated.Type, TTL: validated.TTL, AutomaticTTL: validated.AutomaticTTL,
-			Records: validated.Records, Comments: connectorComments(validated.Comments),
-		}); err != nil {
-			mapped := mapMutationError(err)
-			s.finishAudit(ctx, auditHandle, mapped, audit.Completion{})
-			return RRset{}, mapped
-		}
-		value, err := mutator.GetRRset(ctx, zoneID, validated.Name, validated.Type)
-		if err != nil {
-			mapped := errors.Join(ErrZoneMutationUncertain, mapReaderError(err))
-			s.finishAudit(ctx, auditHandle, mapped, audit.Completion{})
-			return RRset{}, mapped
-		}
-		s.finishAudit(ctx, auditHandle, nil, audit.Completion{Details: map[string]string{"rrset_name": value.Name, "rrset_type": value.Type, "zone_id": zoneID}})
-		return value, nil
-	})
+	op := s.mutation(ctx, actor, environmentID, serverID, audit.ActionRRsetReplace, rrsetAuditResourceID(validated.Name, validated.Type), zoneID, validated.Name, validated.Type, map[string]string{"rrset_name": validated.Name, "rrset_type": validated.Type, "zone_id": zoneID})
+	return runMutation(ctx, op, func(ctx context.Context) (RRset, error) { return op.replaceRRset(ctx, validated) })
+}
+
+func (s *execution) replaceRRset(ctx context.Context, validated RRsetReplaceInput) (RRset, error) {
+	zoneID := s.intent.ZoneID
+	mutator, err := s.zoneMutationClient(ctx)
+	if err != nil {
+		return RRset{}, err
+	}
+	if err := s.guard(ctx); err != nil {
+		return RRset{}, err
+	}
+	if err := mutator.ReplaceRRset(ctx, zoneID, connector.RRsetReplaceInput{
+		Name: validated.Name, Type: validated.Type, TTL: validated.TTL, AutomaticTTL: validated.AutomaticTTL,
+		Records: validated.Records, Comments: connectorComments(validated.Comments),
+	}); err != nil {
+		return RRset{}, mapMutationError(err)
+	}
+	value, err := mutator.GetRRset(ctx, zoneID, validated.Name, validated.Type)
+	if err != nil {
+		mapped := errors.Join(ErrZoneMutationUncertain, mapReaderError(err))
+		return RRset{}, mapped
+	}
+	s.completion = audit.Completion{Details: map[string]string{"rrset_name": value.Name, "rrset_type": value.Type, "zone_id": zoneID}}
+	return value, nil
 }
 
 func (s *Service) DeleteRRset(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID, name, rrType string) error {
@@ -59,24 +58,25 @@ func (s *Service) DeleteRRset(ctx context.Context, actor authz.Principal, enviro
 	if err != nil {
 		return err
 	}
-	return s.lockMutation(ctx, func(ctx context.Context) error {
-		auditHandle, err := s.startAudit(ctx, actor, environmentID, serverID, audit.ActionRRsetDelete, rrsetAuditResourceID(name, rrType), zoneID, name, rrType, map[string]string{"rrset_name": name, "rrset_type": rrType, "zone_id": zoneID})
-		if err != nil {
-			return err
-		}
-		mutator, err := s.zoneMutationClient(ctx, actor, environmentID, serverID, zoneID)
-		if err != nil {
-			s.finishAudit(ctx, auditHandle, err, audit.Completion{})
-			return err
-		}
-		if err := mutator.DeleteRRset(ctx, zoneID, name, rrType); err != nil {
-			mapped := mapMutationError(err)
-			s.finishAudit(ctx, auditHandle, mapped, audit.Completion{})
-			return mapped
-		}
-		s.finishAudit(ctx, auditHandle, nil, audit.Completion{Details: map[string]string{"rrset_name": name, "rrset_type": rrType, "zone_id": zoneID}})
-		return nil
-	})
+	op := s.mutation(ctx, actor, environmentID, serverID, audit.ActionRRsetDelete, rrsetAuditResourceID(name, rrType), zoneID, name, rrType, map[string]string{"rrset_name": name, "rrset_type": rrType, "zone_id": zoneID})
+	return op.execute(ctx, op.deleteRRset)
+}
+
+func (s *execution) deleteRRset(ctx context.Context) error {
+	zoneID := s.intent.ZoneID
+	name, rrType := s.intent.RRsetName, s.intent.RRsetType
+	mutator, err := s.zoneMutationClient(ctx)
+	if err != nil {
+		return err
+	}
+	if err := s.guard(ctx); err != nil {
+		return err
+	}
+	if err := mutator.DeleteRRset(ctx, zoneID, name, rrType); err != nil {
+		return mapMutationError(err)
+	}
+	s.completion = audit.Completion{Details: map[string]string{"rrset_name": name, "rrset_type": rrType, "zone_id": zoneID}}
+	return nil
 }
 
 // rrsetAuditResourceID keeps the convenient name/type identity for ordinary

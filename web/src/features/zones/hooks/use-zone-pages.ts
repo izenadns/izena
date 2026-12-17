@@ -2,6 +2,7 @@ import { useQueries, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
 import { isApiError } from '@/lib/api/errors'
 import { queryKeys } from '@/lib/query/query-keys'
+import type { Server } from '@/features/servers/api'
 
 import { zoneReadUnavailable, zonesQueryOptions } from '../queries'
 import type { Zone } from '../api'
@@ -14,12 +15,18 @@ export type ZonePagination = {
   restart?: () => void
 }
 
-type PageChain = { generation: number; cursors: string[] }
+type PageChain = { generation: string; cursors: string[] }
 
 /** Keep each connection's cursor chain independent and restart it on refresh. */
-export function useZonePages(environmentId: string, serverIds: string[]) {
+export function useZonePages(
+  environmentId: string,
+  registrations: Pick<Server, 'id' | 'scope_revision' | 'inventory_revision'>[],
+) {
   const client = useQueryClient()
-  const scope = JSON.stringify([environmentId, [...serverIds].sort()])
+  const scope = JSON.stringify([
+    environmentId,
+    registrations.map((s) => s.id).sort(),
+  ])
   const [requested, setRequested] = useState<{
     scope: string
     chains: Record<string, PageChain>
@@ -27,29 +34,37 @@ export function useZonePages(environmentId: string, serverIds: string[]) {
   if (requested.scope !== scope) setRequested({ scope, chains: {} })
 
   const initial = useQueries({
-    queries: serverIds.map((id) => zonesQueryOptions(environmentId, id)),
+    queries: registrations.map(({ id }) =>
+      zonesQueryOptions(environmentId, id),
+    ),
   })
-  const chains = serverIds.map((id, index) => {
-    const first = initial[index]!
-    const chain = requested.scope === scope ? requested.chains[id] : undefined
-    const scopeLost = zoneReadUnavailable(first.error)
-    return {
-      id,
-      first,
-      scopeLost,
-      // A reloaded first page establishes a new continuation chain, even if its rows match.
-      cursors:
-        !scopeLost && chain?.generation === first.dataUpdatedAt
-          ? chain.cursors
-          : [],
-    }
-  })
+  const chains = registrations.map(
+    ({ id, scope_revision, inventory_revision }, index) => {
+      const first = initial[index]!
+      const generation = JSON.stringify([
+        first.dataUpdatedAt,
+        scope_revision,
+        inventory_revision,
+      ])
+      const chain = requested.scope === scope ? requested.chains[id] : undefined
+      const scopeLost = zoneReadUnavailable(first.error)
+      return {
+        id,
+        first,
+        generation,
+        scopeLost,
+        // A reloaded first page establishes a new continuation chain, even if its rows match.
+        cursors:
+          !scopeLost && chain?.generation === generation ? chain.cursors : [],
+      }
+    },
+  )
   const continuation = useQueries({
-    queries: chains.flatMap(({ id, first, cursors }) =>
+    queries: chains.flatMap(({ id, generation, cursors }) =>
       cursors.map((cursor) =>
         zonesQueryOptions(environmentId, id, {
           cursor,
-          generation: first.dataUpdatedAt,
+          generation,
         }),
       ),
     ),
@@ -58,7 +73,7 @@ export function useZonePages(environmentId: string, serverIds: string[]) {
   let offset = 0
   const servers = []
   const denied = []
-  for (const { id, first, cursors, scopeLost } of chains) {
+  for (const { id, first, generation, cursors, scopeLost } of chains) {
     const following = continuation.slice(offset, offset + cursors.length)
     offset += cursors.length
     const last = following.at(-1)
@@ -94,14 +109,14 @@ export function useZonePages(environmentId: string, serverIds: string[]) {
             const active = current.scope === scope ? current.chains : {}
             const chain = active[id]
             const previous =
-              chain?.generation === first.dataUpdatedAt ? chain.cursors : []
+              chain?.generation === generation ? chain.cursors : []
             if (previous.includes(next)) return current
             return {
               scope,
               chains: {
                 ...active,
                 [id]: {
-                  generation: first.dataUpdatedAt,
+                  generation,
                   cursors: [...previous, next],
                 },
               },

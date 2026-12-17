@@ -55,13 +55,17 @@ export function useUpdateEnvironment() {
   const queryClient = useQueryClient()
   return generated.useUpdateEnvironment({
     mutation: {
-      onSettled: (_environment, _error, { environmentId }) =>
-        Promise.all([
+      onSettled: (_environment, _error, { environmentId }) => {
+        return Promise.all([
           invalidateEnvironmentInventories(queryClient),
+          queryClient.invalidateQueries({
+            queryKey: queryKeys.environments.census(environmentId),
+          }),
           queryClient.invalidateQueries({
             queryKey: queryKeys.audit.all(environmentId),
           }),
-        ]).then(() => undefined),
+        ]).then(() => undefined)
+      },
     },
   })
 }
@@ -75,8 +79,8 @@ export function useDeleteEnvironment() {
           queryKey: queryKeys.environments.detail(environmentId),
         })
       },
-      onSettled: (_result, error, { environmentId }) =>
-        Promise.all([
+      onSettled: (_result, error, { environmentId }) => {
+        return Promise.all([
           invalidateEnvironmentInventories(queryClient),
           ...(error
             ? [
@@ -85,7 +89,8 @@ export function useDeleteEnvironment() {
                 }),
               ]
             : []),
-        ]).then(() => undefined),
+        ]).then(() => undefined)
+      },
     },
   })
 }

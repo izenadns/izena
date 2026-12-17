@@ -32,8 +32,6 @@ import (
 	"github.com/izenadns/izena/internal/config"
 	connectorhost "github.com/izenadns/izena/internal/connector"
 	"github.com/izenadns/izena/internal/db"
-
-	"github.com/izenadns/izena/internal/dns"
 	"github.com/izenadns/izena/internal/httpserver"
 	"github.com/izenadns/izena/internal/server"
 )
@@ -133,7 +131,6 @@ func TestPowerDNSApplication(t *testing.T) {
 	authorization, pool, auditDB := fixture.authorization, fixture.pool, fixture.auditDB
 	environmentService, serverService := fixture.environmentService, fixture.serverService
 	dependencies := fixture.dependencies
-	zoneService := dependencies.Zones
 	do, doAs, assertAuditEvent := fixture.do, fixture.doAs, fixture.assertAuditEvent
 
 	created := do(http.MethodPost, "/api/v1/environments", `{"name":"PowerDNS integration environment"}`)
@@ -476,7 +473,7 @@ func TestPowerDNSApplication(t *testing.T) {
 			t.Cleanup(func() { _ = pool.DeleteAPIToken(ctx, tokenID) })
 			deps := dependencies
 			deps.Bearer = securityTestBearer{principal: credential}
-			app := newHTTPServer(&config.Config{PublicURL: "http://izena.test"}, ctx, deps)
+			app := newHTTPServer(&config.Config{PublicURL: "http://izena.test", HTTP: config.HTTPConfig{WriteTimeout: time.Minute}}, ctx, deps)
 			assertHierarchy(t, func(path string) *httptest.ResponseRecorder {
 				request := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://izena.test"+path, nil)
 				request.Header.Set("Authorization", "Bearer integration-credential")
@@ -511,6 +508,19 @@ func TestPowerDNSApplication(t *testing.T) {
 	deleteGrant := do(http.MethodDelete, grantPath+"/user/"+memberID.String()+"/admin", "")
 	if deleteGrant.Code != http.StatusNoContent {
 		t.Fatalf("delete selected grant through public API = %d, want 204", deleteGrant.Code)
+	}
+	createMutationZone := func(t *testing.T, name, kind, nameservers string) *httptest.ResponseRecorder {
+		t.Helper()
+		key := "nameservers"
+		if kind == "secondary" {
+			key = "transfer_primaries"
+		}
+		response := do(http.MethodPost, "/api/v1/environments/"+environmentID+"/servers/"+createdServer.ID+"/zones", fmt.Sprintf(`{"name":%q,"kind":%q,"settings":{%q:[%q]}}`, name, kind, key, nameservers))
+		if response.Code != http.StatusCreated || !strings.Contains(response.Body.String(), name) || !strings.Contains(response.Body.String(), fmt.Sprintf(`"kind":%q`, kind)) {
+			t.Fatalf("create %s zone status = %d; body = %s", kind, response.Code, response.Body.String())
+		}
+		assertAuditEvent(response, audit.ActionZoneCreate)
+		return response
 	}
 	t.Run("zone deletion retires grants on other registrations", func(t *testing.T) {
 		registry, err := server.NewRegistry(dnsProvider)
@@ -547,14 +557,9 @@ func TestPowerDNSApplication(t *testing.T) {
 		}
 
 		name := "alias-delete-" + uuid.NewString() + "."
-		nameservers := []string{"ns1." + name}
-		zone, err := zoneService.CreateZone(adminContext, adminPrincipal, parsedEnvironmentID, createdServerID, dns.ZoneCreateInput{
-			Name: name, Kind: "native", Settings: map[string][]string{"nameservers": nameservers},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		aliasZonePath := serversPath + "/" + otherServer.ID.String() + "/zones/" + zone.ID
+		created := createMutationZone(t, name, "native", "ns1."+name)
+		zone := decodeSQLiteResponse[api.Zone](t, created.Body.Bytes())
+		aliasZonePath := serversPath + "/" + otherServer.ID.String() + "/zones/" + zone.Id
 		if response := do(http.MethodGet, aliasZonePath, ""); response.Code != http.StatusOK {
 			t.Fatalf("read zone through refreshed alias = %d, want 200", response.Code)
 		}
@@ -565,16 +570,16 @@ func TestPowerDNSApplication(t *testing.T) {
 			t.Fatalf("refreshed alias sent HTTP Host %q, want %q", gotHost, wantHost)
 		}
 		t.Cleanup(func() {
-			_ = zoneService.DeleteZone(adminContext, adminPrincipal, parsedEnvironmentID, createdServerID, zone.ID)
+			_, _ = requestPowerDNSFixture(ctx, proxyServer.URL, pdnsAPIKey, http.MethodDelete, []string{"zones", zone.Id}, nil)
 		})
 		targets := []authz.ZoneTarget{
-			{ServerID: createdServerID, ZoneID: zone.ID},
-			{ServerID: otherServer.ID, ZoneID: zone.ID},
+			{ServerID: createdServerID, ZoneID: zone.Id},
+			{ServerID: otherServer.ID, ZoneID: zone.Id},
 		}
 		if err := authorization.ChangeEnvironmentGrant(ctx, memberPrincipal, "", authz.RelationOperator, parsedEnvironmentID, nil, targets); err != nil {
 			t.Fatal(err)
 		}
-		response := do(http.MethodDelete, "/api/v1/environments/"+environmentID+"/servers/"+createdServer.ID+"/zones/"+zone.ID, "")
+		response := do(http.MethodDelete, "/api/v1/environments/"+environmentID+"/servers/"+createdServer.ID+"/zones/"+zone.Id, "")
 		if response.Code != http.StatusNoContent {
 			t.Fatalf("zone deletion = %d, body = %s", response.Code, response.Body.String())
 		}
@@ -603,20 +608,7 @@ func TestPowerDNSApplication(t *testing.T) {
 			_, _ = requestPowerDNSFixture(ctx, proxyServer.URL, pdnsAPIKey, http.MethodDelete, []string{"zones", name}, nil)
 		}
 	})
-	createMutationZone := func(name, kind, nameservers string) *httptest.ResponseRecorder {
-		t.Helper()
-		key := "nameservers"
-		if kind == "secondary" {
-			key = "transfer_primaries"
-		}
-		response := do(http.MethodPost, "/api/v1/environments/"+environmentID+"/servers/"+createdServer.ID+"/zones", fmt.Sprintf(`{"name":%q,"kind":%q,"settings":{%q:[%q]}}`, name, kind, key, nameservers))
-		if response.Code != http.StatusCreated || !strings.Contains(response.Body.String(), name) || !strings.Contains(response.Body.String(), fmt.Sprintf(`"kind":%q`, kind)) {
-			t.Fatalf("create %s zone status = %d; body = %s", kind, response.Code, response.Body.String())
-		}
-		assertAuditEvent(response, audit.ActionZoneCreate)
-		return response
-	}
-	createMutationZone(mutationNative, "native", "ns1."+mutationNative)
+	createMutationZone(t, mutationNative, "native", "ns1."+mutationNative)
 	var nativeCreateAuditCount int
 	if err := auditDB.QueryRowContext(ctx, "select count(*) from audit_events where server_id = $1 and action = $2 and resource_id = $3", createdServerID, audit.ActionZoneCreate, mutationNative).Scan(&nativeCreateAuditCount); err != nil {
 		t.Fatalf("count native zone audit events: %v", err)
@@ -624,8 +616,8 @@ func TestPowerDNSApplication(t *testing.T) {
 	if nativeCreateAuditCount != 1 {
 		t.Fatalf("native zone audit events = %d, want exactly one service-owned event", nativeCreateAuditCount)
 	}
-	createMutationZone(mutationPrimary, "primary", "ns1."+mutationPrimary)
-	createMutationZone(mutationSecondary, "secondary", "192.0.2.53")
+	createMutationZone(t, mutationPrimary, "primary", "ns1."+mutationPrimary)
+	createMutationZone(t, mutationSecondary, "secondary", "192.0.2.53")
 	for _, target := range []struct{ id, kind string }{{mutationNative, "Native"}, {mutationPrimary, "Master"}, {mutationSecondary, "Slave"}} {
 		requestsMu.Lock()
 		before := len(requestMethods)
@@ -836,7 +828,7 @@ func TestPowerDNSApplication(t *testing.T) {
 		t.Fatalf("zone after RRset delete status = %d; body = %s", deletedRRsetZone.Code, deletedRRsetZone.Body.String())
 	}
 	recoveryZone := "recovery-" + uuid.NewString() + "."
-	createMutationZone(recoveryZone, "native", "ns1."+recoveryZone)
+	createMutationZone(t, recoveryZone, "native", "ns1."+recoveryZone)
 	t.Cleanup(func() {
 		_, _ = requestPowerDNSFixture(ctx, proxyServer.URL, pdnsAPIKey, http.MethodDelete, []string{"zones", recoveryZone}, nil)
 	})
@@ -864,6 +856,7 @@ func TestPowerDNSApplication(t *testing.T) {
 	if _, err := fixtureClient.GetZone(ctx, recoveryZone); err != nil {
 		t.Fatalf("fault did not retain upstream zone: %v", err)
 	}
+	// After checking the provider, the caller can submit a new delete.
 	if response := do(http.MethodDelete, recoveryPath, ""); response.Code != http.StatusNoContent {
 		t.Fatalf("delete retained upstream zone = %d, want 204", response.Code)
 	}

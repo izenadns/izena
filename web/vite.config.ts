@@ -1,9 +1,71 @@
 import { tanstackRouter } from '@tanstack/router-plugin/vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
-import { defineConfig } from 'vite-plus'
+import { defineConfig, type ProxyOptions } from 'vite-plus'
 
-const backendServer = process.env.IZENA_DEV_API_URL ?? 'http://127.0.0.1:8080'
+function devBackend(): ProxyOptions {
+  const target = process.env.IZENA_DEV_API_URL ?? 'http://127.0.0.1:8080'
+  const count = Number(process.env.IZENA_DEV_REPLICAS ?? 1)
+  if (count <= 1) return { target, changeOrigin: false }
+
+  const replicas = Array.from({ length: count }, (_, index) => {
+    const url = new URL(target)
+    url.port = String(Number(url.port || 80) + index)
+    const name = `api-${String(index).padStart(String(count).length, '0')}`
+    return { url, name }
+  })
+  let ready = replicas
+  let next = 0
+  let checkAfter = 0
+  let checking: Promise<void> | undefined
+  return {
+    target,
+    changeOrigin: false,
+    // Allow the server's two-second readiness budget. Share in-flight
+    // probes across routes and cache their results for one more second.
+    async bypass() {
+      if (!checking && Date.now() >= checkAfter) {
+        checking = Promise.all(
+          replicas.map(async ({ url }) => {
+            try {
+              const res = await fetch(new URL('/health/ready', url), {
+                signal: AbortSignal.timeout(3000),
+                redirect: 'error',
+              })
+              await res.body?.cancel()
+              return res.ok
+            } catch {
+              return false
+            }
+          }),
+        )
+          .then((healthy) => {
+            ready = replicas.filter((_, i) => healthy[i])
+          })
+          .finally(() => {
+            checkAfter = Date.now() + 1000
+            checking = undefined
+          })
+      }
+      await checking
+    },
+    configure(proxy) {
+      // These options belong to one request. Never resend it on failure.
+      proxy.before('web', 'stream', (_req, res, options) => {
+        if (!ready.length) {
+          res.writeHead(503).end('No Izena replica is ready')
+          return true
+        }
+        const replica = ready[next++ % ready.length]!
+        options.target = replica.url
+        res.setHeader('X-Izena-Dev-Replica', replica.name)
+        return false
+      })
+    },
+  }
+}
+
+const backendServer = devBackend()
 
 export default defineConfig({
   fmt: {
@@ -81,20 +143,10 @@ export default defineConfig({
   server: {
     host: '127.0.0.1',
     proxy: {
-      '/api': backendServer,
-      '/.well-known': backendServer,
-      // Match the OIDC token endpoint and its subpaths without intercepting
-      // the browser-owned /tokens page.
-      '^/token(?:/|$)': backendServer,
-      '/keys': backendServer,
-      '/userinfo': backendServer,
-      '/logout': backendServer,
-      '/callback': backendServer,
-      '/approval': backendServer,
-      '/static': backendServer,
-      '/theme': backendServer,
-      '/robots.txt': backendServer,
-      '/auth': { target: backendServer, changeOrigin: false },
+      // Preserve the browser origin and Host for login redirects and CSRF checks.
+      '^/(?:api|auth|health|healthz|readyz|debug|metrics|token|logout|keys|userinfo|device|callback|approval|static|theme|[.]well-known)(?:/|[?]|$)':
+        backendServer,
+      '^/robots[.]txt(?:[?]|$)': backendServer,
     },
   },
   test: {

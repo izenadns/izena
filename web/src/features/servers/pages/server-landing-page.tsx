@@ -176,7 +176,7 @@ function ServerLandingContent({
     active && isServerReadEligible(active.last_test_status),
   )
   const zonePages = useZonePages(environmentId ?? '', [
-    zoneReadsEnabled ? (active?.id ?? '') : '',
+    zoneReadsEnabled && active ? active : { id: '' },
   ])[0]!
   const zonesQuery = zonePages.first
   const auditQuery = useServerAudit(

@@ -16,8 +16,11 @@ type staticSource struct {
 	ok       bool
 }
 
-func (s staticSource) Snapshot() (Snapshot, bool) {
-	return s.snapshot, s.ok
+func (s staticSource) readEnvironment(context.Context, uuid.UUID, *censusScope) (Snapshot, error) {
+	if !s.ok {
+		return Snapshot{}, nil
+	}
+	return s.snapshot, nil
 }
 
 type fakeEnvironmentLookup struct {
@@ -54,6 +57,8 @@ type fakeAuthorizer struct {
 	err   error
 }
 
+func (fakeAuthorizer) CheckBrowser(context.Context, uuid.UUID) error { return nil }
+
 func (f fakeAuthorizer) AuthorizeEnvironmentView(ctx context.Context, principal authz.Principal, environmentID uuid.UUID, listPaths authz.EnvironmentPathLister) (authz.EnvironmentReadScope, error) {
 	if f.err != nil {
 		return authz.EnvironmentReadScope{}, f.err
@@ -89,8 +94,8 @@ func TestServiceAuthorizesAndSummarizesEnvironment(t *testing.T) {
 	collectedAt := time.Date(2026, time.December, 7, 19, 0, 0, 0, time.UTC)
 
 	snapshot := Snapshot{
-		CollectedAt: collectedAt,
-		Duration:    250 * time.Millisecond,
+		AsOf: collectedAt.Add(time.Minute),
+
 		Environments: []Environment{
 			{ID: environmentID, Name: "Production"},
 			{ID: otherEnvironmentID, Name: "Staging"},
@@ -98,21 +103,21 @@ func TestServiceAuthorizesAndSummarizesEnvironment(t *testing.T) {
 		Servers: []Server{
 			{
 				ID: primaryID, EnvironmentID: environmentID, Name: "Bilbo primary",
-				Provider: "powerdns-authoritative", DaemonType: "authoritative",
+				Provider: "powerdns-authoritative", DaemonType: "authoritative", RecordModel: "rrsets",
 				TestStatus: "passed", TestCode: "ok",
-				ZonesRead: true, Incomplete: false,
+				ZonesRead: true, Incomplete: false, ObservedAt: collectedAt,
 			},
 			{
 				ID: secondaryID, EnvironmentID: environmentID, Name: "Gasteiz edge",
-				Provider: "cloudflare", DaemonType: "unknown",
+				Provider: "cloudflare", DaemonType: "unknown", RecordModel: "records",
 				TestStatus: "passed", TestCode: "ok",
-				ZonesRead: true, Incomplete: false,
+				ZonesRead: true, Incomplete: false, ObservedAt: collectedAt,
 			},
 			{
 				ID: emptyProviderID, EnvironmentID: environmentID, Name: "Zero zone server",
 				Provider: "idle-provider", DaemonType: "unknown",
 				TestStatus: "passed", TestCode: "ok", RecordModel: "records",
-				ZonesRead: true, Incomplete: false,
+				ZonesRead: true, Incomplete: false, ObservedAt: collectedAt,
 			},
 		},
 		Zones: []Zone{
@@ -198,7 +203,7 @@ func TestSummarizeEnvironmentMarksIncompleteReads(t *testing.T) {
 	environmentID := uuid.New()
 	healthyID, failedID := uuid.New(), uuid.New()
 	snapshot := Snapshot{
-		CollectedAt:  time.Date(2026, time.December, 7, 19, 0, 0, 0, time.UTC),
+		AsOf:         time.Date(2026, time.December, 7, 19, 0, 0, 0, time.UTC),
 		Environments: []Environment{{ID: environmentID, Name: "Production"}},
 		Servers: []Server{
 			{ID: healthyID, EnvironmentID: environmentID, Name: "Alpha", TestStatus: "passed", ZonesRead: true, Incomplete: true},
@@ -208,7 +213,7 @@ func TestSummarizeEnvironmentMarksIncompleteReads(t *testing.T) {
 		Records: []RecordCount{{EnvironmentID: environmentID, ServerID: healthyID, ZoneID: "z1", Model: "rrsets", Type: "A", Count: 4}},
 	}
 
-	summary := summarizeScopedEnvironment(snapshot, true, environmentID, nil)
+	summary := summarizeScopedEnvironment(snapshot, environmentID, nil)
 	if summary.Zones.Complete {
 		t.Fatalf("expected incomplete zone summary: %+v", summary.Zones)
 	}
@@ -256,13 +261,13 @@ func TestServiceSummarizesScopedZonesAndServersWithoutCrossZoneDisclosure(t *tes
 	collectedAt := time.Date(2026, time.December, 7, 19, 0, 0, 0, time.UTC)
 
 	snapshot := Snapshot{
-		CollectedAt:  collectedAt,
+		AsOf:         collectedAt,
 		Environments: []Environment{{ID: environmentID, Name: "Production"}},
 		Servers: []Server{
 			{
 				ID: primaryID, EnvironmentID: environmentID, Name: "Bilbo primary",
 				Provider: "powerdns-authoritative", TestStatus: "passed", TestCode: "ok",
-				RecordModel: "rrsets", ZonesRead: true, Incomplete: true,
+				RecordModel: "rrsets", ZonesRead: true, Incomplete: true, ObservedAt: collectedAt,
 			},
 			{
 				ID: secondaryID, EnvironmentID: environmentID, Name: "Gasteiz edge",
@@ -271,9 +276,10 @@ func TestServiceSummarizesScopedZonesAndServersWithoutCrossZoneDisclosure(t *tes
 			},
 		},
 		Zones: []Zone{
-			{EnvironmentID: environmentID, ServerID: primaryID, ZoneID: "allowed.test.", ZoneName: "allowed.test.", Kind: "Native", DNSSEC: DNSSECSigned, RecordsIncomplete: false},
-			{EnvironmentID: environmentID, ServerID: primaryID, ZoneID: "hidden.test.", ZoneName: "hidden.test.", Kind: "Secondary", DNSSEC: DNSSECUnsigned, RecordsIncomplete: true},
-			{EnvironmentID: environmentID, ServerID: secondaryID, ZoneID: "other.test.", ZoneName: "other.test.", Kind: "Primary", DNSSEC: DNSSECSigned},
+			{EnvironmentID: uuid.New(), ServerID: primaryID, ZoneID: "allowed.test.", RecordsIncomplete: true},
+			{EnvironmentID: environmentID, ServerID: primaryID, ZoneID: "allowed.test.", ZoneName: "allowed.test.", Provider: "powerdns-authoritative", Kind: "Native", DNSSEC: DNSSECSigned, RecordsIncomplete: false},
+			{EnvironmentID: environmentID, ServerID: primaryID, ZoneID: "hidden.test.", ZoneName: "hidden.test.", Provider: "powerdns-authoritative", Kind: "Secondary", DNSSEC: DNSSECUnsigned, RecordsIncomplete: true},
+			{EnvironmentID: environmentID, ServerID: secondaryID, ZoneID: "other.test.", ZoneName: "other.test.", Provider: "powerdns-authoritative", Kind: "Primary", DNSSEC: DNSSECSigned},
 		},
 		Records: []RecordCount{
 			{EnvironmentID: environmentID, ServerID: primaryID, ZoneID: "allowed.test.", Model: "rrsets", Type: "A", Count: 3},
@@ -354,8 +360,7 @@ func TestServiceSummarizesScopedZonesAndServersWithoutCrossZoneDisclosure(t *tes
 		t.Fatalf("whole-server summary must retain incomplete record status from hidden.test.: %+v / %+v", serverSummary.Servers[0], serverSummary.Records)
 	}
 
-	// A live scoped server registered after snapshot.CollectedAt reports uncollected
-	// rather than claiming complete zero-server metrics.
+	// A missing registration leaves the scoped summary uncollected.
 	uncollectedID := uuid.New()
 	uncollectedLookup := fakeEnvironmentLookup{
 		exists:  map[uuid.UUID]bool{environmentID: true},
@@ -390,5 +395,34 @@ func TestServiceSummarizesScopedZonesAndServersWithoutCrossZoneDisclosure(t *tes
 	}
 	if _, err := detachedService.Environment(t.Context(), authz.User(uuid.New()), environmentID); !errors.Is(err, authz.ErrForbidden) {
 		t.Fatalf("detached scope error = %v, want forbidden", err)
+	}
+}
+
+type changingAuthority struct {
+	fakeAuthorizer
+	after authz.EnvironmentReadScope
+	calls int
+}
+
+func (a *changingAuthority) AuthorizeEnvironmentView(_ context.Context, _ authz.Principal, _ uuid.UUID, _ authz.EnvironmentPathLister) (authz.EnvironmentReadScope, error) {
+	a.calls++
+	if a.calls == 1 {
+		return a.scope, nil
+	}
+	return a.after, nil
+}
+
+func TestCensusWithholdsResultsWhenAccessNarrowsDuringRead(t *testing.T) {
+	env, id := uuid.New(), uuid.New()
+	checker := &changingAuthority{fakeAuthorizer: fakeAuthorizer{scope: authz.EnvironmentReadScope{Unrestricted: true}},
+		after: authz.EnvironmentReadScope{Paths: map[authz.Resource]authz.Relation{authz.Server(env, id): authz.RelationViewer}}}
+	s, err := NewService(staticSource{snapshot: Snapshot{Environments: []Environment{{ID: env}}, Servers: []Server{{EnvironmentID: env, ID: uuid.New()}}}, ok: true},
+		fakeEnvironmentLookup{exists: map[uuid.UUID]bool{env: true}}, checker, fakePathLister{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := s.Environment(t.Context(), authz.User(uuid.New()), env)
+	if !errors.Is(err, authz.ErrForbidden) || len(view.Servers) > 0 || checker.calls != 2 {
+		t.Fatal("returned an observation after access narrowed")
 	}
 }

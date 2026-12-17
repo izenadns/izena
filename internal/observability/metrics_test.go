@@ -45,18 +45,27 @@ func TestMetricsExposeDocumentedFamilies(t *testing.T) {
 	metrics.ObserveDNSProvider(ctx, "fixture-rrsets", "list_zones_page", http.StatusOK, "", 20*time.Millisecond)
 	metrics.ObserveDNSProvider(ctx, "fixture-rrsets", "list_zones_page", http.StatusServiceUnavailable, "503", 20*time.Millisecond)
 	metrics.ObserveDNSProvider(ctx, "fixture-rrsets", "list_zones_page", 0, "timeout", 20*time.Millisecond)
+	metrics.ObserveJob(ctx, "izena_inventory_v1_fixture", 50*time.Millisecond, time.Minute, false)
 	metrics.ObserveAuthz(ctx, "system.manage", "allow", 300*time.Microsecond)
+	metrics.ObserveJob(ctx, "izena_control_v1", 50*time.Millisecond, time.Second, false)
+	metrics.ObserveJob(ctx, "izena_control_v1", -time.Millisecond, time.Second, true)
 
 	body := scrape(t, telemetry)
 	for _, sample := range []string{
 		`izena_dns_provider_request_duration_seconds_count{http_response_status_code="200",izena_dns_provider_id="fixture-rrsets",izena_dns_provider_operation="list_zones_page"} 1`,
 		`izena_dns_provider_request_duration_seconds_count{error_type="503",http_response_status_code="503",izena_dns_provider_id="fixture-rrsets",izena_dns_provider_operation="list_zones_page"} 1`,
 		`izena_dns_provider_request_duration_seconds_bucket{error_type="timeout",izena_dns_provider_id="fixture-rrsets",izena_dns_provider_operation="list_zones_page",le="0.025"} 1`,
+		`izena_job_wait_duration_seconds_sum{izena_job_queue="izena_inventory_v1_fixture"} 0.05`,
+		`izena_job_duration_seconds_sum{izena_job_queue="izena_inventory_v1_fixture"} 60`,
 		`izena_audit_finalization_failures_total 3`,
 		`db_client_connection_count{db_client_connection_pool_name="izena",db_client_connection_state="used"} 2`,
 		`db_client_connection_count{db_client_connection_pool_name="izena",db_client_connection_state="idle"} 3`,
 		`http_server_request_duration_seconds_bucket{http_request_method="GET",http_response_status_code="200",http_route="/example/{id}",url_scheme="http",le="0.01"} 1`,
 		`izena_authz_check_duration_seconds_bucket{izena_authz_decision="allow",izena_authz_operation="system.manage",le="0.0005"} 1`,
+		`izena_job_wait_duration_seconds_sum{izena_job_queue="izena_control_v1"} 0.05`,
+		`izena_job_wait_duration_seconds_count{izena_job_queue="izena_control_v1"} 2`,
+		`izena_job_duration_seconds_sum{izena_job_queue="izena_control_v1"} 1`,
+		`izena_job_duration_seconds_count{error_type="worker_failure",izena_job_queue="izena_control_v1"} 1`,
 	} {
 		if !strings.Contains(body, sample+"\n") {
 			t.Errorf("metrics missing %s", sample)

@@ -55,6 +55,9 @@ func TestUpdateZoneMapsMutationUncertaintyBeforeBackendClassification(t *testing
 			if body.Status != test.wantStatus {
 				t.Fatalf("update problem = %+v, want %d", body, test.wantStatus)
 			}
+			if errors.Is(test.err, dns.ErrZoneMutationUncertain) && body.Code != "dns_provider_outcome_unknown" {
+				t.Fatalf("missing uncertain outcome: %s", body.Code)
+			}
 			if test.wantStatus == 502 && body.Detail != "The DNS provider could not confirm the zone update" {
 				t.Fatalf("unexpected diagnostic: %s", body.Detail)
 			}

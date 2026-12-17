@@ -15,6 +15,7 @@ import (
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/buildinfo"
 	"github.com/izenadns/izena/internal/config"
+	connectorhost "github.com/izenadns/izena/internal/connector"
 	"github.com/izenadns/izena/internal/db"
 
 	"github.com/izenadns/izena/internal/identity"
@@ -57,7 +58,7 @@ func run() int {
 		logger.Warn("development mode is enabled; do not use this configuration in production")
 	}
 	logger.Info("starting izena", "version", info.Version, "commit", info.Commit, "build_date", info.BuildDate, "addr", cfg.HTTP.Addr)
-	dependencies, err := newDependencies(cfg, ctx, telemetry)
+	dependencies, err := newDependencies(cfg, ctx, telemetry, connectorhost.Bundled)
 	if err != nil {
 		observability.LogStartupFailure(logger, startupCode(err))
 		shutdownContext, cancel := context.WithTimeout(context.Background(), cfg.HTTP.ShutdownTimeout)

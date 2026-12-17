@@ -222,6 +222,12 @@ for (const timing of ['already present', 'created while editing']) {
     )
     expect(submitted()).toBeUndefined()
     await expect(contentField).toHaveValue('192.0.2.99')
+    if (timing === 'created while editing') {
+      await page.keyboard.press('Escape')
+      await page.getByRole('button', { name: 'Edit', exact: true }).click()
+      await expect(contentField).toHaveValue('192.0.2.11')
+      expect(submitted()).toBeUndefined()
+    }
   })
 }
 

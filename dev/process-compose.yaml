@@ -15,7 +15,7 @@ processes:
       fi
       printf '%s\n' \
         "Web origin: $IZENA_PUBLIC_URL" \
-        "API backend: $IZENA_DEV_API_URL" \
+        "API replicas: $IZENA_DEV_REPLICAS starting at $IZENA_DEV_API_URL" \
         "Database backend: $IZENA_DEV_DB_ENGINE" \
         "Admin email: $IZENA_BOOTSTRAP_ADMIN_EMAIL" \
         "Bootstrap password: $bootstrap_password" \
@@ -82,7 +82,16 @@ processes:
       timeout_seconds: 40
 
   api:
-    command: make dev-api
+    command: |
+      set -eu
+      index={{.PC_REPLICA_NUM}}
+      export IZENA_HTTP_ADDR="127.0.0.1:$((IZENA_HTTP_PORT + index))"
+      if [ "$IZENA_DEV_REPLICAS" -gt 1 ]; then
+        # Each Air process builds and cleans only its own binary.
+        export IZENA_DEV_AIR_CONFIG="$IZENA_DEV_SESSION_DIR/air-$index.toml"
+        sed "s|\.tmp/air|.tmp/air-$IZENA_WEB_PORT-$index|g" dev/air.toml >"$IZENA_DEV_AIR_CONFIG"
+      fi
+      exec make dev-api
     depends_on:
       idpf-oidc:
         condition: process_started
@@ -90,7 +99,7 @@ processes:
         condition: process_started
     readiness_probe:
       exec:
-        command: curl --fail --silent --output /dev/null "$IZENA_DEV_API_URL/health/ready"
+        command: curl --fail --silent --output /dev/null "http://127.0.0.1:$((IZENA_HTTP_PORT + {{.PC_REPLICA_NUM}}))/health/ready"
       period_seconds: 2
       timeout_seconds: 5
       failure_threshold: 120

@@ -2,6 +2,9 @@ import { ConnectorSettingInput } from '@/components/forms/connector-setting-inpu
 import { useStore } from '@tanstack/react-form'
 import { FormSelect } from '@/components/forms/form-select'
 import { MutationErrorAlert } from '@/components/feedback/mutation-error-alert'
+import { dnsMutationError } from '../mutation-error'
+import { useDnsFormSubmission } from '../hooks/use-dns-form-submission'
+import { DnsChangeNotice } from './dns-change-notice'
 import { useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 
@@ -26,6 +29,7 @@ import {
 } from '@/components/ui/dialog'
 import { isApiError } from '@/lib/api/errors'
 import { RecordTypeLabel } from './record-type-label'
+import type { Server } from '@/features/servers/api'
 import type { RecordRow, Zone } from '../api'
 import {
   useCreateRecord,
@@ -69,11 +73,11 @@ function allowsRecordType(
 }
 
 export function RRsetEditorSheet({
+  inventoryChanged,
   environmentId,
-  serverId,
+  server,
   zoneId,
   zoneName,
-  serverName,
   rrset,
   individual = false,
   fixedType,
@@ -82,10 +86,10 @@ export function RRsetEditorSheet({
   onClose,
 }: {
   environmentId: string
-  serverId: string
+  server: Server
   zoneId: string
   zoneName: string
-  serverName?: string
+  inventoryChanged?: boolean
   rrset?: RecordRow
   individual?: boolean
   fixedType?: string
@@ -93,7 +97,9 @@ export function RRsetEditorSheet({
   capabilities: Zone['capabilities']
   onClose: () => void
 }) {
+  const serverId = server.id
   const queryClient = useQueryClient()
+  const submit = useDnsFormSubmission()
   const replace = useReplaceRRset()
   const createRecord = useCreateRecord()
   const updateRecord = useUpdateRecord()
@@ -147,7 +153,7 @@ export function RRsetEditorSheet({
         if (editing) return undefined
         try {
           const zone = await queryClient.fetchQuery({
-            ...zoneQueryOptions(environmentId, serverId, zoneId),
+            ...zoneQueryOptions(environmentId, serverId, zoneId, server),
             staleTime: 0,
           })
           if (
@@ -190,7 +196,8 @@ export function RRsetEditorSheet({
     onSubmit: async ({ value }) => {
       const type = value.type.trim().toUpperCase()
       const records = recordPayload(type, value.records, capabilities)
-      try {
+      if (individual && records.length !== 1) return
+      await submit(async () => {
         const identity = { environmentId, serverId, zoneId }
         const automatic =
           requiresAutomaticTTL(capabilities, type, value.records) ||
@@ -203,11 +210,9 @@ export function RRsetEditorSheet({
           ...(automatic ? { automatic_ttl: true } : {}),
         }
         if (individual) {
-          const [record] = records
-          if (!record || records.length !== 1) return
           const data = {
             ...fields,
-            ...record,
+            ...records[0]!,
           }
           if (recordId)
             await updateRecord.mutateAsync({ ...identity, recordId, data })
@@ -218,11 +223,7 @@ export function RRsetEditorSheet({
             data: { ...fields, records },
           })
         }
-        mutation.reset()
-        onClose()
-      } catch {
-        // Keep the complete draft editable after a rejected or unavailable write.
-      }
+      }, onClose)
     },
   })
   const forceAutomaticTTL = useStore(form.store, ({ values }) =>
@@ -252,14 +253,15 @@ export function RRsetEditorSheet({
                 : `New ${noun}`}
             {' — '}
             {zoneName}
-            {serverName ? ` (${serverName})` : ''}
+            {server.name ? ` (${server.name})` : ''}
           </DialogTitle>
         </DialogHeader>
+        {inventoryChanged && <DnsChangeNotice />}
         <MutationErrorAlert
           failed={mutation.isError}
-          error={mutation.error}
-          title={`${individual ? 'Record' : 'RRset'} request rejected`}
-          fallback={`The ${noun} request could not be completed. Refresh the zone before retrying.`}
+          error={undefined}
+          title={`${individual ? 'Record' : 'RRset'} request error`}
+          fallback={dnsMutationError(mutation.error)}
         />
         <form
           ref={formElement}

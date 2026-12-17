@@ -36,6 +36,7 @@ describe('environment mutations', () => {
         const keys = {
           catalog: queryKeys.environments.catalog,
           page: queryKeys.environments.list('', 20, 20),
+          census: queryKeys.environments.census('environment'),
           activity: queryKeys.audit.all('environment'),
           server: queryKeys.servers.detail('environment', 'server'),
           zones: queryKeys.zones.all('environment', 'server'),
@@ -69,6 +70,9 @@ describe('environment mutations', () => {
           })
           for (const name of ['catalog', 'page'] as const)
             expect(client.getQueryState(keys[name])?.isInvalidated).toBe(true)
+          expect(client.getQueryState(keys.census)?.isInvalidated).toBe(
+            operation === 'update',
+          )
           expect(client.getQueryState(keys.activity)?.isInvalidated).toBe(
             operation === 'update',
           )

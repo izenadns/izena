@@ -19,7 +19,6 @@ import (
 const (
 	maxInstances           = 8
 	maxBackgroundInstances = maxInstances / 2
-	mutationInstances      = 1
 	memoryPages            = 4096 // 256 MiB, including decoded zone response data.
 	maxHTTPCalls           = abi.MaxHTTPCalls
 )
@@ -45,7 +44,7 @@ type invocation struct {
 
 type callKey struct{}
 
-func newReactor(ctx context.Context, wasm []byte, timeout time.Duration) (*reactor, error) {
+func newReactor(ctx context.Context, wasm []byte, options HTTPOptions) (*reactor, error) {
 	switch runtime.GOARCH {
 	case "amd64", "arm64":
 	default:
@@ -79,10 +78,11 @@ func newReactor(ctx context.Context, wasm []byte, timeout time.Duration) (*react
 		return nil, err
 	}
 	started = true
+	mutationSlots := max(1, options.MutationSlots)
 	return &reactor{
-		engine: engine, compiled: module, timeout: timeout,
-		slots:           make(chan struct{}, maxInstances-mutationInstances),
-		mutationSlots:   make(chan struct{}, mutationInstances),
+		engine: engine, compiled: module, timeout: max(options.Timeout, options.ActionTimeout),
+		slots:           make(chan struct{}, maxInstances-mutationSlots),
+		mutationSlots:   make(chan struct{}, mutationSlots),
 		backgroundSlots: make(chan struct{}, maxBackgroundInstances),
 	}, nil
 }

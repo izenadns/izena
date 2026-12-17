@@ -20,7 +20,7 @@ func TestCensusMetricsPublishTheSnapshot(t *testing.T) {
 	environmentID, serverID, failedID := uuid.New(), uuid.New(), uuid.New()
 	telemetry := newPrometheusTelemetry(t)
 	err := telemetry.RegisterCensus(fixedCensus{snapshot: census.Snapshot{
-		Duration:     time.Second,
+		PublisherEpoch: 5, AsOf: time.Now(), AuditAsOf: time.Now(),
 		Environments: []census.Environment{{ID: environmentID, Name: "Production"}},
 		Servers: []census.Server{
 			{
@@ -65,7 +65,7 @@ func TestCensusMetricsPublishTheSnapshot(t *testing.T) {
 	body := scrape(t, telemetry)
 	for _, name := range []string{
 		"izena_environment_info", "izena_server_info", "izena_server_reachable", "izena_zone_info", "izena_records",
-		"izena_server_collected", "izena_audit_events", "izena_platform_collect_duration",
+		"izena_server_collected", "izena_audit_events", "izena_census_publisher_epoch", "izena_census_observed", "izena_census_audit_observed",
 	} {
 		if !strings.Contains(body, name) {
 			t.Errorf("scrape missing %s\n%s", name, body)

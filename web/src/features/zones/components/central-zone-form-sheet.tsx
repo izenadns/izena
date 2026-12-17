@@ -1,4 +1,7 @@
 import { useStore } from '@tanstack/react-form'
+import { useLayoutEffect } from 'react'
+import { dnsMutationError } from '../mutation-error'
+import { useDnsFormSubmission } from '../hooks/use-dns-form-submission'
 import { FieldShell } from '@/components/forms/field-shell'
 import { FormSelect } from '@/components/forms/form-select'
 import {
@@ -27,20 +30,23 @@ import { ZoneSettingField } from './zone-form-fields'
 
 export function CentralZoneFormSheet({
   environmentId,
+  initialServerId,
   servers,
   onClose,
   onCreated,
 }: {
   environmentId: string
+  initialServerId: string
   servers: Server[]
   onClose: () => void
   onCreated: (serverId: string, zone: Zone) => void
 }) {
   const create = useCreateZone()
+  const submit = useDnsFormSubmission('zone list')
   const apiError = isApiError(create.error) ? create.error : undefined
   const form = useAppForm({
     defaultValues: {
-      serverId: servers[0]!.id,
+      serverId: initialServerId,
       name: '',
       kind: '',
       settings: {} as Record<string, string>,
@@ -53,20 +59,19 @@ export function CentralZoneFormSheet({
         const values = parseZoneSetting(value.settings[field.key] ?? '')
         if (values.length) settings[field.key] = values
       }
-      try {
-        const zone = await create.mutateAsync({
-          environmentId: environmentId,
-          serverId: value.serverId,
-          data: {
-            name: value.name.trim(),
-            kind: kind.id,
-            ...(Object.keys(settings).length ? { settings } : {}),
-          },
-        })
-        onCreated(value.serverId, zone)
-      } catch {
-        // Keep the sheet open with the typed API error beside the draft.
-      }
+      await submit(
+        () =>
+          create.mutateAsync({
+            environmentId: environmentId,
+            serverId: value.serverId,
+            data: {
+              name: value.name.trim(),
+              kind: kind.id,
+              ...(Object.keys(settings).length ? { settings } : {}),
+            },
+          }),
+        (zone) => onCreated(value.serverId, zone),
+      )
     },
   })
 
@@ -75,7 +80,14 @@ export function CentralZoneFormSheet({
     (state) => state.values.serverId,
   )
   const draftKind = useStore(form.store, (state) => state.values.kind)
-  const discovery = useServerCapabilities(environmentId, serverId)
+  const allowed = servers.some((server) => server.id === serverId)
+  useLayoutEffect(() => {
+    if (!allowed) onClose()
+  }, [allowed, onClose])
+  const discovery = useServerCapabilities(
+    environmentId,
+    allowed ? serverId : '',
+  )
   const options = discovery.isSuccess ? discovery.data.zone_kinds : []
   const kind = selectedKind(options, draftKind)
 
@@ -85,6 +97,7 @@ export function CentralZoneFormSheet({
     onClose()
   }
 
+  if (!allowed) return null
   return (
     <FormSheet
       open
@@ -97,9 +110,9 @@ export function CentralZoneFormSheet({
         create.isError ? (
           <MutationErrorAlert
             failed={create.isError}
-            error={create.error}
-            title="Zone request rejected"
-            fallback="The zone request could not be completed. Refresh the zone list before retrying."
+            error={undefined}
+            title="Zone creation error"
+            fallback={dnsMutationError(create.error, 'zone list')}
           />
         ) : null
       }
@@ -112,6 +125,7 @@ export function CentralZoneFormSheet({
                 name="serverId"
                 listeners={{
                   onChange: () => {
+                    create.reset()
                     form.setFieldValue('kind', '')
                     form.setFieldValue('settings', {})
                   },

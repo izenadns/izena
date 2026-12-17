@@ -24,7 +24,7 @@ func (h apiHandler) GetServerCapabilities(ctx context.Context, request api.GetSe
 			errors.Is(err, connector.ErrUnavailable), errors.Is(err, connector.ErrTLS), errors.Is(err, connector.ErrRedirect):
 			return nil, problemError(502, "server_upstream_failed", "The upstream server could not provide capabilities")
 		default:
-			return nil, getServerError(err)
+			return nil, preserveSessionError(err, getServerError(err))
 		}
 	}
 	result := api.ServerCapabilities{

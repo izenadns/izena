@@ -386,6 +386,16 @@ func TestRevalidateRejectsOriginalSessionAfterRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	store.user.Email = "updated@example.test"
+	read := WithBrowserSession(t.Context(), principal)
+	if err := service.CheckBrowser(read, principal.User.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := VerifiedBrowserUser(read, true); ok {
+		t.Fatal("passive read obtained a mutation proof")
+	}
+	if err := service.CheckBrowser(read, uuid.New()); !errors.Is(err, ErrUnauthenticated) {
+		t.Fatal("passive read switched principals")
+	}
 	if current, err := service.Revalidate(t.Context(), principal); err != nil || current.User.ID != principal.User.ID || current.User.Email != store.user.Email {
 		t.Fatalf("Revalidate() = %v, %v; want the current bound user", current.User.Email, err)
 	}
@@ -394,5 +404,8 @@ func TestRevalidateRejectsOriginalSessionAfterRevocation(t *testing.T) {
 	}
 	if _, err := service.Revalidate(t.Context(), principal); !errors.Is(err, ErrSessionExpired) {
 		t.Fatalf("revoked original session still valid: %v", err)
+	}
+	if err := service.CheckBrowser(read, principal.User.ID); !errors.Is(err, ErrSessionExpired) {
+		t.Fatal("passive read survived logout")
 	}
 }

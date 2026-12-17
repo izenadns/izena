@@ -16,7 +16,8 @@ func TestNotifyHandlerMapsAuthorizationFailureBeforePowerDNSCall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	service, err := dns.NewService(actionHandlerServerProvider{err: authz.ErrForbidden}, dns.Options{Audit: writer, Locker: actionHandlerServerProvider{}, ZoneGrantCleaner: actionHandlerServerProvider{}})
+	provider := actionHandlerServerProvider{err: authz.ErrForbidden}
+	service, err := dns.NewService(provider, dns.Options{Dispatches: testDispatches{}, Audit: writer, ZoneGrantCleaner: actionHandlerServerProvider{}})
 	if err != nil {
 		t.Fatalf("dns.NewService() error = %v", err)
 	}

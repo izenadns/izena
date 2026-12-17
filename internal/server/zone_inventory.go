@@ -32,14 +32,10 @@ func (s *Service) ListZones(ctx context.Context, actor authz.Principal, environm
 		return ZonePage{}, ErrServerInput
 	}
 
-	record, scope, err := s.readServer(ctx, actor, environmentID, serverID, true)
-	if err != nil {
-		return ZonePage{}, err
-	}
-	client, err := s.clientFromRecord(record)
-	if err != nil {
-		return ZonePage{}, err
-	}
+	return browse[ZonePage](ctx, s, read{Kind: "zones", Actor: actor, EnvironmentID: environmentID, ServerID: serverID, Page: input})
+}
+
+func (scope readScope) listZones(ctx context.Context, client connector.ZoneReader, serverID uuid.UUID, input connector.PageInput) (ZonePage, error) {
 	inheritedRole := scope.serverRole(serverID)
 	if inheritedRole == "" {
 		return scope.listGrantedZones(ctx, client, serverID, input)

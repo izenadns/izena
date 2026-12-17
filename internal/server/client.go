@@ -16,42 +16,47 @@ type ZoneLifecycle struct {
 	InvalidateGrantValidation func(context.Context) error
 }
 
-// PrepareZoneLifecycle checks environment ownership under the caller's mutation
-// lock. The caller records audit intent and invokes the resolver under the same lock.
-func (s *Service) PrepareZoneLifecycle(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID) (func(bool) (ZoneLifecycle, error), error) {
+// PrepareZoneLifecycle checks ownership before looking up the registration.
+// Deletion also retires grants for aliases of the same upstream target.
+func (s *Service) PrepareZoneLifecycle(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, deleting bool) (ZoneLifecycle, error) {
 	if environmentID == uuid.Nil || serverID == uuid.Nil {
-		return nil, ErrServerInput
+		return ZoneLifecycle{}, ErrServerInput
 	}
 	if err := s.authorizer.Authorize(ctx, actor, authz.RelationOwner, authz.Environment(environmentID)); err != nil {
-		return nil, err
+		return ZoneLifecycle{}, err
 	}
-	return func(includeRegistrations bool) (ZoneLifecycle, error) {
-		record, err := s.serverRecord(ctx, environmentID, serverID)
-		if err != nil {
-			return ZoneLifecycle{}, err
-		}
-		client, err := s.clientFromRecord(record)
-		result := ZoneLifecycle{Client: client}
-		if err == nil && includeRegistrations {
-			key := zoneGrantRevisionKey(record.ProviderID, record.TargetKey)
-			result.InvalidateGrantValidation = func(ctx context.Context) error {
-				return s.invalidateZoneGrantValidation(ctx, key)
-			}
-			result.Registrations, err = s.store.ServerRegistrationsByTarget(ctx, record.ProviderID, record.TargetKey)
-			if err == nil && len(result.Registrations) == 0 {
-				err = ErrServerNotFound
-			}
-		}
-		return result, err
-	}, nil
+	record, err := s.serverRecord(ctx, environmentID, serverID)
+	if err != nil {
+		return ZoneLifecycle{}, err
+	}
+	client, err := s.clientFromRecord(record)
+	if err != nil {
+		return ZoneLifecycle{}, err
+	}
+	result := ZoneLifecycle{Client: client}
+	if !deleting {
+		return result, nil
+	}
+	result.Registrations, err = s.store.ServerRegistrationsByTarget(ctx, record.ProviderID, record.TargetKey)
+	if err != nil {
+		return ZoneLifecycle{}, err
+	}
+	if len(result.Registrations) == 0 {
+		return ZoneLifecycle{}, ErrServerNotFound
+	}
+	key := zoneGrantRevisionKey(record.ProviderID, record.TargetKey)
+	result.InvalidateGrantValidation = func(ctx context.Context) error {
+		return s.invalidateZoneGrantValidation(ctx, key)
+	}
+	return result, nil
 }
 
 // GetZone binds the upstream read to the same path and role that authorized it.
 func (s *Service) GetZone(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (Zone, error) {
-	client, role, err := s.zoneReadClient(ctx, actor, environmentID, serverID, zoneID)
-	if err != nil {
-		return Zone{}, err
-	}
+	return browse[Zone](ctx, s, read{Kind: "zone", Actor: actor, EnvironmentID: environmentID, ServerID: serverID, ZoneID: zoneID})
+}
+
+func loadZone(ctx context.Context, client connector.ZoneReader, role authz.Relation, zoneID string) (Zone, error) {
 	zone, err := client.GetZone(ctx, zoneID)
 	if err != nil {
 		return Zone{}, err
@@ -84,70 +89,19 @@ func (s *Service) GetZone(ctx context.Context, actor authz.Principal, environmen
 }
 
 func (s *Service) GetZoneMetadata(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (Zone, error) {
-	client, role, err := s.zoneReadClient(ctx, actor, environmentID, serverID, zoneID)
-	if err != nil {
-		return Zone{}, err
-	}
-	metadata, err := client.GetZoneMetadata(ctx, zoneID)
-	if err != nil {
-		return Zone{}, err
-	}
-	if metadata.ID != zoneID {
-		return Zone{}, connector.ErrMalformed
-	}
-	return inventoryZone(metadata, role), nil
+	return browse[Zone](ctx, s, read{Kind: "metadata", Actor: actor, EnvironmentID: environmentID, ServerID: serverID, ZoneID: zoneID})
 }
 
-func (s *Service) zoneReadClient(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (connector.ZoneReader, authz.Relation, error) {
-	if environmentID == uuid.Nil || serverID == uuid.Nil {
-		return nil, "", ErrServerInput
-	}
-	role, err := s.authorizer.AuthorizeZoneRead(ctx, actor, environmentID, authz.ZoneTarget{ServerID: serverID, ZoneID: zoneID})
-	if err != nil {
-		return nil, "", err
-	}
-	record, err := s.serverRecord(ctx, environmentID, serverID)
-	if err != nil {
-		return nil, "", err
-	}
-	client, err := s.clientFromRecord(record)
-	return client, role, err
-}
-
-// GetCapabilities requires a whole-server role before contacting the upstream.
 func (s *Service) GetCapabilities(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID) (connector.ServerCapabilities, error) {
-	if environmentID == uuid.Nil || serverID == uuid.Nil {
-		return connector.ServerCapabilities{}, ErrServerInput
-	}
-	record, err := s.authorizedRecord(ctx, actor, authz.RelationViewer, environmentID, serverID)
-	if err != nil {
-		return connector.ServerCapabilities{}, err
-	}
-	client, err := s.clientFromRecord(record)
-	if err != nil {
-		return connector.ServerCapabilities{}, err
-	}
-	return client.Capabilities(ctx)
+	return browse[connector.ServerCapabilities](ctx, s, read{Kind: "capabilities", Actor: actor, EnvironmentID: environmentID, ServerID: serverID})
 }
 
 func (s *Service) GetDNSSEC(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (connector.DNSSEC, error) {
-	client, err := s.authorizedZoneClient(ctx, actor, authz.RelationViewer, environmentID, serverID, zoneID)
-	if err != nil {
-		return connector.DNSSEC{}, err
-	}
-	return client.GetDNSSEC(ctx, zoneID)
+	return browse[connector.DNSSEC](ctx, s, read{Kind: "dnssec", Actor: actor, EnvironmentID: environmentID, ServerID: serverID, ZoneID: zoneID})
 }
 
 func (s *Service) GetZoneSettings(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (connector.ZoneSettings, error) {
-	client, err := s.authorizedZoneClient(ctx, actor, authz.RelationViewer, environmentID, serverID, zoneID)
-	if err != nil {
-		return connector.ZoneSettings{}, err
-	}
-	settings, ok := client.(connector.ZoneSettingsOperations)
-	if !ok {
-		return connector.ZoneSettings{}, connector.ErrUnsupported
-	}
-	return settings.GetZoneSettings(ctx, zoneID)
+	return browse[connector.ZoneSettings](ctx, s, read{Kind: "settings", Actor: actor, EnvironmentID: environmentID, ServerID: serverID, ZoneID: zoneID})
 }
 
 func (s *Service) ClientForZoneMutation(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (connector.ZoneMutator, error) {
@@ -218,4 +172,49 @@ func (s *Service) connect(record db.ServerRecord, credentials map[string]string)
 		return nil, errors.Join(ErrServerCredential, err)
 	}
 	return client, nil
+}
+
+// WriteTarget identifies the authorized registration under the mutation lock.
+type WriteTarget struct {
+	Record db.ServerRecord
+}
+
+// Admission is short. Wait for local capacity with no connection checked out,
+// then reauthorize the actual registration inside the mutation lock.
+func (s *Service) WithZoneWrite(ctx context.Context, actor authz.Principal, env, id uuid.UUID, zoneID string, role authz.Relation, run func(context.Context, WriteTarget) error) error {
+	resource := authz.Zone(env, authz.ZoneTarget{ServerID: id, ZoneID: zoneID})
+	if role == authz.RelationOwner {
+		resource = authz.Environment(env)
+	}
+	var record db.ServerRecord
+	resolve := func(ctx context.Context) error {
+		if err := s.authorizer.Authorize(ctx, actor, role, resource); err != nil {
+			return err
+		}
+		var err error
+		record, err = s.serverRecord(ctx, env, id)
+		return err
+	}
+	if err := s.locker.WithDNSAccess(ctx, actor, resolve); err != nil {
+		return err
+	}
+	initial := record
+	release, err := s.acquire(ctx, s.slots[record.ProviderID].writes)
+	if err != nil {
+		return db.ErrDispatchBusy
+	}
+	defer release()
+	locked := func(ctx context.Context) error {
+		return s.locker.WithDNSAccess(ctx, actor, func(ctx context.Context) error {
+			if err := resolve(ctx); err != nil {
+				return err
+			}
+			if record.ProviderID != initial.ProviderID || !record.ConfigurationUpdatedAt.Equal(initial.ConfigurationUpdatedAt) {
+				return ErrServerChanged
+			}
+			target := WriteTarget{Record: record}
+			return run(ctx, target)
+		})
+	}
+	return s.store.LockDNS(ctx, id, role == authz.RelationOwner, locked)
 }

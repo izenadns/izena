@@ -21,7 +21,7 @@ RELEASE_ARTIFACTS := \
 SHA256 := $(shell command -v sha256sum 2>/dev/null || printf 'shasum -a 256')
 
 DEV_TUI ?= true
-export DEV_TUI PDNS_VERSION DB_ENGINE PROVIDER PROVIDER_VERSION TELEMETRY
+export DEV_TUI PDNS_VERSION DB_ENGINE PROVIDER PROVIDER_VERSION TELEMETRY REPLICAS
 
 .PHONY: help bootstrap generate generate-check
 .PHONY: fmt fmt-backend fmt-frontend fmt-check fmt-check-backend fmt-check-frontend
@@ -172,11 +172,11 @@ image: ## Build the production container image.
 
 ci: fmt-check lint security module-check generate-check test test-e2e ## Run the repository checks currently available in CI.
 
-dev: ## Configure and start the development environment.
+dev: ## Start the development environment (REPLICAS=2 for multiple PostgreSQL instances).
 	@./dev/session/start.sh
 
 dev-api: ## Run the Go API with automatic rebuild and restart.
-	@go tool air -c dev/air.toml
+	@go tool air -c "$${IZENA_DEV_AIR_CONFIG:-dev/air.toml}"
 
 dev-web: ## Run the browser client with Vite HMR.
 	@pnpm --dir web dev --port "$${IZENA_WEB_PORT:-5173}" --strictPort

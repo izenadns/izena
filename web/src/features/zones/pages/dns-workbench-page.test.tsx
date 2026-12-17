@@ -13,6 +13,7 @@ import type { AnchorHTMLAttributes, ReactNode } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 
 import { useEnvironmentAudit } from '@/features/audit/queries'
+import { ToastProvider } from '@/components/feedback/toast'
 import { useUpdateDNSSEC } from '@/features/dnssec/queries'
 import { useEnvironmentZoneWorkspace } from '../hooks/use-environment-zone-workspace'
 import {
@@ -82,7 +83,9 @@ function render(content: ReactNode) {
     defaultOptions: { queries: { retry: false } },
   })
   return renderComponent(
-    <QueryClientProvider client={client}>{content}</QueryClientProvider>,
+    <QueryClientProvider client={client}>
+      <ToastProvider>{content}</ToastProvider>
+    </QueryClientProvider>,
   )
 }
 

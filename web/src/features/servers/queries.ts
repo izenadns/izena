@@ -1,4 +1,5 @@
 import * as generated from '@/lib/api/openapi.gen'
+import { isApiError } from '@/lib/api/errors'
 import { collectPaginatedItems } from '@/lib/api/pagination'
 import {
   useMutation,
@@ -8,7 +9,7 @@ import {
 } from '@tanstack/react-query'
 
 import { queryKeys } from '@/lib/query/query-keys'
-import type { ServerListOptions } from './api'
+import type { Server, ServerListOptions } from './api'
 
 /** Refresh persisted probe diagnostics while a server-backed view is open. */
 const serverStatusRefreshIntervalMs = 60_000
@@ -60,18 +61,50 @@ export function useServerCapabilities(environmentId: string, serverId: string) {
   )
 }
 
-/** Complete sidebar catalog, refreshed with the persisted connection diagnostics. */
+export function serverChange(before: Server, after: Server | undefined) {
+  if (!after || before.scope_revision !== after.scope_revision) return 'scope'
+  if (before.inventory_revision !== after.inventory_revision) return 'inventory'
+}
+
+/** Reuse the catalog request to invalidate only changed connections. */
 export function useServerInventory(environmentId: string) {
+  const client = useQueryClient()
+  const queryKey = queryKeys.servers.catalog(environmentId)
   return useQuery({
-    queryKey: queryKeys.servers.catalog(environmentId),
-    queryFn: async ({ signal }) => ({
-      items: await collectPaginatedItems(
-        (page) => generated.listServers(environmentId, page, { signal }),
-        signal,
-      ),
-    }),
+    queryKey,
+    queryFn: async ({ signal }) => {
+      const reconcile = (items: Server[]) => {
+        const old = client.getQueryData<{ items: Server[] }>(queryKey)
+        const current = new Map(items.map((item) => [item.id, item]))
+        for (const before of old?.items ?? []) {
+          const change = serverChange(before, current.get(before.id))
+          if (change)
+            void refreshServerSubtree(client, environmentId, before.id, change)
+        }
+      }
+      try {
+        const items = await collectPaginatedItems(
+          (page) => generated.listServers(environmentId, page, { signal }),
+          signal,
+        )
+        if (!signal.aborted) reconcile(items)
+        return { items }
+      } catch (error) {
+        if (
+          !signal.aborted &&
+          isApiError(error) &&
+          [401, 403, 404].includes(error.status)
+        ) {
+          reconcile([])
+          client.setQueryData(queryKey, { items: [] })
+        }
+        throw error
+      }
+    },
     enabled: Boolean(environmentId),
     staleTime: 15_000,
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: 'always',
     refetchInterval: serverStatusRefreshIntervalMs,
   })
 }
@@ -112,10 +145,18 @@ async function refreshServerSubtree(
   queryClient: QueryClient,
   environmentId: string,
   serverId: string,
+  change?: 'scope' | 'inventory',
 ): Promise<void> {
   const queryKey = queryKeys.servers.detail(environmentId, serverId)
-  await queryClient.cancelQueries({ queryKey })
-  await queryClient.invalidateQueries({
+  void queryClient.cancelQueries({ queryKey })
+  queryClient.removeQueries({
+    queryKey,
+    predicate: (query) =>
+      query.meta?.zoneContinuation === true ||
+      (change !== undefined && query.meta?.zoneRevision === true),
+  })
+  if (change === 'scope') return queryClient.resetQueries({ queryKey })
+  return queryClient.invalidateQueries({
     queryKey,
     predicate: (query) => query.meta?.zoneContinuation !== true,
   })
@@ -152,12 +193,13 @@ export function useDeleteServer() {
           queryKey: queryKeys.servers.detail(environmentId, serverId),
         })
       },
-      onSettled: (_result, error, { environmentId, serverId }) =>
-        invalidateServerQueries(
+      onSettled: (_result, error, { environmentId, serverId }) => {
+        return invalidateServerQueries(
           queryClient,
           environmentId,
           error ? serverId : undefined,
-        ),
+        )
+      },
     },
   })
 }

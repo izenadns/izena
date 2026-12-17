@@ -55,8 +55,8 @@ type runningIssuer struct {
 
 type applicationStore interface {
 	locking.Locker
+	LockSessionActivity(context.Context, string, func() error) error
 	UserByID(context.Context, uuid.UUID) (db.UserRecord, error)
-	CleanupAuthenticationMetadata(context.Context, time.Time) error
 }
 
 // NewRuntime takes the issuer origin and provider settings from config.Load.
@@ -112,7 +112,6 @@ func (i *Runtime) Start(ctx context.Context) error {
 		if err != nil {
 			return dexLifecycleError(ErrStorageStartup, err)
 		}
-		store = &authenticationGC{Storage: store, cleanup: i.application.CleanupAuthenticationMetadata}
 		serverContext, stop := context.WithCancel(ctx)
 		issuer := &runningIssuer{store: store, stop: stop}
 		err = i.startIssuer(lockContext, serverContext, issuer)

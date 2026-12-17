@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { queryKeys } from '@/lib/query/query-keys'
 import { isApiError } from '@/lib/api/errors'
+import type { Server } from '@/features/servers/api'
 
 export function zoneReadUnavailable(error: unknown): boolean {
   return (
@@ -16,7 +17,7 @@ export function zoneReadUnavailable(error: unknown): boolean {
 type ZoneQueryConfig = {
   cursor?: string
   enabled?: boolean
-  generation?: number
+  generation?: string
 }
 
 export const zonesQueryOptions = (
@@ -48,18 +49,39 @@ export const zonesQueryOptions = (
   )
 }
 
+type ZoneRevision = Pick<Server, 'inventory_revision' | 'scope_revision'>
+
+// Never seed a new editor with a read started under an older catalog revision.
+function zoneRevisionOptions(key: readonly string[], revision?: ZoneRevision) {
+  return {
+    queryKey: revision
+      ? [
+          ...key,
+          {
+            scope: revision.scope_revision,
+            inventory: revision.inventory_revision,
+          },
+        ]
+      : key,
+    meta: { zoneRevision: Boolean(revision) },
+  }
+}
+
 export const zoneQueryOptions = (
   environmentId: string,
   serverId: string,
   zoneId: string,
-) =>
-  generated.getGetZoneQueryOptions(environmentId, serverId, zoneId, {
+  revision?: ZoneRevision,
+) => {
+  const key = queryKeys.zones.detail(environmentId, serverId, zoneId)
+  return generated.getGetZoneQueryOptions(environmentId, serverId, zoneId, {
     query: {
-      queryKey: queryKeys.zones.detail(environmentId, serverId, zoneId),
+      ...zoneRevisionOptions(key, revision),
       enabled: Boolean(environmentId && serverId && zoneId),
       staleTime: 10_000,
     },
   })
+}
 
 export const zoneMetadataQueryOptions = (
   environmentId: string,
@@ -81,8 +103,9 @@ export function useZone(
   environmentId: string,
   serverId: string,
   zoneId: string,
+  revision?: ZoneRevision,
 ) {
-  return useQuery(zoneQueryOptions(environmentId, serverId, zoneId))
+  return useQuery(zoneQueryOptions(environmentId, serverId, zoneId, revision))
 }
 
 export function invalidateZones(
@@ -90,7 +113,7 @@ export function invalidateZones(
   environmentId: string,
   serverId: string,
   zoneId?: string,
-) {
+): Promise<void> {
   const invalidations = [
     queryClient.invalidateQueries({
       queryKey: queryKeys.zones.all(environmentId, serverId),
@@ -144,6 +167,29 @@ export function useDeleteZone() {
         )
       },
     },
+  })
+}
+
+export function usePatchZoneSettings() {
+  const queryClient = useQueryClient()
+  return generated.usePatchZoneSettings({
+    mutation: {
+      // Detail invalidation covers settings too, including a newer revision
+      // opened while this write was in flight.
+      onSettled: (_current, _error, { environmentId, serverId, zoneId }) =>
+        invalidateZones(queryClient, environmentId, serverId, zoneId),
+    },
+  })
+}
+
+export function useZoneSettings(
+  environmentId: string,
+  server: Server,
+  zoneId: string,
+) {
+  const key = queryKeys.zones.settings(environmentId, server.id, zoneId)
+  return generated.useGetZoneSettings(environmentId, server.id, zoneId, {
+    query: zoneRevisionOptions(key, server),
   })
 }
 

@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/api"
+	"github.com/izenadns/izena/internal/auth/session"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/census"
 	openapi_types "github.com/oapi-codegen/runtime/types"
@@ -36,7 +37,9 @@ func environmentCensusResponse(summary census.EnvironmentSummary) api.Environmen
 		if !testStatus.Valid() {
 			testStatus = api.EnvironmentCensusServerTestStatusUnknown
 		}
+		state := api.EnvironmentCensusServerInventoryState(item.InventoryState)
 		servers = append(servers, api.EnvironmentCensusServer{
+			InventoryState: &state, ObservedAt: item.ObservedAt, RefreshFailed: &item.RefreshFailed,
 			Id:          openapi_types.UUID(item.ID),
 			Name:        item.Name,
 			Provider:    item.Provider,
@@ -89,8 +92,9 @@ func environmentCensusResponse(summary census.EnvironmentSummary) api.Environmen
 	}
 
 	return api.EnvironmentCensus{
-		CollectedAt: summary.CollectedAt,
-		Servers:     servers,
+		CollectedAt:    summary.CollectedAt,
+		RefreshPending: summary.RefreshPending,
+		Servers:        servers,
 		Zones: api.EnvironmentCensusZones{
 			Complete: summary.Zones.Complete,
 			Dnssec: api.EnvironmentCensusDNSSEC{
@@ -125,6 +129,8 @@ func boundedCensusStringPointer(value string, maxRunes int) *string {
 
 func environmentCensusError(err error) error {
 	switch {
+	case errors.Is(err, session.ErrUnauthenticated), errors.Is(err, session.ErrSessionExpired):
+		return err
 	case errors.Is(err, authz.ErrForbidden):
 		return problemError(403, "forbidden", "You are not allowed to view environment metrics")
 	case errors.Is(err, authz.ErrNotFound):

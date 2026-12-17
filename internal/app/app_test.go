@@ -359,8 +359,21 @@ func TestRunKeepsDependenciesAliveUntilRequestsDrain(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	done := make(chan error, 1)
+	drained := false
+	services := Services{HTTP: server, DrainWorkers: func(ctx context.Context) error {
+		select {
+		case <-server.stopped:
+		default:
+			return errors.New("workers stopped before local HTTP requests")
+		}
+		if _, ok := ctx.Deadline(); !ok {
+			return errors.New("unbounded worker drain")
+		}
+		drained = true
+		return component.ctx.Err()
+	}}
 	go func() {
-		done <- Run(ctx, testConfig(), Dependencies{Infrastructure: []Component{component}, BuildServices: buildTestServices(Services{HTTP: server})})
+		done <- Run(ctx, testConfig(), Dependencies{Infrastructure: []Component{component}, BuildServices: buildTestServices(services)})
 	}()
 	<-server.started
 	cancel()
@@ -369,6 +382,9 @@ func TestRunKeepsDependenciesAliveUntilRequestsDrain(t *testing.T) {
 	}
 	if server.drainErr != nil {
 		t.Fatalf("dependency context was canceled before HTTP drain: %v", server.drainErr)
+	}
+	if !drained {
+		t.Fatal("remote worker requests were abandoned")
 	}
 	if component.ctx.Err() == nil {
 		t.Fatal("dependency context was not canceled after drain")

@@ -27,6 +27,7 @@ export async function clearProtectedQueryData(
   queryClient: QueryClient,
 ): Promise<void> {
   clearCsrfToken()
+
   await queryClient.cancelQueries()
   queryClient.removeQueries()
 }

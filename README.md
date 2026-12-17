@@ -21,6 +21,7 @@ only offer what that connector reports for a connection.
 - Audit events that keep names and IDs after resources are renamed or deleted
 - PostgreSQL or SQLite for application state (one Izena process per SQLite
   directory)
+- Shared health checks and inventory across PostgreSQL replicas
 
 ## Install
 
@@ -34,31 +35,37 @@ The HTTP contract is [`api/openapi.yaml`](api/openapi.yaml).
 
 ### Container
 
-Mount secret and config files into the container and point the `*_FILE`
-variables at those paths. For SQLite, mount a writable data directory as well.
+For SQLite, give the container user (UID 65532) a private, writable
+`/var/lib/izena` directory. Put the encryption key and initial administrator
+password in separate files under `/etc/izena` readable by that user.
+Set `IZENA_VERSION` to a published image tag.
 
 ```sh
-mkdir -p /var/lib/izena /etc/izena
-openssl rand -base64 32 >/etc/izena/encryption-key
-# also create /etc/izena/admin-password and optional identity-providers.json
-
 docker run --name izena --rm -p 8080:8080 \
   -e IZENA_DATABASE_URL=file:///var/lib/izena \
   -e IZENA_PUBLIC_URL=https://dns.example.test \
   -e IZENA_ENCRYPTION_KEY_FILE=/run/izena/encryption-key \
   -e IZENA_BOOTSTRAP_ADMIN_EMAIL=admin@example.test \
   -e IZENA_BOOTSTRAP_ADMIN_PASSWORD_FILE=/run/izena/admin-password \
-  -e IZENA_IDENTITY_PROVIDERS_FILE=/run/izena/identity-providers.json \
   -v /var/lib/izena:/var/lib/izena \
   -v /etc/izena/encryption-key:/run/izena/encryption-key:ro \
   -v /etc/izena/admin-password:/run/izena/admin-password:ro \
-  -v /etc/izena/identity-providers.json:/run/izena/identity-providers.json:ro \
-  ghcr.io/izenadns/izena:<version>
+  "ghcr.io/izenadns/izena:${IZENA_VERSION:?set a release tag}"
 ```
 
 For PostgreSQL, set `IZENA_DATABASE_URL` to a `postgres://` or `postgresql://`
-URL and omit the SQLite data volume. Pin a release tag rather than `latest`.
+URL and omit the SQLite data volume.
 On Kubernetes, prefer the Helm chart for values and secret wiring.
+
+### PostgreSQL replicas
+
+Use the same database, release, public URL, encryption key and identity
+settings on every replica. Each replica needs access to all DNS providers.
+
+- Use direct or session-pooled connections. Allow one extra connection per
+  replica for the River listener and keep sessions open throughout DNS writes.
+- Keep a single writable primary during failover.
+- Disable automatic retries for DNS writes in clients and proxies.
 
 ## Configuration
 
@@ -70,6 +77,7 @@ Required:
 - `IZENA_ENCRYPTION_KEY_FILE` — path to a file with a base64-encoded 32-byte key
   (`openssl rand -base64 32`)
 
+Back up the encryption key with the database and reuse it on restart.
 `IZENA_HTTP_ADDR` defaults to `:8080`.
 
 ### Bootstrap
@@ -127,12 +135,10 @@ OIDC needs HTTPS, verified email, and PKCE. The redirect URI is
 `IZENA_PUBLIC_URL` + `/callback`. LDAP uses LDAPS by default, or StartTLS when
 `start_tls` is true.
 
-Sign-in through OIDC or LDAP does not grant access by itself. Create Izena
-groups (local, OIDC, or LDAP) and assign roles there. For directory groups, set
-`groups_claim` (OIDC) or `group_search` (LDAP), then create a matching group
-under Identities. Membership updates when the user signs in. Keep at least one
-direct global administrator and one direct environment owner; group grants do
-not count toward those minimums.
+Directory sign-in alone grants no access. Group mapping requires
+`groups_claim` (OIDC) or `group_search` (LDAP) and matching Izena groups
+with assigned roles. Keep at least one direct global administrator and
+one direct owner per environment.
 
 ### Audit history
 
@@ -168,6 +174,13 @@ and limits other instruments to 2,000 series per instrument. This policy
 overrides `OTEL_GO_X_CARDINALITY_LIMIT` so distinct audit counts retain
 their labels.
 
+Scrape each replica separately. Request, job and audit finalization failure
+metrics are local to each process. One replica publishes `izena.audit.events`
+for the installation, grouped by action, resource type, status, environment ID
+and environment name. Counts refresh every five minutes. Check
+`izena.census.audit.observed` for the last successful sample and
+`izena.census.publisher.epoch` for publisher changes.
+
 ## Develop
 
 Toolchains: Go 1.27.4, Node.js 26.13.1, pnpm 12.18.0, and Python 3.10+.
@@ -177,10 +190,13 @@ make bootstrap
 make dev
 ```
 
-`make dev` can pick the database, DNS fixtures, and telemetry interactively;
-set `DB_ENGINE=sqlite`, `DNS_PROVIDERS=...`, or `TELEMETRY=lgtm` to skip the
-menu. In a second terminal, `make dev-seed` loads demo data into the running
-session.
+The development server runs at [127.0.0.1:5173](http://127.0.0.1:5173).
+The `session` process prints the sign-in credentials.
+
+- `make dev-seed` loads demo data when DNS fixtures are enabled.
+- `make dev DB_ENGINE=postgresql REPLICAS=2` starts two API replicas behind
+  the development proxy.
+  For multiple replicas, use OTLP or disable the shared Prometheus listener.
 
 ### DNS connectors
 

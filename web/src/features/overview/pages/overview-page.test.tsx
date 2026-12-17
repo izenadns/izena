@@ -57,6 +57,7 @@ function buildAuditDays(todayCount = 4, failedCount = 0, startedCount = 0) {
 }
 
 const completeCensus: EnvironmentCensus = {
+  refresh_pending: false,
   collected_at: '2026-12-07T19:00:00Z',
   servers: [
     {
@@ -116,14 +117,12 @@ function response(data: unknown) {
   return Response.json(data, { status: 200 })
 }
 
-function renderApp(existingClient?: QueryClient) {
-  const queryClient =
-    existingClient ??
-    new QueryClient({
-      defaultOptions: {
-        queries: { retry: false },
-      },
-    })
+function renderApp() {
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false },
+    },
+  })
 
   return {
     queryClient,
@@ -485,8 +484,17 @@ describe('OverviewPage', () => {
 
   it('presents a collecting metrics state before the first pass completes rather than claiming zero connections', async () => {
     const pendingCensus: EnvironmentCensus = {
+      refresh_pending: true,
       collected_at: null,
-      servers: [],
+      servers: [
+        {
+          ...completeCensus.servers[0]!,
+          inventory_state: 'pending',
+          zones_read: false,
+          zone_count: null,
+          record_count: null,
+        },
+      ],
       zones: {
         complete: false,
         dnssec: { signed: 0, unsigned: 0, unknown: 0 },
@@ -525,6 +533,7 @@ describe('OverviewPage', () => {
     const { container } = renderApp()
 
     expect(await screen.findByText('Collecting metrics…')).toBeInTheDocument()
+    expect(screen.getByText('Inventory pending')).toBeInTheDocument()
     expect(container.textContent).not.toMatch(/census/i)
     expect(
       screen.queryByRole('heading', { name: 'No DNS connections configured' }),
@@ -600,6 +609,7 @@ describe('OverviewPage', () => {
         if (path === `/api/v1/environments/${environment.id}/census`)
           return Promise.resolve(
             response({
+              refresh_pending: false,
               collected_at: '2026-12-07T19:00:00Z',
               servers: [],
               zones: {
@@ -686,6 +696,7 @@ describe('OverviewPage', () => {
 
   it('keeps the Zone kinds legend visible with dashes alongside DNSSEC posture when all servers are unreachable', async () => {
     const unreachableCensus: EnvironmentCensus = {
+      refresh_pending: false,
       collected_at: '2026-12-07T19:00:00Z',
       servers: [
         {
@@ -754,24 +765,8 @@ describe('OverviewPage', () => {
     }
   })
 
-  it('renders ForbiddenState on 403 and avoids trapping scoped users before snapshot refresh', async () => {
-    const startedCensus: EnvironmentCensus = {
-      collected_at: null,
-      servers: [],
-      zones: {
-        complete: false,
-        dnssec: { signed: 0, unsigned: 0, unknown: 0 },
-        by_provider: [],
-        by_kind: [],
-      },
-      records: {
-        complete: false,
-        models: [],
-        by_type: [],
-      },
-      audit_activity: [],
-      audit_by_resource: [],
-    }
+  it('keeps a scoped user’s workbench accessible without visible servers and handles 403', async () => {
+    const startedCensus = { ...completeCensus, collected_at: null, servers: [] }
     let censusStatus = 200
     vi.spyOn(globalThis, 'fetch').mockImplementation(((rawUrl: string) => {
       const path = new URL(rawUrl, 'https://izena.test').pathname
@@ -808,13 +803,9 @@ describe('OverviewPage', () => {
 
     renderApp()
 
-    // Scoped user with servers: [] before snapshot refresh sees pending metrics rather than NoServersState
     expect(
       await screen.findByRole('link', { name: 'Open DNS workbench' }),
     ).toBeInTheDocument()
-    expect(
-      screen.queryByText('No DNS connections configured'),
-    ).not.toBeInTheDocument()
     expect(
       screen.queryByRole('link', { name: 'Configure server' }),
     ).not.toBeInTheDocument()

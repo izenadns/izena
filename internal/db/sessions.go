@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/uptrace/bun"
 )
 
 var (
@@ -39,6 +38,40 @@ type SessionBinding struct {
 	BrowserFlowHash []byte
 }
 
+// LockSessionActivity serializes explicit idle renewals. Dex's serializable
+// updates can conflict even for distinct sessions. Queue locally first so
+// each replica holds at most one application connection while waiting.
+func (p *Pool) LockSessionActivity(ctx context.Context, id string, renew func() error) error {
+	if p.engine == enginePostgres {
+		select {
+		case p.activityWriter <- struct{}{}:
+			defer func() { <-p.activityWriter }()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return p.InTransaction(ctx, func(ctx context.Context) error {
+		// Sign-out may have won while activity was queued. Keep the binding
+		// stable through Dex's update. SQLite already holds the writer lock.
+		query := "select true from sessions where dex_session_id = $1 and expires_at > $2"
+		if p.engine == enginePostgres {
+			if err := p.execBound(ctx, "SELECT pg_advisory_xact_lock('sessions'::regclass::bigint)"); err != nil {
+				return queryError("lock session activity", err)
+			}
+			query += " for share"
+		}
+		var live bool
+		err := p.scanBound(ctx, query, []any{id, p.dbTime(time.Now())}, &live)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrSessionNotFound
+		}
+		if err != nil {
+			return queryError("lock session binding", err)
+		}
+		return renew()
+	})
+}
+
 func (p *Pool) CreateLoginState(ctx context.Context, state LoginStateRecord) error {
 	err := p.execBound(ctx, `
 		insert into login_states (state_hash, return_path, browser_flow_hash, expires_at)
@@ -66,7 +99,7 @@ func (p *Pool) CreateSession(ctx context.Context, session SessionRecord) error {
 	if p.engine == enginePostgres {
 		query += " for share"
 	}
-	return p.inTransaction(ctx, func(ctx context.Context) error {
+	return p.InTransaction(ctx, func(ctx context.Context) error {
 		if err := p.execBound(ctx, "delete from sessions where browser_flow_hash = $1 and dex_session_id <> $2", session.BrowserFlowHash, session.DexSessionID); err != nil {
 			return queryError("clear previous browser binding", err)
 		}
@@ -76,6 +109,9 @@ func (p *Pool) CreateSession(ctx context.Context, session SessionRecord) error {
 			on conflict (dex_session_id) do update set browser_flow_hash = excluded.browser_flow_hash
 			where sessions.user_id = excluded.user_id returning user_id`,
 			[]any{session.DexSessionID, session.UserID, session.CSRFSecret, p.dbTime(session.ExpiresAt), session.BrowserFlowHash}, &ownerID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrSessionNotFound
+		}
 		return queryError("create session", err)
 	})
 }
@@ -83,7 +119,7 @@ func (p *Pool) CreateSession(ctx context.Context, session SessionRecord) error {
 // LogoutBrowserFlow invalidates bindings and any pending callbacks from the
 // browser. The caller holds the same lock as login completion.
 func (p *Pool) LogoutBrowserFlow(ctx context.Context, flowHash []byte) error {
-	return p.inTransaction(ctx, func(ctx context.Context) error {
+	return p.InTransaction(ctx, func(ctx context.Context) error {
 		if err := p.execBound(ctx, "delete from login_states where browser_flow_hash = $1", flowHash); err != nil {
 			return queryError("revoke pending logins", err)
 		}
@@ -97,7 +133,7 @@ func (p *Pool) LogoutBrowserFlow(ctx context.Context, flowHash []byte) error {
 func (p *Pool) SessionBinding(ctx context.Context, id string, flowHash []byte) (SessionBinding, UserRecord, error) {
 	lookup, args := "session.dex_session_id = $1", []any{id}
 	if flowHash != nil {
-		lookup += " or session.browser_flow_hash = $2 order by session.dex_session_id = $1 desc limit 1"
+		lookup = "(session.dex_session_id = $1 or session.browser_flow_hash = $2) order by session.dex_session_id = $1 desc limit 1"
 		args = append(args, flowHash)
 	}
 	var binding SessionBinding
@@ -105,13 +141,13 @@ func (p *Pool) SessionBinding(ctx context.Context, id string, flowHash []byte) (
 	err := p.scanBound(ctx, `
 		select session.csrf_secret, session.dex_session_id, session.browser_flow_hash,
 			owner.id, owner.email, owner.display_name, owner.status, owner.must_change_password,
-			owner.identity_provider
+			owner.identity_provider, owner.upstream_key
 		from sessions as session
 		join users as owner on owner.id = session.user_id and owner.status = 'active'
-		where `+lookup, args,
+		where session.expires_at > `+string(p.statementTime())+` and `+lookup, args,
 		&binding.CSRFSecret, &binding.DexSessionID, &binding.BrowserFlowHash,
 		&user.ID, &user.Email, &user.DisplayName, &user.Status, &user.MustChangePassword,
-		&user.IdentityProvider)
+		&user.IdentityProvider, &user.UpstreamKey)
 	if errors.Is(err, sql.ErrNoRows) {
 		return SessionBinding{}, UserRecord{}, ErrSessionNotFound
 	}
@@ -128,30 +164,4 @@ func (p *Pool) DeleteUserSessions(ctx context.Context, userID uuid.UUID) error {
 	}
 	err := p.execBound(ctx, "delete from sessions where user_id = $1", userID)
 	return queryError("revoke user sessions", err)
-}
-
-// CleanupAuthenticationMetadata removes a bounded batch of expired app rows.
-func (p *Pool) CleanupAuthenticationMetadata(ctx context.Context, now time.Time) error {
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	dbConn, err := p.queries(ctx)
-	if err != nil {
-		return err
-	}
-	cutoff := p.dbTime(now)
-	return errors.Join(
-		p.deleteExpiredMetadata(ctx, dbConn, "login_states", "state_hash", "expires_at", cutoff),
-		p.deleteExpiredMetadata(ctx, dbConn, "sessions", "dex_session_id", "expires_at", cutoff),
-		p.deleteExpiredMetadata(ctx, dbConn, "authentication_admission", "bucket", "window_end", p.admissionCleanupCutoff()),
-	)
-}
-
-func (p *Pool) deleteExpiredMetadata(ctx context.Context, dbConn bun.IDB, table, key, expiry string, cutoff any) error {
-	rows := dbConn.NewSelect().Table(table).Column(key).
-		Where("? <= ?", bun.Ident(expiry), cutoff).Order(expiry).Limit(256)
-	if p.engine == enginePostgres {
-		rows.For("UPDATE SKIP LOCKED")
-	}
-	_, err := dbConn.NewDelete().Table(table).Where("? IN (?)", bun.Ident(key), rows).Exec(ctx)
-	return queryError("clean expired "+table, err)
 }

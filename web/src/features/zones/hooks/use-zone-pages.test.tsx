@@ -46,7 +46,10 @@ it('keeps earlier pages and advances other connections when retrying a failed cu
   )
   const { result } = renderHook(
     () => {
-      const servers = useZonePages('environment', ['failed', 'healthy'])
+      const servers = useZonePages('environment', [
+        { id: 'failed' },
+        { id: 'healthy' },
+      ])
       return {
         servers,
         pagination: combineZonePagination(
@@ -111,7 +114,7 @@ it('requires a new continuation after an inventory refresh or scope change', asy
     <QueryClientProvider client={client}>{children}</QueryClientProvider>
   )
   const { result, rerender } = renderHook(
-    ({ environment }) => useZonePages(environment, ['server'])[0]!,
+    ({ environment }) => useZonePages(environment, [{ id: 'server' }])[0]!,
     {
       wrapper,
       initialProps: { environment: 'first' },
@@ -183,7 +186,7 @@ it.each([401, 403, 404])(
       <QueryClientProvider client={client}>{children}</QueryClientProvider>
     )
     const { result } = renderHook(
-      () => useZonePages('environment', ['server'])[0]!,
+      () => useZonePages('environment', [{ id: 'server' }])[0]!,
       { wrapper },
     )
     await waitFor(() =>

@@ -155,7 +155,10 @@ func allowsBrowserPrincipal(ctx context.Context, principal authz.Principal) bool
 // browserMutationLocker checks the original session after waiting for account
 // resets and other identity mutations to finish.
 type browserMutationLocker struct {
-	locker   locking.Locker
+	locker interface {
+		locking.Locker
+		LockDNSAdmission(context.Context, func(context.Context) error) error
+	}
 	sessions *session.Service
 }
 
@@ -163,22 +166,64 @@ type mutationSessionError struct{ error }
 
 func (e mutationSessionError) Unwrap() error { return e.error }
 
-func (l browserMutationLocker) Lock(ctx context.Context, mutate func(context.Context) error) error {
-	browser, ok := session.BrowserSessionFromContext(ctx)
-	if !ok {
-		return l.locker.Lock(ctx, mutate)
+// DNS reads recheck the issuing session without renewing it. Unsafe routes
+// need a fresh proof for authorization, even when the operation is a probe.
+func (l browserMutationLocker) WithDNSAccess(ctx context.Context, actor authz.Principal, check func(context.Context) error) error {
+	principal, ok := requestPrincipal(ctx)
+	if !ok || principal != actor {
+		return authz.ErrForbidden
 	}
-	return l.locker.Lock(ctx, func(lockContext context.Context) error {
-		scope, cancel := context.WithCancel(lockContext)
-		defer cancel()
-		browser, err := l.sessions.Revalidate(scope, browser)
+	ctx = authz.FreshRead(ctx)
+	route, _ := ctx.Value(validatedRouteKey{}).(*routers.Route)
+	if locking.MutationLockHeld(ctx) {
+		return l.WithVerifiedSession(ctx, check)
+	}
+	if route == nil || unsafeMethod(route.Method) {
+		return l.locker.LockDNSAdmission(ctx, func(ctx context.Context) error {
+			return l.WithVerifiedSession(ctx, check)
+		})
+	}
+	if actor.CredentialID == uuid.Nil {
+		browser, ok := session.BrowserSessionFromContext(ctx)
+		if !ok || authz.User(browser.User.ID) != actor {
+			return authz.ErrForbidden
+		}
+		current, err := l.sessions.Recheck(ctx, browser)
 		if err != nil {
 			return mutationSessionError{err}
 		}
-		route, _ := scope.Value(validatedRouteKey{}).(*routers.Route)
-		if browser.User.MustChangePassword && (route == nil || route.Operation.OperationID != "changeMyPassword") {
+		if current.User.MustChangePassword {
 			return mutationSessionError{identity.ErrPasswordChangeRequired}
 		}
-		return mutate(session.WithBrowserSession(scope, browser))
+		if current.User.Status != "active" {
+			return authz.ErrForbidden
+		}
+	}
+	return check(ctx)
+}
+
+func (l browserMutationLocker) Lock(ctx context.Context, mutate func(context.Context) error) error {
+	return l.locker.Lock(ctx, func(ctx context.Context) error {
+		return l.WithVerifiedSession(ctx, mutate)
 	})
+}
+
+// WithVerifiedSession revalidates the original browser under the caller's
+// membership lock. The proof expires as the callback returns.
+func (l browserMutationLocker) WithVerifiedSession(ctx context.Context, mutate func(context.Context) error) error {
+	browser, ok := session.BrowserSessionFromContext(ctx)
+	if !ok {
+		return mutate(ctx)
+	}
+	scope, cancel := context.WithCancel(ctx)
+	defer cancel()
+	browser, err := l.sessions.Revalidate(scope, browser)
+	if err != nil {
+		return mutationSessionError{err}
+	}
+	route, _ := scope.Value(validatedRouteKey{}).(*routers.Route)
+	if browser.User.MustChangePassword && (route == nil || route.Operation == nil || route.Operation.OperationID != "changeMyPassword") {
+		return mutationSessionError{identity.ErrPasswordChangeRequired}
+	}
+	return mutate(session.WithBrowserSession(scope, browser))
 }

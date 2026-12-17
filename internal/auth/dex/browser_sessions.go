@@ -3,6 +3,7 @@ package dex
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -40,9 +41,13 @@ func (r *Runtime) CurrentSession(ctx context.Context, proof string, bind func(st
 			return session.AuthoritySession{}, err
 		}
 		if activity {
-			err := manager.Storage.UpdateAuthSession(ctx, native.ID, func(current dexstorage.AuthSession) (dexstorage.AuthSession, error) {
+			renew := func(current dexstorage.AuthSession) (dexstorage.AuthSession, error) {
+				if err := ctx.Err(); err != nil {
+					return current, err
+				}
 				now := manager.Now()
-				if !usableSession(current, now) {
+				if !usableSession(current, now) || current.ID != native.ID || current.UserID != native.UserID ||
+					current.ConnectorID != native.ConnectorID || subtle.ConstantTimeCompare([]byte(current.Secret), []byte(native.Secret)) != 1 {
 					return current, session.ErrSessionExpired
 				}
 				if now.After(current.LastActivity) {
@@ -52,6 +57,9 @@ func (r *Runtime) CurrentSession(ctx context.Context, proof string, bind func(st
 				}
 				*native = current
 				return current, nil
+			}
+			err := r.application.LockSessionActivity(ctx, native.ID, func() error {
+				return manager.Storage.UpdateAuthSession(ctx, native.ID, renew)
 			})
 			if err != nil {
 				return session.AuthoritySession{}, sessionCheckError(err, session.ErrActivityUnavailable)
@@ -66,7 +74,7 @@ func (r *Runtime) CurrentSession(ctx context.Context, proof string, bind func(st
 }
 
 func sessionCheckError(err, unavailable error) error {
-	if err == nil || errors.Is(err, dexstorage.ErrNotFound) || errors.Is(err, session.ErrSessionExpired) {
+	if err == nil || errors.Is(err, dexstorage.ErrNotFound) || errors.Is(err, db.ErrSessionNotFound) || errors.Is(err, session.ErrSessionExpired) {
 		return session.ErrSessionExpired
 	}
 	return unavailable

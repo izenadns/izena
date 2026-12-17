@@ -35,10 +35,7 @@ export function useEnvironmentZoneWorkspace(environmentId: string) {
       ),
     [servers],
   )
-  const pages = useZonePages(
-    environmentId,
-    serversForZoneReads.map((server) => server.id),
-  )
+  const pages = useZonePages(environmentId, serversForZoneReads)
   const zoneQueries = pages.map(({ first }) => first)
   const entries: ZoneEntry[] = serversForZoneReads.flatMap((server, index) =>
     (pages[index]?.items ?? []).map((zone) => ({

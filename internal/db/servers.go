@@ -65,6 +65,7 @@ type ServerDiagnosticsRevision struct {
 	ConfigurationUpdatedAt time.Time
 	LastTestedAt           *time.Time
 	MatchLastTestedAt      bool
+	UnchangedHealth        bool
 }
 
 func (p *Pool) CreateServer(ctx context.Context, record ServerRecord) (ServerRecord, error) {
@@ -72,6 +73,22 @@ func (p *Pool) CreateServer(ctx context.Context, record ServerRecord) (ServerRec
 		return ServerRecord{}, ErrServerNotFound
 	}
 	normalizeServerStorage(&record)
+	var created ServerRecord
+	err := p.InTransaction(ctx, func(ctx context.Context) error {
+		var err error
+		created, err = p.insertServer(ctx, record)
+		if err != nil {
+			return err
+		}
+		return p.createServerWork(ctx, created.ID)
+	})
+	if err != nil {
+		return ServerRecord{}, err
+	}
+	return created, nil
+}
+
+func (p *Pool) insertServer(ctx context.Context, record ServerRecord) (ServerRecord, error) {
 	var created ServerRecord
 	dbConn, err := p.queries(ctx)
 	if err != nil {
@@ -175,7 +192,7 @@ func (p *Pool) ListServerBatch(ctx context.Context, after uuid.UUID, limit int) 
 
 func (p *Pool) UpdateServerBindings(ctx context.Context, bindings map[uuid.UUID]ServerBinding) error {
 	configuredAt := time.Now().UTC()
-	return p.inTransaction(ctx, func(ctx context.Context) error {
+	return p.InTransaction(ctx, func(ctx context.Context) error {
 		dbConn, err := p.queries(ctx)
 		if err != nil {
 			return err
@@ -198,6 +215,9 @@ func (p *Pool) UpdateServerBindings(ctx context.Context, bindings map[uuid.UUID]
 			}
 			if _, err := update.Exec(ctx); err != nil {
 				return queryError("update DNS connection binding", err)
+			}
+			if err := resetServerWork(ctx, dbConn, id, false); err != nil {
+				return err
 			}
 		}
 		return nil
@@ -231,6 +251,22 @@ func (p *Pool) UpdateServer(ctx context.Context, record ServerRecord, expectedUp
 	if record.EnvironmentID == uuid.Nil || record.ID == uuid.Nil || record.ProviderID == "" || record.TargetKey == "" || expectedUpdatedAt.IsZero() || expectedConfigurationUpdatedAt.IsZero() {
 		return ServerRecord{}, ErrServerNotFound
 	}
+	var row ServerRecord
+	err := p.InTransaction(ctx, func(ctx context.Context) error {
+		var err error
+		row, err = p.updateServer(ctx, record, expectedUpdatedAt, expectedConfigurationUpdatedAt, nameSet)
+		if err != nil {
+			return err
+		}
+		return resetServerWork(ctx, p.transaction(ctx).sql, record.ID, false)
+	})
+	if err != nil {
+		return ServerRecord{}, err
+	}
+	return row, nil
+}
+
+func (p *Pool) updateServer(ctx context.Context, record ServerRecord, expectedUpdatedAt, expectedConfigurationUpdatedAt time.Time, nameSet bool) (ServerRecord, error) {
 	normalizeServerStorage(&record)
 	dbConn, err := p.queries(ctx)
 	if err != nil {
@@ -282,6 +318,22 @@ func (p *Pool) classifyServerUpdate(ctx context.Context, server ServerRecord) er
 }
 
 func (p *Pool) UpdateServerDiagnostics(ctx context.Context, record ServerRecord, expected ServerDiagnosticsRevision) (ServerRecord, error) {
+	var row ServerRecord
+	err := p.InTransaction(ctx, func(ctx context.Context) error {
+		var err error
+		row, err = p.updateServerDiagnostics(ctx, record, expected)
+		if err != nil || (expected.MatchLastTestedAt && expected.UnchangedHealth) {
+			return err
+		}
+		return resetServerWork(ctx, p.transaction(ctx).sql, record.ID, true)
+	})
+	if err != nil {
+		return ServerRecord{}, err
+	}
+	return row, nil
+}
+
+func (p *Pool) updateServerDiagnostics(ctx context.Context, record ServerRecord, expected ServerDiagnosticsRevision) (ServerRecord, error) {
 	if record.EnvironmentID == uuid.Nil || record.ID == uuid.Nil {
 		return ServerRecord{}, ErrServerNotFound
 	}

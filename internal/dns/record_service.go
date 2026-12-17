@@ -31,64 +31,67 @@ func (s *Service) writeRecord(ctx context.Context, actor authz.Principal, enviro
 	if !canCreateRecordType(input.Type) {
 		return connector.IndividualRecord{}, ErrZoneUnsupported
 	}
-	return runMutation(ctx, s, func(ctx context.Context) (connector.IndividualRecord, error) {
-		details := map[string]string{"zone_id": zoneID, "record_name": input.Name, "record_type": input.Type}
-		if recordID != "" {
-			details["record_id"] = recordID
-		}
-		handle, err := s.startAudit(ctx, actor, environmentID, serverID, action, recordID, zoneID, "", "", details)
-		if err != nil {
-			return connector.IndividualRecord{}, err
-		}
-		client, err := s.recordMutationClient(ctx, actor, environmentID, serverID, zoneID)
-		if err != nil {
-			s.finishAudit(ctx, handle, err, audit.Completion{})
-			return connector.IndividualRecord{}, err
-		}
-		var record connector.IndividualRecord
-		if recordID == "" {
-			record, err = client.CreateRecord(ctx, zoneID, input)
-		} else {
-			record, err = client.UpdateRecord(ctx, zoneID, recordID, input)
-		}
-		if err != nil {
-			mapped := mapMutationError(err)
-			s.finishAudit(ctx, handle, mapped, audit.Completion{})
-			return connector.IndividualRecord{}, mapped
-		}
-		if !validRecordID(record.ID) || recordID != "" && record.ID != recordID {
-			s.finishAudit(ctx, handle, ErrZoneMutationUncertain, audit.Completion{})
-			return connector.IndividualRecord{}, ErrZoneMutationUncertain
-		}
-		details["record_id"], details["record_name"], details["record_type"] = record.ID, record.Name, record.Type
-		s.finishAudit(ctx, handle, nil, audit.Completion{ResourceID: record.ID, Details: details})
-		return record, nil
-	})
+	details := map[string]string{"zone_id": zoneID, "record_name": input.Name, "record_type": input.Type}
+	if recordID != "" {
+		details["record_id"] = recordID
+	}
+	op := s.mutation(ctx, actor, environmentID, serverID, action, recordID, zoneID, "", "", details)
+	return runMutation(ctx, op, func(ctx context.Context) (connector.IndividualRecord, error) { return op.writeRecord(ctx, input) })
+}
+
+func (s *execution) writeRecord(ctx context.Context, input connector.IndividualRecordInput) (connector.IndividualRecord, error) {
+	zoneID := s.intent.ZoneID
+	recordID := s.intent.ResourceID
+	client, err := s.recordMutationClient(ctx)
+	if err != nil {
+		return connector.IndividualRecord{}, err
+	}
+	if err := s.guard(ctx); err != nil {
+		return connector.IndividualRecord{}, err
+	}
+	var record connector.IndividualRecord
+	if recordID == "" {
+		record, err = client.CreateRecord(ctx, zoneID, input)
+	} else {
+		record, err = client.UpdateRecord(ctx, zoneID, recordID, input)
+	}
+	if err != nil {
+		return connector.IndividualRecord{}, mapMutationError(err)
+	}
+	if !validRecordID(record.ID) || recordID != "" && record.ID != recordID {
+		return connector.IndividualRecord{}, ErrZoneMutationUncertain
+	}
+	details := map[string]string{"zone_id": zoneID, "record_id": record.ID, "record_name": record.Name, "record_type": record.Type}
+	s.completion = audit.Completion{ResourceID: record.ID, Details: details}
+	return record, nil
 }
 
 func (s *Service) DeleteRecord(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID, recordID string) error {
 	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidZoneID(zoneID) || !validRecordID(recordID) {
 		return ErrZoneInput
 	}
-	return s.lockMutation(ctx, func(ctx context.Context) error {
-		details := map[string]string{"zone_id": zoneID, "record_id": recordID}
-		handle, err := s.startAudit(ctx, actor, environmentID, serverID, audit.ActionRecordDelete, recordID, zoneID, "", "", details)
-		if err != nil {
-			return err
-		}
-		client, err := s.recordMutationClient(ctx, actor, environmentID, serverID, zoneID)
-		if err == nil {
-			if upstream := client.DeleteRecord(ctx, zoneID, recordID); upstream != nil {
-				err = mapMutationError(upstream)
-			}
-		}
-		s.finishAudit(ctx, handle, err, audit.Completion{})
-		return err
-	})
+	details := map[string]string{"zone_id": zoneID, "record_id": recordID}
+	op := s.mutation(ctx, actor, environmentID, serverID, audit.ActionRecordDelete, recordID, zoneID, "", "", details)
+	return op.execute(ctx, op.deleteRecord)
 }
 
-func (s *Service) recordMutationClient(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (connector.IndividualRecordOperations, error) {
-	client, err := s.zoneMutationClient(ctx, actor, environmentID, serverID, zoneID)
+func (s *execution) deleteRecord(ctx context.Context) error {
+	zoneID := s.intent.ZoneID
+	recordID := s.intent.ResourceID
+	client, err := s.recordMutationClient(ctx)
+	if err == nil {
+		if err := s.guard(ctx); err != nil {
+			return err
+		}
+		if upstream := client.DeleteRecord(ctx, zoneID, recordID); upstream != nil {
+			err = mapMutationError(upstream)
+		}
+	}
+	return err
+}
+
+func (s *execution) recordMutationClient(ctx context.Context) (connector.IndividualRecordOperations, error) {
+	client, err := s.zoneMutationClient(ctx)
 	if err != nil {
 		return nil, err
 	}

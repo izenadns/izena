@@ -2,50 +2,91 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"log/slog"
+	"math/rand/v2"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/db/connection"
 	"github.com/izenadns/izena/internal/locking"
-	"github.com/uptrace/bun"
-
 	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/uptrace/bun"
 )
 
 type lockKey struct{ pool *Pool }
 
-type heldLock struct{ connection *bun.Conn }
+type lockRequest struct {
+	shared bool
+	server uuid.UUID
+}
+
+type heldLock struct {
+	lockRequest
+	connection *bun.Conn
+}
 
 func (p *Pool) lockScope(ctx context.Context) *heldLock {
 	scope, _ := ctx.Value(lockKey{p}).(*heldLock)
 	return scope
 }
 
-// Lock serializes application mutations and allows reentry by the lock holder.
+// Lock excludes every writer, including DNS requests using shared membership.
 func (p *Pool) Lock(ctx context.Context, run func(context.Context) error) error {
+	return p.lock(ctx, lockRequest{}, run)
+}
+
+// LockDNSAdmission protects the request while checking live access.
+func (p *Pool) LockDNSAdmission(ctx context.Context, run func(context.Context) error) error {
+	return p.lock(ctx, lockRequest{shared: true}, run)
+}
+
+// DNSWriteCapacity is the number of independent writes that can hold
+// locks on this pool. SQLite serializes all writers.
+func (p *Pool) DNSWriteCapacity() int {
+	return max(1, cap(p.dnsWriters))
+}
+
+// LockDNS protects an existing-zone operation against revocation and competing
+// writes through any registration of this target. Zone lifecycle requires exclusive membership.
+func (p *Pool) LockDNS(ctx context.Context, server uuid.UUID, exclusive bool, run func(context.Context) error) error {
+	if server == uuid.Nil {
+		return ErrInvalidLock
+	}
+	return p.lock(ctx, lockRequest{shared: !exclusive, server: server}, run)
+}
+
+func (p *Pool) lock(ctx context.Context, request lockRequest, run func(context.Context) error) error {
 	if run == nil {
 		return NewError("acquire lock", ErrInvalidLock, nil)
 	}
-	if p.lockScope(ctx) != nil {
-		return run(ctx)
-	}
-	if tx := p.transaction(ctx); tx != nil {
+	tx := p.transaction(ctx)
+	if tx != nil {
 		tx.mu.Lock()
 		done := tx.done
 		tx.mu.Unlock()
 		if done {
 			return NewError("reenter transaction lock", ErrClosed, nil)
 		}
+	}
+	if scope := p.lockScope(ctx); scope != nil {
+		if scope.shared && scope.lockRequest != request {
+			return ErrInvalidLock
+		}
+		return run(ctx)
+	}
+	if tx != nil {
 		// New locks must be acquired before taking a transaction connection.
 		if !tx.locked {
 			return NewError("reenter transaction lock", ErrInvalidLock, nil)
 		}
 		return run(locking.WithMutationLock(ctx))
 	}
-	scope := &heldLock{}
+	scope := &heldLock{lockRequest: request}
 	if p.engine == connection.PostgreSQL {
-		conn, release, err := p.advisoryLock(ctx)
+		conn, release, err := p.advisoryLock(ctx, request)
 		if err != nil {
 			return err
 		}
@@ -66,46 +107,137 @@ func (p *Pool) Lock(ctx context.Context, run func(context.Context) error) error 
 		}
 		defer release()
 	}
-	return run(locking.WithMutationLock(context.WithValue(ctx, lockKey{p}, scope)))
+	ctx = context.WithValue(ctx, lockKey{p}, scope)
+	if !request.shared || request.server != uuid.Nil {
+		ctx = locking.WithMutationLock(ctx)
+	}
+	if request.server != uuid.Nil && scope.connection != nil {
+		watched, stop := p.watchDNSLock(ctx, scope.connection.Conn)
+		defer stop()
+		return run(watched)
+	}
+	return run(ctx)
 }
 
-func (p *Pool) advisoryLock(ctx context.Context) (*bun.Conn, func(), error) {
-	// A waiter returns its pool slot between attempts.
+func (p *Pool) advisoryLock(ctx context.Context, request lockRequest) (*bun.Conn, func(), error) {
+	var renew time.Time
 	for delay := 5 * time.Millisecond; ; delay = min(2*delay, 100*time.Millisecond) {
+		if request.server != uuid.Nil {
+			select {
+			case p.dnsWriters <- struct{}{}:
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+		}
 		attempt, cancel := p.QueryContext(ctx)
 		conn, err := p.checkout(attempt)
-		if err != nil {
-			cancel()
-			return nil, nil, err
-		}
+		lock := advisorySession{lockRequest: request, conn: conn}
 		var acquired bool
-		err = conn.Conn.QueryRowContext(attempt, "select pg_try_advisory_lock($1)", locking.MembershipMutationLockKey).Scan(&acquired)
+		if err == nil {
+			acquired, err = lock.try(attempt, &renew)
+		}
 		cancel()
+		release := func() {
+			if conn != nil {
+				lock.unlock(ctx)
+				p.release(conn)
+			}
+			if request.server != uuid.Nil {
+				<-p.dnsWriters
+			}
+		}
 		if err != nil {
-			discardConnection(conn)
-			p.release(conn)
+			// A lost query response may hide a successful acquisition.
+			if conn != nil && !errors.Is(err, ErrServerNotFound) {
+				discardConnection(conn)
+				lock.membership = false
+			}
+			release()
 			return nil, nil, queryError("acquire advisory lock", err)
 		}
 		if acquired {
-			return conn, func() {
-				unlockAdvisory(ctx, conn)
-				p.release(conn)
-			}, nil
+			return conn, release, nil
 		}
-		p.release(conn)
-		if err := wait(ctx, delay); err != nil {
+		// Drop both the membership lock and the pool slot between attempts.
+		release()
+		if err := wait(ctx, delay/2+rand.N(delay/2)); err != nil { //nolint:gosec // contention jitter only
 			return nil, nil, queryError("acquire advisory lock", err)
 		}
 	}
 }
 
-func unlockAdvisory(ctx context.Context, conn *bun.Conn) {
+type advisorySession struct {
+	lockRequest
+	conn       *bun.Conn
+	membership bool
+	target     *[2]int32
+}
+
+func (s *advisorySession) try(ctx context.Context, renew *time.Time) (bool, error) {
+	conn := s.conn.Conn
+	if !s.shared {
+		// Migrations acquire this same lock before system_state exists.
+		var ready bool
+		err := conn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock($1), to_regclass('system_state') IS NOT NULL", locking.MembershipMutationLockKey).Scan(&s.membership, &ready)
+		if err != nil || !ready {
+			return s.membership, err
+		}
+		// Give exclusive waiters a turn under sustained DNS traffic. This
+		// hint expires on the database clock if the waiter disappears.
+		if s.membership && !renew.IsZero() {
+			_, err = conn.ExecContext(ctx, "DELETE FROM system_state WHERE key = 'dns.exclusive_until'")
+		} else if !s.membership && time.Now().After(*renew) {
+			_, err = conn.ExecContext(ctx, `INSERT INTO system_state (key, value)
+				VALUES ('dns.exclusive_until', int8send((extract(epoch FROM clock_timestamp()) * 1000000)::bigint + 500000))
+				ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`)
+			*renew = time.Now().Add(150 * time.Millisecond)
+		}
+		return s.membership, err
+	}
+	err := conn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock_shared($1)", locking.MembershipMutationLockKey).Scan(&s.membership)
+	if err != nil || !s.membership {
+		return false, err
+	}
+	var yield bool
+	err = conn.QueryRowContext(ctx, `SELECT EXISTS (SELECT FROM system_state
+		WHERE key = 'dns.exclusive_until' AND value > int8send((extract(epoch FROM clock_timestamp()) * 1000000)::bigint))`).Scan(&yield)
+	if err != nil || yield || s.server == uuid.Nil {
+		return !yield, err
+	}
+	var provider, target string
+	err = conn.QueryRowContext(ctx, "SELECT provider_id, target_key FROM servers WHERE id = $1 AND target_key <> ''", s.server).Scan(&provider, &target)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, ErrServerNotFound
+	}
+	if err != nil {
+		return false, err
+	}
+	key := locking.DNSTargetKey(provider, target)
+	var acquired bool
+	err = conn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock($1, $2)", key[0], key[1]).Scan(&acquired)
+	if acquired {
+		s.target = &key
+	}
+	return acquired, err
+}
+
+func (s advisorySession) unlock(ctx context.Context) {
+	if !s.membership {
+		return
+	}
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 	defer cancel()
-	var released bool
-	if err := conn.Conn.QueryRowContext(cleanup, "select pg_advisory_unlock($1)", locking.MembershipMutationLockKey).Scan(&released); err != nil || !released {
-		slog.ErrorContext(ctx, "database advisory lock release failed", "lock_key", locking.MembershipMutationLockKey)
-		discardConnection(conn)
+	unlock := func(query string, args ...any) bool {
+		var released bool
+		return s.conn.Conn.QueryRowContext(cleanup, query, args...).Scan(&released) == nil && released
+	}
+	membership := "SELECT pg_advisory_unlock($1)"
+	if s.shared {
+		membership = "SELECT pg_advisory_unlock_shared($1)"
+	}
+	if s.target != nil && !unlock("SELECT pg_advisory_unlock($1, $2)", s.target[0], s.target[1]) || !unlock(membership, locking.MembershipMutationLockKey) {
+		slog.ErrorContext(ctx, "database advisory lock release failed")
+		discardConnection(s.conn)
 	}
 }
 

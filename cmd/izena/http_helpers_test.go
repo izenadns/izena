@@ -46,8 +46,8 @@ func newSessionTestUsers(t *testing.T, locker locking.Locker) *identity.UserServ
 	return users
 }
 
-func (p actionHandlerServerProvider) PrepareZoneLifecycle(context.Context, authz.Principal, uuid.UUID, uuid.UUID) (func(bool) (server.ZoneLifecycle, error), error) {
-	return func(bool) (server.ZoneLifecycle, error) { return server.ZoneLifecycle{}, p.err }, nil
+func (p actionHandlerServerProvider) PrepareZoneLifecycle(context.Context, authz.Principal, uuid.UUID, uuid.UUID, bool) (server.ZoneLifecycle, error) {
+	return server.ZoneLifecycle{}, p.err
 }
 
 type httpBearerTokens struct {

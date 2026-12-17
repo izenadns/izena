@@ -27,6 +27,7 @@ import (
 const maxHTTPBody = 32 << 20
 
 type HTTPOptions struct {
+	MutationSlots                     int
 	Timeout, ActionTimeout            time.Duration
 	MaxIdleConns, MaxIdleConnsPerHost int
 	Metrics                           interface {

@@ -21,7 +21,7 @@ const maxConcurrentZoneChecks = 4
 // mutation lock, then checks the submitted zone IDs outside it. A nil check
 // means a target was missing. Call the returned check under the mutation lock
 // before applying the grant.
-func (s *Service) ValidateZoneTargets(ctx context.Context, environmentID uuid.UUID, targets []authz.ZoneTarget, authorize func(context.Context) error) (func(context.Context) (bool, error), error) {
+func (s *Service) ValidateZoneTargets(ctx context.Context, actor authz.Principal, role authz.Relation, environmentID uuid.UUID, targets []authz.ZoneTarget) (func(context.Context) (bool, error), error) {
 	if environmentID == uuid.Nil || len(targets) == 0 || len(targets) > 100 {
 		return nil, ErrServerInput
 	}
@@ -42,13 +42,25 @@ func (s *Service) ValidateZoneTargets(ctx context.Context, environmentID uuid.UU
 	var revisionKeys []string
 	var revisions map[string][]byte
 	err := s.locker.Lock(ctx, func(ctx context.Context) error {
-		if err := authorize(ctx); err != nil {
+		if err := s.authorizeEnvironmentManager(ctx, actor, role, environmentID); err != nil {
 			return err
 		}
 		var err error
 		records, _, err = s.store.ListServersByEnvironment(ctx, environmentID, serverIDs, 0, 0)
 		if err != nil || len(records) != len(serverIDs) {
 			return err
+		}
+		// A delete may have retired grants and lost its session while the
+		// provider still serves the old zone. Do not grant a replacement
+		// zone access based on that read. DNS edits remain independent.
+		pending, err := s.store.PendingZoneDeletions(ctx, serverIDs)
+		if err != nil {
+			return err
+		}
+		for _, zone := range pending {
+			if _, selected := byServer[zone.ServerID][zone.ZoneID]; selected {
+				return ErrServerChanged
+			}
 		}
 		seen := make(map[string]struct{}, len(records))
 		for _, record := range records {
@@ -72,18 +84,13 @@ func (s *Service) ValidateZoneTargets(ctx context.Context, environmentID uuid.UU
 	}
 
 	type connectionRevision struct {
+		provider  string
 		targetKey string
 		updatedAt time.Time
 	}
 	configurations := make(map[uuid.UUID]connectionRevision, len(records))
-	clients := make(map[uuid.UUID]connector.Client, len(records))
 	for _, record := range records {
-		client, err := s.clientFromRecord(record)
-		if err != nil {
-			return nil, err
-		}
-		configurations[record.ID] = connectionRevision{targetKey: record.TargetKey, updatedAt: record.ConfigurationUpdatedAt}
-		clients[record.ID] = client
+		configurations[record.ID] = connectionRevision{provider: record.ProviderID, targetKey: record.TargetKey, updatedAt: record.ConfigurationUpdatedAt}
 	}
 
 	checks, checkContext := errgroup.WithContext(ctx)
@@ -94,7 +101,30 @@ func (s *Service) ValidateZoneTargets(ctx context.Context, environmentID uuid.UU
 				if err := checkContext.Err(); err != nil {
 					return err
 				}
-				return clients[serverID].CheckZoneExists(checkContext, zoneID)
+				cfg := configurations[serverID]
+				var row db.ServerRecord
+				err := s.locker.WithDNSAccess(checkContext, actor, func(ctx context.Context) error {
+					if err := s.authorizeEnvironmentManager(ctx, actor, role, environmentID); err != nil {
+						return err
+					}
+					var err error
+					row, err = s.serverRecord(ctx, environmentID, serverID)
+					if err != nil {
+						return err
+					}
+					if row.ProviderID != cfg.provider || !row.ConfigurationUpdatedAt.Equal(cfg.updatedAt) {
+						return ErrServerChanged
+					}
+					return nil
+				})
+				if err != nil {
+					return err
+				}
+				client, err := s.clientFromRecord(row)
+				if err != nil {
+					return err
+				}
+				return client.CheckZoneExists(checkContext, zoneID)
 			})
 		}
 	}

@@ -54,6 +54,8 @@ type Services struct {
 	Components []Component
 	Readiness  Readiness
 	HTTP       HTTPServer
+	// Stop consumers after HTTP drains and before closing their dependencies.
+	DrainWorkers func(context.Context) error
 }
 
 // Run starts dependencies in order, serves HTTP, and closes resources in
@@ -129,6 +131,10 @@ func Run(ctx context.Context, cfg config.Config, deps Dependencies) error {
 	shutdownContext, cancelShutdown := context.WithTimeout(context.Background(), cfg.HTTP.ShutdownTimeout)
 	defer cancelShutdown()
 	drainErr := drainHTTP(services.HTTP, serveDone, shutdownContext)
+	var workerErr error
+	if services.DrainWorkers != nil && shutdownContext.Err() == nil {
+		workerErr = services.DrainWorkers(shutdownContext)
+	}
 	cancel()
 	closeErr := closeComponents(started, shutdownContext)
 	var serverErr error
@@ -137,7 +143,7 @@ func Run(ctx context.Context, cfg config.Config, deps Dependencies) error {
 		serverErr = normalizeServerError(serveErr)
 	default:
 	}
-	err = errors.Join(serverErr, normalizeShutdownError(drainErr), closeErr)
+	err = errors.Join(serverErr, normalizeShutdownError(drainErr), normalizeShutdownError(workerErr), closeErr)
 	if shutdownContext.Err() != nil {
 		// Exhausting the shutdown budget is expected after a signal, but must
 		// not hide the listener failure that initiated shutdown.

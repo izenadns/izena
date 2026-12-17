@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/uptrace/bun"
 )
 
 func isUniqueViolation(err error) bool { return errors.Is(err, ErrUnique) }
@@ -16,6 +17,13 @@ func optionalUUID(value *uuid.UUID) *uuid.UUID {
 		return nil
 	}
 	return value
+}
+
+func (p *Pool) statementTime() bun.Safe {
+	if p.engine == engineSQLite {
+		return sqliteAdmissionClock
+	}
+	return "statement_timestamp()"
 }
 
 func (p *Pool) dbTime(value time.Time) any {

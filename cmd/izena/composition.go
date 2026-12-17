@@ -21,12 +21,16 @@ import (
 	"github.com/izenadns/izena/internal/environment"
 	"github.com/izenadns/izena/internal/group"
 	"github.com/izenadns/izena/internal/identity"
+	"github.com/izenadns/izena/internal/jobs"
 	"github.com/izenadns/izena/internal/observability"
+	"github.com/izenadns/izena/internal/secrets"
 	"github.com/izenadns/izena/internal/server"
 	"github.com/izenadns/izena/internal/serviceaccount"
 )
 
-func newDependencies(cfg *config.Config, ctx context.Context, telemetry *observability.Telemetry) (app.Dependencies, error) {
+type connectorLoader func(connectorhost.HTTPOptions) ([]*connectorhost.Provider, error)
+
+func newDependencies(cfg *config.Config, ctx context.Context, telemetry *observability.Telemetry, loadConnectors connectorLoader) (app.Dependencies, error) {
 	pool, err := db.NewPool(cfg.DatabaseURL(), cfg.Database)
 	if err != nil {
 		return app.Dependencies{}, err
@@ -55,7 +59,8 @@ func newDependencies(cfg *config.Config, ctx context.Context, telemetry *observa
 	}
 
 	upstreamHTTP := connectorhost.HTTPOptions{
-		Timeout: cfg.UpstreamHTTP.Timeout, ActionTimeout: cfg.DNS.MutationTimeout,
+		MutationSlots: server.MutationSlots(pool.DNSWriteCapacity()),
+		Timeout:       cfg.UpstreamHTTP.Timeout, ActionTimeout: cfg.DNS.MutationTimeout,
 		MaxIdleConns: cfg.UpstreamHTTP.MaxIdleConns, MaxIdleConnsPerHost: cfg.UpstreamHTTP.MaxIdleConnsPerHost,
 	}
 	if metrics != nil {
@@ -64,7 +69,7 @@ func newDependencies(cfg *config.Config, ctx context.Context, telemetry *observa
 	if telemetry != nil {
 		upstreamHTTP.Tracer = telemetry.Tracer()
 	}
-	bundled, err := connectorhost.Bundled(upstreamHTTP)
+	bundled, err := loadConnectors(upstreamHTTP)
 	if err != nil {
 		return app.Dependencies{}, err
 	}
@@ -72,7 +77,8 @@ func newDependencies(cfg *config.Config, ctx context.Context, telemetry *observa
 	if cfg.Telemetry.Prometheus.Enabled {
 		infrastructure = append(infrastructure, newMetricsServer(cfg.Telemetry.Prometheus.Address, telemetry.MetricsHandler(), cfg.HTTP))
 	}
-	infrastructure = append(infrastructure, migratedDatabase{pool}, authorization, authentication)
+	database := &migratedDatabase{Pool: pool, masterKey: masterKey}
+	infrastructure = append(infrastructure, database, authorization, authentication)
 	bundledProviders := make([]connector.Provider, 0, len(bundled))
 	for _, provider := range bundled {
 		bundledProviders = append(bundledProviders, provider)
@@ -149,21 +155,16 @@ func newDependencies(cfg *config.Config, ctx context.Context, telemetry *observa
 			if err != nil {
 				return app.Services{}, err
 			}
-			serverHealth, err := server.NewHealthMonitor(serverService, pool, server.DefaultHealthCheckInterval, cfg.DNS.HealthTimeout)
-			if err != nil {
+			reports := census.NewReports(pool, database.workKey, cfg.Telemetry.Metrics.Enabled || cfg.Telemetry.Prometheus.Enabled)
+			publisher := census.NewPublisher(reports)
+			var providerIDs []string
+			for _, provider := range serverService.ProviderDescriptions() {
+				providerIDs = append(providerIDs, provider.ID)
+			}
+			if err := telemetry.RegisterCensus(publisher); err != nil {
 				return app.Services{}, err
 			}
-			platformCensus, err := census.New(
-				pool, pool, serverService, pool, census.DefaultInterval,
-				census.WithAuditMetrics(cfg.Telemetry.Metrics.Enabled || cfg.Telemetry.Prometheus.Enabled),
-			)
-			if err != nil {
-				return app.Services{}, err
-			}
-			if err := telemetry.RegisterCensus(platformCensus); err != nil {
-				return app.Services{}, err
-			}
-			censusService, err := census.NewService(platformCensus, pool, requestAuthorizer, relationships)
+			censusService, err := census.NewService(reports, pool, censusAccess{requestAuthorizer, sessions}, relationships)
 			if err != nil {
 				return app.Services{}, err
 			}
@@ -177,10 +178,6 @@ func newDependencies(cfg *config.Config, ctx context.Context, telemetry *observa
 				return app.Services{}, err
 			}
 			personalTokens, err := serviceaccount.NewPersonalTokenService(pool, relationships, authentication, mutationLocker)
-			if err != nil {
-				return app.Services{}, err
-			}
-			accessService, err := access.NewService(requestAuthorizer, relationships, pool, mutationLocker, serverService)
 			if err != nil {
 				return app.Services{}, err
 			}
@@ -207,13 +204,18 @@ func newDependencies(cfg *config.Config, ctx context.Context, telemetry *observa
 			if err != nil {
 				return app.Services{}, err
 			}
-			readiness := observability.NewReadiness(func(ctx context.Context) bool {
-				return pool.Ping(ctx) == nil
-			}, authorization.Ready)
-			zoneService, err := dns.NewService(serverService, dns.Options{ActionTimeout: cfg.DNS.MutationTimeout, Audit: auditService.Writer(), ZoneGrantCleaner: relationships, Locker: mutationLocker})
+			zoneService, err := dns.NewService(serverService, dns.Options{ActionTimeout: cfg.DNS.MutationTimeout, Audit: auditService.Writer(), ZoneGrantCleaner: relationships, Dispatches: pool})
 			if err != nil {
 				return app.Services{}, err
 			}
+			queue := jobs.New(pool, serverService, reports, jobs.Config{
+				Providers: providerIDs, HealthTimeout: cfg.DNS.HealthTimeout, Metrics: metrics,
+			})
+			accessService, err := access.NewService(requestAuthorizer, relationships, pool, mutationLocker, serverService, reports)
+			if err != nil {
+				return app.Services{}, err
+			}
+			readiness := observability.NewReadiness(queue.Ready, authorization.Ready)
 			authenticationAdmission, err := admission.NewLimiter(pool, masterKey)
 			if err != nil {
 				return app.Services{}, err
@@ -244,20 +246,40 @@ func newDependencies(cfg *config.Config, ctx context.Context, telemetry *observa
 			})
 
 			return app.Services{
-				Components: []app.Component{bootstrap, serverHealth, platformCensus},
-				Readiness:  readiness,
-				HTTP:       server,
+				Components:   []app.Component{bootstrap, queue, publisher},
+				DrainWorkers: queue.Drain,
+				Readiness:    readiness,
+				HTTP:         server,
 			}, nil
 		},
 	}, nil
 }
 
-// migratedDatabase prepares Izena storage before Dex or OpenFGA starts.
-type migratedDatabase struct{ *db.Pool }
+type censusAccess struct {
+	*authz.RequestAuthorizer
+	*session.Service
+}
 
-func (d migratedDatabase) Start(ctx context.Context) error {
+// migratedDatabase prepares Izena storage before Dex or OpenFGA starts.
+type migratedDatabase struct {
+	*db.Pool
+	masterKey secrets.MasterKey
+	workKey   secrets.MasterKey
+}
+
+func (d *migratedDatabase) Start(ctx context.Context) error {
+	ctx, cancel := d.StartupContext(ctx)
+	defer cancel()
 	if err := d.Pool.Start(ctx); err != nil {
 		return err
 	}
-	return d.Migrate(ctx)
+	if err := d.Migrate(ctx); err != nil {
+		return err
+	}
+	key, err := jobs.InstallationKey(ctx, d.Pool, d.masterKey)
+	if err != nil {
+		return err
+	}
+	d.workKey = key
+	return nil
 }

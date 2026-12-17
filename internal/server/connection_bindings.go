@@ -13,7 +13,7 @@ import (
 
 type bindingStore interface {
 	locking.Locker
-	ServerLister
+	ListServerBatch(context.Context, uuid.UUID, int) ([]db.ServerRecord, error)
 	UpdateServerBindings(context.Context, map[uuid.UUID]db.ServerBinding) error
 }
 

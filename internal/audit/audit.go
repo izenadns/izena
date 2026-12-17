@@ -261,8 +261,8 @@ type Writer struct {
 	finalizationFailures atomic.Uint64
 }
 
-// NoteFinalizationFailure records an externally visible audit gap on this
-// writer. The metrics registry exports this monotonic counter.
+// NoteFinalizationFailure records an externally visible audit gap. The
+// metrics registry exports this monotonic counter.
 func (w *Writer) NoteFinalizationFailure() {
 	if w != nil {
 		w.finalizationFailures.Add(1)

@@ -5,232 +5,307 @@ package db_test
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
+	"crypto/rand"
 	"errors"
-	"os"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/db/connection"
 )
 
-func TestSessionsRespectUserStatusAndRevocationAcrossReactivation(t *testing.T) {
-	ctx := context.Background()
-	databaseURL := os.Getenv("IZENA_TEST_DATABASE_URL")
-	location, err := connection.ParseURL(databaseURL)
-	if err != nil {
+func createSessionUser(t *testing.T, p *db.Pool, id uuid.UUID) db.UserRecord {
+	t.Helper()
+	email := id.String() + "@example.test"
+	user := db.UserRecord{ID: id, Email: email, NormalizedEmail: email, DisplayName: "Local operator", Status: "active", IdentityProvider: "local"}
+	if _, err := p.CreateUser(t.Context(), user); err != nil {
 		t.Fatal(err)
 	}
-	p, err := db.NewPool(databaseURL, config.DatabaseConfig{
-		MaxConns: 4, MinConns: 1, ConnMaxLifetime: time.Minute, ConnMaxIdleTime: time.Minute,
-		StartupTimeout: 20 * time.Second, QueryTimeout: 5 * time.Second,
+	t.Cleanup(func() {
+		if err := p.DeleteUser(context.WithoutCancel(t.Context()), id); err != nil && !errors.Is(err, db.ErrUserNotFound) {
+			t.Error(err)
+		}
 	})
-	if err != nil {
-		t.Fatalf("NewPool() error = %v", err)
-	}
-	if err := p.Start(ctx); err != nil {
-		t.Fatalf("Start() error = %v", err)
-	}
-	t.Cleanup(func() { _ = p.Close(ctx) })
-	if err := p.Migrate(ctx); err != nil {
-		t.Fatalf("migrations.Run() error = %v", err)
-	}
+	return user
+}
 
-	userID := uuid.New()
-	now := time.Now().UTC()
-	if _, err := p.CreateUser(ctx, db.UserRecord{IdentityProvider: "local", ID: userID, Email: userID.String() + "@example.test", NormalizedEmail: userID.String() + "@example.test", DisplayName: "Integration user", Status: "active"}); err != nil {
-		t.Fatalf("CreateUser() error = %v", err)
-	}
-	t.Cleanup(func() { _ = p.DeleteUser(ctx, userID) })
-
-	nativeID := uuid.NewString()
-	flowHash := sha256.Sum256([]byte(uuid.NewString()))
-	csrf := sha256.Sum256([]byte(uuid.NewString()))
+func bindTestSession(t *testing.T, p *db.Pool, userID uuid.UUID, expiresAt time.Time) db.SessionRecord {
+	t.Helper()
 	record := db.SessionRecord{
-		DexSessionID: nativeID, UserID: userID, CSRFSecret: csrf[:],
-		ExpiresAt:       now.Add(2 * time.Hour),
-		BrowserFlowHash: flowHash[:],
+		UserID: userID, DexSessionID: uuid.NewString(),
+		CSRFSecret: randomHash(), BrowserFlowHash: randomHash(), ExpiresAt: expiresAt,
 	}
-	if err := p.CreateSession(ctx, record); err != nil {
-		t.Fatalf("CreateSession() error = %v", err)
+	if err := p.CreateSession(t.Context(), record); err != nil {
+		t.Fatal(err)
 	}
-	record.CSRFSecret = make([]byte, 32)
-	if err := p.CreateSession(ctx, record); err != nil {
-		t.Fatalf("bind same native session again: %v", err)
-	}
-	if binding, user, err := p.SessionBinding(ctx, "", flowHash[:]); err != nil || binding.DexSessionID != nativeID || !bytes.Equal(binding.CSRFSecret, csrf[:]) || user.ID != userID || user.DisplayName != "Integration user" {
-		t.Fatalf("repeated callback changed the existing binding: %v", err)
-	}
-	record.DexSessionID = uuid.NewString()
-	if err := p.CreateSession(ctx, record); err != nil {
-		t.Fatalf("bind a new native session for the browser: %v", err)
-	}
-	if _, _, err := p.SessionBinding(ctx, nativeID, nil); !errors.Is(err, db.ErrSessionNotFound) {
-		t.Fatalf("older login binding survived the next completed sign-in: %v", err)
-	}
-	nativeID = record.DexSessionID
+	return record
+}
 
-	if _, err := p.SetUserStatus(ctx, userID, "disabled", &now); err != nil {
-		t.Fatalf("SetUserStatus(disabled) error = %v", err)
-	}
-	if _, _, err := p.SessionBinding(ctx, nativeID, nil); err != db.ErrSessionNotFound {
-		t.Fatalf("lookup for disabled user error = %v, want db.ErrSessionNotFound", err)
-	}
-	if _, err := p.SetUserStatus(ctx, userID, "active", nil); err != nil {
-		t.Fatalf("SetUserStatus(active) error = %v", err)
-	}
-	if _, _, err := p.SessionBinding(ctx, nativeID, nil); err != nil {
-		t.Fatalf("lookup for reactivated user error = %v; stale sessions must be explicitly revoked", err)
-	}
-	if err := p.DeleteUserSessions(ctx, userID); err != nil {
-		t.Fatalf("DeleteUserSessions() error = %v", err)
-	}
-	if _, _, err := p.SessionBinding(ctx, nativeID, nil); err != db.ErrSessionNotFound {
-		t.Fatalf("lookup for revoked session error = %v, want db.ErrSessionNotFound", err)
-	}
-	t.Run("logout removes the binding and fences pending callbacks", func(t *testing.T) {
-		flow := sha256.Sum256([]byte(uuid.NewString()))
-		id := uuid.NewString()
-		binding := db.SessionRecord{
-			DexSessionID: id, UserID: userID, BrowserFlowHash: flow[:],
-			CSRFSecret: []byte("request-only-placeholder"), ExpiresAt: now.Add(time.Hour),
-		}
-		if err := p.CreateSession(ctx, binding); err != nil {
-			t.Fatal(err)
-		}
-		stateHash := sha256.Sum256([]byte(uuid.NewString()))
-		if err := p.CreateLoginState(ctx, db.LoginStateRecord{
-			StateHash: stateHash[:], BrowserFlowHash: flow[:], ReturnPath: "/", ExpiresAt: now.Add(time.Hour),
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if err := p.LogoutBrowserFlow(ctx, flow[:]); err != nil {
-			t.Fatal(err)
-		}
-		if _, _, err := p.SessionBinding(ctx, id, nil); !errors.Is(err, db.ErrSessionNotFound) {
-			t.Fatalf("binding survived logout: %v", err)
-		}
-		if _, err := p.ConsumeLoginState(ctx, stateHash[:], flow[:], now); !errors.Is(err, db.ErrLoginStateNotFound) {
-			t.Fatalf("old callback after logout = %v; want missing login state", err)
-		}
-	})
+func randomHash() []byte {
+	b := make([]byte, 32)
+	rand.Read(b)
+	return b
+}
 
-	t.Run("cleanup preserves active sessions", func(t *testing.T) {
-		expired := db.SessionRecord{UserID: userID, ExpiresAt: now.Add(-time.Hour)}
-		var expiredIDs [2]string
-		for index := range expiredIDs {
-			hash := sha256.Sum256([]byte(uuid.NewString()))
-			expired.DexSessionID, expired.CSRFSecret = uuid.NewString(), []byte("request-only-placeholder")
-			expired.BrowserFlowHash = hash[:]
-			if err := p.CreateSession(ctx, expired); err != nil {
-				t.Fatal(err)
+func TestBrowserStateAndBinding(t *testing.T) {
+	ctx := t.Context()
+	p, other := replicaPools(t)
+	live := time.Now().Add(time.Hour)
+	flow := randomHash()
+	state := db.LoginStateRecord{StateHash: randomHash(), ReturnPath: "/identities?tab=groups", BrowserFlowHash: flow, ExpiresAt: live}
+	if err := p.CreateLoginState(ctx, state); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.ConsumeLoginState(ctx, state.StateHash, randomHash(), time.Now()); !errors.Is(err, db.ErrLoginStateNotFound) {
+		t.Fatalf("wrong flow: %v", err)
+	}
+	results := make(chan error, 2)
+	for _, pool := range []*db.Pool{p, other} {
+		go func() {
+			path, err := pool.ConsumeLoginState(ctx, state.StateHash, flow, time.Now())
+			if err == nil && path != state.ReturnPath {
+				err = errors.New("consuming state lost the return path")
 			}
-			expiredIDs[index] = expired.DexSessionID
+			results <- err
+		}()
+	}
+	a, b := <-results, <-results
+	if a != nil {
+		a, b = b, a
+	}
+	if a != nil || !errors.Is(b, db.ErrLoginStateNotFound) {
+		t.Fatalf("expected a single successful callback, got %v and %v", a, b)
+	}
+	s := db.SessionRecord{UserID: uuid.New(), DexSessionID: uuid.NewString(), BrowserFlowHash: flow, CSRFSecret: randomHash(), ExpiresAt: live}
+	user := createSessionUser(t, p, s.UserID)
+	if err := p.CreateSession(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	repeat := s
+	repeat.CSRFSecret = randomHash()
+	if err := other.CreateSession(ctx, repeat); err != nil {
+		t.Fatal(err)
+	}
+	checkOriginal := func(pool *db.Pool) {
+		t.Helper()
+		binding, owner, err := pool.SessionBinding(ctx, "", flow)
+		if err != nil || binding.DexSessionID != s.DexSessionID || !bytes.Equal(binding.CSRFSecret, s.CSRFSecret) || owner.ID != user.ID || owner.DisplayName != user.DisplayName {
+			t.Fatalf("original browser binding changed: %v", err)
 		}
-		active := expired
-		active.DexSessionID, active.ExpiresAt = uuid.NewString(), now.Add(time.Hour)
-		active.BrowserFlowHash = flowHash[:]
-		if err := p.CreateSession(ctx, active); err != nil {
+	}
+	checkOriginal(p)
+	repeat.DexSessionID = uuid.NewString()
+	missingOwner := repeat
+	missingOwner.UserID = uuid.New()
+	if err := p.CreateSession(ctx, missingOwner); !errors.Is(err, db.ErrSessionNotFound) {
+		t.Fatalf("replaced a session with an unknown owner: %v", err)
+	}
+	checkOriginal(other)
+	if err := other.CreateSession(ctx, repeat); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := p.SessionBinding(ctx, s.DexSessionID, nil); !errors.Is(err, db.ErrSessionNotFound) {
+		t.Fatal("superseded session remains available", err)
+	}
+	now := time.Now()
+	if _, err := p.SetUserStatus(ctx, user.ID, "disabled", &now); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := other.SessionBinding(ctx, repeat.DexSessionID, flow); !errors.Is(err, db.ErrSessionNotFound) {
+		t.Fatal("disabled user retained a usable session", err)
+	}
+	if _, err := p.SetUserStatus(ctx, user.ID, "active", nil); err != nil {
+		t.Fatal(err)
+	}
+	binding, owner, err := p.SessionBinding(ctx, "", flow)
+	if err != nil || binding.DexSessionID != repeat.DexSessionID || !bytes.Equal(binding.CSRFSecret, repeat.CSRFSecret) || owner.ID != user.ID {
+		t.Fatal("browser flow did not resolve to the replacement session", err)
+	}
+	if err := other.CreateLoginState(ctx, state); err != nil {
+		t.Fatal(err)
+	}
+	if p != other {
+		barrier, err := p.BeginLocked(ctx)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if location.Engine == connection.PostgreSQL {
-			sqlDB := p.SQLDB(t)
-			lock, err := sqlDB.BeginTx(ctx, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = lock.Rollback() }()
-			if _, err := lock.ExecContext(ctx, "select dex_session_id from izena.sessions where dex_session_id = $1 for update", expiredIDs[0]); err != nil {
-				t.Fatal(err)
-			}
-			bounded, cancel := context.WithTimeout(ctx, time.Second)
-			defer cancel()
-			if err := p.CleanupAuthenticationMetadata(bounded, now); err != nil {
-				t.Fatal("cleanup waited for a locked binding", err)
-			}
-			if _, _, err := p.SessionBinding(ctx, expiredIDs[1], nil); !errors.Is(err, db.ErrSessionNotFound) {
-				t.Fatal("cleanup skipped an unlocked binding", err)
-			}
-			if err := lock.Commit(); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := p.CleanupAuthenticationMetadata(ctx, now); err != nil {
+		defer func() { _ = barrier.Rollback(ctx) }()
+		if err := p.LogoutBrowserFlow(db.WithTransaction(ctx, barrier), flow); err != nil {
 			t.Fatal(err)
 		}
-		for _, id := range expiredIDs {
-			if _, _, err := p.SessionBinding(ctx, id, nil); !errors.Is(err, db.ErrSessionNotFound) {
-				t.Fatal("expired binding survived cleanup", err)
-			}
-		}
-		if _, _, err := p.SessionBinding(ctx, active.DexSessionID, nil); err != nil {
-			t.Fatal("active session was removed")
-		}
-	})
-	t.Run("login state cleanup is bounded and safe across replicas", func(t *testing.T) {
-		active := sha256.Sum256([]byte(uuid.NewString()))
-		flow := sha256.Sum256([]byte(uuid.NewString()))
-		for range 257 {
-			hash := sha256.Sum256([]byte(uuid.NewString()))
-			if err := p.CreateLoginState(ctx, db.LoginStateRecord{StateHash: hash[:], BrowserFlowHash: flow[:], ReturnPath: "/", ExpiresAt: time.Unix(1, 0)}); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := p.CreateLoginState(ctx, db.LoginStateRecord{StateHash: active[:], BrowserFlowHash: active[:], ReturnPath: "/", ExpiresAt: now.Add(time.Hour)}); err != nil {
-			t.Fatal(err)
-		}
-		assertRemaining := func(want int) {
-			t.Helper()
-			var count int
-			if err := p.SQLDB(t).QueryRowContext(ctx, "select count(*) from login_states where browser_flow_hash = $1", flow[:]).Scan(&count); err != nil || count != want {
-				t.Fatalf("remaining expired login states = %d, %v; want %d", count, err, want)
-			}
-		}
-		if err := p.CleanupAuthenticationMetadata(ctx, now); err != nil {
-			t.Fatal(err)
-		}
-		assertRemaining(1)
-		failures := make(chan error, 2)
-		var group sync.WaitGroup
-		for range 2 {
-			group.Go(func() {
-				failures <- p.CleanupAuthenticationMetadata(ctx, now)
+		renewed := make(chan error, 1)
+		go func() {
+			renewed <- other.LockSessionActivity(ctx, repeat.DexSessionID, func() error {
+				return errors.New("renewed a binding removed during the wait")
 			})
+		}()
+		if err := waitForBlockedPeer(ctx, barrier); err != nil {
+			t.Fatal(err)
 		}
-		group.Wait()
-		for range 2 {
-			if err := <-failures; err != nil {
-				t.Fatal(err)
-			}
+		if err := barrier.Commit(ctx); err != nil {
+			t.Fatal(err)
 		}
-		assertRemaining(0)
-		wrongProof := sha256.Sum256([]byte(uuid.NewString()))
-		if _, err := p.ConsumeLoginState(ctx, active[:], wrongProof[:], now); !errors.Is(err, db.ErrLoginStateNotFound) {
-			t.Fatalf("state consumed with wrong browser flow: %v", err)
+		if err := <-renewed; !errors.Is(err, db.ErrSessionNotFound) {
+			t.Fatalf("activity queued before logout = %v", err)
 		}
-		if _, err := p.ConsumeLoginState(ctx, active[:], active[:], now); err != nil {
-			t.Fatal("cleanup deleted an active login state")
+	} else if err := other.Lock(ctx, func(ctx context.Context) error { return other.LogoutBrowserFlow(ctx, flow) }); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := p.SessionBinding(ctx, repeat.DexSessionID, flow); !errors.Is(err, db.ErrSessionNotFound) {
+		t.Fatalf("old session survived logout: %v", err)
+	}
+	if _, err := p.ConsumeLoginState(ctx, state.StateHash, flow, time.Now()); !errors.Is(err, db.ErrLoginStateNotFound) {
+		t.Fatalf("pending login survived logout: %v", err)
+	}
+}
+
+func TestSessionsBelongToUsers(t *testing.T) {
+	ctx := t.Context()
+	p := repository(t)
+	owner := createSessionUser(t, p, uuid.New())
+	peer := createSessionUser(t, p, uuid.New())
+	live := time.Now().Add(time.Hour)
+	first := bindTestSession(t, p, owner.ID, live)
+	second := bindTestSession(t, p, peer.ID, live)
+	if err := p.DeleteUserSessions(ctx, first.UserID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := p.SessionBinding(ctx, first.DexSessionID, nil); !errors.Is(err, db.ErrSessionNotFound) {
+		t.Fatal("revoked session still available", err)
+	}
+	if _, remaining, err := p.SessionBinding(ctx, second.DexSessionID, nil); err != nil || remaining.ID != second.UserID {
+		t.Fatal("revocation affected a different user", err)
+	}
+	if err := p.CreateSession(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.DeleteUser(ctx, first.UserID); err != nil {
+		t.Fatal(err)
+	}
+	var exists bool
+	err := p.QueryRow(ctx, "select exists(select 1 from sessions where dex_session_id = ?)", first.DexSessionID).Scan(&exists)
+	if err != nil || exists {
+		t.Fatal("orphaned session after deleting the first user", err)
+	}
+	_, remaining, err := p.SessionBinding(ctx, second.DexSessionID, nil)
+	if err != nil || remaining.ID != second.UserID || remaining.Email != peer.Email {
+		t.Fatal("second user's binding changed", err)
+	}
+}
+
+func TestCleanupSharesTransactionAndExcludesOtherReplicas(t *testing.T) {
+	ctx := t.Context()
+	p, other := replicaPools(t)
+	user := createSessionUser(t, p, uuid.New())
+	flow := randomHash()
+	const expired = 258 // One full batch, one locked row and one unlocked row.
+	past, live := time.Now().Add(-time.Hour), time.Now().Add(time.Hour)
+	for range expired {
+		if err := p.CreateLoginState(ctx, db.LoginStateRecord{StateHash: randomHash(), BrowserFlowHash: flow, ReturnPath: "/", ExpiresAt: past}); err != nil {
+			t.Fatal(err)
 		}
-		if _, err := p.ConsumeLoginState(ctx, active[:], active[:], now); !errors.Is(err, db.ErrLoginStateNotFound) {
-			t.Fatalf("replayed login state was accepted: %v", err)
+	}
+	pending := db.LoginStateRecord{StateHash: randomHash(), BrowserFlowHash: randomHash(), ReturnPath: "/identities?tab=groups", ExpiresAt: live}
+	if err := p.CreateLoginState(ctx, pending); err != nil {
+		t.Fatal(err)
+	}
+	expiredID := bindTestSession(t, p, user.ID, past).DexSessionID
+	locked := bindTestSession(t, p, user.ID, past)
+	liveID := bindTestSession(t, p, user.ID, live).DexSessionID
+	for _, lookup := range []struct {
+		id   string
+		flow []byte
+	}{{locked.DexSessionID, nil}, {"", locked.BrowserFlowHash}} {
+		if _, _, err := p.SessionBinding(ctx, lookup.id, lookup.flow); !errors.Is(err, db.ErrSessionNotFound) {
+			t.Fatalf("expired session found before cleanup: %v", err)
 		}
+	}
+	if err := p.LockSessionActivity(ctx, locked.DexSessionID, func() error {
+		return errors.New("renewed an expired binding")
+	}); !errors.Is(err, db.ErrSessionNotFound) {
+		t.Fatalf("expired binding activity = %v", err)
+	}
+	assertRetained := func(wantExpired, wantLocked bool) {
+		t.Helper()
+		var active, old, held bool
+		err := p.QueryRow(ctx, "select exists(select 1 from sessions where dex_session_id = ?), "+
+			"exists(select 1 from sessions where dex_session_id = ?), exists(select 1 from sessions where dex_session_id = ?)",
+			liveID, expiredID, locked.DexSessionID).Scan(&active, &old, &held)
+		if err != nil || !active || old != wantExpired || held != wantLocked {
+			t.Fatalf("retention: live=%v expired=%v locked=%v: %v", active, old, held, err)
+		}
+	}
+	count := func(scope context.Context, want int) {
+		t.Helper()
+		var got int
+		if err := p.QueryRow(scope, "select count(*) from login_states where browser_flow_hash = ?", flow).Scan(&got); err != nil || got != want {
+			t.Fatalf("remaining expired login states = %d, %v, want %d", got, err, want)
+		}
+	}
+	failed := errors.New("enqueue failed")
+	if err := p.CleanupAuthenticationMetadata(ctx, func(context.Context) error { return failed }); !errors.Is(err, failed) {
+		t.Fatalf("failed continuation: %v", err)
+	}
+	count(ctx, expired)
+	assertRetained(true, true)
+	var locker *db.Transaction
+	var err error
+	if p != other {
+		// A callback and a renewal can each hold a row during cleanup.
+		locker, err = p.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = locker.Rollback(ctx) }()
+		if _, err := locker.Exec(ctx, "select state_hash from login_states where browser_flow_hash = ? limit 1 for update", flow); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := locker.Exec(ctx, "select dex_session_id from sessions where dex_session_id = ? for update", locked.DexSessionID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	calls := 0
+	unexpected := func(context.Context) error { return errors.New("unexpected cleanup continuation") }
+	err = p.CleanupAuthenticationMetadata(ctx, func(active context.Context) error {
+		calls++
+		count(active, 2)
+		if locker == nil {
+			return nil
+		}
+		count(ctx, expired)
+		return other.CleanupAuthenticationMetadata(ctx, unexpected)
 	})
-	t.Run("password requirement updates retain not-found semantics", func(t *testing.T) {
-		for _, required := range []bool{true, false} {
-			if err := p.SetUserMustChangePassword(ctx, userID, required); err != nil {
-				t.Fatal(err)
-			}
-			user, err := p.UserByID(ctx, userID)
-			if err != nil || user.MustChangePassword != required {
-				t.Fatalf("stored password requirement = %t, %v; want %t", user.MustChangePassword, err, required)
-			}
+	if err != nil || calls != 1 {
+		t.Fatalf("cleanup: continuations=%d error=%v", calls, err)
+	}
+	count(ctx, 2)
+	if locker != nil {
+		assertRetained(false, true)
+		if err := other.CleanupAuthenticationMetadata(ctx, unexpected); err != nil {
+			t.Fatal(err)
 		}
-		if err := p.SetUserMustChangePassword(ctx, uuid.New(), true); !errors.Is(err, db.ErrUserNotFound) {
-			t.Fatalf("missing user update = %v; want ErrUserNotFound", err)
+		count(ctx, 1)
+		if err := locker.Rollback(ctx); err != nil {
+			t.Fatal(err)
 		}
-	})
+	}
+	failures := make(chan error, 2)
+	var group sync.WaitGroup
+	for _, pool := range []*db.Pool{p, other} {
+		group.Go(func() {
+			failures <- pool.CleanupAuthenticationMetadata(ctx, unexpected)
+		})
+	}
+	group.Wait()
+	for range 2 {
+		if err := <-failures; err != nil {
+			t.Fatal(err)
+		}
+	}
+	count(ctx, 0)
+	assertRetained(false, false)
+	if path, err := p.ConsumeLoginState(ctx, pending.StateHash, pending.BrowserFlowHash, time.Now()); err != nil || path != pending.ReturnPath {
+		t.Fatalf("cleanup changed a pending login: %q, %v", path, err)
+	}
 }

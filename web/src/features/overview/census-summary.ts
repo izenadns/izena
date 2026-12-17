@@ -91,6 +91,15 @@ export function deriveServerIssue(
   if (server.test_status === 'failed') {
     return { label: connection.label, tone: 'error' }
   }
+  if (server.inventory_state === 'pending') {
+    return { label: 'Inventory pending', tone: 'muted' }
+  }
+  if (server.refresh_failed) {
+    return { label: 'Last refresh failed', tone: 'warning' }
+  }
+  if (server.inventory_state === 'stale') {
+    return { label: 'Inventory stale', tone: 'warning' }
+  }
   if (!server.zones_read) {
     return server.test_status === 'passed' || server.incomplete
       ? { label: 'Zone list unavailable', tone: 'warning' }

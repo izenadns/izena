@@ -25,8 +25,8 @@ func (status APITokenStatus) Mutable() bool {
 	return status == APITokenActive || status == APITokenDisabled
 }
 
-// APITokenRecord is the internal persistence representation of a service
-// account credential reference. Credential secrets exist only in Dex.
+// APITokenRecord stores metadata for one user or service account.
+// Credential secrets exist only in Dex.
 type APITokenRecord struct {
 	ID               uuid.UUID `bun:",pk"`
 	ServiceAccountID uuid.UUID `bun:",nullzero"`
@@ -53,7 +53,7 @@ type apiToken struct {
 // setCredentialOwnerStatus updates the owner and fences its active credentials
 // in the same transaction. An identity pending deletion cannot be restored.
 func (p *Pool) setCredentialOwnerStatus(ctx context.Context, owner any, ownerColumn string, id uuid.UUID, status string, disabledAt *time.Time) error {
-	return p.inTransaction(ctx, func(ctx context.Context) error {
+	return p.InTransaction(ctx, func(ctx context.Context) error {
 		queries, err := p.queries(ctx)
 		if err != nil {
 			return err

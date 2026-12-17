@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/google/uuid"
@@ -47,7 +49,7 @@ func testIndividualRecordHTTP(t *testing.T, do func(string, string, string) *htt
 		t.Fatal("empty individual record zone lost its record model")
 	}
 	input := func(content string) string {
-		return fmt.Sprintf(`{"name":"www.example.test.","type":"A","ttl":300,"content":%q,"comments":[]}`, content)
+		return fmt.Sprintf(`{"name":"www.example.test.","type":"A","ttl":300,"content":%q,"comments":[],"options":{"proxied":{"boolean":false}}}`, content)
 	}
 	create := func(content string) api.DNSRecord {
 		t.Helper()
@@ -74,11 +76,18 @@ func testIndividualRecordHTTP(t *testing.T, do func(string, string, string) *htt
 	if updated.Id != second.Id || updated.Content != "192.0.2.3" {
 		t.Fatal("the update did not keep the targeted record ID")
 	}
+	if updated.Options == nil || (*updated.Options)["proxied"].Boolean == nil || *(*updated.Options)["proxied"].Boolean {
+		t.Fatal("record update lost an explicit false option")
+	}
 	assertAudit(request(http.MethodDelete, secondPath, "", http.StatusNoContent), audit.ActionRecordDelete)
 	if zone := readZone(); zone.Records == nil || len(*zone.Records) != 1 || (*zone.Records)[0].Id != first.Id {
 		t.Fatal("mutation by ID removed the other record with the same name and type")
 	}
-	events := decodeSQLiteResponse[api.AuditPage](t, request(http.MethodGet, environmentPath+"/audit-events?action=record.create", "", http.StatusOK).Body.Bytes())
+	history := request(http.MethodGet, environmentPath+"/audit-events?action=record.create", "", http.StatusOK)
+	if strings.Contains(history.Body.String(), "192.0.2.") {
+		t.Fatal("record content leaked to the audit history")
+	}
+	events := decodeSQLiteResponse[api.AuditPage](t, history.Body.Bytes())
 	ids := make(map[string]bool)
 	for _, event := range events.Items {
 		if event.ResourceId != nil {
@@ -92,6 +101,7 @@ func testIndividualRecordHTTP(t *testing.T, do func(string, string, string) *htt
 
 type individualRecordFixture struct {
 	connector.Client
+	mu      sync.Mutex
 	records map[string]connector.IndividualRecord
 }
 
@@ -116,6 +126,8 @@ func (*individualRecordFixture) GetZone(context.Context, string) (connector.Zone
 }
 
 func (f *individualRecordFixture) ListRecords(context.Context, string) ([]connector.IndividualRecord, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	var records []connector.IndividualRecord
 	for _, record := range f.records {
 		records = append(records, record)
@@ -124,6 +136,8 @@ func (f *individualRecordFixture) ListRecords(context.Context, string) ([]connec
 }
 
 func (f *individualRecordFixture) GetRecord(_ context.Context, _, id string) (connector.IndividualRecord, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if record, ok := f.records[id]; ok {
 		return record, nil
 	}
@@ -131,12 +145,16 @@ func (f *individualRecordFixture) GetRecord(_ context.Context, _, id string) (co
 }
 
 func (f *individualRecordFixture) CreateRecord(_ context.Context, _ string, input connector.IndividualRecordInput) (connector.IndividualRecord, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	record := connector.IndividualRecord{ID: "record/" + uuid.NewString(), IndividualRecordInput: input}
 	f.records[record.ID] = record
 	return record, nil
 }
 
 func (f *individualRecordFixture) UpdateRecord(_ context.Context, _, id string, input connector.IndividualRecordInput) (connector.IndividualRecord, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if _, exists := f.records[id]; !exists {
 		return connector.IndividualRecord{}, connector.ErrNotFound
 	}
@@ -146,6 +164,8 @@ func (f *individualRecordFixture) UpdateRecord(_ context.Context, _, id string, 
 }
 
 func (f *individualRecordFixture) DeleteRecord(_ context.Context, _, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if _, exists := f.records[id]; !exists {
 		return connector.ErrNotFound
 	}

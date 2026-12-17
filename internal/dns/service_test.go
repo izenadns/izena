@@ -13,6 +13,7 @@ import (
 	"github.com/izenadns/izena/internal/audit"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/db"
+	"github.com/izenadns/izena/internal/locking"
 	"github.com/izenadns/izena/internal/server"
 )
 
@@ -39,15 +40,6 @@ type fakeZoneGrantCleaner struct {
 	grants []authz.Relationship
 }
 
-type fakeDNSLocker struct {
-	calls int
-}
-
-func (f *fakeDNSLocker) Lock(ctx context.Context, operation func(context.Context) error) error {
-	f.calls++
-	return operation(ctx)
-}
-
 func (f *fakeZoneGrantCleaner) DeleteResourceGrants(_ context.Context, resources ...authz.Resource) (bool, error) {
 	f.calls++
 	f.target = resources[0]
@@ -61,16 +53,17 @@ func (f *fakeZoneGrantCleaner) DeleteResourceGrants(_ context.Context, resources
 	return len(f.grants) < count, nil
 }
 
-func (f fakeServerReader) PrepareZoneLifecycle(_ context.Context, _ authz.Principal, environmentID, serverID uuid.UUID) (func(bool) (server.ZoneLifecycle, error), error) {
-	return func(includeRegistrations bool) (server.ZoneLifecycle, error) {
-		client, err := f.mutationClient()
-		result := server.ZoneLifecycle{Client: client}
-		if err == nil && includeRegistrations {
-			result.Registrations = []db.ServerRegistration{{EnvironmentID: environmentID, ID: serverID}}
-			result.InvalidateGrantValidation = func(context.Context) error { return nil }
-		}
-		return result, err
-	}, f.ownerErr
+func (f fakeServerReader) PrepareZoneLifecycle(_ context.Context, _ authz.Principal, environmentID, serverID uuid.UUID, deleting bool) (server.ZoneLifecycle, error) {
+	if f.ownerErr != nil {
+		return server.ZoneLifecycle{}, f.ownerErr
+	}
+	client, err := f.mutationClient()
+	result := server.ZoneLifecycle{Client: client}
+	if err == nil && deleting {
+		result.Registrations = []db.ServerRegistration{{EnvironmentID: environmentID, ID: serverID}}
+		result.InvalidateGrantValidation = func(context.Context) error { return nil }
+	}
+	return result, err
 }
 
 func (f fakeServerReader) mutationClient() (connector.ZoneMutator, error) {
@@ -734,9 +727,8 @@ func TestRejectedZoneDeleteLeavesOnlyUnrelatedGrants(t *testing.T) {
 func TestDeleteZoneRevokesSelectedZoneGrants(t *testing.T) {
 	mutator := &fakeZoneMutator{}
 	cleaner := &fakeZoneGrantCleaner{}
-	locker := &fakeDNSLocker{}
 	environmentID, serverID := uuid.New(), uuid.New()
-	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{ZoneGrantCleaner: cleaner, Locker: locker})
+	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{ZoneGrantCleaner: cleaner})
 	if err != nil {
 		t.Fatalf("NewService() error = %v", err)
 	}
@@ -744,7 +736,7 @@ func TestDeleteZoneRevokesSelectedZoneGrants(t *testing.T) {
 		t.Fatalf("DeleteZone() error = %v", err)
 	}
 	want := authz.Zone(environmentID, authz.ZoneTarget{ServerID: serverID, ZoneID: "example.org."})
-	if locker.calls != 1 || cleaner.calls != 1 || cleaner.target != want {
+	if cleaner.calls != 1 || cleaner.target != want {
 		t.Fatalf("cleanup = %+v, want one environment zone cleanup", cleaner)
 	}
 }
@@ -777,15 +769,16 @@ func TestDeleteZoneRetryCleansGrantsAfterCleanupFailure(t *testing.T) {
 	mutator := &fakeZoneMutator{deleteErrs: []error{nil, &connector.Error{Kind: connector.ErrNotFound}}}
 	cleaner := &fakeZoneGrantCleaner{err: errors.New("temporary authorization failure")}
 	environmentID, serverID := uuid.New(), uuid.New()
-	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{ZoneGrantCleaner: cleaner})
+	census := &dnsCensusRecorder{}
+	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{ZoneGrantCleaner: cleaner, Dispatches: census})
 	if err != nil {
 		t.Fatalf("NewService() error = %v", err)
 	}
 	if err := service.DeleteZone(context.Background(), authz.User(uuid.New()), environmentID, serverID, "example.org."); !errors.Is(err, ErrZoneDependency) {
 		t.Fatalf("first DeleteZone() error = %v, want dependency error", err)
 	}
-	if mutator.deletes != 0 {
-		t.Fatalf("first DeleteZone() deletes = %d, want zero when authorization cleanup fails", mutator.deletes)
+	if mutator.deletes != 0 || len(census.dnsCalls) != 0 {
+		t.Fatal("grant cleanup failure triggered a delete or an inventory refresh")
 	}
 	cleaner.err = nil
 	if err := service.DeleteZone(context.Background(), authz.User(uuid.New()), environmentID, serverID, "example.org."); err != nil {
@@ -942,6 +935,9 @@ func (f fakeServerReader) GetZone(ctx context.Context, _ authz.Principal, _, _ u
 }
 
 func newTestService(servers serverClientProvider, opts Options) (*Service, error) {
+	if opts.Dispatches == nil {
+		opts.Dispatches = &dnsCensusRecorder{}
+	}
 	if opts.Audit == nil {
 		writer, err := audit.NewWriter(&auditMemoryStore{})
 		if err != nil {
@@ -949,13 +945,14 @@ func newTestService(servers serverClientProvider, opts Options) (*Service, error
 		}
 		opts.Audit = writer
 	}
-	if opts.Locker == nil {
-		opts.Locker = &fakeDNSLocker{}
-	}
 	if opts.ZoneGrantCleaner == nil {
 		opts.ZoneGrantCleaner = &fakeZoneGrantCleaner{}
 	}
 	return NewService(servers, opts)
+}
+
+func (fakeServerReader) WithZoneWrite(ctx context.Context, _ authz.Principal, _, _ uuid.UUID, _ string, _ authz.Relation, run func(context.Context, server.WriteTarget) error) error {
+	return run(locking.WithMutationLock(ctx), server.WriteTarget{})
 }
 
 func (f fakeZoneReader) GetDNSSEC(context.Context, string) (connector.DNSSEC, error) {
@@ -969,3 +966,160 @@ func (*fakeZoneMutator) DeleteRRset(context.Context, string, string, string) err
 func (*fakeZoneMutator) RectifyZone(context.Context, string) error                 { return nil }
 func (*fakeZoneMutator) NotifyZone(context.Context, string) error                  { return nil }
 func (*fakeZoneMutator) AxfrZone(context.Context, string) error                    { return nil }
+
+type dnsCensusRecorder struct {
+	metadataCalls int
+	dnsCalls      []uuid.UUID
+	lastServer    uuid.UUID
+}
+
+func (r *dnsCensusRecorder) BeginDNSDispatch(_ context.Context, _, serverID uuid.UUID, kind db.DispatchKind) error {
+	r.lastServer = serverID
+	if kind == db.MaintenanceDispatch {
+		r.metadataCalls++
+	}
+	return nil
+}
+
+func (*dnsCensusRecorder) SendDNSDeletion(context.Context, uuid.UUID) error { return nil }
+
+func (r *dnsCensusRecorder) FinishDNSDispatch(ctx context.Context, _ uuid.UUID, outcome db.DispatchOutcome, finalize func(context.Context) error) error {
+	if outcome == db.DispatchRejected {
+		r.metadataCalls++
+	} else {
+		r.dnsCalls = append(r.dnsCalls, r.lastServer)
+	}
+	return finalize(ctx)
+}
+
+type fakeIndividualAndSettingsMutator struct {
+	*fakeRRsetMutator
+	settings connector.ZoneSettings
+}
+
+func (f *fakeIndividualAndSettingsMutator) PatchZoneSettings(context.Context, string, connector.ZoneSettingsPatch) error {
+	return nil
+}
+
+func (f *fakeIndividualAndSettingsMutator) GetZoneSettings(context.Context, string) (connector.ZoneSettings, error) {
+	return f.settings, nil
+}
+
+func (f *fakeIndividualAndSettingsMutator) ListRecords(context.Context, string) ([]connector.IndividualRecord, error) {
+	return nil, nil
+}
+
+func (f *fakeIndividualAndSettingsMutator) GetRecord(_ context.Context, _, recordID string) (connector.IndividualRecord, error) {
+	return connector.IndividualRecord{ID: recordID}, nil
+}
+
+func (f *fakeIndividualAndSettingsMutator) CreateRecord(_ context.Context, _ string, input connector.IndividualRecordInput) (connector.IndividualRecord, error) {
+	return connector.IndividualRecord{ID: "rec-1", IndividualRecordInput: input}, nil
+}
+
+func (f *fakeIndividualAndSettingsMutator) UpdateRecord(_ context.Context, _, recordID string, input connector.IndividualRecordInput) (connector.IndividualRecord, error) {
+	return connector.IndividualRecord{ID: recordID, IndividualRecordInput: input}, nil
+}
+
+func (f *fakeIndividualAndSettingsMutator) DeleteRecord(context.Context, string, string) error {
+	return nil
+}
+
+func TestDNSMutationsInvalidateCensusOnWriteAndUncertainOutcome(t *testing.T) {
+	actor, envID, serverID := authz.User(uuid.New()), uuid.New(), uuid.New()
+	baseZone := connector.Zone{
+		ID:   "example.test.",
+		Name: "example.test.",
+		Kind: "Native",
+		RRsets: []connector.RRset{
+			{Name: "www.example.test.", Type: "A", TTL: 300, Records: []connector.Record{{Content: "192.0.2.10"}}},
+		},
+	}
+	baseMutator := &fakeZoneMutator{
+		fakeZoneReader:  fakeZoneReader{zone: baseZone},
+		created:         baseZone,
+		metadataActions: []connector.ZoneAction{connector.ActionRectify, connector.ActionNotify, connector.ActionAXFR},
+	}
+	mutator := &fakeIndividualAndSettingsMutator{fakeRRsetMutator: &fakeRRsetMutator{fakeZoneMutator: baseMutator}}
+	census := &dnsCensusRecorder{}
+	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{Dispatches: census})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Rejected input does not invalidate census.
+	if _, err := service.CreateZone(t.Context(), actor, envID, serverID, ZoneCreateInput{Name: "", Kind: "Native"}); !errors.Is(err, ErrZoneInput) || len(census.dnsCalls) != 0 {
+		t.Fatalf("invalid CreateZone() err = %v, calls = %v", err, census.dnsCalls)
+	}
+
+	if _, err := service.CreateZone(t.Context(), actor, envID, serverID, ZoneCreateInput{Name: "example.test.", Kind: "Native"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.UpdateZone(t.Context(), actor, envID, serverID, "example.test.", ZoneUpdateInput{Kind: "Native"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.PatchZoneSettings(t.Context(), actor, envID, serverID, "example.test.", connector.ZoneSettingsPatch{Reset: []string{"soa_edit_api"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.ReplaceRRset(t.Context(), actor, envID, serverID, "example.test.", RRsetReplaceInput{
+		Name: "www.example.test.", Type: "A", TTL: 300, Records: []Record{{Content: "192.0.2.10"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.DeleteRRset(t.Context(), actor, envID, serverID, "example.test.", "www.example.test.", "A"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.CreateRecord(t.Context(), actor, envID, serverID, "example.test.", connector.IndividualRecordInput{
+		Name: "www.example.test.", Type: "A", TTL: 300, Content: "192.0.2.10",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.UpdateRecord(t.Context(), actor, envID, serverID, "example.test.", "rec-1", connector.IndividualRecordInput{
+		Name: "www.example.test.", Type: "A", TTL: 300, Content: "192.0.2.11",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.DeleteRecord(t.Context(), actor, envID, serverID, "example.test.", "rec-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.AxfrZone(t.Context(), actor, envID, serverID, "example.test."); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.DeleteZone(t.Context(), actor, envID, serverID, "example.test."); err != nil {
+		t.Fatal(err)
+	}
+	if len(census.dnsCalls) != 10 {
+		t.Fatalf("dnsCalls len = %d, want 10", len(census.dnsCalls))
+	}
+
+	// Rectify and Notify only touch audit metadata, not DNS inventory.
+	if _, err := service.RectifyZone(t.Context(), actor, envID, serverID, "example.test."); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.NotifyZone(t.Context(), actor, envID, serverID, "example.test."); err != nil {
+		t.Fatal(err)
+	}
+	if census.metadataCalls != 2 || len(census.dnsCalls) != 10 {
+		t.Fatalf("after actions: metadataCalls=%d dnsCalls=%d", census.metadataCalls, len(census.dnsCalls))
+	}
+
+	// DNSSEC update (and uncertain post-mutation readback) also invalidates DNS inventory.
+	dnssecMutator := &fakeDNSSECMutator{fakeZoneMutator: baseMutator, status: connector.DNSSEC{Enabled: true}}
+	dnssecService, err := newTestService(fakeServerReader{mutator: dnssecMutator}, Options{Dispatches: census})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dnssecService.UpdateDNSSEC(t.Context(), actor, envID, serverID, "example.test.", true); err != nil || len(census.dnsCalls) != 11 {
+		t.Fatalf("UpdateDNSSEC() err = %v, dnsCalls = %d", err, len(census.dnsCalls))
+	}
+	dnssecMutator.status = connector.DNSSEC{Enabled: false}
+	if _, err := dnssecService.UpdateDNSSEC(t.Context(), actor, envID, serverID, "example.test.", true); !errors.Is(err, ErrZoneMutationUncertain) || len(census.dnsCalls) != 12 {
+		t.Fatalf("uncertain UpdateDNSSEC() err = %v, dnsCalls = %d, want 12", err, len(census.dnsCalls))
+	}
+
+	// Rejected upstream write persists a failed audit event and invalidates metadata without querying DNS inventory.
+	dnssecMutator.setErr = &connector.Error{Kind: connector.ErrValidation, StatusCode: 422, Detail: "invalid DNSSEC configuration"}
+	if _, err := dnssecService.UpdateDNSSEC(t.Context(), actor, envID, serverID, "example.test.", true); !errors.Is(err, ErrZoneValidation) || census.metadataCalls != 3 || len(census.dnsCalls) != 12 {
+		t.Fatalf("rejected UpdateDNSSEC() err = %v, metadataCalls = %d (want 3), dnsCalls = %d (want 12)", err, census.metadataCalls, len(census.dnsCalls))
+	}
+}

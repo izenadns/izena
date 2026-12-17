@@ -84,12 +84,15 @@ func (p *Pool) begin(ctx context.Context, locked bool) (*Transaction, error) {
 
 func (p *Pool) transactionConnection(ctx context.Context, locked bool) (*bun.Conn, func(), error) {
 	scope := p.lockScope(ctx)
+	if p.transaction(ctx) != nil || locked && scope != nil && scope.shared {
+		return nil, nil, ErrInvalidLock
+	}
 	if p.engine == connection.PostgreSQL {
 		if scope != nil {
 			return scope.connection, func() {}, nil
 		}
 		if locked {
-			return p.advisoryLock(ctx)
+			return p.advisoryLock(ctx, lockRequest{})
 		}
 	}
 	deadline, cancel := p.QueryContext(ctx)
@@ -180,7 +183,9 @@ func (tx *Transaction) complete(ctx context.Context, commit bool) error {
 func (tx *Transaction) Commit(ctx context.Context) error   { return tx.complete(ctx, true) }
 func (tx *Transaction) Rollback(ctx context.Context) error { return tx.complete(ctx, false) }
 
-func (p *Pool) inTransaction(ctx context.Context, run func(context.Context) error) error {
+// InTransaction runs a mutation in the current transaction or starts one on
+// the caller's pinned connection. Only the outermost call commits.
+func (p *Pool) InTransaction(ctx context.Context, run func(context.Context) error) error {
 	if p.transaction(ctx) != nil {
 		return run(ctx)
 	}

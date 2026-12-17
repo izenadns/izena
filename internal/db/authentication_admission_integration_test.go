@@ -7,7 +7,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
-	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,21 +14,11 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/auth/admission"
-	"github.com/izenadns/izena/internal/db/connection"
 	"github.com/izenadns/izena/internal/secrets"
 )
 
 func TestAuthenticationAdmissionIsAtomic(t *testing.T) {
-	databaseURL := os.Getenv("IZENA_TEST_DATABASE_URL")
-	location, err := connection.ParseURL(databaseURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	first := startRepositoryPool(t, databaseURL)
-	second := first
-	if location.Engine == connection.PostgreSQL {
-		second = startRepositoryPool(t, databaseURL)
-	}
+	first, second := replicaPools(t)
 	sqlDB := first.SQLDB(t)
 	bucket := sha256.Sum256([]byte(uuid.NewString()))
 	t.Cleanup(func() {
@@ -77,21 +66,10 @@ func TestAuthenticationAdmissionIsAtomic(t *testing.T) {
 }
 
 func TestAuthenticationAdmissionSharesKeyedIdentitiesAndCleansOnlyExpiredBuckets(t *testing.T) {
-	databaseURL := os.Getenv("IZENA_TEST_DATABASE_URL")
-	location, err := connection.ParseURL(databaseURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	first := startRepositoryPool(t, databaseURL)
-	second := first
-	if location.Engine == connection.PostgreSQL {
-		second = startRepositoryPool(t, databaseURL)
-	}
+	first, second := replicaPools(t)
 	sqlDB := first.SQLDB(t)
 	material := make([]byte, secrets.MasterKeySize)
-	if _, err := rand.Read(material); err != nil {
-		t.Fatal(err)
-	}
+	rand.Read(material)
 	key, err := secrets.NewMasterKey(material)
 	if err != nil {
 		t.Fatal(err)
@@ -141,15 +119,18 @@ func TestAuthenticationAdmissionSharesKeyedIdentitiesAndCleansOnlyExpiredBuckets
 	if _, err := sqlDB.ExecContext(t.Context(), "update authentication_admission set window_end = $1 where bucket = $2", now.Add(-3*time.Minute), buckets[0]); err != nil {
 		t.Fatal(err)
 	}
-	for range 2 {
-		if err := first.CleanupAuthenticationMetadata(t.Context(), now); err != nil {
+	for _, windowEnd := range []time.Time{now.Add(time.Hour), now.Add(-30 * time.Second)} {
+		if _, err := sqlDB.ExecContext(t.Context(), "update authentication_admission set window_end = $1 where bucket = $2", windowEnd, buckets[1]); err != nil {
 			t.Fatal(err)
 		}
-	}
-	for index, bucket := range buckets {
-		var exists bool
-		if err := sqlDB.QueryRowContext(t.Context(), "select exists(select 1 from authentication_admission where bucket = $1)", bucket).Scan(&exists); err != nil || exists != (index != 0) {
-			t.Fatal("cleanup did not remove only the expired admission bucket", err)
+		if err := first.CleanupAuthenticationMetadata(t.Context(), func(context.Context) error { return errors.New("unexpected cleanup continuation") }); err != nil {
+			t.Fatal(err)
+		}
+		for index, bucket := range buckets {
+			var exists bool
+			if err := sqlDB.QueryRowContext(t.Context(), "select exists(select 1 from authentication_admission where bucket = $1)", bucket).Scan(&exists); err != nil || exists != (index != 0) {
+				t.Fatal("cleanup did not remove only the expired admission bucket", err)
+			}
 		}
 	}
 }

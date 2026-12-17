@@ -340,10 +340,10 @@ paths:
       security:
         - browserSession: []
         - serviceAccountBearer: []
-      description: Returns the latest completed platform census slice for an environment, including connection health, signing and record-type distributions, and 20-day administrative activity. Principals with server- or selected-zone access receive counts restricted to their live authorized servers and zones.
+      description: Returns the latest eligible observation of each connection in an environment, including health, signing and record-type distributions, and 20-day administrative activity. Principals with server- or selected-zone access receive counts restricted to their live authorized servers and zones.
       responses:
         '200':
-          description: Latest census snapshot for the environment. Fields whose inventory has not been collected yet are omitted or null rather than reported as zero.
+          description: Current environment overview. Counts are absent or null when their inventory has not been collected.
           content:
             application/json:
               schema:
@@ -2511,13 +2511,13 @@ components:
       description: The DNS provider rejected the requested operation or does not support it. Problem detail includes the upstream rejection reason when available.
       content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
     BadGateway:
-      description: DNS provider authentication failed or the upstream returned an error.
+      description: DNS provider authentication failed or the upstream returned an error. For a write, dns_provider_outcome_unknown means the result could not be confirmed. Refresh from the provider before deciding whether to submit another change.
       content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
     GatewayTimeout:
-      description: The DNS provider operation exceeded its deadline.
+      description: The DNS provider operation exceeded its deadline. A dns_provider_outcome_unknown response means the write may have taken effect.
       content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
     ServiceUnavailable:
-      description: A required project-owned dependency is unavailable.
+      description: A required dependency is unavailable. A dns_not_dispatched response confirms the DNS write stopped before submission.
       content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
   schemas:
     SystemVersion:
@@ -2678,6 +2678,7 @@ components:
       type: object
       additionalProperties: false
       required:
+        - refresh_pending
         - servers
         - zones
         - records
@@ -2687,7 +2688,10 @@ components:
         collected_at:
           type: [string, 'null']
           format: date-time
-          description: Timestamp of the completed census pass that observed this environment. Absent or null until a census pass includes this environment.
+          description: Start of the oldest visible contributing inventory read, or null when there are no eligible observations.
+        refresh_pending:
+          type: boolean
+          description: A visible connection is waiting for its initial or invalidated inventory.
         servers:
           type: array
           items:
@@ -2698,12 +2702,12 @@ components:
           $ref: '#/components/schemas/EnvironmentCensusRecords'
         audit_activity:
           type: array
-          description: Contiguous 20-day UTC administrative write counts (excluding connection health checks) ending on the collection day, or empty before the first census pass.
+          description: Contiguous 20-day UTC administrative write counts excluding connection health checks and ending on the day of this request.
           items:
             $ref: '#/components/schemas/EnvironmentCensusAuditDay'
         audit_by_resource:
           type: array
-          description: 20-day UTC administrative write counts (excluding connection health checks) grouped by target resource category, or empty before the first census pass.
+          description: 20-day UTC administrative write counts excluding connection health checks, grouped by target resource category.
           items:
             $ref: '#/components/schemas/EnvironmentCensusCount'
     EnvironmentCensusServer:
@@ -2730,6 +2734,17 @@ components:
         test_code:
           type: [string, 'null']
           maxLength: 100
+        inventory_state:
+          type: string
+          enum: [pending, current, partial, unavailable, stale]
+          description: Coverage of the visible inventory. Stale reports can also be incomplete.
+        observed_at:
+          type: [string, 'null']
+          format: date-time
+          description: Start of this inventory read, or null if no eligible report exists.
+        refresh_failed:
+          type: boolean
+          description: The latest refresh failed and an earlier eligible observation is still shown.
         zones_read:
           type: boolean
         incomplete:
@@ -3267,6 +3282,12 @@ components:
           type: string
           enum: [owner, admin, operator, viewer]
           description: Effective whole-server role on read/list responses. Absent when visible only through selected-zone access.
+        scope_revision:
+          type: string
+          description: Opaque access revision on read/list responses. Discard cached DNS data and drafts for this connection when it changes or access disappears.
+        inventory_revision:
+          type: string
+          description: Opaque revision of known inventory changes on read/list responses. Refresh active provider reads and discard continuation cursors when it changes. External DNS changes may require an explicit refresh.
         provider: { type: string }
         provider_name: { type: string }
         configured_fields:

@@ -23,7 +23,8 @@ import (
 )
 
 func TestEnvironmentAdministrationUsesOpenFGAAndHTTP(t *testing.T) {
-	fixture := newEnvironmentHTTPFixture(t, &individualRecordFixture{records: make(map[string]connector.IndividualRecord)})
+	provider := &individualRecordFixture{records: make(map[string]connector.IndividualRecord)}
+	fixture := newEnvironmentHTTPFixture(t, provider)
 	ctx, adminContext := fixture.ctx, fixture.adminContext
 	pool, auditDB := fixture.pool, fixture.auditDB
 	adminPrincipal, memberID := fixture.adminPrincipal, fixture.member.ID

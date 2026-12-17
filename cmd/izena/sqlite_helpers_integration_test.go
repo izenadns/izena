@@ -22,6 +22,7 @@ import (
 	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/app"
 	"github.com/izenadns/izena/internal/config"
+	connectorhost "github.com/izenadns/izena/internal/connector"
 )
 
 func writeSQLiteTestFile(t *testing.T, value string) string {
@@ -46,6 +47,11 @@ func (s sqliteTestListener) ListenAndServe() error {
 
 func startSQLiteApplication(t *testing.T, address string) (string, func()) {
 	t.Helper()
+	return startTestApplication(t, address, "", connectorhost.Bundled)
+}
+
+func startTestApplication(t *testing.T, address, publicURL string, loadConnectors connectorLoader) (string, func()) {
+	t.Helper()
 	var listenConfig net.ListenConfig
 	listener, err := listenConfig.Listen(t.Context(), "tcp4", address)
 	if err != nil {
@@ -53,13 +59,16 @@ func startSQLiteApplication(t *testing.T, address string) (string, func()) {
 	}
 	t.Cleanup(func() { _ = listener.Close() })
 	origin := "http://" + listener.Addr().String()
-	t.Setenv(config.EnvPublicURL, origin)
+	if publicURL == "" {
+		publicURL = origin
+	}
+	t.Setenv(config.EnvPublicURL, publicURL)
 	cfg, err := config.Load()
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
-	deps, err := newDependencies(cfg, ctx, nil)
+	deps, err := newDependencies(cfg, ctx, nil, loadConnectors)
 	if err != nil {
 		cancel()
 		t.Fatal(err)
@@ -128,7 +137,7 @@ func newSQLiteBrowser(t *testing.T, origin string) sqliteBrowser {
 	}}
 }
 
-func (b sqliteBrowser) do(method, path, contentType, csrf string, body io.Reader) *http.Response {
+func (b sqliteBrowser) newRequest(method, path, contentType, csrf string, body io.Reader) *http.Request {
 	b.t.Helper()
 	target, err := b.origin.Parse(path)
 	if err != nil || target.Host != b.origin.Host {
@@ -148,7 +157,12 @@ func (b sqliteBrowser) do(method, path, contentType, csrf string, body io.Reader
 	if csrf != "" {
 		request.Header.Set("X-CSRF-Token", csrf)
 	}
-	response, err := b.client.Do(request)
+	return request
+}
+
+func (b sqliteBrowser) do(method, path, contentType, csrf string, body io.Reader) *http.Response {
+	b.t.Helper()
+	response, err := b.client.Do(b.newRequest(method, path, contentType, csrf, body))
 	if err != nil {
 		b.t.Fatal("HTTP request failed")
 	}

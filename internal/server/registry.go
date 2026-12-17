@@ -32,6 +32,10 @@ func (r *Registry) provider(id string) connector.Provider {
 	return r.providers[id]
 }
 
+func (s *Service) HasProvider(id string) bool {
+	return s.registry.provider(id) != nil
+}
+
 func (s *Service) ProviderDescriptions() []connector.Description {
 	result := make([]connector.Description, 0, len(s.registry.ids))
 	for _, id := range s.registry.ids {

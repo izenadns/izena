@@ -8,14 +8,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/izenadns/izena/internal/db/connection"
-
 	"github.com/izenadns/izena/internal/config"
-	"github.com/uptrace/bun"
-
+	"github.com/izenadns/izena/internal/db/connection"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/uptrace/bun"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -39,6 +37,8 @@ type Pool struct {
 	sessions         map[*bun.Conn]struct{}
 	sqliteLock       chan struct{}
 	sqliteCallbacks  sync.WaitGroup
+	dnsWriters       chan struct{}
+	activityWriter   chan struct{}
 }
 
 func NewPool(databaseURL string, cfg config.DatabaseConfig) (*Pool, error) {
@@ -77,6 +77,9 @@ func NewPool(databaseURL string, cfg config.DatabaseConfig) (*Pool, error) {
 		settings.MaxConnLifetime = cfg.ConnMaxLifetime
 		settings.MaxConnIdleTime = cfg.ConnMaxIdleTime
 		p.engine, p.config = connection.PostgreSQL, settings
+
+		p.activityWriter = make(chan struct{}, 1)
+		p.dnsWriters = make(chan struct{}, max(1, cfg.MaxConns-1))
 	} else {
 		p.sqliteLock = make(chan struct{}, 1)
 	}
@@ -84,6 +87,10 @@ func NewPool(databaseURL string, cfg config.DatabaseConfig) (*Pool, error) {
 		return nil, ErrInvalidConfig
 	}
 	return p, nil
+}
+
+func (p *Pool) StartupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, p.startupTimeout)
 }
 
 func (p *Pool) Start(ctx context.Context) error {
@@ -95,7 +102,7 @@ func (p *Pool) Start(ctx context.Context) error {
 	if p.closing != nil {
 		return NewError("start", ErrClosed, nil)
 	}
-	ctx, cancel := context.WithTimeout(ctx, p.startupTimeout)
+	ctx, cancel := p.StartupContext(ctx)
 	defer cancel()
 	if p.engine == connection.SQLite {
 		lock, err := connection.LockDirectory(p.directory)

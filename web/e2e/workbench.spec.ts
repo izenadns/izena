@@ -3,7 +3,7 @@ import {
   serverCapabilities,
   zoneCapabilities,
 } from './helpers/dns-capabilities'
-import { expect, test } from '@playwright/test'
+import { expect, test, type Page, type Route } from '@playwright/test'
 import { mockSystemCapabilities } from './helpers/application'
 import { readFile } from 'node:fs/promises'
 
@@ -75,10 +75,51 @@ const unavailable = {
   type: 'about:blank',
   title: 'PowerDNS unavailable',
   status: 503,
-  detail: 'Outcome unknown. Read the current zone before retrying.',
-  code: 'dependency_unavailable',
+  detail: 'Zone service is temporarily unavailable',
+  code: 'zone_service_unavailable',
   request_id: '',
   errors: [],
+}
+const timedOut = {
+  ...unavailable,
+  status: 504,
+  detail: 'The DNS provider timed out',
+  code: 'dns_provider_outcome_unknown',
+}
+const notDispatched = {
+  ...unavailable,
+  detail: 'The operation stopped before submission to the DNS provider',
+  code: 'dns_not_dispatched',
+}
+
+async function watchCatalog(page: Page) {
+  const primary = {
+    ...server,
+    scope_revision: 'owner',
+    inventory_revision: 'initial',
+  }
+  const items = [primary]
+  await page.clock.install()
+  await page.route(`**${prefix}/servers?*`, (route) =>
+    route.fulfill({
+      json: { items, total: items.length, limit: 100, offset: 0 },
+    }),
+  )
+  const poll = async (
+    change: 'scope_revision' | 'inventory_revision' = 'inventory_revision',
+  ) => {
+    const read = page.waitForRequest(`**${zonePath}`)
+    primary[change] += '+'
+    await page.clock.fastForward(61_000)
+    await read
+  }
+  return { primary, items, poll }
+}
+
+async function holdNext(page: Page, url: string) {
+  const pending = Promise.withResolvers<Route>()
+  await page.route(url, (route) => pending.resolve(route), { times: 1 })
+  return pending
 }
 
 test('workbench retains the action error when post-failure readback also fails', async ({
@@ -310,6 +351,7 @@ test('selects an offered zone kind and opens the created zone outside the invent
 })
 
 test('configures connector settings from the zone header', async ({ page }) => {
+  const { poll } = await watchCatalog(page)
   let reads = 0
   let patch: unknown
   let role = 'owner'
@@ -366,8 +408,20 @@ test('configures connector settings from the zone header', async ({ page }) => {
   const sheet = page.getByRole('dialog', { name: `Configure ${zoneId}` })
   const policy = sheet.getByRole('combobox', { name: 'SOA serial policy' })
   await expect(policy).toContainText('Date-based serial')
+  await sheet.getByRole('button', { name: 'Cancel' }).click()
+  await poll()
+  const fresh = await holdNext(page, `**${zonePath}/settings`)
+  await configure.click()
+  await expect(sheet.getByText('Reading settings…')).toBeVisible()
+  await expect(policy).toHaveCount(0)
+  await (
+    await fresh.promise
+  ).fulfill({ json: { values: { serial_policy: { string: 'DATE' } } } })
   await policy.click()
   await page.getByRole('option', { name: 'Increase by one' }).click()
+  await poll()
+  await expect(sheet.getByText('DNS data changed')).toBeVisible()
+  await expect(policy).toContainText('Increase by one')
   await sheet.getByRole('button', { name: 'Save settings' }).click()
 
   await expect(sheet).toBeHidden()
@@ -459,6 +513,7 @@ test('selected-zone-only users view scoped overview and audit while hiding envir
   await page.route(`**${prefix}/census`, (route) =>
     route.fulfill({
       json: {
+        refresh_pending: false,
         collected_at: '2026-01-01T00:00:00Z',
         servers: [
           {
@@ -1557,49 +1612,52 @@ test('workbench keeps its index and offers retry when zone detail fails', async 
   ).toBeVisible()
 })
 
-test('workbench surfaces administrator recovery instructions without retrying deletion', async ({
+test('restoring access never brings back a submitted delete’s private detail', async ({
   page,
 }) => {
-  const detail =
-    'Deletion or access recovery is incomplete. An administrator must verify the zone in PowerDNS and review its access grants before retrying.'
-  let deletes = 0
-  await page.route(`**${zonePath}`, (route) => {
-    if (route.request().method() !== 'DELETE') return route.fallback()
-    deletes += 1
-    return route.fulfill({
-      status: 503,
-      json: {
-        ...unavailable,
-        code: 'zone_authorization_recovery_required',
-        detail,
-      },
-    })
-  })
+  const { primary, items } = await watchCatalog(page)
+  const detail = `The DNS provider could not confirm deletion of ${zoneId}`
+  await page.route(`**${zonePath}`, (route) =>
+    route.request().method() === 'DELETE'
+      ? route.fulfill({
+          status: 502,
+          json: { ...timedOut, status: 502, detail },
+        })
+      : route.fallback(),
+  )
   await page.goto(`/environments/${environmentId}/zones`)
-  await page.getByRole('button', { name: 'Delete zone', exact: true }).click()
   const dialog = page.getByRole('dialog')
-  await dialog.getByRole('button', { name: 'Delete zone', exact: true }).click()
-  await expect(dialog.getByText(detail)).toBeVisible()
-  await dialog.getByRole('button', { name: 'Cancel', exact: true }).click()
-  await expect(
-    page.getByRole('cell', { name: '192.0.2.10', exact: true }),
-  ).toBeVisible()
-  expect(deletes).toBe(1)
+  await page.getByRole('button', { name: 'Delete zone' }).click()
+  await dialog.getByRole('button', { name: 'Delete zone' }).click()
+  await expect(dialog).toContainText(detail)
+  items.pop()
+  await page.clock.fastForward(61_000)
+  await expect(dialog).toContainText('Access to the original target changed')
+  await expect(dialog).not.toContainText(zoneId)
+  items.push(primary)
+  await page.clock.fastForward(61_000)
+  await expect(page.getByText('192.0.2.10')).toBeAttached()
+  await expect(dialog).not.toContainText(zoneId)
+  await expect(dialog).toContainText(
+    'Refresh the zone list before trying again.',
+  )
+  await expect(dialog.getByRole('button', { name: 'Submitted' })).toBeDisabled()
 })
 
 for (const action of ['RRset deletion', 'zone deletion', 'NOTIFY'] as const) {
   test(`workbench shows ${action} failures inside the open confirmation`, async ({
     page,
   }) => {
+    const problem = action === 'zone deletion' ? notDispatched : unavailable
     await page.route(`**${zonePath}/**`, (route) =>
       route.request().method() === 'GET'
         ? route.fallback()
-        : route.fulfill({ status: 503, json: unavailable }),
+        : route.fulfill({ status: 503, json: problem }),
     )
     await page.route(`**${zonePath}`, (route) =>
       route.request().method() === 'GET'
         ? route.fallback()
-        : route.fulfill({ status: 503, json: unavailable }),
+        : route.fulfill({ status: 503, json: problem }),
     )
     await page.goto(`/environments/${environmentId}/zones`)
     await expect(
@@ -1623,7 +1681,13 @@ for (const action of ['RRset deletion', 'zone deletion', 'NOTIFY'] as const) {
         dialog.getByRole('heading', { name: 'Request failed' }),
       ).toBeVisible()
     }
-    await expect(dialog.getByText(unavailable.detail)).toBeVisible()
+    await expect(dialog.getByText(problem.detail)).toBeVisible()
+    if (action === 'zone deletion') {
+      await expect(dialog).not.toContainText('may have taken effect')
+      await expect(
+        dialog.getByRole('button', { name: 'Delete zone' }),
+      ).toBeEnabled()
+    }
     await expect(
       dialog.getByRole('button', { name: 'Cancel', exact: true }),
     ).toBeEnabled()
@@ -1631,6 +1695,249 @@ for (const action of ['RRset deletion', 'zone deletion', 'NOTIFY'] as const) {
     await expect(dialog).toHaveCount(0)
   })
 }
+
+test('only the latest inventory read can seed a new RRset editor', async ({
+  page,
+}) => {
+  const { poll } = await watchCatalog(page)
+  await page.goto(`/environments/${environmentId}/zones`)
+  const edit = page.getByRole('button', { name: 'Edit', exact: true })
+  await expect(edit).toBeVisible()
+  const slow = await holdNext(page, `**${zonePath}`)
+  await poll()
+  await expect(page.getByText('Reading zone details…')).toBeVisible()
+  await expect(edit).toHaveCount(0)
+  await expect(
+    page.getByRole('button', { name: 'Del', exact: true }),
+  ).toHaveCount(0)
+  const latest = structuredClone(zone)
+  latest.rrsets[0]!.records[0]!.content = '192.0.2.33'
+  await page.route(`**${zonePath}`, (route) => route.fulfill({ json: latest }))
+  await poll()
+  await expect(page.getByRole('cell', { name: '192.0.2.33' })).toBeVisible()
+  await (await slow.promise).fulfill({ json: zone })
+  await edit.click()
+  await expect(page.getByLabel('IPv4 address', { exact: true })).toHaveValue(
+    '192.0.2.33',
+  )
+})
+
+for (const control of ['Export BIND', 'View DNSSEC details', 'Del']) {
+  test(`an inventory update expires ${control} even if the new read fails`, async ({
+    page,
+  }) => {
+    const { poll } = await watchCatalog(page)
+    await page.route(`**${zonePath}`, (route) =>
+      route.fulfill({
+        json: { ...zone, dnssec: true, dnssec_details: signedDetails },
+      }),
+    )
+    await page.goto(`/environments/${environmentId}/zones`)
+    const actions =
+      control === 'Export BIND' ? await openZoneActions(page) : page
+    await actions.getByRole('button', { name: control, exact: true }).click()
+    const dialog = page.getByRole('dialog')
+    await expect(dialog).toBeVisible()
+    let fail = true
+    await page.route(`**${zonePath}`, (route) =>
+      fail
+        ? route.fulfill({ status: 503, json: unavailable })
+        : route.fallback(),
+    )
+    await poll()
+    await expect(page.getByText('Zone details could not be read')).toBeVisible()
+    await expect(dialog).toHaveCount(0)
+    const remove = page.getByRole('button', { name: 'Del', exact: true })
+    await expect(remove).toHaveCount(0)
+    fail = false
+    await page.getByRole('button', { name: 'Try again' }).click()
+    await expect(remove).toBeVisible()
+    await expect(dialog).toHaveCount(0)
+  })
+}
+
+for (const change of ['inventory_revision', 'scope_revision'] as const) {
+  for (const result of ['success', 'stopped', 'timeout', 'interrupted']) {
+    test(`submitted RRset deletion reports ${result} across ${change}`, async ({
+      page,
+    }) => {
+      const { poll } = await watchCatalog(page)
+      const pending = Promise.withResolvers<Route>()
+      let deletes = 0
+      await page.route(`**${zonePath}/rrsets?*`, (route) => {
+        deletes++
+        pending.resolve(route)
+      })
+      await page.goto(`/environments/${environmentId}/zones`)
+      const dialog = page.getByRole('dialog')
+      await page.getByRole('button', { name: 'Del', exact: true }).click()
+      await dialog.getByRole('button', { name: 'Delete RRset' }).click()
+      const request = await pending.promise
+      await poll(change)
+      await expect(
+        dialog.getByRole('button', { name: 'Deleting…' }),
+      ).toBeDisabled()
+      if (change === 'scope_revision') {
+        await expect(dialog).toContainText(
+          'Access to the original target changed',
+        )
+        await expect(dialog).not.toContainText(zoneId)
+        await expect(dialog).not.toContainText(server.name)
+      }
+      if (result === 'success') {
+        await request.fulfill({ status: 204 })
+        await expect(dialog).toHaveCount(0)
+        await expect(page.getByText('DNS request completed')).toBeVisible()
+      } else {
+        const problem = result === 'stopped' ? notDispatched : timedOut
+        if (result === 'interrupted') await request.abort('failed')
+        else await request.fulfill({ status: problem.status, json: problem })
+        if (result !== 'interrupted')
+          await expect(dialog).toContainText(problem.detail)
+        const alert = dialog.getByRole('alert')
+        await expect(alert).toContainText('Request failed')
+        if (result === 'stopped')
+          await expect(alert).not.toContainText('may have taken effect')
+        else
+          await expect(alert).toContainText(
+            'The change may have taken effect. Refresh the zone before trying again.',
+          )
+        await expect(alert).not.toContainText('Try again shortly')
+        await expect(
+          dialog.getByRole('button', { name: /Delete RRset|Submitted/ }),
+        ).toBeDisabled()
+      }
+      expect(deletes).toBe(1)
+    })
+  }
+}
+
+test('Back to Servers retains the outcome of an in-flight RRset deletion', async ({
+  page,
+}) => {
+  const pending = await holdNext(page, `**${zonePath}/rrsets?*`)
+  await page.goto(`/environments/${environmentId}/servers`)
+  await page.getByRole('link', { name: 'DNS', exact: true }).click()
+  await page.getByRole('button', { name: 'Del', exact: true }).click()
+  await page.getByRole('button', { name: 'Delete RRset' }).click()
+  const request = await pending.promise
+  await page.goBack()
+  await expect(page).toHaveTitle('Servers – Izena')
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await request.fulfill({ status: 504, json: timedOut })
+  const notice = page
+    .getByRole('status')
+    .filter({ hasText: 'DNS request failed' })
+  await expect(notice).toContainText('Refresh the zone before trying again.')
+  await expect(notice).not.toContainText(zoneId)
+})
+
+test('new zone draft follows the chosen connection when another loses scope', async ({
+  page,
+}) => {
+  const { primary, items } = await watchCatalog(page)
+  const other = {
+    ...primary,
+    id: '33333333-3333-4333-8333-333333333333',
+    name: 'Backup DNS',
+  }
+  items.push(other)
+  await page.route(`**${prefix}/servers/${other.id}/zones`, (route) =>
+    route.fulfill({ json: { items: [zone] } }),
+  )
+  await page.route(`**${prefix}/servers/*/capabilities`, (route) =>
+    route.fulfill({ json: serverCapabilities }),
+  )
+  await page.goto(`/environments/${environmentId}/zones`)
+  await expect(page.getByText('2 / 2 zones')).toBeVisible()
+  await page.getByRole('button', { name: '+ New zone' }).click()
+  const picker = page.getByRole('combobox', { name: 'DNS connection' })
+  await picker.click()
+  await page.getByRole('option', { name: other.name }).click()
+  await page.getByLabel('Zone name').fill('draft.test')
+  const reread = page.waitForRequest(`**${prefix}/servers/${serverId}/zones`)
+  primary.scope_revision = 'changed'
+  await page.clock.fastForward(61_000)
+  await reread
+  await expect(page.getByLabel('Zone name')).toHaveValue('draft.test')
+  await picker.click()
+  await expect(page.getByRole('option')).toHaveCount(1)
+  await expect(
+    page.getByRole('option', { name: other.name, selected: true }),
+  ).toBeVisible()
+  await page.keyboard.press('Escape')
+  const create = await holdNext(page, `**${prefix}/servers/${other.id}/zones`)
+  await page.getByRole('button', { name: 'Create zone' }).click()
+  const request = await create.promise
+  other.scope_revision = 'changed'
+  await page.clock.fastForward(61_000)
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await request.abort('failed')
+  await expect(
+    page.getByText(/Refresh the zone list before trying again/),
+  ).toBeVisible()
+})
+
+for (const outcome of ['success', 'unknown']) {
+  test(`late RRset ${outcome} leaves a replacement draft intact`, async ({
+    page,
+  }) => {
+    const { poll } = await watchCatalog(page)
+    const write = await holdNext(page, `**${zonePath}/rrsets`)
+    await page.goto(`/environments/${environmentId}/zones`)
+    const edit = page.getByRole('button', { name: 'Edit', exact: true })
+    const draft = page.getByLabel('IPv4 address', { exact: true })
+    await edit.click()
+    await draft.fill('192.0.2.27')
+    await page.getByRole('button', { name: 'Replace RRset' }).click()
+    const request = await write.promise
+    await poll('scope_revision')
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    await edit.click()
+    await draft.fill('192.0.2.99')
+    if (outcome === 'success') await request.fulfill({ json: zone.rrsets[0] })
+    else
+      await request.fulfill({
+        status: 502,
+        json: { ...timedOut, status: 502, detail: 'Private diagnostic' },
+      })
+    const notice = page.getByRole('status').filter({ hasText: 'DNS request' })
+    await expect(notice).toContainText(
+      outcome === 'success'
+        ? 'DNS request completed'
+        : 'Refresh the zone before trying again.',
+    )
+    await expect(page.getByText('Private diagnostic')).toHaveCount(0)
+    await notice.getByRole('button', { name: 'Close' }).click()
+    await expect(notice).toHaveCount(0)
+    await expect(draft).toHaveValue('192.0.2.99')
+  })
+}
+
+test('keeps a DNS draft through timeout and inventory updates until scope changes', async ({
+  page,
+}) => {
+  const { poll } = await watchCatalog(page)
+  await page.route(`**${zonePath}/rrsets`, (route) =>
+    route.fulfill({ status: 504, json: timedOut }),
+  )
+  await page.goto(
+    `/environments/${environmentId}/zones?server=${serverId}&zone=${zoneId}`,
+  )
+  await page.getByRole('button', { name: 'Edit', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  const draft = dialog.getByLabel('IPv4 address', { exact: true })
+  await draft.fill('192.0.2.27')
+  await dialog.getByRole('button', { name: 'Replace RRset' }).click()
+  await expect(dialog).toContainText(timedOut.detail)
+  await expect(dialog).toContainText('Refresh the zone before trying again.')
+  await poll()
+  await expect(dialog.getByText('DNS data changed')).toBeVisible()
+  await expect(draft).toHaveValue('192.0.2.27')
+  await poll('scope_revision')
+  await expect(dialog).toHaveCount(0)
+  await expect(page).not.toHaveURL(/zone=example/)
+})
 
 test('a dirty RRset editor preserves its original zone across browser Back', async ({
   page,

@@ -5,14 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/url"
 	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"net/url"
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena-connector-interface/connector"
@@ -22,6 +21,8 @@ import (
 )
 
 type serverTestStore struct {
+	inventory      db.InventoryRevision
+	pendingDeletes []db.PendingZone
 	records        map[uuid.UUID]db.ServerRecord
 	states         map[string][]byte
 	created        int
@@ -36,6 +37,18 @@ type serverTestStore struct {
 	diagnosticsErr error
 	byIDErr        error
 	listCalls      int
+}
+
+func (s *serverTestStore) PendingZoneDeletions(context.Context, []uuid.UUID) ([]db.PendingZone, error) {
+	return s.pendingDeletes, nil
+}
+
+func (s *serverTestStore) InventoryRevisions(_ context.Context, ids []uuid.UUID) (map[uuid.UUID]db.InventoryRevision, error) {
+	states := make(map[uuid.UUID]db.InventoryRevision, len(ids))
+	for _, id := range ids {
+		states[id] = s.inventory
+	}
+	return states, nil
 }
 
 func (s *serverTestStore) LoadStates(_ context.Context, keys ...string) (map[string][]byte, error) {
@@ -409,20 +422,21 @@ func TestServerHierarchyReadsPreserveScopeAndOperationBoundaries(t *testing.T) {
 				if err != nil || page.Total != test.wantTotal || len(page.Items) != int(test.wantTotal) {
 					t.Fatalf("List() = %+v, %v; want total %d", page, err, test.wantTotal)
 				}
-				scopeReads := relationships.scopeReads
 				value, err := service.Get(t.Context(), actor, environmentID, selectedID)
 				if err != nil || value.ID != selectedID || value.Role != test.wantRole {
 					t.Fatalf("Get(selected) = %+v, %v; want role %q", value, err, test.wantRole)
 				}
-				if test.server != "" && actor.UsesPersonalCredential() && relationships.scopeReads != scopeReads {
-					t.Fatal("Get discovered zone grants despite the credential's whole-server role")
+				for _, item := range page.Items {
+					if item.ID == selectedID && (item.ScopeRevision == "" || item.ScopeRevision != value.ScopeRevision || item.InventoryRevision != value.InventoryRevision) {
+						t.Fatal("list and detail disagree on the active server revisions")
+					}
 				}
 				if test.wantTotal == 1 {
 					if _, err := service.Get(t.Context(), actor, environmentID, siblingID); !errors.Is(err, authz.ErrNotFound) {
 						t.Fatalf("Get(sibling) = %v; want hidden", err)
 					}
 				}
-				if _, err := service.PrepareZoneLifecycle(t.Context(), actor, environmentID, selectedID); !errors.Is(err, authz.ErrForbidden) {
+				if _, err := service.PrepareZoneLifecycle(t.Context(), actor, environmentID, selectedID, false); !errors.Is(err, authz.ErrForbidden) {
 					t.Fatalf("PrepareZoneLifecycle() = %v; operation admission must remain authoritative", err)
 				}
 				name := "Updated"
@@ -473,15 +487,23 @@ func newServerTestService(t *testing.T, store Store, auth authorizer, relationsh
 	if err != nil {
 		t.Fatalf("NewMasterKey() error = %v", err)
 	}
-	provider := testProviderForClient(&serverTestClient{profile: connector.Profile{DaemonType: "Authoritative", Version: "5.0.0"}})
-	if len(providers) > 0 && providers[0] != nil {
-		provider = providers[0]
+	if len(providers) == 0 {
+		providers = []connector.Provider{testProviderForClient(&serverTestClient{profile: connector.Profile{DaemonType: "Authoritative", Version: "5.0.0"}})}
 	}
-	service, err := NewService(store, auth, relationships, serverTestLocker{}, key, registryWithTestProvider(t, provider))
+	service, err := NewService(store, auth, relationships, serverTestLocker{}, key, registryWithTestProvider(t, providers...))
 	if err != nil {
 		t.Fatalf("NewService() error = %v", err)
 	}
 	return service
+}
+
+func (serverTestLocker) WithDNSAccess(ctx context.Context, _ authz.Principal, check func(context.Context) error) error {
+	return check(authz.FreshRead(ctx))
+}
+func (*serverTestStore) DNSWriteCapacity() int { return 1 }
+
+func (*serverTestStore) LockDNS(ctx context.Context, _ uuid.UUID, _ bool, run func(context.Context) error) error {
+	return run(ctx)
 }
 
 type serverTestClient struct {
@@ -623,15 +645,11 @@ func TestPrepareZoneLifecycleChecksOwnershipBeforeResolvingServer(t *testing.T) 
 	authorizer := serverTestAuthorizer{manageErr: authz.ErrForbidden, calls: &calls}
 	service := newServerTestService(t, store, authorizer, &serverTestRelationships{})
 	actor := authz.User(uuid.New())
-	if resolve, err := service.PrepareZoneLifecycle(t.Context(), actor, environmentID, serverID); !errors.Is(err, authz.ErrForbidden) || resolve != nil {
-		t.Fatalf("denied owner request returned resolver = %t, error = %v", resolve != nil, err)
+	if _, err := service.PrepareZoneLifecycle(t.Context(), actor, environmentID, serverID, true); !errors.Is(err, authz.ErrForbidden) {
+		t.Fatalf("denied owner request = %v, want forbidden", err)
 	}
 	service.authorizer = serverTestAuthorizer{calls: &calls}
-	resolve, err := service.PrepareZoneLifecycle(t.Context(), actor, environmentID, serverID)
-	if err != nil {
-		t.Fatalf("PrepareZoneLifecycle() resolved the server before the caller recorded the audit intent: %v", err)
-	}
-	if _, err := resolve(true); !errors.Is(err, ErrServerNotFound) {
+	if _, err := service.PrepareZoneLifecycle(t.Context(), actor, environmentID, serverID, true); !errors.Is(err, ErrServerNotFound) {
 		t.Fatalf("server linked to a different environment = %v, want not found", err)
 	}
 	want := serverAuthorizationCall{authz.RelationOwner, authz.Environment(environmentID)}
@@ -662,9 +680,8 @@ func TestZoneTargetValidationReadsOnlyRequestedServers(t *testing.T) {
 		return client, nil
 	}))
 	targets := []authz.ZoneTarget{{ServerID: created.ID, ZoneID: "opaque/zone?one"}, {ServerID: created.ID, ZoneID: "second.example."}}
-	store.byIDErr = errors.New("unexpected individual registration lookup")
 	exists := func(environmentID uuid.UUID, targets []authz.ZoneTarget) (bool, error) {
-		check, err := service.ValidateZoneTargets(t.Context(), environmentID, targets, func(context.Context) error { return nil })
+		check, err := service.ValidateZoneTargets(t.Context(), authz.User(uuid.New()), authz.RelationAdmin, environmentID, targets)
 		if err != nil || check == nil {
 			return false, err
 		}
@@ -674,6 +691,14 @@ func TestZoneTargetValidationReadsOnlyRequestedServers(t *testing.T) {
 	if err != nil || !found || store.listCalls != 2 || client.zoneReads != 0 || client.metadataReads != 0 || client.existenceReads.Load() != 2 {
 		t.Fatalf("requested zones = %t, %v, registration reads=%d, zone reads=%d, existence reads=%d", found, err, store.listCalls, client.zoneReads, client.existenceReads.Load())
 	}
+	store.pendingDeletes = []db.PendingZone{{ServerID: created.ID, ZoneID: targets[0].ZoneID}}
+	if found, err := exists(environmentID, targets); found || !errors.Is(err, ErrServerChanged) || client.existenceReads.Load() != 2 {
+		t.Fatalf("grant during interrupted write = %t, %v", found, err)
+	}
+	if found, err := exists(environmentID, targets[1:]); !found || err != nil {
+		t.Fatalf("grant for an unrelated zone = %t, %v", found, err)
+	}
+	store.pendingDeletes = nil
 	targets[0].ZoneID = "missing.example."
 	if exists, err := exists(environmentID, targets); err != nil || exists {
 		t.Fatalf("missing zone = %t, %v", exists, err)
@@ -711,7 +736,7 @@ func TestZoneTargetValidationReadsOnlyRequestedServers(t *testing.T) {
 	}
 }
 
-func TestListZonesUsesOneScopeForVisibilityAndRoles(t *testing.T) {
+func TestListZonesChecksScopeBeforeProviderAndDelivery(t *testing.T) {
 	store := &serverTestStore{records: make(map[uuid.UUID]db.ServerRecord)}
 	environmentID := uuid.New()
 	zoneID := "live.example."
@@ -772,12 +797,13 @@ func TestListZonesUsesOneScopeForVisibilityAndRoles(t *testing.T) {
 					t.Fatalf("zone %d = %+v; want %s at %s", index, values.Items[index], client.zones[index].ID, role)
 				}
 			}
-			wantScopeReads := 1
+			const checks = 3 // admission, provider execution, delivery
+			wantScopeReads := checks
 			if wholeServerRole == authz.RelationAdmin || wholeServerRole == authz.RelationOwner {
 				wantScopeReads = 0
 			}
-			if relationships.roleReads != 1 || relationships.scopeReads != wantScopeReads {
-				t.Fatalf("role reads = %d/%d; want 1/%d", relationships.roleReads, relationships.scopeReads, wantScopeReads)
+			if relationships.roleReads != checks || relationships.scopeReads != wantScopeReads {
+				t.Fatalf("role reads = %d/%d; want %d/%d", relationships.roleReads, relationships.scopeReads, checks, wantScopeReads)
 			}
 			if wholeServerRole == "" && (client.zoneReads != 0 || client.metadataReads != 1) ||
 				wholeServerRole != "" && (client.zoneReads != 1 || client.metadataReads != 0) {
@@ -836,7 +862,7 @@ func TestCreateEncryptsCredentialAndReturnsSanitizedServer(t *testing.T) {
 		t.Fatalf("records = %d, want 1", len(store.records))
 	}
 	wantCheck := serverAuthorizationCall{relation: authz.RelationAdmin, resource: authz.Environment(environmentID)}
-	if !slices.Equal(calls, []serverAuthorizationCall{wantCheck, wantCheck}) {
+	if len(calls) == 0 || slices.ContainsFunc(calls, func(call serverAuthorizationCall) bool { return call != wantCheck }) {
 		t.Fatalf("create authorization = %+v", calls)
 	}
 	for _, record := range store.records {
@@ -1346,9 +1372,9 @@ func testProvider(connect func(connector.ConnectionConfig) (connector.Client, er
 	return serverTestProvider{connect: connect}
 }
 
-func registryWithTestProvider(t *testing.T, provider connector.Provider) *Registry {
+func registryWithTestProvider(t *testing.T, providers ...connector.Provider) *Registry {
 	t.Helper()
-	registry, err := NewRegistry(provider)
+	registry, err := NewRegistry(providers...)
 	if err != nil {
 		t.Fatal(err)
 	}

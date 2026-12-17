@@ -37,11 +37,18 @@ import { useEnvironmentOverviewData } from '../hooks/use-environment-overview-da
 
 function MetricsFreshnessBadge({
   collectedAt,
+  unavailable,
 }: {
   collectedAt: string | null | undefined
+  unavailable: boolean
 }) {
   const now = useNow()
   const freshness = formatMetricsFreshness(collectedAt, now)
+  if (unavailable) {
+    return (
+      <span className="text-text-muted text-[12px]">Inventory unavailable</span>
+    )
+  }
   const indicatorLabel =
     freshness.tone === 'warning'
       ? 'Metrics stale'
@@ -79,9 +86,8 @@ function OverviewContent({
 }) {
   const canManage = environment.role === 'owner' || environment.role === 'admin'
   const servers = census.servers
-  const collected = Boolean(census.collected_at)
 
-  if (collected && servers.length === 0) {
+  if (servers.length === 0) {
     return (
       <NoServersState
         canManage={canManage}
@@ -151,7 +157,10 @@ function OverviewContent({
         <div className="relative">
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
             <Badge>{environment.role ?? 'Scoped access'}</Badge>
-            <MetricsFreshnessBadge collectedAt={census.collected_at} />
+            <MetricsFreshnessBadge
+              unavailable={!census.refresh_pending && !census.collected_at}
+              collectedAt={census.collected_at}
+            />
           </div>
           <h1 className="font-display mt-3 text-[34px] leading-[1.04] font-semibold tracking-[-0.02em] wrap-anywhere md:text-[46px] md:leading-[1.02]">
             {environment.name}

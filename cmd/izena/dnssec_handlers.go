@@ -76,11 +76,14 @@ func getDNSSECError(err error) error {
 	case errors.Is(err, dns.ErrZoneAuthentication), errors.Is(err, dns.ErrZoneMalformed), errors.Is(err, dns.ErrZoneUnavailable):
 		return problemError(502, "dnssec_upstream_failed", "The DNS provider could not provide DNSSEC state")
 	default:
-		return problemError(503, "dnssec_service_unavailable", "DNSSEC service is temporarily unavailable")
+		return preserveSessionError(err, problemError(503, "dnssec_service_unavailable", "DNSSEC service is temporarily unavailable"))
 	}
 }
 
 func updateDNSSECError(err error) error {
+	if problem := dispatchProblem(err, "DNSSEC change"); problem != nil {
+		return problem
+	}
 	switch {
 	case errors.Is(err, dns.ErrZoneInput):
 		return problemError(400, "invalid_dnssec", "The DNSSEC request is invalid")
@@ -88,8 +91,6 @@ func updateDNSSECError(err error) error {
 		return problemError(403, "forbidden", "You are not allowed to change DNSSEC state")
 	case errors.Is(err, dns.ErrZoneTimeout):
 		return problemError(504, "dnssec_upstream_timeout", "The DNS provider timed out")
-	case errors.Is(err, dns.ErrZoneMutationUncertain):
-		return problemError(502, "dnssec_upstream_failed", "The DNS provider could not update DNSSEC state")
 	case errors.Is(err, dns.ErrServerNotFound), errors.Is(err, authz.ErrNotFound), errors.Is(err, dns.ErrZoneNotFound):
 		return problemError(404, "zone_not_found", "Server or zone not found")
 	case errors.Is(err, dns.ErrZoneUnsupported):

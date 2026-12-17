@@ -117,6 +117,10 @@ export interface EnvironmentPatch {
 }
 
 export type EnvironmentCensusServerTestStatus = 'passed' | 'failed' | 'untested' | 'unknown';
+/**
+ * Coverage of the visible inventory. Stale reports can also be incomplete.
+ */
+export type EnvironmentCensusServerInventoryState = 'pending' | 'current' | 'partial' | 'unavailable' | 'stale';
 export type EnvironmentCensusServerRecordModel = 'rrsets' | 'records' | null;
 export interface EnvironmentCensusServer {
   id: string;
@@ -128,6 +132,15 @@ export interface EnvironmentCensusServer {
      * @nullable
      */
   test_code?: string | null;
+  /** Coverage of the visible inventory. Stale reports can also be incomplete. */
+  inventory_state?: EnvironmentCensusServerInventoryState;
+  /**
+     * Start of this inventory read, or null if no eligible report exists.
+     * @nullable
+     */
+  observed_at?: string | null;
+  /** The latest refresh failed and an earlier eligible observation is still shown. */
+  refresh_failed?: boolean;
   zones_read: boolean;
   incomplete: boolean;
   /**
@@ -195,16 +208,18 @@ export interface EnvironmentCensusAuditDay {
 
 export interface EnvironmentCensus {
   /**
-     * Timestamp of the completed census pass that observed this environment. Absent or null until a census pass includes this environment.
+     * Start of the oldest visible contributing inventory read, or null when there are no eligible observations.
      * @nullable
      */
   collected_at?: string | null;
+  /** A visible connection is waiting for its initial or invalidated inventory. */
+  refresh_pending: boolean;
   servers: EnvironmentCensusServer[];
   zones: EnvironmentCensusZones;
   records: EnvironmentCensusRecords;
-  /** Contiguous 20-day UTC administrative write counts (excluding connection health checks) ending on the collection day, or empty before the first census pass. */
+  /** Contiguous 20-day UTC administrative write counts excluding connection health checks and ending on the day of this request. */
   audit_activity: EnvironmentCensusAuditDay[];
-  /** 20-day UTC administrative write counts (excluding connection health checks) grouped by target resource category, or empty before the first census pass. */
+  /** 20-day UTC administrative write counts excluding connection health checks, grouped by target resource category. */
   audit_by_resource: EnvironmentCensusCount[];
 }
 
@@ -634,6 +649,10 @@ export interface Server {
   name: string;
   /** Effective whole-server role on read/list responses. Absent when visible only through selected-zone access. */
   role?: ServerRole;
+  /** Opaque access revision on read/list responses. Discard cached DNS data and drafts for this connection when it changes or access disappears. */
+  scope_revision?: string;
+  /** Opaque revision of known inventory changes on read/list responses. Refresh active provider reads and discard continuation cursors when it changes. External DNS changes may require an explicit refresh. */
+  inventory_revision?: string;
   provider: string;
   provider_name: string;
   /** Provider field keys currently set, including write-only fields. Values are never included here. */
@@ -1468,17 +1487,17 @@ export type ConflictResponse = Problem;
 export type UnprocessableEntityResponse = Problem;
 
 /**
- * DNS provider authentication failed or the upstream returned an error.
+ * DNS provider authentication failed or the upstream returned an error. For a write, dns_provider_outcome_unknown means the result could not be confirmed. Refresh from the provider before deciding whether to submit another change.
  */
 export type BadGatewayResponse = Problem;
 
 /**
- * The DNS provider operation exceeded its deadline.
+ * The DNS provider operation exceeded its deadline. A dns_provider_outcome_unknown response means the write may have taken effect.
  */
 export type GatewayTimeoutResponse = Problem;
 
 /**
- * A required project-owned dependency is unavailable.
+ * A required dependency is unavailable. A dns_not_dispatched response confirms the DNS write stopped before submission.
  */
 export type ServiceUnavailableResponse = Problem;
 
@@ -2718,7 +2737,7 @@ export const getGetEnvironmentCensusUrl = (environmentId: string,) => {
 }
 
 /**
- * Returns the latest completed platform census slice for an environment, including connection health, signing and record-type distributions, and 20-day administrative activity. Principals with server- or selected-zone access receive counts restricted to their live authorized servers and zones.
+ * Returns the latest eligible observation of each connection in an environment, including health, signing and record-type distributions, and 20-day administrative activity. Principals with server- or selected-zone access receive counts restricted to their live authorized servers and zones.
  */
 export const getEnvironmentCensus = async (environmentId: string, options?: Parameters<typeof apiFetch>[1]): Promise<EnvironmentCensus> => {
 
@@ -2764,7 +2783,7 @@ export type GetEnvironmentCensusQueryResult = NonNullable<Awaited<ReturnType<typ
 export type GetEnvironmentCensusQueryError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>
 
 
-/** Returns the latest completed platform census slice for an environment, including connection health, signing and record-type distributions, and 20-day administrative activity. Principals with server- or selected-zone access receive counts restricted to their live authorized servers and zones. */
+/** Returns the latest eligible observation of each connection in an environment, including health, signing and record-type distributions, and 20-day administrative activity. Principals with server- or selected-zone access receive counts restricted to their live authorized servers and zones. */
 export function useGetEnvironmentCensus<TData = Awaited<ReturnType<typeof getEnvironmentCensus>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
  environmentId: string, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getEnvironmentCensus>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -2775,7 +2794,7 @@ export function useGetEnvironmentCensus<TData = Awaited<ReturnType<typeof getEnv
       >, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
   ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/** Returns the latest completed platform census slice for an environment, including connection health, signing and record-type distributions, and 20-day administrative activity. Principals with server- or selected-zone access receive counts restricted to their live authorized servers and zones. */
+/** Returns the latest eligible observation of each connection in an environment, including health, signing and record-type distributions, and 20-day administrative activity. Principals with server- or selected-zone access receive counts restricted to their live authorized servers and zones. */
 export function useGetEnvironmentCensus<TData = Awaited<ReturnType<typeof getEnvironmentCensus>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
  environmentId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getEnvironmentCensus>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -2786,12 +2805,12 @@ export function useGetEnvironmentCensus<TData = Awaited<ReturnType<typeof getEnv
       >, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/** Returns the latest completed platform census slice for an environment, including connection health, signing and record-type distributions, and 20-day administrative activity. Principals with server- or selected-zone access receive counts restricted to their live authorized servers and zones. */
+/** Returns the latest eligible observation of each connection in an environment, including health, signing and record-type distributions, and 20-day administrative activity. Principals with server- or selected-zone access receive counts restricted to their live authorized servers and zones. */
 export function useGetEnvironmentCensus<TData = Awaited<ReturnType<typeof getEnvironmentCensus>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
  environmentId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getEnvironmentCensus>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/** Returns the latest completed platform census slice for an environment, including connection health, signing and record-type distributions, and 20-day administrative activity. Principals with server- or selected-zone access receive counts restricted to their live authorized servers and zones. */
+/** Returns the latest eligible observation of each connection in an environment, including health, signing and record-type distributions, and 20-day administrative activity. Principals with server- or selected-zone access receive counts restricted to their live authorized servers and zones. */
 export function useGetEnvironmentCensus<TData = Awaited<ReturnType<typeof getEnvironmentCensus>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
  environmentId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getEnvironmentCensus>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient

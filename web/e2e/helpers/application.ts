@@ -33,6 +33,7 @@ export async function mockPowerDNSReads(page: Page, role = 'owner') {
   await page.route(`**${prefix}/census`, (route) =>
     route.fulfill({
       json: {
+        refresh_pending: false,
         collected_at: '2026-01-01T00:00:00Z',
         servers: [
           {
@@ -158,6 +159,7 @@ export async function mockApplicationReads(page: Page, isSystemAdmin = false) {
       if (pathname.endsWith('/census'))
         return route.fulfill({
           json: {
+            refresh_pending: false,
             collected_at: '2026-01-01T00:00:00Z',
             servers: [],
             zones: {

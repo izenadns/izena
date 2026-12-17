@@ -902,3 +902,7 @@ func TestRequestLogScopeUsesMatchedResourceParameters(t *testing.T) {
 		}
 	}
 }
+
+func (l securityTestLocker) LockDNSAdmission(ctx context.Context, check func(context.Context) error) error {
+	return l.Lock(ctx, check)
+}

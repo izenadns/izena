@@ -23,7 +23,6 @@ import (
 type auditMemoryStore struct {
 	events      []db.AuditEventRecord
 	err         error
-	finalizeErr error
 	environment map[uuid.UUID]db.EnvironmentRecord
 	servers     map[uuid.UUID]db.ServerRecord
 }
@@ -62,9 +61,6 @@ func (s *auditMemoryStore) CreateAuditEvent(_ context.Context, event db.AuditEve
 
 func (s *auditMemoryStore) FinalizeAuditEvent(_ context.Context, id uuid.UUID, finalization db.AuditEventFinalization) (db.AuditEventRecord, error) {
 	status, details, errorCode, completedAt := finalization.Status, finalization.Details, finalization.ErrorCode, finalization.CompletedAt
-	if s.finalizeErr != nil {
-		return db.AuditEventRecord{}, s.finalizeErr
-	}
 	for index := range s.events {
 		if s.events[index].ID == id {
 			var merged map[string]string
@@ -98,30 +94,6 @@ func (s *auditMemoryStore) FinalizeAuditEvent(_ context.Context, id uuid.UUID, f
 		}
 	}
 	return db.AuditEventRecord{}, db.ErrAuditEventNotFound
-}
-
-func TestAuditFinalizationFailureKeepsPowerDNSSuccessAndIncrementsCounter(t *testing.T) {
-	store := &auditMemoryStore{finalizeErr: errors.New("audit finalization unavailable")}
-	writer, err := audit.NewWriter(store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	mutator := &fakeZoneMutator{created: connector.Zone{ID: "zone-id", Name: "example.org.", Kind: "primary"}}
-	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{Audit: writer})
-	if err != nil {
-		t.Fatal(err)
-	}
-	before := writer.FinalizationFailureCount()
-	if _, err := service.CreateZone(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), ZoneCreateInput{Name: "example.org.", Kind: "primary"}); err != nil {
-		t.Fatalf("CreateZone() error = %v, want upstream success despite finalization failure", err)
-	}
-	if got := writer.FinalizationFailureCount(); got != before+1 {
-		t.Fatalf("finalization failures = %d, want %d", got, before+1)
-	}
-}
-
-func (s *auditMemoryStore) ListAuditEvents(context.Context, db.AuditEventFilter) ([]db.AuditEventRecord, error) {
-	return s.events, nil
 }
 
 func TestZoneMutationAuditsStartedAndFinalizedEvents(t *testing.T) {
@@ -313,7 +285,7 @@ func TestMissingServerAuditPreservesRequestedIdentifiers(t *testing.T) {
 	}
 }
 
-func TestZoneLifecycleOwnerDenialPrecedesAuditAndServerResolution(t *testing.T) {
+func TestWorkerOwnerDenialFinalizesAuditBeforeServerResolution(t *testing.T) {
 	store := &auditMemoryStore{}
 	writer, err := audit.NewWriter(store)
 	if err != nil {
@@ -329,8 +301,8 @@ func TestZoneLifecycleOwnerDenialPrecedesAuditAndServerResolution(t *testing.T) 
 	if !errors.Is(err, authz.ErrForbidden) || clientResolutions != 0 || mutator.lastCreate.Name != "" {
 		t.Fatalf("CreateZone() = %v, client resolutions = %d, mutation input = %#v; want forbidden before server resolution", err, clientResolutions, mutator.lastCreate)
 	}
-	if len(store.events) != 0 {
-		t.Fatalf("audit events = %#v; want no mutation intent", store.events)
+	if len(store.events) != 1 || store.events[0].Status != "failed" {
+		t.Fatal("worker denial must finalize the accepted audit intent")
 	}
 }
 

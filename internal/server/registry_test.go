@@ -36,14 +36,9 @@ func (p registryTestProvider) Connect(config connector.ConnectionConfig) (connec
 
 func TestConnectionDispatchesToItsStoredProvider(t *testing.T) {
 	alternate := &serverTestClient{profile: connector.Profile{Version: "test-v1"}}
-	powerDNS := &serverTestClient{}
-	registry, err := NewRegistry(testProviderForClient(powerDNS), registryTestProvider{client: alternate})
-	if err != nil {
-		t.Fatal(err)
-	}
+	primaryClient := &serverTestClient{}
 	store := &serverTestStore{}
-	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{})
-	service.registry = registry
+	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{}, testProviderForClient(primaryClient), registryTestProvider{client: alternate})
 	ctx := t.Context()
 	actor, environment := authz.User(uuid.New()), uuid.New()
 	created, err := service.Create(ctx, actor, environment, CreateInput{
@@ -66,7 +61,7 @@ func TestConnectionDispatchesToItsStoredProvider(t *testing.T) {
 	}
 	result, err := service.Test(ctx, actor, environment, created.ID)
 	if err != nil || result.Status != "passed" || result.Version == nil || *result.Version != "test-v1" ||
-		alternate.calls != 2 || powerDNS.calls != 0 {
+		alternate.calls != 2 || primaryClient.calls != 0 {
 		t.Fatalf("connection did not use the stored provider for both probes: %v", err)
 	}
 }

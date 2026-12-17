@@ -25,6 +25,7 @@ describe('api errors', () => {
     )
 
     expect(error).toBeInstanceOf(ApiError)
+    expect(error.code).toBe('validation_failed')
     expect(error.fieldErrors).toEqual({
       password: 'Use at least 12 characters.',
     })

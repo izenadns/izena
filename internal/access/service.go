@@ -78,7 +78,11 @@ type Store interface {
 	ListGrantableIdentities(context.Context, string, string, int, int) ([]db.GrantIdentityRecord, int64, error)
 }
 type ZoneCatalog interface {
-	ValidateZoneTargets(context.Context, uuid.UUID, []authz.ZoneTarget, func(context.Context) error) (func(context.Context) (bool, error), error)
+	ValidateZoneTargets(context.Context, authz.Principal, authz.Relation, uuid.UUID, []authz.ZoneTarget) (func(context.Context) (bool, error), error)
+}
+
+type CensusZoneTracker interface {
+	InvalidateUntrackedZones(context.Context, uuid.UUID, []authz.ZoneTarget)
 }
 
 type Service struct {
@@ -87,13 +91,14 @@ type Service struct {
 	store         Store
 	locker        locking.Locker
 	catalog       ZoneCatalog
+	census        CensusZoneTracker
 }
 
-func NewService(authorizer Authorizer, relationships Relationships, store Store, locker locking.Locker, catalog ZoneCatalog) (*Service, error) {
+func NewService(authorizer Authorizer, relationships Relationships, store Store, locker locking.Locker, catalog ZoneCatalog, census CensusZoneTracker) (*Service, error) {
 	if authorizer == nil || relationships == nil || store == nil || locker == nil || catalog == nil {
 		return nil, ErrInvalid
 	}
-	return &Service{authorizer: authorizer, relationships: relationships, store: store, locker: locker, catalog: catalog}, nil
+	return &Service{authorizer: authorizer, relationships: relationships, store: store, locker: locker, catalog: catalog, census: census}, nil
 }
 
 func (s *Service) authorizeEnvironment(ctx context.Context, actor authz.Principal, relation authz.Relation, environmentID uuid.UUID) error {
@@ -295,9 +300,10 @@ func (s *Service) ChangeGrant(ctx context.Context, actor authz.Principal, enviro
 	var checkTargets func(context.Context) (bool, error)
 	if scope == ScopeSelectedZones {
 		var err error
-		checkTargets, err = s.catalog.ValidateZoneTargets(ctx, environmentID, targets, func(ctx context.Context) error {
-			return s.authorizeEnvironment(ctx, actor, authorizationRole, environmentID)
-		})
+		checkTargets, err = s.catalog.ValidateZoneTargets(ctx, actor, authorizationRole, environmentID, targets)
+		if errors.Is(err, db.ErrServerChanged) || errors.Is(err, db.ErrServerNotFound) {
+			return Grant{}, ErrZoneTargetsChanged
+		}
 		if err != nil {
 			return Grant{}, err
 		}
@@ -349,6 +355,9 @@ func (s *Service) ChangeGrant(ctx context.Context, actor authz.Principal, enviro
 		result = Grant{Principal: principal, PrincipalName: identity.Name, PrincipalEmail: identity.Email, Role: resultRole, Scope: scope, ZoneTargets: targets}
 		return nil
 	})
+	if err == nil && scope == ScopeSelectedZones && len(targets) != 0 && s.census != nil {
+		s.census.InvalidateUntrackedZones(ctx, environmentID, targets)
+	}
 	return result, err
 }
 

@@ -1,48 +1,16 @@
 package server
 
 import (
-	"bytes"
 	"context"
-	"errors"
-	"slices"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/authz"
-	"github.com/izenadns/izena/internal/db"
 )
 
-type healthServerLister struct {
-	records []db.ServerRecord
-	err     error
-}
-
-type periodicClient struct {
-	serverTestClient
-	calls atomic.Int32
-}
-
-func (c *periodicClient) Probe(context.Context) (connector.Profile, error) {
-	c.calls.Add(1)
-	return connector.Profile{DaemonType: "Authoritative", Version: "5.0.0"}, nil
-}
-
-func (l healthServerLister) ListServerBatch(_ context.Context, after uuid.UUID, limit int) ([]db.ServerRecord, error) {
-	ordered := slices.Clone(l.records)
-	slices.SortFunc(ordered, func(a, b db.ServerRecord) int { return bytes.Compare(a.ID[:], b.ID[:]) })
-	result := make([]db.ServerRecord, 0, min(limit, len(ordered)))
-	for _, record := range ordered {
-		if bytes.Compare(record.ID[:], after[:]) > 0 && len(result) < limit {
-			result = append(result, record)
-		}
-	}
-	return result, l.err
-}
-
-func TestHealthMonitorChecksEveryConfiguredServer(t *testing.T) {
+func TestBackgroundProbePreservesConfigurationTime(t *testing.T) {
 	store := &serverTestStore{}
 	probe := &serverTestClient{profile: connector.Profile{DaemonType: "Authoritative", Version: "5.0.0"}}
 	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{}, testProviderForClient(probe))
@@ -52,11 +20,10 @@ func TestHealthMonitorChecksEveryConfiguredServer(t *testing.T) {
 	}
 	updatedAt := store.records[created.ID].UpdatedAt
 
-	monitor, err := NewHealthMonitor(service, healthServerLister{records: []db.ServerRecord{store.records[created.ID]}}, time.Minute, 0)
-	if err != nil {
-		t.Fatalf("NewHealthMonitor() error = %v", err)
+	record := store.records[created.ID]
+	if err := service.PersistHealth(t.Context(), record, service.ProbeHealth(t.Context(), record, time.Second)); err != nil {
+		t.Fatal(err)
 	}
-	monitor.checkOnce(context.Background())
 	if probe.calls != 2 || store.diagnostics != 1 {
 		t.Fatalf("health check calls=%d diagnostics=%d, want two probes and one diagnostic update", probe.calls, store.diagnostics)
 	}
@@ -65,17 +32,7 @@ func TestHealthMonitorChecksEveryConfiguredServer(t *testing.T) {
 	}
 }
 
-func TestHealthMonitorLogsAndContinuesWhenListingFails(t *testing.T) {
-	store := &serverTestStore{}
-	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{})
-	monitor, err := NewHealthMonitor(service, healthServerLister{err: errors.New("database unavailable")}, time.Minute, 0)
-	if err != nil {
-		t.Fatalf("NewHealthMonitor() error = %v", err)
-	}
-	monitor.checkOnce(context.Background())
-}
-
-func TestHealthMonitorMarksUnavailableCredentialsAsFailed(t *testing.T) {
+func TestBackgroundProbeMarksUnavailableCredentialsAsFailed(t *testing.T) {
 	store := &serverTestStore{}
 	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{})
 	created, err := service.Create(context.Background(), authz.User(uuid.New()), uuid.New(), powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
@@ -86,60 +43,14 @@ func TestHealthMonitorMarksUnavailableCredentialsAsFailed(t *testing.T) {
 	credential := record.EncryptedSecrets["api_key"]
 	credential.Version++
 	record.EncryptedSecrets["api_key"] = credential
-	monitor, err := NewHealthMonitor(service, healthServerLister{records: []db.ServerRecord{record}}, time.Minute, 0)
-	if err != nil {
-		t.Fatalf("NewHealthMonitor() error = %v", err)
+	if err := service.PersistHealth(t.Context(), record, service.ProbeHealth(t.Context(), record, time.Second)); err != nil {
+		t.Fatal(err)
 	}
-	monitor.checkOnce(context.Background())
 	updated := store.records[created.ID]
 	if updated.LastTestStatus == nil || *updated.LastTestStatus != "failed" {
 		t.Fatalf("last test status = %v, want failed", updated.LastTestStatus)
 	}
 	if updated.LastTestCode == nil || *updated.LastTestCode != "invalid_server" {
 		t.Fatalf("last test code = %v, want invalid_server", updated.LastTestCode)
-	}
-}
-
-func TestHealthMonitorRunsImmediatelyAndOnInterval(t *testing.T) {
-	store := &serverTestStore{}
-	probe := &periodicClient{}
-	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{}, testProviderForClient(probe))
-	created, err := service.Create(context.Background(), authz.User(uuid.New()), uuid.New(), powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
-	if err != nil {
-		t.Fatalf("Create() error = %v", err)
-	}
-	monitor, err := NewHealthMonitor(service, healthServerLister{records: []db.ServerRecord{store.records[created.ID]}}, 5*time.Millisecond, 0)
-	if err != nil {
-		t.Fatalf("NewHealthMonitor() error = %v", err)
-	}
-	if err := monitor.Start(context.Background()); err != nil {
-		t.Fatalf("Start() error = %v", err)
-	}
-	deadline := time.NewTimer(time.Second)
-	defer deadline.Stop()
-	for probe.calls.Load() < 3 {
-		select {
-		case <-deadline.C:
-			t.Fatalf("probe calls = %d, want immediate check plus interval check", probe.calls.Load())
-		default:
-			time.Sleep(time.Millisecond)
-		}
-	}
-	if err := monitor.Close(context.Background()); err != nil {
-		t.Fatalf("Close() error = %v", err)
-	}
-}
-
-func TestNewHealthMonitorRejectsInvalidDependencies(t *testing.T) {
-	if _, err := NewHealthMonitor(nil, healthServerLister{}, time.Minute, 0); !errors.Is(err, ErrInvalidHealthMonitor) {
-		t.Fatalf("nil service error = %v, want ErrInvalidHealthMonitor", err)
-	}
-	store := &serverTestStore{}
-	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{})
-	if _, err := NewHealthMonitor(service, nil, time.Minute, 0); !errors.Is(err, ErrInvalidHealthMonitor) {
-		t.Fatalf("nil lister error = %v, want ErrInvalidHealthMonitor", err)
-	}
-	if _, err := NewHealthMonitor(service, healthServerLister{}, 0, 0); !errors.Is(err, ErrInvalidHealthMonitor) {
-		t.Fatalf("zero interval error = %v, want ErrInvalidHealthMonitor", err)
 	}
 }

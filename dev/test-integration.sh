@@ -27,7 +27,7 @@ COMPOSE_PROJECT_NAME="izena-integration-$$-$(openssl rand -hex 6)"
 export COMPOSE_PROJECT_NAME
 export COMPOSE_FILE="$project_root/dev/docker-compose.yaml"
 export COMPOSE_PROFILES=
-unset IZENA_TEST_DATABASE_URL IZENA_POSTGRES_PASSWORD
+unset IZENA_TEST_DATABASE_URL IZENA_TEST_REPLICA_DATABASE_URL IZENA_POSTGRES_PASSWORD
 if [ "$DB_ENGINE" = postgresql ]; then
   COMPOSE_PROFILES=postgresql
   IZENA_POSTGRES_PASSWORD=$(openssl rand -hex 24)
@@ -121,6 +121,11 @@ fi
 if [ "$DB_ENGINE" = postgresql ]; then
   postgres_address=$(published_address postgres 5432)
   IZENA_TEST_DATABASE_URL="postgres://izena:$IZENA_POSTGRES_PASSWORD@$postgres_address/izena?sslmode=disable"
+  if [ "$provider" = generic ]; then
+    # Full application bootstrap owns its administrator and installation key.
+    compose exec -T postgres createdb -U izena replicas
+    export IZENA_TEST_REPLICA_DATABASE_URL="postgres://izena:$IZENA_POSTGRES_PASSWORD@$postgres_address/replicas?sslmode=disable"
+  fi
 else
   IZENA_TEST_DATABASE_URL=$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve().as_uri())' "$fixture_dir/database")
 fi

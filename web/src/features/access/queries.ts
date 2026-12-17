@@ -62,18 +62,24 @@ export function invalidateAuthorizationQueries(
 export function useCreateEnvironmentGrant() {
   const client = useQueryClient()
   return generated.useCreateEnvironmentGrant({
-    mutation: { onSettled: () => invalidateAuthorizationQueries(client) },
+    mutation: {
+      onSettled: () => invalidateAuthorizationQueries(client),
+    },
   })
 }
 export function useUpdateEnvironmentGrant() {
   const client = useQueryClient()
   return generated.useUpdateEnvironmentGrant({
-    mutation: { onSettled: () => invalidateAuthorizationQueries(client) },
+    mutation: {
+      onSettled: () => invalidateAuthorizationQueries(client),
+    },
   })
 }
 export function useDeleteEnvironmentGrant() {
   const client = useQueryClient()
   return generated.useDeleteEnvironmentGrant({
-    mutation: { onSettled: () => invalidateAuthorizationQueries(client) },
+    mutation: {
+      onSettled: () => invalidateAuthorizationQueries(client),
+    },
   })
 }

@@ -56,7 +56,7 @@ func NewProvider(wasm []byte, options HTTPOptions) *Provider {
 }
 
 func (p *Provider) Start(ctx context.Context) error {
-	runtime, err := newReactor(ctx, p.wasm, max(p.pool.options.Timeout, p.pool.options.ActionTimeout))
+	runtime, err := newReactor(ctx, p.wasm, p.pool.options)
 	if err != nil {
 		return err
 	}

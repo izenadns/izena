@@ -165,7 +165,7 @@ func listZonesError(err error) error {
 	case errors.Is(err, dns.ErrZoneTimeout):
 		return problemError(504, "zone_upstream_timeout", "The DNS provider timed out")
 	default:
-		return problemError(503, "zone_service_unavailable", "Zone service is temporarily unavailable")
+		return preserveSessionError(err, problemError(503, "zone_service_unavailable", "Zone service is temporarily unavailable"))
 	}
 }
 
@@ -188,11 +188,33 @@ func getZoneError(err error) error {
 	case errors.Is(err, dns.ErrZoneTimeout):
 		return problemError(504, "zone_upstream_timeout", "The DNS provider timed out")
 	default:
-		return problemError(503, "zone_service_unavailable", "Zone service is temporarily unavailable")
+		return preserveSessionError(err, problemError(503, "zone_service_unavailable", "Zone service is temporarily unavailable"))
+	}
+}
+
+func dispatchProblem(err error, operation string) error {
+	switch {
+	case errors.Is(err, dns.ErrNotDispatched):
+		return problemError(503, "dns_not_dispatched", "The operation stopped before submission to the DNS provider")
+	case errors.Is(err, dns.ErrZoneMutationUncertain):
+		const code = "dns_provider_outcome_unknown"
+		if errors.Is(err, dns.ErrZoneTimeout) {
+			return problemError(504, code, "The DNS provider timed out")
+		}
+		detail := dns.ErrorDetail(err)
+		if detail == "" {
+			detail = "The DNS provider could not confirm the " + operation
+		}
+		return problemError(502, code, detail)
+	default:
+		return preserveSessionError(err, nil)
 	}
 }
 
 func createZoneError(err error) error {
+	if problem := dispatchProblem(err, "zone creation"); problem != nil {
+		return problem
+	}
 	switch {
 	case errors.Is(err, dns.ErrZoneInput):
 		return problemError(400, "invalid_zone", "The zone request is invalid")
@@ -206,20 +228,17 @@ func createZoneError(err error) error {
 		return problemError(422, "invalid_zone", providerRejectionDetail(err, "The zone request was rejected by the DNS provider"))
 	case errors.Is(err, dns.ErrZoneTimeout):
 		return problemError(504, "zone_upstream_timeout", "The DNS provider timed out")
-	case errors.Is(err, dns.ErrZoneMutationUncertain):
-		detail := dns.ErrorDetail(err)
-		if detail == "" {
-			detail = "The DNS provider could not confirm the zone creation"
-		}
-		return problemError(502, "zone_upstream_failed", detail)
 	case errors.Is(err, dns.ErrZoneAuthentication), errors.Is(err, dns.ErrZoneMalformed), errors.Is(err, dns.ErrZoneUnavailable):
 		return problemError(502, "zone_upstream_failed", "The DNS provider could not create the zone")
 	default:
-		return preserveSessionError(err, problemError(503, "zone_service_unavailable", "Zone service is temporarily unavailable"))
+		return problemError(503, "zone_service_unavailable", "Zone service is temporarily unavailable")
 	}
 }
 
 func updateZoneError(err error) error {
+	if problem := dispatchProblem(err, "zone update"); problem != nil {
+		return problem
+	}
 	switch {
 	case errors.Is(err, dns.ErrZoneInput):
 		return problemError(400, "invalid_zone", "The zone request is invalid")
@@ -227,8 +246,6 @@ func updateZoneError(err error) error {
 		return problemError(403, "forbidden", "You are not allowed to update zones")
 	case errors.Is(err, dns.ErrZoneTimeout):
 		return problemError(504, "zone_upstream_timeout", "The DNS provider timed out")
-	case errors.Is(err, dns.ErrZoneMutationUncertain):
-		return problemError(502, "zone_upstream_failed", "The DNS provider could not confirm the zone update")
 	case errors.Is(err, dns.ErrServerNotFound), errors.Is(err, authz.ErrNotFound):
 		return problemError(404, "server_not_found", "Server not found")
 	case errors.Is(err, dns.ErrZoneNotFound):
@@ -245,6 +262,9 @@ func updateZoneError(err error) error {
 }
 
 func deleteZoneError(err error) error {
+	if problem := dispatchProblem(err, "zone deletion"); problem != nil {
+		return problem
+	}
 	switch {
 	case errors.Is(err, dns.ErrZoneInput):
 		return problemError(400, "invalid_zone", "The zone request is invalid")
@@ -258,9 +278,9 @@ func deleteZoneError(err error) error {
 		return problemError(422, "invalid_zone", providerRejectionDetail(err, "The zone deletion was rejected by the DNS provider"))
 	case errors.Is(err, dns.ErrZoneTimeout):
 		return problemError(504, "zone_upstream_timeout", "The DNS provider timed out")
-	case errors.Is(err, dns.ErrZoneAuthentication), errors.Is(err, dns.ErrZoneMalformed), errors.Is(err, dns.ErrZoneUnavailable), errors.Is(err, dns.ErrZoneMutationUncertain):
+	case errors.Is(err, dns.ErrZoneAuthentication), errors.Is(err, dns.ErrZoneMalformed), errors.Is(err, dns.ErrZoneUnavailable):
 		return problemError(502, "zone_upstream_failed", "The DNS provider could not delete the zone")
 	default:
-		return preserveSessionError(err, problemError(503, "zone_service_unavailable", "Zone service is temporarily unavailable"))
+		return problemError(503, "zone_service_unavailable", "Zone service is temporarily unavailable")
 	}
 }

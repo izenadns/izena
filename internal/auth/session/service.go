@@ -228,6 +228,32 @@ func (s *Service) Current(ctx context.Context, nativeCookie, activityCSRF string
 // Revalidate refreshes the browser binding and Dex's native session.
 // The caller holds the identity-mutation lock to exclude concurrent resets.
 func (s *Service) Revalidate(ctx context.Context, browser BrowserSession) (BrowserSession, error) {
+	current, err := s.Recheck(ctx, browser)
+	if err != nil {
+		return BrowserSession{}, err
+	}
+	current.revalidation = ctx
+	return current, nil
+}
+
+// CheckBrowser confirms that the same principal can still receive a read.
+// It neither renews idle time nor grants mutation authority.
+func (s *Service) CheckBrowser(ctx context.Context, id uuid.UUID) error {
+	browser, ok := BrowserSessionFromContext(ctx)
+	if !ok || id == uuid.Nil || browser.User.ID != id {
+		return ErrUnauthenticated
+	}
+	current, err := s.Recheck(ctx, browser)
+	if err != nil {
+		return err
+	}
+	if current.User.Status != "active" || current.User.MustChangePassword {
+		return ErrUnauthenticated
+	}
+	return nil
+}
+
+func (s *Service) Recheck(ctx context.Context, browser BrowserSession) (BrowserSession, error) {
 	if browser.nativeProof.IsZero() {
 		return BrowserSession{}, ErrUnauthenticated
 	}
@@ -240,7 +266,6 @@ func (s *Service) Revalidate(ctx context.Context, browser BrowserSession) (Brows
 	if current.User.ID != browser.User.ID {
 		return BrowserSession{}, ErrUnauthenticated
 	}
-	current.revalidation = ctx
 	return current, nil
 }
 

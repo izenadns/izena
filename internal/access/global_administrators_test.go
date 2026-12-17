@@ -30,7 +30,7 @@ func TestGlobalAdministratorServiceAuthorizesServiceAccountActor(t *testing.T) {
 	actor, target := authz.ServiceAccount(uuid.New()), authz.User(uuid.New())
 	var authorized authz.Principal
 	relationships := &administratorTestRelationships{}
-	service, err := NewService(accessTestAuthorizer{actor: &authorized}, relationships, &accessTestDirectory{}, accessTestLocker{}, accessTestZoneCatalog{})
+	service, err := NewService(accessTestAuthorizer{actor: &authorized}, relationships, &accessTestDirectory{}, accessTestLocker{}, accessTestZoneCatalog{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +57,7 @@ func TestGlobalAdministratorMutationRechecksActorAfterWaitingForLock(t *testing.
 				}
 				relationships := &administratorTestRelationships{}
 				locker := accessTestLocker{before: func() { status.disabled[actor.ID] = true }}
-				service, err := NewService(authorizer, relationships, &accessTestDirectory{}, locker, accessTestZoneCatalog{})
+				service, err := NewService(authorizer, relationships, &accessTestDirectory{}, locker, accessTestZoneCatalog{}, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -74,7 +74,7 @@ func TestGlobalAdministratorServiceRetainsIdentitySafeguards(t *testing.T) {
 	target := authz.User(userID)
 	directory := &accessTestDirectory{users: map[uuid.UUID]db.UserRecord{userID: {ID: userID, DisplayName: "Operator", Email: "operator@example.test", Status: "active"}}}
 	relationships := &administratorTestRelationships{accessTestRelationships: accessTestRelationships{admins: []authz.Principal{target}}}
-	service, err := NewService(accessTestAuthorizer{}, relationships, directory, accessTestLocker{}, accessTestZoneCatalog{})
+	service, err := NewService(accessTestAuthorizer{}, relationships, directory, accessTestLocker{}, accessTestZoneCatalog{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +144,7 @@ func TestGlobalAdministratorServiceAppliesPrincipalEligibility(t *testing.T) {
 				directory = &accessTestDirectory{}
 			}
 			relationships := &administratorTestRelationships{}
-			service, err := NewService(accessTestAuthorizer{}, relationships, directory, accessTestLocker{}, accessTestZoneCatalog{})
+			service, err := NewService(accessTestAuthorizer{}, relationships, directory, accessTestLocker{}, accessTestZoneCatalog{}, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

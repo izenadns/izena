@@ -54,7 +54,6 @@ var (
 	ErrEnvironmentNotFound     = errors.New("environment not found")
 	ErrEnvironmentIDConflict   = errors.New("environment id already exists")
 	ErrEnvironmentDependencies = errors.New("environment has dependent resources")
-	ErrInvalidEnvironment      = errors.New("invalid environment persistence input")
 )
 
 func (p *Pool) EnvironmentByID(ctx context.Context, id uuid.UUID) (EnvironmentRecord, error) {
@@ -94,23 +93,6 @@ func (p *Pool) ListEnvironments(ctx context.Context, search string, allowedIDs [
 		return nil, 0, queryError("list environments", err)
 	}
 	return items, total, nil
-}
-
-// ListEnvironmentBatch uses an exclusive primary-key cursor for a full census.
-func (p *Pool) ListEnvironmentBatch(ctx context.Context, after uuid.UUID, limit int) ([]EnvironmentRecord, error) {
-	if limit <= 0 || limit > 128 {
-		return nil, ErrInvalidEnvironment
-	}
-	records := make([]EnvironmentRecord, 0)
-	dbConn, err := p.queries(ctx)
-	if err != nil {
-		return nil, err
-	}
-	err = dbConn.NewSelect().Model((*environmentRow)(nil)).Where("id > ?", after).Order("id").Limit(int64(limit)).Scan(ctx, &records)
-	if err != nil {
-		return nil, queryError("list environment batch", err)
-	}
-	return records, nil
 }
 
 func (p *Pool) UpdateEnvironment(ctx context.Context, record EnvironmentRecord) (EnvironmentRecord, error) {

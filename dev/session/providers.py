@@ -8,10 +8,16 @@ from dataclasses import dataclass
 class Provider:
     name: str
     seed_variables: tuple[str, ...] = ()
+    ports: tuple[tuple[str, int], ...] = ()
 
 
 PROVIDERS = {
-    "powerdns": Provider("PowerDNS"),
+    "powerdns": Provider("PowerDNS", ports=(
+        ("PDNS_HOST_PORT", 58081),
+        ("PDNS_DNS_HOST_PORT", 55353),
+        ("PDNS_PRIMARY_HOST_PORT", 58082),
+        ("PDNS_SECONDARY_HOST_PORT", 58083),
+    )),
     "cloudflare": Provider("Cloudflare", (
         "IZENA_CLOUDFLARE_API_TOKEN",
         "IZENA_CLOUDFLARE_ACCOUNT_ID",

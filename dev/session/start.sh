@@ -17,10 +17,6 @@ IZENA_HTTP_PORT=$(validate_port "${IZENA_HTTP_PORT:-8080}")
 export IZENA_HTTP_PORT
 IZENA_WEB_PORT=$(validate_port "${IZENA_WEB_PORT:-5173}")
 export IZENA_WEB_PORT
-if [ "${IZENA_HTTP_PORT}" = "${IZENA_WEB_PORT}" ]; then
-  echo "IZENA_HTTP_PORT and IZENA_WEB_PORT must differ" >&2
-  exit 2
-fi
 
 project_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 cd "${project_root}"
@@ -38,8 +34,10 @@ selection=${selection#*:}
 DNS_PROVIDERS=${selection%%:*}
 selection=${selection#*:}
 PDNS_VERSION=${selection%%:*}
-TELEMETRY=${selection#*:}
-export DNS_PROVIDERS TELEMETRY
+selection=${selection#*:}
+TELEMETRY=${selection%%:*}
+IZENA_DEV_REPLICAS=${selection#*:}
+export DNS_PROVIDERS TELEMETRY IZENA_DEV_REPLICAS
 
 echo "Preparing the development supervisor..."
 process_compose=$(go tool -n process-compose)
@@ -82,6 +80,14 @@ export COMPOSE_FILE="${project_root}/dev/docker-compose.yaml"
 
 export COMPOSE_PROFILES=dev
 set -- --namespace default
+if [ "${IZENA_DEV_REPLICAS}" -gt 1 ]; then
+  # Keep expansion disabled in the shared config. Only the validated count
+  # belongs in the supervisor's numeric replicas field.
+  printf 'processes:\n  api:\n    replicas: %s\n' "${IZENA_DEV_REPLICAS}" >"${fixture_dir}/replicas.yaml"
+  set -- "$@" --config "${fixture_dir}/replicas.yaml"
+  export IZENA_DEV_SESSION_DIR="${fixture_dir}"
+  export IZENA_LOG_LEVEL="${IZENA_LOG_LEVEL:-debug}"
+fi
 if [ -z "${IZENA_DATABASE_URL:-}" ]; then
   case "${database_engine}" in
     postgresql)

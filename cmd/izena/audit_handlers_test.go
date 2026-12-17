@@ -358,7 +358,7 @@ func TestAuditKeepsPublicRRsetRejectionDetail(t *testing.T) {
 				t.Fatal(err)
 			}
 			provider := auditRRsetProvider{mutator: auditRRsetRejection{err: test.connectorErr}}
-			zones, err := dns.NewService(provider, dns.Options{Audit: audits.Writer(), Locker: provider, ZoneGrantCleaner: provider})
+			zones, err := dns.NewService(provider, dns.Options{Dispatches: testDispatches{}, Audit: audits.Writer(), ZoneGrantCleaner: provider})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -641,7 +641,8 @@ func TestStrictAuditStandaloneFinalizesFailedServerProbe(t *testing.T) {
 	next := func(context.Context, http.ResponseWriter, *http.Request, any) (any, error) {
 		return result, nil
 	}
-	_, err = strictAuditStandalone(writer, next, context.Background(), httptest.NewRecorder(), httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/v1/environments/"+uuid.NewString()+"/servers/"+uuid.NewString()+"/test", nil), nil, audit.Input{Actor: authz.User(uuid.New()), Action: audit.ActionServerTest, ResourceType: "server", RequestID: uuid.NewString()})
+	serverID := uuid.New()
+	_, err = strictAuditStandalone(writer, next, context.Background(), httptest.NewRecorder(), httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/v1/environments/"+uuid.NewString()+"/servers/"+serverID.String()+"/test", nil), nil, audit.Input{Actor: authz.User(uuid.New()), ServerID: &serverID, Action: audit.ActionServerTest, ResourceType: "server", RequestID: uuid.NewString()})
 	if err != nil {
 		t.Fatalf("strictAuditStandalone() error = %v", err)
 	}
@@ -882,6 +883,6 @@ func TestStrictAuditStandalonePreservesOperationResultOnFinalizationFailure(t *t
 	principal := authz.User(uuid.New())
 	got, err := strictAuditStandalone(writer, next, ctx, httptest.NewRecorder(), httptest.NewRequestWithContext(context.Background(), http.MethodPatch, "/api/v1/environments/"+uuid.NewString(), nil), nil, audit.Input{Actor: principal, Action: audit.ActionEnvironmentDelete, ResourceType: "environment", RequestID: uuid.NewString()})
 	if !errors.Is(err, want) || got != nil || len(store.events) != 1 || store.events[0].Status != string(audit.StatusStarted) {
-		t.Fatalf("result/event = %#v / %#v; want original response and started event", got, store.events)
+		t.Fatalf("expected the original response and one started event, got %#v / %#v", got, store.events)
 	}
 }

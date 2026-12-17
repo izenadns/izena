@@ -10,7 +10,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 
 import { queryKeys } from '@/lib/query/query-keys'
 import {
+  zoneQueryOptions,
   useDeleteZone,
+  usePatchZoneSettings,
   useZoneAction,
   useReplaceRRset,
   zonesQueryOptions,
@@ -32,63 +34,92 @@ describe('zone query options', () => {
 })
 
 describe('zone mutations', () => {
-  it('refreshes zone details, inventory and audit after replacing an rrset', async () => {
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
-      Response.json(
-        {
-          name: 'www.example.test.',
-          type: 'A',
-          ttl: 300,
-          records: [{ content: '192.0.2.10', disabled: false }],
-          comments: [],
-        },
-        { status: 200 },
-      ),
-    )
-
-    const queryClient = new QueryClient({
-      defaultOptions: { mutations: { retry: false } },
-    })
-    const invalidate = vi
-      .spyOn(queryClient, 'invalidateQueries')
-      .mockResolvedValue()
-    const wrapper = ({ children }: { children: ReactNode }) => (
-      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
-    )
-    const { result } = renderHook(() => useReplaceRRset(), { wrapper })
-    const environmentId = '11111111-1111-4111-8111-111111111111'
-    const serverId = '22222222-2222-4222-8222-222222222222'
-
-    await act(async () => {
-      await result.current.mutateAsync({
-        environmentId: environmentId,
-        serverId: serverId,
-        zoneId: 'example.test.',
-        data: {
-          name: 'www.example.test.',
-          type: 'A',
-          ttl: 300,
-          records: [{ content: '192.0.2.10' }],
-          comments: [],
-        },
+  it.each([200, 401, 422, 502])(
+    'refreshes the affected zone, inventory and audit after RRset replacement (HTTP %i)',
+    async (status) => {
+      const environmentId = 'environment'
+      const serverId = 'server'
+      const zoneId = 'example.test.'
+      const data = {
+        name: 'www.example.test.',
+        type: 'A',
+        ttl: 300,
+        records: [{ content: '192.0.2.10' }],
+        comments: [],
+      }
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+        Response.json(
+          status === 200 ? data : { status, detail: 'Request failed' },
+          { status },
+        ),
+      )
+      const client = new QueryClient()
+      const detail = (id: string) =>
+        zoneQueryOptions(environmentId, serverId, id, {
+          inventory_revision: 'inventory',
+          scope_revision: 'scope',
+        }).queryKey
+      const keys = [
+        detail(zoneId),
+        queryKeys.zones.all(environmentId, serverId),
+        queryKeys.environments.census(environmentId),
+        queryKeys.audit.environment(environmentId, {}),
+        queryKeys.audit.server(environmentId, serverId, {}),
+      ]
+      const sibling = detail('other.test.')
+      for (const key of [...keys, sibling]) client.setQueryData(key, {})
+      const { result } = renderHook(() => useReplaceRRset(), {
+        wrapper: ({ children }) => (
+          <QueryClientProvider client={client}>{children}</QueryClientProvider>
+        ),
       })
-    })
+      await act(async () => {
+        const write = result.current.mutateAsync({
+          environmentId,
+          serverId,
+          zoneId,
+          data,
+        })
+        if (status === 200) await write
+        else await expect(write).rejects.toMatchObject({ status })
+      })
+      for (const key of keys)
+        expect(client.getQueryState(key)?.isInvalidated).toBe(true)
+      expect(client.getQueryState(sibling)?.isInvalidated).toBe(false)
+      client.clear()
+    },
+  )
 
-    expect(invalidate).toHaveBeenCalledWith({
-      queryKey: queryKeys.zones.detail(
-        environmentId,
-        serverId,
-        'example.test.',
+  it('refreshes the open settings revision after an uncertain patch', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      Response.json({ detail: 'Outcome uncertain' }, { status: 502 }),
+    )
+    const client = new QueryClient()
+    const environmentId = 'environment'
+    const serverId = 'server'
+    const zoneId = 'example.test.'
+    const key = [
+      ...queryKeys.zones.settings(environmentId, serverId, zoneId),
+      { scope: 'access', inventory: 'updated' },
+    ]
+    client.setQueryData(key, {})
+    const { result } = renderHook(() => usePatchZoneSettings(), {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
       ),
     })
-    expect(invalidate).toHaveBeenCalledWith({
-      queryKey: queryKeys.zones.all(environmentId, serverId),
-      exact: true,
+    await act(async () => {
+      await expect(
+        result.current.mutateAsync({
+          environmentId,
+          serverId,
+          zoneId,
+          data: { set: {}, reset: ['soa_edit_api'] },
+        }),
+      ).rejects.toMatchObject({ status: 502 })
     })
-    expect(invalidate).toHaveBeenCalledWith({
-      queryKey: queryKeys.audit.all(environmentId),
-    })
-    queryClient.clear()
+    expect(client.getQueryState(key)?.isInvalidated).toBe(true)
+    client.clear()
   })
 
   it('retains and refreshes selected detail when deletion fails', async () => {

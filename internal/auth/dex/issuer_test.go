@@ -16,23 +16,18 @@ import (
 	"github.com/izenadns/izena/internal/secrets"
 )
 
-type memoryLocker struct {
-	cleanup func(context.Context, time.Time) error
-}
+type memoryLocker struct{}
 
 func (memoryLocker) Lock(ctx context.Context, fn func(context.Context) error) error {
 	return fn(ctx)
 }
 
-func (memoryLocker) UserByID(context.Context, uuid.UUID) (db.UserRecord, error) {
-	return db.UserRecord{Status: "active", IdentityProvider: "local"}, nil
+func (memoryLocker) LockSessionActivity(_ context.Context, _ string, renew func() error) error {
+	return renew()
 }
 
-func (s memoryLocker) CleanupAuthenticationMetadata(ctx context.Context, now time.Time) error {
-	if s.cleanup == nil {
-		return nil
-	}
-	return s.cleanup(ctx, now)
+func (memoryLocker) UserByID(context.Context, uuid.UUID) (db.UserRecord, error) {
+	return db.UserRecord{Status: "active", IdentityProvider: "local"}, nil
 }
 
 func newMemoryIssuer(t *testing.T) *Runtime {

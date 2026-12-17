@@ -94,6 +94,7 @@ func (h apiHandler) DeleteServer(ctx context.Context, request api.DeleteServerRe
 
 func serverResponse(value server.Server) api.Server {
 	result := api.Server{
+		InventoryRevision: optionalStringPointer(value.InventoryRevision), ScopeRevision: optionalStringPointer(value.ScopeRevision),
 		Id: openapi_types.UUID(value.ID), EnvironmentId: openapi_types.UUID(value.EnvironmentID), Name: value.Name,
 		Provider: value.Provider, ProviderName: value.ProviderName, ConfiguredFields: value.ConfiguredFields,
 		Settings: value.Settings, CredentialConfigured: value.CredentialConfigured,
@@ -141,7 +142,7 @@ func createServerError(err error) error {
 	case errors.Is(err, authz.ErrNotFound), errors.Is(err, db.ErrEnvironmentNotFound):
 		return problemError(404, "environment_not_found", "Environment not found")
 	default:
-		return problemError(503, "server_service_unavailable", "Server service is temporarily unavailable")
+		return preserveSessionError(err, problemError(503, "server_service_unavailable", "Server service is temporarily unavailable"))
 	}
 }
 
@@ -185,7 +186,7 @@ func testServerError(err error) error {
 	case errors.Is(err, authz.ErrForbidden):
 		return problemError(403, "forbidden", "You are not allowed to test this server")
 	default:
-		return problemError(503, "server_service_unavailable", "Server service is temporarily unavailable")
+		return preserveSessionError(err, problemError(503, "server_service_unavailable", "Server service is temporarily unavailable"))
 	}
 }
 

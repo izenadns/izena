@@ -14,13 +14,10 @@ import (
 	"github.com/izenadns/izena/internal/db"
 )
 
-func TestCensusReadsEnvironmentBatchesAndAuditCounts(t *testing.T) {
+func TestCensusScopesDailyAuditCounts(t *testing.T) {
 	pool := startRepositoryPool(t, os.Getenv("IZENA_TEST_DATABASE_URL"))
 	ctx := context.WithoutCancel(t.Context())
 	first, second := uuid.New(), uuid.New()
-	if first.String() > second.String() {
-		first, second = second, first
-	}
 	createdAt := time.Now().UTC()
 	for _, id := range []uuid.UUID{first, second} {
 		if _, err := pool.CreateEnvironment(ctx, db.EnvironmentRecord{ID: id, Name: id.String(), CreatedAt: createdAt, UpdatedAt: createdAt}); err != nil {
@@ -28,57 +25,13 @@ func TestCensusReadsEnvironmentBatchesAndAuditCounts(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = pool.DeleteEnvironment(context.Background(), id) })
 	}
-	ordered := make([]uuid.UUID, 0, 2)
-	after := uuid.Nil
-	for {
-		page, err := pool.ListEnvironmentBatch(ctx, after, 128)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, environment := range page {
-			if environment.ID == first || environment.ID == second {
-				ordered = append(ordered, environment.ID)
-			}
-		}
-		if len(page) < 128 {
-			break
-		}
-		after = page[len(page)-1].ID
+	now, err := pool.DatabaseTime(ctx)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(ordered) != 2 {
-		t.Fatalf("environments = %v", ordered)
-	}
-	found := false
-	after = ordered[0]
-	for !found {
-		page, err := pool.ListEnvironmentBatch(ctx, after, 128)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, environment := range page {
-			if environment.ID == ordered[0] {
-				t.Fatal("batch included the cursor environment")
-			}
-			if environment.ID == ordered[1] {
-				found = true
-			}
-		}
-		if found || len(page) < 128 {
-			break
-		}
-		after = page[len(page)-1].ID
-	}
-	if !found {
-		t.Fatal("batch missed the later environment")
-	}
-	if _, err := pool.ListEnvironmentBatch(ctx, uuid.Nil, 0); err == nil {
-		t.Fatal("invalid batch limit was accepted")
-	}
-
-	baseDay := time.Date(2026, time.December, 7, 23, 55, 0, 0, time.UTC)
-	nextDay := time.Date(2026, time.December, 8, 0, 5, 0, 0, time.UTC)
-	preWindow := time.Date(2026, time.December, 6, 23, 59, 0, 0, time.UTC)
-	since := time.Date(2026, time.December, 7, 0, 0, 0, 0, time.UTC)
+	today := now.UTC().Truncate(24 * time.Hour)
+	baseDay, nextDay := today.Add(-5*time.Minute), today.Add(5*time.Minute)
+	preWindow := today.Add(-72 * time.Hour)
 	nonExistentEnv := uuid.New()
 	scopedServerID, scopedActorID := uuid.New(), uuid.New()
 	scopedZoneID := "scoped.example."
@@ -95,33 +48,35 @@ func TestCensusReadsEnvironmentBatchesAndAuditCounts(t *testing.T) {
 			Status: "succeeded", RequestID: uuid.NewString(), Details: json.RawMessage(`{}`),
 			CreatedAt: nextDay, CompletedAt: &nextDay,
 		},
-		// Connection health tests (server.test) must be excluded from CountDailyAuditEvents.
+		// Connection health tests (server.test) must be excluded from the daily census.
 		{
 			ID: uuid.New(), EnvironmentID: &first, ServerID: &scopedServerID,
 			ActorKind: "user", ActorID: &scopedActorID, Action: "server.test", ResourceType: "server",
 			Status: "succeeded", RequestID: uuid.NewString(), Details: json.RawMessage(`{}`),
 			CreatedAt: nextDay, CompletedAt: &nextDay,
 		},
-		// Pre-window (< since) events must be excluded from CountDailyAuditEvents.
+		// Pre-window (< since) events must be excluded from the daily census.
 		{
 			ID: uuid.New(), EnvironmentID: &first, ActorKind: "system", Action: "zone.delete", ResourceType: "zone",
 			Status: "succeeded", RequestID: uuid.NewString(), Details: json.RawMessage(`{}`),
 			CreatedAt: preWindow, CompletedAt: &preWindow,
 		},
-		// Global (nil environment) events must be excluded from CountDailyAuditEvents.
+		// Global (nil environment) events must be excluded from the daily census.
 		{
 			ID: uuid.New(), EnvironmentID: nil, ActorKind: "system", Action: "user.create", ResourceType: "user",
 			Status: "succeeded", RequestID: uuid.NewString(), Details: json.RawMessage(`{}`),
 			CreatedAt: nextDay, CompletedAt: &nextDay,
 		},
-		// Unverified/deleted environment IDs must be excluded from CountDailyAuditEvents.
+		// Unverified/deleted environment IDs must be excluded from the daily census.
 		{
 			ID: uuid.New(), EnvironmentID: &nonExistentEnv, ActorKind: "user", ActorID: &scopedActorID, Action: "environment.update", ResourceType: "environment",
 			Status: "failed", RequestID: uuid.NewString(), Details: json.RawMessage(`{}`),
 			CreatedAt: nextDay, CompletedAt: &nextDay,
 		},
 	}
-	for _, ev := range seedEvents {
+	other := seedEvents[0]
+	other.ID, other.EnvironmentID, other.RequestID = uuid.New(), &second, uuid.NewString()
+	for _, ev := range append(seedEvents, other) {
 		if _, err := pool.CreateAuditEvent(ctx, ev); err != nil {
 			t.Fatal(err)
 		}
@@ -140,51 +95,33 @@ func TestCensusReadsEnvironmentBatchesAndAuditCounts(t *testing.T) {
 		t.Fatalf("audit counts = %+v", counts)
 	}
 
-	dailyCounts, err := pool.CountDailyAuditEvents(ctx, since)
+	if missing, err := pool.ReadCensus(ctx, nonExistentEnv, nil, 3); err != nil || len(missing.Days) != 0 {
+		t.Fatalf("deleted environment returned %d days: %v", len(missing.Days), err)
+	}
+	view, err := pool.ReadCensus(ctx, first, nil, 3)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var dec7Total, dec8Total, scopedMatched int64
-	for _, item := range dailyCounts {
-		if item.EnvironmentID != nil && *item.EnvironmentID == nonExistentEnv {
-			t.Fatalf("CountDailyAuditEvents included non-live environment row: %+v", item)
+	byDay := map[string]int64{}
+	var scoped int64
+	for _, item := range view.Days {
+		if item.EnvironmentID == nil || *item.EnvironmentID != first {
+			t.Fatalf("unexpected environment: %+v", item)
 		}
-		if item.EnvironmentID == nil {
-			t.Fatalf("CountDailyAuditEvents included nil environment row: %+v", item)
-		}
-		if *item.EnvironmentID == first {
-			switch item.Day {
-			case "2026-12-07":
-				dec7Total += item.Count
-			case "2026-12-08":
-				dec8Total += item.Count
-				if item.ServerID != nil && *item.ServerID == scopedServerID && item.ZoneID != nil && *item.ZoneID == scopedZoneID {
-					scopedMatched += item.Count
-				}
-			default:
-				t.Fatalf("CountDailyAuditEvents returned out-of-window day %q: %+v", item.Day, item)
-			}
+		byDay[item.Day] += item.Count
+		if item.ServerID != nil && *item.ServerID == scopedServerID && item.ZoneID != nil && *item.ZoneID == scopedZoneID {
+			scoped += item.Count
 		}
 	}
-	if dec7Total != 1 || dec8Total != 1 || scopedMatched != 1 {
-		t.Fatalf("daily audit counts = %+v, want 1 on 2026-12-07, 1 on 2026-12-08 (excluding server.test), and 1 scoped", dailyCounts)
+	if len(byDay) != 2 || byDay[baseDay.Format(time.DateOnly)] != 1 || byDay[nextDay.Format(time.DateOnly)] != 1 || scoped != 1 {
+		t.Fatalf("daily counts %v, scoped %d, want one event each on %s and %s and one scoped", byDay, scoped, baseDay, nextDay)
 	}
 }
 
 func TestScopedAuditQueriesScalePastSQLiteExpressionDepthLimit(t *testing.T) {
 	pool := startRepositoryPool(t, os.Getenv("IZENA_TEST_DATABASE_URL"))
 	ctx := t.Context()
-	created := time.Now().UTC()
-	env, err := pool.CreateEnvironment(ctx, db.EnvironmentRecord{ID: uuid.New(), Name: uuid.NewString(), CreatedAt: created, UpdatedAt: created})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = pool.DeleteEnvironment(context.WithoutCancel(ctx), env.ID) })
-	row, err := pool.CreateServer(ctx, db.ServerRecord{ID: uuid.New(), EnvironmentID: env.ID, Name: "audit", ProviderID: "audit-scale", TargetKey: uuid.NewString(), CreatedAt: created, UpdatedAt: created, ConfigurationUpdatedAt: created})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = pool.DeleteServer(context.WithoutCancel(ctx), env.ID, row.ID) })
+	row := registerForWork(t, pool, "audit-scale", uuid.NewString())
 	envID, targetServerID, actorID := row.EnvironmentID, row.ID, uuid.New()
 	now := time.Now().UTC()
 	targetZone := "zone-1199.example."
