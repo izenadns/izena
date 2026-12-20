@@ -36,7 +36,7 @@ help: ## Show the canonical repository commands.
 
 bootstrap: ## Check toolchains and install locked frontend dependencies.
 	@go_version="$$(go env GOVERSION)"; \
-	test "$$go_version" = go1.27.4 || { echo "Go 1.27.4 is required (found $$go_version)" >&2; exit 1; }
+	test "$$go_version" = go1.27.5 || { echo "Go 1.27.5 is required (found $$go_version)" >&2; exit 1; }
 	@node -e 'const expected = require("./web/package.json").engines.node; if (process.versions.node !== expected) { console.error(`Node.js ${expected} is required (found ${process.versions.node})`); process.exit(1) }'
 	@pnpm_version="$$(pnpm --version)"; test "$$pnpm_version" = 12.18.0 || { echo "pnpm 12.18.0 is required (found $$pnpm_version)" >&2; exit 1; }
 	@pnpm --dir web install --frozen-lockfile

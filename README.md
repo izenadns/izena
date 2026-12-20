@@ -183,7 +183,7 @@ and environment name. Counts refresh every five minutes. Check
 
 ## Develop
 
-Toolchains: Go 1.27.4, Node.js 26.13.1, pnpm 12.18.0, and Python 3.10+.
+Toolchains: Go 1.27.5, Node.js 26.13.1, pnpm 12.18.0, and Python 3.10+.
 
 ```sh
 make bootstrap

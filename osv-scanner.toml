@@ -11,7 +11,3 @@ reason = "False positive: Dex includes the SAML fixes since v2.27.0; Go cannot m
 [[IgnoredVulns]]
 id = "GHSA-vh7g-p26c-j2cw"
 reason = "False positive: Dex includes the authorization-code fix since v2.35.0; Go cannot map its release versions."
-
-[[IgnoredVulns]]
-id = "GO-2026-6911"
-reason = "Process Compose imports mcp-go/server, not the affected mcp-go/client/transport package."
