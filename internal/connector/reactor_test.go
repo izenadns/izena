@@ -24,6 +24,7 @@ import (
 func TestReactorUsesBoundHostTransport(t *testing.T) {
 	key := randomFixtureKey(t)
 	var requests atomic.Int32
+	var deletes, transfers atomic.Int32
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
 		if r.Header.Get("Authorization") != "Bearer "+key {
@@ -46,12 +47,28 @@ func TestReactorUsesBoundHostTransport(t *testing.T) {
 				t.Error("zone settings patch sent an unexpected input")
 			}
 			_, _ = fmt.Fprint(w, `{}`)
-		case "POST /dns/create_record":
+		case "POST /dns/create_record/zone":
 			var body connector.IndividualRecordInput
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Options["pinned"].Boolean == nil || *body.Options["pinned"].Boolean {
 				t.Error("record creation lost the explicit false option")
 			}
 			_, _ = fmt.Fprint(w, `{"Value":{"ID":"record","Options":{"pinned":{"Boolean":false}}}}`)
+		case "GET /dns/list_records_page/zone":
+			_, _ = fmt.Fprint(w, `{"Value":{"Items":[{"ID":"record"}]}}`)
+		case "GET /dns/get_record/zone/record":
+			_, _ = fmt.Fprint(w, `{"Value":{"ID":"record"}}`)
+		case "PATCH /dns/update_record/zone/record":
+			var body connector.IndividualRecordInput
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Content != "192.0.2.3" {
+				t.Error("record update lost its content")
+			}
+			_, _ = fmt.Fprint(w, `{"Value":{"ID":"record","Content":"192.0.2.3"}}`)
+		case "DELETE /dns/delete_record/zone/record":
+			deletes.Add(1)
+			_, _ = fmt.Fprint(w, `{}`)
+		case "POST /dns/axfr_zone/zone":
+			transfers.Add(1)
+			_, _ = fmt.Fprint(w, `{}`)
 		default:
 			t.Errorf("unexpected host request %s %s", r.Method, r.URL.Path)
 			http.NotFound(w, r)
@@ -113,8 +130,28 @@ func TestReactorUsesBoundHostTransport(t *testing.T) {
 	if value := record.Options["pinned"].Boolean; err != nil || record.ID != "record" || value == nil || *value {
 		t.Fatalf("CreateRecord() = %+v, %v", record, err)
 	}
-	if requests.Load() != 6 {
-		t.Fatalf("host sent %d HTTP requests, want 6", requests.Load())
+	records, err := recordClient.ListRecords(t.Context(), zoneID)
+	if err != nil || len(records) != 1 || records[0].ID != record.ID {
+		t.Fatalf("ListRecords() = %+v, %v", records, err)
+	}
+	if got, err := recordClient.GetRecord(t.Context(), zoneID, record.ID); err != nil || got.ID != record.ID {
+		t.Fatalf("GetRecord() = %+v, %v", got, err)
+	}
+	updated, err := recordClient.UpdateRecord(t.Context(), zoneID, record.ID, connector.IndividualRecordInput{Content: "192.0.2.3"})
+	if err != nil || updated.ID != record.ID || updated.Content != "192.0.2.3" {
+		t.Fatalf("UpdateRecord() = %+v, %v", updated, err)
+	}
+	if err := recordClient.DeleteRecord(t.Context(), zoneID, record.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.AxfrZone(t.Context(), zoneID); err != nil {
+		t.Fatal(err)
+	}
+	if deletes.Load() != 1 || transfers.Load() != 1 {
+		t.Fatalf("got %d record deletions and %d transfers, want one each", deletes.Load(), transfers.Load())
+	}
+	if requests.Load() != 11 {
+		t.Fatalf("host sent %d HTTP requests, want 11", requests.Load())
 	}
 }
 

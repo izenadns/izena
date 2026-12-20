@@ -5,12 +5,12 @@ package db_test
 import (
 	"context"
 	"errors"
-	"os"
 	"testing"
 	"time"
 
 	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/db/connection"
+	"github.com/izenadns/izena/internal/dbtest"
 	"github.com/izenadns/izena/internal/locking"
 )
 
@@ -108,16 +108,15 @@ func TestLockContract(t *testing.T) {
 }
 
 func TestDNSTargetLocks(t *testing.T) {
-	url := os.Getenv("IZENA_TEST_DATABASE_URL")
-	p := startRepositoryPool(t, url)
+	url, engine := db.TestDatabase(t)
+	p := dbtest.Open(t, url, 4)
 	first := registerForWork(t, p, "test", "one")
 	other := registerForWork(t, p, "test", "two")
 	alias := registerForWork(t, p, "test", "one")
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	nop := func(context.Context) error { return nil }
-	location, _ := connection.ParseURL(url)
-	if location.Engine == connection.SQLite {
+	if engine == connection.SQLite {
 		err := p.LockDNS(ctx, first.ID, false, func(context.Context) error {
 			wait, stop := context.WithTimeout(ctx, 80*time.Millisecond)
 			defer stop()
@@ -128,7 +127,7 @@ func TestDNSTargetLocks(t *testing.T) {
 		}
 		return
 	}
-	peer := startRepositoryPool(t, url)
+	peer := dbtest.Open(t, url, 4)
 	if err := p.LockDNS(ctx, first.ID, false, func(held context.Context) error {
 		if !locking.MutationLockHeld(held) {
 			t.Fatal("no mutation slot reserved")

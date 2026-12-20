@@ -95,13 +95,13 @@ func testZoneGrantValidationConcurrentChange(t *testing.T, separateTarget, revok
 	}
 
 	environmentBody := fmt.Sprintf(`{"name":%q}`, t.Name())
-	environment := decodeSQLiteResponse[api.Environment](t, expect(app.do(http.MethodPost, "/api/v1/environments", environmentBody), http.StatusCreated))
+	environment := decodeResponse[api.Environment](t, expect(app.do(http.MethodPost, "/api/v1/environments", environmentBody), http.StatusCreated))
 	environmentPath := "/api/v1/environments/" + environment.Id.String()
 	grantPath := environmentPath + "/grants"
 	register := func(name, endpoint string) api.Server {
 		t.Helper()
 		body := fmt.Sprintf(`{"name":%q,"connection":{"provider":"fixture","settings":{"endpoint":%q}}}`, name, endpoint)
-		return decodeSQLiteResponse[api.Server](t, expect(app.do(http.MethodPost, environmentPath+"/servers", body), http.StatusCreated))
+		return decodeResponse[api.Server](t, expect(app.do(http.MethodPost, environmentPath+"/servers", body), http.StatusCreated))
 	}
 	grantConnection := register("Grant connection", upstream.URL)
 	grantBody := fmt.Sprintf(`{"principal_kind":"user","principal_id":%q,"role":"viewer","scope":"selected_zones","zone_targets":[{"server_id":%q,"zone_id":%q}]}`, app.member.ID, grantConnection.Id, zoneID)

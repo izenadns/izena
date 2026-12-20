@@ -110,16 +110,22 @@ def register_session(pid, directory):
         previous = json.loads(path.read_text())
         if previous["pid"] != pid and process_exists(previous["pid"]):
             raise RuntimeError("A dev session is already registered on this web port")
-    names = [
-        "PUBLIC_URL", "BOOTSTRAP_SERVICE_ACCOUNT_SECRET_FILE",
-    ]
     providers = parse_provider_selection(os.environ.get("DNS_PROVIDERS", ""))
+    config = {
+        "dns_providers": providers,
+        "pid": pid,
+        "directory": str(Path(directory).resolve()),
+        "public_url": os.environ["IZENA_PUBLIC_URL"],
+        "bootstrap_service_account_secret_file": os.environ["IZENA_BOOTSTRAP_SERVICE_ACCOUNT_SECRET_FILE"],
+        "local_login": os.environ["IZENA_DEV_LOCAL_LOGIN"] == "true",
+        "identity_fixtures": int(os.environ["IZENA_OIDC_HOST_PORT"]) > 0,
+        "password_min_length": int(os.environ.get("IZENA_PASSWORD_MIN_LENGTH", "12")),
+        "password_max_length": int(os.environ.get("IZENA_PASSWORD_MAX_LENGTH", "72")),
+    }
     if "powerdns" in providers:
-        names += ["PDNS_URL", "PDNS_PRIMARY_URL", "PDNS_SECONDARY_URL", "PDNS_PRIMARY_IP", "PDNS_API_KEY"]
-    config = {name.lower(): os.environ["IZENA_" + name] for name in names}
-    config.update(pid=pid, directory=str(Path(directory).resolve()), dns_providers=providers,
-                  password_min_length=int(os.environ.get("IZENA_PASSWORD_MIN_LENGTH", "12")),
-                  password_max_length=int(os.environ.get("IZENA_PASSWORD_MAX_LENGTH", "72")))
+        names = ["PDNS_URL", "PDNS_PEER_URL", "PDNS_PRIMARY_URL", "PDNS_SECONDARY_URL",
+                 "PDNS_EDGE_URL", "PDNS_PRIMARY_IP", "PDNS_SECONDARY_IP", "PDNS_API_KEY"]
+        config.update({name.lower(): os.environ["IZENA_" + name] for name in names})
     write_private(path, json.dumps(config) + "\n")
 
 
@@ -185,8 +191,8 @@ class Client:
         self.password_max_length = config["password_max_length"]
         self.opener = urllib.request.build_opener(NoRedirects(), urllib.request.ProxyHandler({}))
 
-    def request(self, path, method="GET", body=None, token=None):
-        url = urllib.parse.urljoin(self.origin, path)
+    def api(self, path, method="GET", body=None, token=None):
+        url = urllib.parse.urljoin(self.origin, "/api/v1" + path)
         target, origin = urllib.parse.urlsplit(url), urllib.parse.urlsplit(self.origin)
         if (target.scheme, target.netloc) != (origin.scheme, origin.netloc):
             raise RuntimeError("Unexpected demo API destination")
@@ -200,12 +206,9 @@ class Client:
         request = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
             with self.opener.open(request, timeout=30) as response:
-                return response.read()
+                payload = response.read()
         except urllib.error.HTTPError as error:
-            raise APIError(method, path, error.code) from None
-
-    def api(self, path, method="GET", body=None, token=None):
-        payload = self.request("/api/v1" + path, method, body, token)
+            raise APIError(method, target.path, error.code) from None
         return json.loads(payload) if payload else None
 
     def page(self, path):
@@ -262,8 +265,16 @@ class Demo:
         for name in ["Production", "Staging", "Sandbox"]:
             if name not in self.environments:
                 self.environments[name] = api("/environments", "POST", {"name": name})
+        # Only the disposable connectors use these demo identities and group claims.
+        directory_providers = set()
+        if self.config["identity_fixtures"]:
+            directory_providers.update(api("/groups?limit=1").get("directory_providers", []))
+        providers = directory_providers | ({"local"} if self.config["local_login"] else set())
         existing = self.catalog("/users", "email")
+        users = {}
         for name, email, provider in USERS:
+            if provider not in providers:
+                continue
             if email not in existing:
                 body = {"display_name": name, "email": email, "identity_provider": provider}
                 if provider == "local":
@@ -271,30 +282,29 @@ class Demo:
                 existing[email] = api("/users", "POST", body)
             if existing[email]["identity_provider"] != provider:
                 raise RuntimeError(f"Existing demo identity uses another provider: {email}")
-            self.users[email.split("@")[0]] = existing[email]
-        elliot = self.users["elliot.reed"]
-        if elliot["status"] != "disabled":
+            users[email.split("@")[0]] = existing[email]
+        elliot = users.get("elliot.reed")
+        if elliot and elliot["status"] != "disabled":
             api(f"/users/{elliot['id']}/disable", "POST")
-        self.groups = self.catalog("/groups", "name")
+        groups = self.catalog("/groups", "name")
         for name, description, members in GROUPS:
-            if name not in self.groups:
-                self.groups[name] = api("/groups", "POST", {
+            if name not in groups:
+                groups[name] = api("/groups", "POST", {
                     "name": name,
                     "description": description,
                 })
-            group = self.groups[name]
-            desired = set(group["member_ids"]) | {self.users[m]["id"] for m in members}
+            group = groups[name]
+            desired = set(group["member_ids"]) | {users[m]["id"] for m in members if m in users}
             if desired != set(group["member_ids"]):
                 api(f"/groups/{group['id']}/members", "PUT", {"user_ids": sorted(desired)})
         mapped_sources = {
             (source["provider"], source["group"])
-            for group in self.groups.values()
+            for group in groups.values()
             if (source := group.get("directory_source"))
         }
-        directory_providers = set(api("/groups?limit=1").get("directory_providers", []))
         for name, provider, group_value in DIRECTORY_GROUPS:
             if provider in directory_providers and (provider, group_value) not in mapped_sources:
-                self.groups[name] = api("/groups", "POST", {
+                groups[name] = api("/groups", "POST", {
                     "name": name,
                     "directory_source": {"provider": provider, "group": group_value},
                 })
@@ -305,10 +315,12 @@ class Demo:
                     "name": name, "description": description,
                 })
                 self.new_accounts.add(name)
-        elowen = self.users["elowen.pike"]["id"]
-        if not any(a["principal_kind"] == "user" and a["principal_id"] == elowen
-                   for a in api("/system/administrators")):
-            api(f"/system/administrators/user/{elowen}", "PUT")
+        elowen = users.get("elowen.pike")
+        if elowen and not any(a["principal_kind"] == "user" and a["principal_id"] == elowen["id"]
+                              for a in api("/system/administrators")):
+            api(f"/system/administrators/user/{elowen['id']}", "PUT")
+        self.users = users
+        self.groups = groups
         print("Environments, users, groups and service accounts ready.")
 
     def connections(self):
@@ -628,6 +640,8 @@ class Demo:
             for kind, name, role, targets in entries:
                 if any(server not in self.servers for server, _ in targets):
                     continue
+                if kind == "user" and name not in self.users:
+                    continue
                 principal = directories[kind][name]["id"]
                 if (kind, principal, role) not in existing:
                     body = {"principal_kind": kind, "principal_id": principal,
@@ -661,12 +675,12 @@ class Demo:
         }
         for name, specifications in token_specs.items():
             account = self.accounts[name]
+            if account["status"] == "disabled":
+                continue
             path = f"/service-accounts/{account['id']}/tokens"
             existing = {t["name"]: t for t in api(path)}
             for label, disabled in specifications:
                 if label in existing:
-                    continue
-                if account["status"] == "disabled":
                     continue
                 if "powerdns" not in self.config["dns_providers"] and label in {
                     "Demo production publisher", "Demo staging deployment",

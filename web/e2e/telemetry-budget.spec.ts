@@ -88,7 +88,7 @@ async function telemetryFixture(page: Page, zoneCount: number, total = 1) {
             {
               id: serverId,
               name: 'Primary',
-              provider: 'powerdns-authoritative',
+              provider: 'fixture-dns',
               test_status: 'passed',
               test_code: 'ok',
               zones_read: true,
@@ -102,7 +102,7 @@ async function telemetryFixture(page: Page, zoneCount: number, total = 1) {
             complete: true,
             dnssec: { signed, unsigned, unknown },
             by_provider: zones.length
-              ? [{ key: 'powerdns-authoritative', count: zones.length }]
+              ? [{ key: 'fixture-dns', count: zones.length }]
               : [],
             by_kind: zones.length
               ? [{ key: 'native', count: zones.length }]
@@ -133,8 +133,8 @@ async function telemetryFixture(page: Page, zoneCount: number, total = 1) {
               id: serverId,
               environment_id: environmentId,
               name: 'Primary',
-              provider: 'powerdns-authoritative',
-              provider_name: 'PowerDNS Authoritative',
+              provider: 'fixture-dns',
+              provider_name: 'Fixture DNS',
               settings: {
                 base_url: 'https://dns.example.test',
                 server_id: 'localhost',
@@ -163,8 +163,8 @@ async function telemetryFixture(page: Page, zoneCount: number, total = 1) {
           role: 'owner',
           id: serverId,
           name: 'Primary',
-          provider: 'powerdns-authoritative',
-          provider_name: 'PowerDNS Authoritative',
+          provider: 'fixture-dns',
+          provider_name: 'Fixture DNS',
           settings: {
             base_url: 'https://dns.example.test',
             server_id: 'localhost',
@@ -342,7 +342,7 @@ test('overview reads census without live server fan-out and keeps incomplete tot
         servers: Array.from({ length: 1000 }, (_, index) => ({
           id: `22222222-2222-4222-8222-${String(index).padStart(12, '0')}`,
           name: `Server ${index}`,
-          provider: 'powerdns-authoritative',
+          provider: 'fixture-dns',
           test_status: index === 999 ? 'failed' : 'passed',
           test_code: index === 999 ? 'timeout' : 'ok',
           zones_read: index !== 999,
@@ -354,7 +354,7 @@ test('overview reads census without live server fan-out and keeps incomplete tot
         zones: {
           complete: false,
           dnssec: { signed: 5000, unsigned: 4990, unknown: 0 },
-          by_provider: [{ key: 'powerdns-authoritative', count: 9990 }],
+          by_provider: [{ key: 'fixture-dns', count: 9990 }],
           by_kind: [{ key: 'native', count: 9990 }],
         },
         records: {
@@ -414,7 +414,7 @@ test('unknown signing metadata remains unknown rather than unsigned or zero cove
           {
             id: serverId,
             name: 'Primary',
-            provider: 'powerdns-authoritative',
+            provider: 'fixture-dns',
             test_status: 'passed',
             test_code: 'ok',
             zones_read: true,
@@ -427,7 +427,7 @@ test('unknown signing metadata remains unknown rather than unsigned or zero cove
         zones: {
           complete: true,
           dnssec: { signed: 0, unsigned: 0, unknown: 1 },
-          by_provider: [{ key: 'powerdns-authoritative', count: 1 }],
+          by_provider: [{ key: 'fixture-dns', count: 1 }],
           by_kind: [{ key: 'native', count: 1 }],
         },
         records: {
@@ -520,8 +520,8 @@ test('explicit connection recheck restores failed workbench visibility without w
     id: serverId,
     environment_id: environmentId,
     name: 'Primary DNS',
-    provider: 'powerdns-authoritative',
-    provider_name: 'PowerDNS Authoritative',
+    provider: 'fixture-dns',
+    provider_name: 'Fixture DNS',
     settings: { base_url: 'https://dns.example.test', server_id: 'localhost' },
     credential_configured: true,
     configured_fields: ['base_url', 'server_id', 'api_key'],
@@ -553,7 +553,7 @@ test('explicit connection recheck restores failed workbench visibility without w
         json: {
           status: 'passed',
           code: 'ok',
-          detail: 'PowerDNS answered.',
+          detail: 'Provider answered.',
           daemon_type: 'authoritative',
           version: '5.0.0',
         },
@@ -604,7 +604,7 @@ test('overview distinguishes pending inventory from an empty or unavailable conn
           {
             id: serverId,
             name: 'Primary',
-            provider: 'powerdns-authoritative',
+            provider: 'fixture-dns',
             test_status: 'passed',
             inventory_state: 'pending',
             zones_read: false,

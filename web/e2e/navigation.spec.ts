@@ -243,8 +243,8 @@ test('switches environment context from an opaque zone deep link and remembers t
     id: serverId,
     environment_id: environmentId,
     name: 'Primary DNS',
-    provider: 'powerdns-authoritative',
-    provider_name: 'PowerDNS Authoritative',
+    provider: 'fixture-dns',
+    provider_name: 'Fixture DNS',
     settings: {
       base_url: 'https://dns.example.test',
       server_id: 'localhost',

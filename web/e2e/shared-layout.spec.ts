@@ -26,8 +26,8 @@ async function layoutFixture(
     id: serverId,
     environment_id: environmentId,
     name: 'Primary',
-    provider: 'powerdns-authoritative',
-    provider_name: 'PowerDNS Authoritative',
+    provider: 'fixture-dns',
+    provider_name: 'Fixture DNS',
     settings: { base_url: 'https://dns.example.test', server_id: 'localhost' },
     credential_configured: true,
     configured_fields: ['base_url', 'server_id', 'api_key'],
@@ -104,7 +104,7 @@ async function layoutFixture(
                   {
                     id: serverId,
                     name: 'Primary',
-                    provider: 'powerdns-authoritative',
+                    provider: 'fixture-dns',
                     test_status: 'passed',
                     test_code: 'ok',
                     zones_read: true,
@@ -118,7 +118,7 @@ async function layoutFixture(
                   complete: true,
                   dnssec: { signed: 0, unsigned: zones.length, unknown: 0 },
                   by_provider: zones.length
-                    ? [{ key: 'powerdns-authoritative', count: zones.length }]
+                    ? [{ key: 'fixture-dns', count: zones.length }]
                     : [],
                   by_kind: [{ key: 'native', count: zones.length }],
                 },

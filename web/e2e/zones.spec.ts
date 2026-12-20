@@ -3,7 +3,7 @@ import { expect, test } from '@playwright/test'
 import {
   environmentId,
   mockApplicationReads,
-  mockPowerDNSReads,
+  mockDNSReads,
   session,
 } from './helpers/application'
 import { mockEnvironmentCatalog } from './helpers/environment-catalog'
@@ -12,8 +12,8 @@ import { openZoneActions } from './helpers/zone-actions'
 test.use({ trace: 'off', screenshot: 'off', video: 'off' })
 test.beforeEach(async ({ page }) => mockApplicationReads(page))
 
-test.describe('PowerDNS zone administration', () => {
-  test.beforeEach(async ({ page }) => mockPowerDNSReads(page))
+test.describe('Zone administration', () => {
+  test.beforeEach(async ({ page }) => mockDNSReads(page))
   test('replaces and deletes complete rrsets without record-level writes', async ({
     page,
   }) => {
@@ -60,8 +60,8 @@ test.describe('PowerDNS zone administration', () => {
             id: serverId,
             environment_id: environmentId,
             name: 'Primary DNS',
-            provider: 'powerdns-authoritative',
-            provider_name: 'PowerDNS Authoritative',
+            provider: 'fixture-dns',
+            provider_name: 'Fixture DNS',
             settings: {
               base_url: 'https://dns.example.test',
               server_id: 'localhost',
@@ -177,8 +177,8 @@ test.describe('PowerDNS zone administration', () => {
             id: serverId,
             environment_id: environmentId,
             name: 'Primary DNS',
-            provider: 'powerdns-authoritative',
-            provider_name: 'PowerDNS Authoritative',
+            provider: 'fixture-dns',
+            provider_name: 'Fixture DNS',
             settings: {
               base_url: 'https://dns.example.test',
               server_id: 'localhost',
@@ -276,8 +276,8 @@ test.describe('PowerDNS zone administration', () => {
                 id: serverId,
                 environment_id: environmentId,
                 name: 'Primary DNS',
-                provider: 'powerdns-authoritative',
-                provider_name: 'PowerDNS Authoritative',
+                provider: 'fixture-dns',
+                provider_name: 'Fixture DNS',
                 settings: {
                   base_url: 'https://dns.example.test',
                   server_id: 'localhost',
@@ -306,8 +306,8 @@ test.describe('PowerDNS zone administration', () => {
             id: serverId,
             environment_id: environmentId,
             name: 'Primary DNS',
-            provider: 'powerdns-authoritative',
-            provider_name: 'PowerDNS Authoritative',
+            provider: 'fixture-dns',
+            provider_name: 'Fixture DNS',
             settings: {
               base_url: 'https://dns.example.test',
               server_id: 'localhost',

@@ -3,7 +3,7 @@ import { expect, test } from '@playwright/test'
 import {
   environmentId,
   mockApplicationReads,
-  mockPowerDNSReads,
+  mockDNSReads,
   problem,
   session,
 } from './helpers/application'
@@ -13,8 +13,8 @@ import { openZoneActions } from './helpers/zone-actions'
 test.use({ trace: 'off', screenshot: 'off', video: 'off' })
 test.beforeEach(async ({ page }) => mockApplicationReads(page))
 
-test.describe('PowerDNS zone operations and audit', () => {
-  test.beforeEach(async ({ page }) => mockPowerDNSReads(page))
+test.describe('Zone operations and audit', () => {
+  test.beforeEach(async ({ page }) => mockDNSReads(page))
   test('shows the actions supported by each zone kind and scopes audit', async ({
     page,
   }) => {
@@ -51,8 +51,8 @@ test.describe('PowerDNS zone operations and audit', () => {
                 id: serverId,
                 environment_id: environmentId,
                 name: 'Primary DNS',
-                provider: 'powerdns-authoritative',
-                provider_name: 'PowerDNS Authoritative',
+                provider: 'fixture-dns',
+                provider_name: 'Fixture DNS',
                 settings: {
                   base_url: 'https://dns.example.test',
                   server_id: 'localhost',
@@ -72,8 +72,8 @@ test.describe('PowerDNS zone operations and audit', () => {
                 id: otherServerId,
                 environment_id: environmentId,
                 name: 'Secondary DNS',
-                provider: 'powerdns-authoritative',
-                provider_name: 'PowerDNS Authoritative',
+                provider: 'fixture-dns',
+                provider_name: 'Fixture DNS',
                 settings: {
                   base_url: 'https://secondary.example.test',
                   server_id: 'secondary',
@@ -132,8 +132,8 @@ test.describe('PowerDNS zone operations and audit', () => {
             id: serverId,
             environment_id: environmentId,
             name: 'Primary DNS',
-            provider: 'powerdns-authoritative',
-            provider_name: 'PowerDNS Authoritative',
+            provider: 'fixture-dns',
+            provider_name: 'Fixture DNS',
             settings: {
               base_url: 'https://dns.example.test',
               server_id: 'localhost',
@@ -198,7 +198,7 @@ test.describe('PowerDNS zone operations and audit', () => {
           contentType: 'application/problem+json',
           body: JSON.stringify({
             ...problem(503),
-            detail: 'PowerDNS unavailable.',
+            detail: 'Provider unavailable.',
             code: 'dependency_unavailable',
           }),
         })
@@ -276,13 +276,12 @@ test.describe('PowerDNS zone operations and audit', () => {
       page.getByRole('heading', { name: 'Send NOTIFY?' }),
     ).toBeVisible()
     await expect(
-      page.getByRole('dialog').getByText(/PowerDNS unavailable/),
+      page.getByRole('dialog').getByText(/Provider unavailable/),
     ).toBeVisible()
     await expect(
-      page.getByRole('heading', {
-        name: 'PowerDNS request failed',
-        includeHidden: true,
-      }),
+      page
+        .getByRole('status', { includeHidden: true })
+        .filter({ hasText: 'DNS request failed' }),
     ).toHaveCount(0)
 
     zoneKind = 'secondary'

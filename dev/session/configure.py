@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import textwrap
@@ -33,6 +34,8 @@ def configured_database():
         raise ValueError("DB_ENGINE must be postgresql or sqlite")
     if url_engine and engine != url_engine:
         raise ValueError("DB_ENGINE and IZENA_DATABASE_URL select different backends")
+    if url_engine and not os.environ.get("IZENA_ENCRYPTION_KEY_FILE"):
+        raise ValueError("Set IZENA_ENCRYPTION_KEY_FILE to the persistent key for the supplied database")
     return engine
 
 
@@ -51,20 +54,54 @@ def check_replica_ports(count, database, providers, telemetry):
     disabled = os.environ.get("OTEL_SDK_DISABLED", "").strip().lower() == "true"
     if count > 1 and telemetry != "lgtm" and not disabled and any(m.strip() == "prometheus" for m in metrics):
         raise ValueError("Multiple REPLICAS cannot share a Prometheus listener. Use TELEMETRY=lgtm or remove prometheus from OTEL_METRICS_EXPORTER.")
-    first = int(os.environ.get("IZENA_HTTP_PORT", "8080"))
-    if first + count - 1 > 65535:
-        raise ValueError("REPLICAS would exceed the last available API port")
-    ports = {"WEB_PORT": 5173, "OIDC_HOST_PORT": 26001, "LDAP_HOST_PORT": 27001}
-    if database == "postgresql" and not os.environ.get("IZENA_DATABASE_URL"):
-        ports["POSTGRES_HOST_PORT"] = 55432
+    supplied = os.environ.get("IZENA_DATABASE_URL")
+    local_postgres = not supplied and database == "postgresql"
+    # Disposable provider identities must never enter a supplied database.
+    local_providers = not supplied and not os.environ.get("IZENA_IDENTITY_PROVIDERS_FILE")
+    # Disabled fixtures keep their position in the launcher's port list.
+    settings = [
+        ("IZENA_HTTP_PORT", 8080, count),
+        ("IZENA_WEB_PORT", 5173, 1),
+        ("IZENA_POSTGRES_HOST_PORT", 55432, int(local_postgres)),
+        ("IZENA_OIDC_HOST_PORT", 26001, int(local_providers)),
+        ("IZENA_LDAP_HOST_PORT", 27001, int(local_providers)),
+        ("IZENA_GRAFANA_HOST_PORT", 23000, int(telemetry == "lgtm")),
+        ("IZENA_OTLP_HOST_PORT", 24318, int(telemetry == "lgtm")),
+    ]
     for provider in providers:
-        ports.update(PROVIDERS[provider].ports)
-    if telemetry == "lgtm":
-        ports.update(GRAFANA_HOST_PORT=23000, OTLP_HOST_PORT=24318)
-    for name, default in ports.items():
-        key = f"IZENA_{name}"
-        if first <= int(os.environ.get(key) or default) < first + count:
-            raise ValueError(f"{key} conflicts with an API replica")
+        settings.extend((f"IZENA_{name}", port, 1) for name, port in PROVIDERS[provider].ports)
+    ports = []
+    reserved = {}
+    for key, default, size in settings:
+        if not size:
+            ports.append(0)
+            continue
+        value = os.environ.get(key, str(default))
+        if not value.isascii() or not value.isdigit() or not 1 <= int(value) <= 65535:
+            raise ValueError(f"{key} must be a port between 1 and 65535")
+        first = int(value)
+        if first + size - 1 > 65535:
+            raise ValueError(f"REPLICAS would exceed the last available port for {key}")
+        for port in range(first, first + size):
+            if port in reserved:
+                raise ValueError(f"{key} conflicts with {reserved[port]} at port {port}")
+            reserved[port] = key
+        ports.append(first)
+
+    # An unrelated process must not satisfy a replica's readiness probe.
+    for port in reserved:
+        with socket.socket() as check:
+            check.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                check.bind(("127.0.0.1", port))
+            except OSError as error:
+                raise ValueError(f"Cannot bind development port {port}: {error}") from None
+    return ports
+
+
+def local_login_enabled():
+    methods = os.environ.get("IZENA_AUTH_METHOD_ORDER", "local,ldap")
+    return any(method.strip() == "local" for method in methods.split(","))
 
 
 def configured_telemetry():
@@ -164,7 +201,8 @@ def configure(
         curses.curs_set(0)
     except curses.error:
         pass
-    curses.set_escdelay(100)
+    if hasattr(curses, "set_escdelay"):
+        curses.set_escdelay(100)
     version = version_override or versions[0]
     focused = None
     selected = set()
@@ -218,7 +256,7 @@ def main():
             database, providers, version, telemetry, replicas = selection
         else:
             providers = parse_provider_selection(os.environ.get("DNS_PROVIDERS", ""))
-        check_replica_ports(replicas, database, providers, telemetry)
+        ports = check_replica_ports(replicas, database, providers, telemetry)
     except KeyboardInterrupt:
         return 130
     except (ValueError, RuntimeError) as error:
@@ -229,12 +267,15 @@ def main():
         print(f"Warning: {warning}", file=sys.stderr)
     # The launcher uses stdout for the screen and fd 4 for the selection.
     with os.fdopen(4, "w", encoding="utf-8") as output:
-        print(":".join((database, ",".join(providers), version, telemetry, str(replicas))), file=output)
+        print(
+            database, ",".join(providers), version, telemetry, replicas,
+            str(local_login_enabled()).lower(), *ports, sep=":", file=output,
+        )
     return 0
 
 
 def interactive_selection(database, database_configured, version, telemetry, replicas):
-    error_message = "Could not open the development configurator. Set DNS_PROVIDERS directly."
+    error_message = "Could not open the development configurator. Set DEV_TUI=false."
     if curses is None:
         raise RuntimeError(error_message)
     image_script = Path(__file__).resolve().parents[1] / "pdns-image.sh"

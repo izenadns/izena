@@ -9,94 +9,116 @@ shell:
 processes:
   session:
     command: |
-      bootstrap_password='Configured separately'
-      if [ "$IZENA_DEV_DISPOSABLE_ADMIN_PASSWORD" = true ]; then
-        bootstrap_password=$(cat "$IZENA_BOOTSTRAP_ADMIN_PASSWORD_FILE")
-      fi
       printf '%s\n' \
         "Web origin: $IZENA_PUBLIC_URL" \
         "API replicas: $IZENA_DEV_REPLICAS starting at $IZENA_DEV_API_URL" \
         "Database backend: $IZENA_DEV_DB_ENGINE" \
-        "Admin email: $IZENA_BOOTSTRAP_ADMIN_EMAIL" \
-        "Bootstrap password: $bootstrap_password" \
-        "DNS fixtures: ${DNS_PROVIDERS:-none}" \
-        "OIDC fixture: http://127.0.0.1:$IZENA_OIDC_HOST_PORT/dex" \
-        "LDAP fixture (LDAPS): 127.0.0.1:$IZENA_LDAP_HOST_PORT" \
-        "Exit this session to remove its disposable containers and data volumes."
+        "DNS fixtures: ${DNS_PROVIDERS:-none}"
+      if [ "${IZENA_OIDC_HOST_PORT:-0}" -gt 0 ]; then
+        printf '%s\n' \
+          "OIDC fixture: http://127.0.0.1:$IZENA_OIDC_HOST_PORT/dex" \
+          "LDAP fixture (LDAPS): 127.0.0.1:$IZENA_LDAP_HOST_PORT"
+      fi
+      if [ "$IZENA_DEV_LOCAL_LOGIN" = true ] && [ -n "$IZENA_BOOTSTRAP_ADMIN_PASSWORD_FILE" ]; then
+        bootstrap_password='Configured separately'
+        if [ "$IZENA_DEV_DISPOSABLE_ADMIN_PASSWORD" = true ]; then
+          bootstrap_password=$(cat "$IZENA_BOOTSTRAP_ADMIN_PASSWORD_FILE") || exit 1
+        fi
+        printf '%s\n' \
+          "Admin email: $IZENA_BOOTSTRAP_ADMIN_EMAIL" \
+          "Bootstrap password: $bootstrap_password"
+      fi
+      printf '%s\n' "Exit this session to remove its disposable containers and data volumes."
       case ",$DNS_PROVIDERS," in
-        *,powerdns,*) printf '%s\n' \
-          "PowerDNS API key: $IZENA_PDNS_API_KEY" \
-          "PowerDNS $PDNS_VERSION: $IZENA_PDNS_URL" \
-          "Primary: $IZENA_PDNS_PRIMARY_URL" \
-          "Secondary: $IZENA_PDNS_SECONDARY_URL" ;;
+        *,powerdns,*)
+          pdns_key='Configured separately'
+          if [ "$IZENA_DEV_DISPOSABLE_PDNS_KEY" = true ]; then
+            pdns_key=$IZENA_PDNS_API_KEY
+          fi
+          printf '%s\n' \
+            "PowerDNS API key: $pdns_key" \
+            "PowerDNS $PDNS_VERSION shared storage: pdns $IZENA_PDNS_URL, pdns-peer $IZENA_PDNS_PEER_URL" \
+            "Production 01: $IZENA_PDNS_PRIMARY_URL" \
+            "Production 02: $IZENA_PDNS_SECONDARY_URL" \
+            "Production 03: $IZENA_PDNS_EDGE_URL" ;;
       esac
       if [ "$TELEMETRY" = lgtm ]; then
         printf '%s\n' "Grafana LGTM: http://127.0.0.1:$IZENA_GRAFANA_HOST_PORT"
       fi
 
-  idpf-oidc:
-    command: docker compose up --no-deps --exit-code-from idpf-oidc idpf-oidc
+  postgres:
+    namespace: postgresql
+    command: docker compose --env-file /dev/null up --no-recreate --no-deps --exit-code-from postgres postgres
     shutdown:
-      command: docker compose stop --timeout 35 idpf-oidc
+      command: docker compose --env-file /dev/null stop --timeout 35 postgres
+      timeout_seconds: 40
+
+  idpf-oidc:
+    namespace: identity
+    command: docker compose --env-file /dev/null up --no-recreate --no-deps --exit-code-from idpf-oidc idpf-oidc
+    shutdown:
+      command: docker compose --env-file /dev/null stop --timeout 35 idpf-oidc
       timeout_seconds: 40
 
   idpf-ldap:
-    command: docker compose up --no-deps --exit-code-from idpf-ldap idpf-ldap
+    namespace: identity
+    command: docker compose --env-file /dev/null up --no-recreate --no-deps --exit-code-from idpf-ldap idpf-ldap
     shutdown:
-      command: docker compose stop --timeout 35 idpf-ldap
+      command: docker compose --env-file /dev/null stop --timeout 35 idpf-ldap
       timeout_seconds: 40
 
   lgtm:
     namespace: telemetry
-    command: docker compose up --no-deps --exit-code-from lgtm lgtm
+    command: docker compose --env-file /dev/null up --no-recreate --no-deps --exit-code-from lgtm lgtm
     shutdown:
-      command: docker compose stop --timeout 35 lgtm
+      command: docker compose --env-file /dev/null stop --timeout 35 lgtm
       timeout_seconds: 40
 
   pdns:
     namespace: powerdns
-    command: docker compose up --no-deps --exit-code-from pdns pdns
+    command: docker compose --env-file /dev/null up --no-recreate --no-deps --exit-code-from pdns pdns
     shutdown:
-      command: docker compose stop --timeout 35 pdns
+      command: docker compose --env-file /dev/null stop --timeout 35 pdns
+      timeout_seconds: 40
+
+  pdns-peer:
+    namespace: powerdns
+    command: docker compose --env-file /dev/null up --no-recreate --no-deps --exit-code-from pdns-peer pdns-peer
+    shutdown:
+      command: docker compose --env-file /dev/null stop --timeout 35 pdns-peer
       timeout_seconds: 40
 
   pdns-primary:
     namespace: powerdns
-    command: docker compose up --no-deps --exit-code-from pdns-primary pdns-primary
+    command: docker compose --env-file /dev/null up --no-recreate --no-deps --exit-code-from pdns-primary pdns-primary
     shutdown:
-      command: docker compose stop --timeout 35 pdns-primary
+      command: docker compose --env-file /dev/null stop --timeout 35 pdns-primary
       timeout_seconds: 40
 
   pdns-secondary:
     namespace: powerdns
-    command: docker compose up --no-deps --exit-code-from pdns-secondary pdns-secondary
+    command: docker compose --env-file /dev/null up --no-recreate --no-deps --exit-code-from pdns-secondary pdns-secondary
     shutdown:
-      command: docker compose stop --timeout 35 pdns-secondary
+      command: docker compose --env-file /dev/null stop --timeout 35 pdns-secondary
       timeout_seconds: 40
 
-  postgres:
-    namespace: postgresql
-    command: docker compose up --no-deps --exit-code-from postgres postgres
+  pdns-edge:
+    namespace: powerdns
+    command: docker compose --env-file /dev/null up --no-recreate --no-deps --exit-code-from pdns-edge pdns-edge
     shutdown:
-      command: docker compose stop --timeout 35 postgres
+      command: docker compose --env-file /dev/null stop --timeout 35 pdns-edge
       timeout_seconds: 40
 
   api:
     command: |
       set -eu
+      unset IZENA_POSTGRES_PASSWORD IZENA_POSTGRES_ADMIN_PASSWORD IZENA_PDNS_DB_PASSWORD IZENA_PDNS_API_KEY
       index={{.PC_REPLICA_NUM}}
       export IZENA_HTTP_ADDR="127.0.0.1:$((IZENA_HTTP_PORT + index))"
-      if [ "$IZENA_DEV_REPLICAS" -gt 1 ]; then
-        # Each Air process builds and cleans only its own binary.
-        export IZENA_DEV_AIR_CONFIG="$IZENA_DEV_SESSION_DIR/air-$index.toml"
-        sed "s|\.tmp/air|.tmp/air-$IZENA_WEB_PORT-$index|g" dev/air.toml >"$IZENA_DEV_AIR_CONFIG"
-      fi
+      # Each Air process builds and cleans only its own binary.
+      export IZENA_DEV_AIR_CONFIG="$IZENA_DEV_SESSION_DIR/air-$index.toml"
+      sed "s|\.tmp/air|$IZENA_DEV_SESSION_DIR/air-$index|g" dev/air.toml >"$IZENA_DEV_AIR_CONFIG"
       exec make dev-api
-    depends_on:
-      idpf-oidc:
-        condition: process_started
-      idpf-ldap:
-        condition: process_started
     readiness_probe:
       exec:
         command: curl --fail --silent --output /dev/null "http://127.0.0.1:$((IZENA_HTTP_PORT + {{.PC_REPLICA_NUM}}))/health/ready"
@@ -108,13 +130,17 @@ processes:
       timeout_seconds: 40
 
   web:
-    command: make dev-web
+    command: |
+      unset IZENA_POSTGRES_PASSWORD IZENA_POSTGRES_ADMIN_PASSWORD IZENA_PDNS_DB_PASSWORD IZENA_PDNS_API_KEY
+      unset IZENA_DATABASE_URL IZENA_ENCRYPTION_KEY_FILE IZENA_IDENTITY_PROVIDERS_FILE
+      unset IZENA_BOOTSTRAP_ADMIN_PASSWORD_FILE IZENA_BOOTSTRAP_SERVICE_ACCOUNT_SECRET_FILE
+      exec make dev-web
     depends_on:
       api:
         condition: process_healthy
     readiness_probe:
       exec:
-        command: curl --fail --silent --output /dev/null "http://127.0.0.1:$IZENA_WEB_PORT/"
+        command: curl --fail --silent --output /dev/null "$IZENA_PUBLIC_URL/"
       period_seconds: 2
       timeout_seconds: 5
       failure_threshold: 60

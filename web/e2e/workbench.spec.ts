@@ -42,8 +42,8 @@ const server = {
   id: serverId,
   environment_id: environmentId,
   name: 'Primary DNS',
-  provider: 'powerdns-authoritative',
-  provider_name: 'PowerDNS Authoritative',
+  provider: 'fixture-dns',
+  provider_name: 'Fixture DNS',
   settings: { base_url: 'https://dns.example.test', server_id: 'localhost' },
   credential_configured: true,
   configured_fields: ['base_url', 'server_id', 'api_key'],
@@ -73,7 +73,7 @@ const zone = {
 }
 const unavailable = {
   type: 'about:blank',
-  title: 'PowerDNS unavailable',
+  title: 'Provider unavailable',
   status: 503,
   detail: 'Zone service is temporarily unavailable',
   code: 'zone_service_unavailable',

@@ -25,7 +25,7 @@ func TestZoneInventoryReadsOnePageAndReauthorizesContinuation(t *testing.T) {
 			}
 			store := &serverTestStore{records: make(map[uuid.UUID]db.ServerRecord)}
 			service := newServerTestService(t, store, serverTestAuthorizer{}, relationships, testProviderForClient(client))
-			server, err := service.Create(t.Context(), actor, environmentID, powerDNSCreate("primary", "https://dns.test", "localhost", "secret"))
+			server, err := service.Create(t.Context(), actor, environmentID, fixtureCreate("primary", "https://dns.test", "localhost", "secret"))
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -23,7 +23,7 @@ const recordTypes = [
 ]
 
 export const serverCapabilities: ServerCapabilities = {
-  provider: 'powerdns-authoritative',
+  provider: 'fixture-dns',
   zone_kinds: [
     {
       id: 'native',

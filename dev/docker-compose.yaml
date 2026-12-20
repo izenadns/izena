@@ -19,23 +19,27 @@ x-pdns: &pdns
 services:
   postgres:
     profiles: [postgresql]
-    image: postgres:16-alpine@sha256:aa6cb33cf4c19c765cefcf48d96176258800870a9a1e930ad126200f9d825139
+    image: &postgres-image postgres:16-alpine@sha256:aa6cb33cf4c19c765cefcf48d96176258800870a9a1e930ad126200f9d825139
     environment:
-      POSTGRES_DB: izena
-      POSTGRES_USER: izena
-      # Set a throwaway local value; never use a production credential here.
-      POSTGRES_PASSWORD: ${IZENA_POSTGRES_PASSWORD:-}
+      POSTGRES_PASSWORD: ${IZENA_POSTGRES_ADMIN_PASSWORD:?a disposable admin password is required}
+      IZENA_POSTGRES_PASSWORD: ${IZENA_POSTGRES_PASSWORD:?a disposable role password is required}
+      IZENA_POSTGRES_DB: ${IZENA_POSTGRES_DB:?a disposable database is required}
     ports:
       - "127.0.0.1:${IZENA_POSTGRES_HOST_PORT:-55432}:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
+    configs:
+      - source: postgres-init
+        target: /docker-entrypoint-initdb.d/01-izena.sql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U izena -d izena"]
-      interval: 2s
+      # Only the final server listens on TCP after initialization.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "postgres"]
+      interval: 1s
       timeout: 5s
-      retries: 15
+      retries: 45
+
   idpf-oidc:
-    profiles: [dev]
+    profiles: [identity]
     image: ghcr.io/xabinapal/identity-provider-fixtures/oidc@sha256:aad45bc629545cb8f5919494afcad0f89b3f5147f34bdd60b34c39f0b2ea00ed
     environment:
       OIDC_ISSUER: http://127.0.0.1:${IZENA_OIDC_HOST_PORT:-26001}/dex
@@ -47,8 +51,9 @@ services:
       interval: 2s
       timeout: 5s
       retries: 30
+
   idpf-ldap:
-    profiles: [dev]
+    profiles: [identity]
     image: ghcr.io/xabinapal/identity-provider-fixtures/ldap@sha256:a8fc81803c6b96f262e32c728b55f9b14913c8311d3a2398b379f651d2fd87b0
     ports:
       - "127.0.0.1:${IZENA_LDAP_HOST_PORT:-27001}:636"
@@ -57,6 +62,7 @@ services:
       interval: 2s
       timeout: 5s
       retries: 30
+
   lgtm:
     profiles: [lgtm]
     image: grafana/otel-lgtm:0.42.0@sha256:4985d774edb38c05314eb517b929af7464340d8e025e4aff789d395ca74281f1
@@ -68,9 +74,24 @@ services:
       interval: 2s
       timeout: 5s
       retries: 60
-
-  pdns:
+  pdns-store:
+    profiles: [powerdns]
+    image: *postgres-image
+    environment:
+      POSTGRES_DB: pdns
+      POSTGRES_USER: pdns
+      POSTGRES_PASSWORD: ${IZENA_PDNS_DB_PASSWORD:-}
+    networks: [powerdns]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "pdns", "-d", "pdns"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+  pdns: &pdns-shared
     <<: *pdns
+    depends_on:
+      pdns-store:
+        condition: service_healthy
     command:
       - --api=yes
       - --api-key=${IZENA_PDNS_API_KEY:-}
@@ -78,18 +99,26 @@ services:
       - --webserver-address=0.0.0.0
       - --webserver-allow-from=${IZENA_PDNS_ALLOW_FROM:-127.0.0.1,10.253.0.0/24}
       - --webserver-port=8081
-      - --launch=gsqlite3
-      - --gsqlite3-database=/var/lib/powerdns/pdns.sqlite3
+      - --no-config
+      - --launch=gpgsql
+      - --gpgsql-host=pdns-store
+      - --gpgsql-user=pdns
+      - --gpgsql-dbname=pdns
+      - --gpgsql-dnssec=yes
+      - --gpgsql-password=${IZENA_PDNS_DB_PASSWORD:-}
+      - --zone-cache-refresh-interval=0
       - --local-address=0.0.0.0
       - --local-port=5353
     ports:
       - "127.0.0.1:${IZENA_PDNS_HOST_PORT:-58081}:8081"
       - "127.0.0.1:${IZENA_PDNS_DNS_HOST_PORT:-55353}:5353/tcp"
       - "127.0.0.1:${IZENA_PDNS_DNS_HOST_PORT:-55353}:5353/udp"
-    volumes:
-      - pdns-data:/var/lib/powerdns
     networks: [powerdns]
-  pdns-primary:
+  pdns-peer:
+    <<: *pdns-shared
+    ports:
+      - "127.0.0.1:${IZENA_PDNS_PEER_HOST_PORT:-58084}:8081"
+  pdns-primary: &pdns-transfer
     <<: *pdns
     command:
       - --api=yes
@@ -101,7 +130,8 @@ services:
       - --launch=gsqlite3
       - --gsqlite3-database=/var/lib/powerdns/pdns.sqlite3
       - --primary=yes
-      - --allow-axfr-ips=${IZENA_PDNS_SECONDARY_IP:-10.253.0.11}
+      - --secondary=yes
+      - --allow-axfr-ips=${IZENA_PDNS_PRIMARY_IP:-10.253.0.10},${IZENA_PDNS_SECONDARY_IP:-10.253.0.11},${IZENA_PDNS_EDGE_IP:-10.253.0.12}
       - --local-address=0.0.0.0
       - --local-port=5353
     ports:
@@ -112,19 +142,7 @@ services:
     volumes:
       - pdns-primary-data:/var/lib/powerdns
   pdns-secondary:
-    <<: *pdns
-    command:
-      - --api=yes
-      - --api-key=${IZENA_PDNS_API_KEY:-}
-      - --webserver=yes
-      - --webserver-address=0.0.0.0
-      - --webserver-allow-from=${IZENA_PDNS_ALLOW_FROM:-127.0.0.1,10.253.0.0/24}
-      - --webserver-port=8081
-      - --launch=gsqlite3
-      - --gsqlite3-database=/var/lib/powerdns/pdns.sqlite3
-      - --secondary=yes
-      - --local-address=0.0.0.0
-      - --local-port=5353
+    <<: *pdns-transfer
     ports:
       - "127.0.0.1:${IZENA_PDNS_SECONDARY_HOST_PORT:-58083}:8081"
     networks:
@@ -132,12 +150,35 @@ services:
         ipv4_address: ${IZENA_PDNS_SECONDARY_IP:-10.253.0.11}
     volumes:
       - pdns-secondary-data:/var/lib/powerdns
+  pdns-edge:
+    <<: *pdns-transfer
+    ports:
+      - "127.0.0.1:${IZENA_PDNS_EDGE_HOST_PORT:-58085}:8081"
+    networks:
+      powerdns:
+        ipv4_address: ${IZENA_PDNS_EDGE_IP:-10.253.0.12}
+    volumes:
+      - pdns-edge-data:/var/lib/powerdns
+
+configs:
+  postgres-init:
+    content: |
+      -- The image creates a superuser for initialization. Run the application and
+      -- tests with the same database-owner privileges as a deployed instance.
+      \getenv role_password IZENA_POSTGRES_PASSWORD
+      \getenv db_name IZENA_POSTGRES_DB
+      CREATE ROLE izena LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD :'role_password';
+      CREATE DATABASE :"db_name" OWNER izena;
+      ALTER ROLE izena SET search_path = public;
+      -- Some native identity operations execute without a Go context.
+      ALTER ROLE izena SET lock_timeout = '5s';
+      ALTER ROLE izena SET statement_timeout = '15s';
 
 volumes:
   postgres-data:
-  pdns-data:
   pdns-primary-data:
   pdns-secondary-data:
+  pdns-edge-data:
 
 networks:
   powerdns:

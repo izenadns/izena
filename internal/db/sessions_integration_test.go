@@ -11,8 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/db"
+	"github.com/izenadns/izena/internal/db/connection"
+
+	"github.com/google/uuid"
 )
 
 func createSessionUser(t *testing.T, p *db.Pool, id uuid.UUID) db.UserRecord {
@@ -125,7 +127,7 @@ func TestBrowserStateAndBinding(t *testing.T) {
 	if err := other.CreateLoginState(ctx, state); err != nil {
 		t.Fatal(err)
 	}
-	if p != other {
+	if _, engine := db.TestDatabase(t); engine == connection.PostgreSQL {
 		barrier, err := p.BeginLocked(ctx)
 		if err != nil {
 			t.Fatal(err)
@@ -251,7 +253,7 @@ func TestCleanupSharesTransactionAndExcludesOtherReplicas(t *testing.T) {
 	assertRetained(true, true)
 	var locker *db.Transaction
 	var err error
-	if p != other {
+	if _, engine := db.TestDatabase(t); engine == connection.PostgreSQL {
 		// A callback and a renewal can each hold a row during cleanup.
 		locker, err = p.Begin(ctx)
 		if err != nil {

@@ -105,7 +105,7 @@ func TestUserLifecycleUsesDatabaseAndOpenFGA(t *testing.T) {
 		serverID := uuid.New()
 		target := authz.ZoneTarget{ServerID: serverID, ZoneID: "selected.example."}
 		if _, err := projectPool.CreateServer(ctx, db.ServerRecord{
-			ID: serverID, EnvironmentID: environmentID, Name: "Primary", ProviderID: "powerdns-authoritative", TargetKey: "fixture", Settings: map[string]string{"base_url": "https://dns.example.test", "server_id": "localhost"},
+			ID: serverID, EnvironmentID: environmentID, Name: "Primary", ProviderID: "fixture-rrsets", TargetKey: "fixture", Settings: map[string]string{"base_url": "https://dns.example.test", "server_id": "localhost"},
 			EncryptedSecrets: map[string]db.ServerSecret{"api_key": {Version: 1, Nonce: []byte{1}, Ciphertext: []byte{1}}}, CreatedAt: now, UpdatedAt: now, ConfigurationUpdatedAt: now,
 		}); err != nil {
 			t.Fatal(err)

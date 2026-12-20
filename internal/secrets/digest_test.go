@@ -2,10 +2,14 @@ package secrets
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 )
 
 func TestKeyedDigestsAreStableAndSeparateKeyPurposeAndIdentity(t *testing.T) {
+	if _, err := NewMasterKey(make([]byte, MasterKeySize-1)); !errors.Is(err, ErrInvalidKey) {
+		t.Fatal("expected invalid master key length")
+	}
 	first := testMasterKey(t)
 	second, err := NewMasterKey(bytes.Repeat([]byte{0x21}, MasterKeySize))
 	if err != nil {

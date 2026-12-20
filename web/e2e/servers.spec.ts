@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test'
 import {
   environmentId,
   mockApplicationReads,
-  mockPowerDNSReads,
+  mockDNSReads,
   problem,
   session,
 } from './helpers/application'
@@ -11,8 +11,8 @@ import { mockEnvironmentCatalog } from './helpers/environment-catalog'
 test.use({ trace: 'off', screenshot: 'off', video: 'off' })
 test.beforeEach(async ({ page }) => mockApplicationReads(page))
 
-test.describe('PowerDNS server administration', () => {
-  test.beforeEach(async ({ page }) => mockPowerDNSReads(page))
+test.describe('Server administration', () => {
+  test.beforeEach(async ({ page }) => mockDNSReads(page))
   for (const action of ['Test connection', 'Check all']) {
     test(`disables both connection checks while ${action} is pending`, async ({
       page,
@@ -69,8 +69,8 @@ test.describe('PowerDNS server administration', () => {
         environment_id: environmentId,
         name: `DNS ${index + 1}`,
         role: index < 3 ? 'owner' : 'viewer',
-        provider: 'powerdns-authoritative',
-        provider_name: 'PowerDNS Authoritative',
+        provider: 'fixture-dns',
+        provider_name: 'Fixture DNS',
         settings: {
           base_url: 'https://dns.example.test',
           server_id: 'localhost',
@@ -266,8 +266,8 @@ test.describe('PowerDNS server administration', () => {
         id,
         environment_id: environmentId,
         name: index ? 'Other DNS' : 'Primary DNS',
-        provider: 'powerdns-authoritative',
-        provider_name: 'PowerDNS Authoritative',
+        provider: 'fixture-dns',
+        provider_name: 'Fixture DNS',
         settings: {
           base_url: 'https://dns.example.test',
           server_id: 'localhost',
@@ -376,8 +376,8 @@ test.describe('PowerDNS server administration', () => {
       id: serverId,
       environment_id: environmentId,
       name: 'Primary DNS',
-      provider: 'powerdns-authoritative',
-      provider_name: 'PowerDNS Authoritative',
+      provider: 'fixture-dns',
+      provider_name: 'Fixture DNS',
       settings: {
         base_url: 'https://dns.example.test',
         server_id: 'localhost',
@@ -416,7 +416,7 @@ test.describe('PowerDNS server administration', () => {
         expect(body).toEqual({
           name: 'Primary DNS',
           connection: {
-            provider: 'powerdns-authoritative',
+            provider: 'fixture-dns',
             settings: {
               base_url: 'https://dns.example.test',
               server_id: 'localhost',
@@ -452,7 +452,7 @@ test.describe('PowerDNS server administration', () => {
           json: {
             status: 'passed',
             code: 'ok',
-            detail: 'PowerDNS answered.',
+            detail: 'Provider answered.',
             daemon_type: 'authoritative',
             version: '4.9.0',
           },
@@ -467,7 +467,7 @@ test.describe('PowerDNS server administration', () => {
     ).toHaveCount(0)
     await expect(setup.locator('input[type="password"]')).toHaveCount(0)
     await setup.getByRole('combobox', { name: 'Provider' }).click()
-    await page.getByRole('option', { name: 'PowerDNS Authoritative' }).click()
+    await page.getByRole('option', { name: 'Fixture DNS' }).click()
     await page
       .getByRole('textbox', { name: 'Friendly name' })
       .fill('Primary DNS')
@@ -481,7 +481,7 @@ test.describe('PowerDNS server administration', () => {
       page
         .getByRole('navigation', { name: 'Configured servers' })
         .getByRole('button', { name: /Primary DNS/ }),
-    ).toHaveText(/^Primary DNS\nNot tested\nPowerDNS Authoritative$/i, {
+    ).toHaveText(/^Primary DNS\nNot tested\nFixture DNS$/i, {
       useInnerText: true,
     })
     await expect(page.locator('input[type="password"]')).toHaveCount(0)
@@ -507,7 +507,7 @@ test.describe('PowerDNS server administration', () => {
       .poll(() => rotationBody)
       .toEqual({
         connection: {
-          provider: 'powerdns-authoritative',
+          provider: 'fixture-dns',
           secrets: { api_key: 'rotated-secret' },
         },
       })
@@ -581,8 +581,8 @@ test.describe('PowerDNS server administration', () => {
       id: `77777777-7777-4777-8777-${String(index).padStart(12, '0')}`,
       environment_id: environmentId,
       name: `Server ${String(index).padStart(3, '0')}`,
-      provider: 'powerdns-authoritative',
-      provider_name: 'PowerDNS Authoritative',
+      provider: 'fixture-dns',
+      provider_name: 'Fixture DNS',
       settings: {
         base_url: 'https://dns.example.test',
         server_id: 'localhost',
@@ -664,8 +664,8 @@ test.describe('PowerDNS server administration', () => {
       id: serverId,
       environment_id: environmentId,
       name: 'Primary DNS',
-      provider: 'powerdns-authoritative',
-      provider_name: 'PowerDNS Authoritative',
+      provider: 'fixture-dns',
+      provider_name: 'Fixture DNS',
       settings: {
         base_url: 'https://dns.example.test',
         server_id: 'localhost',
@@ -730,7 +730,7 @@ test.describe('PowerDNS server administration', () => {
       .getByRole('navigation', { name: 'Configured servers' })
       .getByRole('button', { name: /Renamed DNS/ })
     await expect(indexRow).toHaveText(
-      /^Renamed DNS\nReachable\s+Checked 4 min\. ago\nPowerDNS Authoritative 4\.9\.0$/i,
+      /^Renamed DNS\nReachable\s+Checked 4 min\. ago\nFixture DNS 4\.9\.0$/i,
       { useInnerText: true },
     )
     await expect(
@@ -754,7 +754,7 @@ test.describe('PowerDNS server administration', () => {
       .poll(() => updateBody)
       .toEqual({
         connection: {
-          provider: 'powerdns-authoritative',
+          provider: 'fixture-dns',
           secrets: { api_key: 'example-replacement-key' },
         },
       })
@@ -779,8 +779,8 @@ test.describe('PowerDNS server administration', () => {
       id: serverId,
       environment_id: environmentId,
       name: 'Private CA DNS',
-      provider: 'powerdns-authoritative',
-      provider_name: 'PowerDNS Authoritative',
+      provider: 'fixture-dns',
+      provider_name: 'Fixture DNS',
       settings: {
         base_url: 'https://dns.example.test',
         server_id: 'localhost',
@@ -843,7 +843,7 @@ test.describe('PowerDNS server administration', () => {
         .poll(() => updateBody)
         .toEqual({
           connection: {
-            provider: 'powerdns-authoritative',
+            provider: 'fixture-dns',
             settings: { ca_bundle_pem: '' },
           },
         })
@@ -861,7 +861,7 @@ test.describe('PowerDNS server administration', () => {
   })
 
   test('hides server management actions from viewers', async ({ page }) => {
-    await mockPowerDNSReads(page, 'viewer')
+    await mockDNSReads(page, 'viewer')
     const serverId = '77777777-7777-4777-8777-777777777777'
     const environment = {
       id: environmentId,
@@ -881,8 +881,8 @@ test.describe('PowerDNS server administration', () => {
             id: serverId,
             environment_id: environmentId,
             name: 'Primary DNS',
-            provider: 'powerdns-authoritative',
-            provider_name: 'PowerDNS Authoritative',
+            provider: 'fixture-dns',
+            provider_name: 'Fixture DNS',
             settings: {
               base_url: 'https://dns.example.test',
               server_id: 'localhost',
@@ -967,8 +967,8 @@ test.describe('PowerDNS server administration', () => {
             id: serverId,
             environment_id: environmentId,
             name: 'Primary DNS',
-            provider: 'powerdns-authoritative',
-            provider_name: 'PowerDNS Authoritative',
+            provider: 'fixture-dns',
+            provider_name: 'Fixture DNS',
             settings: {
               base_url: 'https://dns.example.test',
               server_id: 'localhost',
@@ -1024,7 +1024,7 @@ test('replaces a pending zone catalog after rotating an API key', async ({
     })
     return { promise, resolve }
   }
-  await mockPowerDNSReads(page)
+  await mockDNSReads(page)
   await mockEnvironmentCatalog(page, [
     { id: environmentId, name: 'Alpha', role: 'owner' },
   ])
@@ -1039,8 +1039,8 @@ test('replaces a pending zone catalog after rotating an API key', async ({
     id: serverId,
     environment_id: environmentId,
     name: 'Primary DNS',
-    provider: 'powerdns-authoritative',
-    provider_name: 'PowerDNS Authoritative',
+    provider: 'fixture-dns',
+    provider_name: 'Fixture DNS',
     settings: { base_url: openingURL, server_id: 'localhost' },
     credential_configured: true,
     configured_fields: ['base_url', 'server_id', 'api_key'],

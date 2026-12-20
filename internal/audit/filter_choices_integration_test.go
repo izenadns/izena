@@ -8,35 +8,18 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/authz"
-	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
+	"github.com/izenadns/izena/internal/dbtest"
 )
 
-func auditChoicePool(t *testing.T, databaseURL string) *db.Pool {
-	t.Helper()
-	pool, err := db.NewPool(databaseURL, config.DatabaseConfig{MaxConns: 4, MinConns: 1, ConnMaxLifetime: time.Minute, ConnMaxIdleTime: time.Minute, StartupTimeout: 20 * time.Second, QueryTimeout: 5 * time.Second})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := pool.Start(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = pool.Close(context.Background()) })
-	if err := pool.Migrate(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	return pool
-}
-
 func TestAuditFilterChoicesHistoryAndContext(t *testing.T) {
-	pool := auditChoicePool(t, os.Getenv("IZENA_TEST_DATABASE_URL"))
+	pool := dbtest.Open(t, db.TestDatabaseURL(t), 4)
 	tx, err := pool.Begin(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -291,8 +274,8 @@ func verifyHistoricalChoicePagination(t *testing.T, ctx context.Context, service
 }
 
 func TestScopedAuditEventsAndChoicesUseRealOpenFGAGrants(t *testing.T) {
-	databaseURL := os.Getenv("IZENA_TEST_DATABASE_URL")
-	pool := auditChoicePool(t, databaseURL)
+	databaseURL := db.TestDatabaseURL(t)
+	pool := dbtest.Open(t, databaseURL, 4)
 	runtime, err := authz.NewRuntime(pool, databaseURL, 20*time.Second, allowEnvironmentChecker{})
 	if err != nil {
 		t.Fatal(err)

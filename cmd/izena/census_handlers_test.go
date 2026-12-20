@@ -42,7 +42,7 @@ func TestGetEnvironmentCensusHandler(t *testing.T) {
 				{
 					ID:          serverID,
 					Name:        "Bilbo primary",
-					Provider:    "powerdns-authoritative",
+					Provider:    "fixture-rrsets",
 					TestStatus:  "passed",
 					TestCode:    "ok",
 					ZonesRead:   true,
@@ -54,7 +54,7 @@ func TestGetEnvironmentCensusHandler(t *testing.T) {
 			Zones: census.ZoneSummary{
 				Complete:   true,
 				DNSSEC:     census.DNSSECSummary{Signed: 4, Unsigned: 1},
-				ByProvider: []census.BucketCount{{Key: "powerdns-authoritative", Count: 5}},
+				ByProvider: []census.BucketCount{{Key: "fixture-rrsets", Count: 5}},
 				ByKind:     []census.BucketCount{{Key: "native", Count: 5}},
 			},
 			Records: census.RecordSummary{

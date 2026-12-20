@@ -23,7 +23,7 @@ func (f *healthClient) Probe(ctx context.Context) (connector.Profile, error) { r
 func TestProbeTimeoutPersistsDiagnosticsWithAnIndependentBudget(t *testing.T) {
 	store := &serverTestStore{}
 	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{})
-	created, err := service.Create(t.Context(), authz.User(uuid.New()), uuid.New(), powerDNSCreate("primary", "https://dns.example.test", "localhost", uuid.NewString()))
+	created, err := service.Create(t.Context(), authz.User(uuid.New()), uuid.New(), fixtureCreate("primary", "https://dns.example.test", "localhost", uuid.NewString()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,7 +47,7 @@ func TestProbeTimeoutPersistsDiagnosticsWithAnIndependentBudget(t *testing.T) {
 func TestStaleBackgroundProbeDoesNotUndoANewerSuccessfulRecheck(t *testing.T) {
 	store := &serverTestStore{}
 	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{})
-	created, err := service.Create(context.Background(), authz.User(uuid.New()), uuid.New(), powerDNSCreate("primary", "https://dns.example.test", "localhost", "request-only-value"))
+	created, err := service.Create(context.Background(), authz.User(uuid.New()), uuid.New(), fixtureCreate("primary", "https://dns.example.test", "localhost", "request-only-value"))
 	if err != nil {
 		t.Fatal(err)
 	}

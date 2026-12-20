@@ -125,7 +125,7 @@ func TestRunDoesNotOpenHTTPWhenDependencyFails(t *testing.T) {
 	}
 }
 
-func TestRunClosesHealthBeforePowerDNSTransports(t *testing.T) {
+func TestRunClosesHealthBeforeProviderTransports(t *testing.T) {
 	for _, failure := range []error{nil, errors.New("health start failed")} {
 		order := []string{}
 		err := Run(context.Background(), testConfig(), Dependencies{

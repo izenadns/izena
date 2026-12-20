@@ -112,8 +112,8 @@ async function mockTokenScopeNames(
           environment_id: environmentId,
           name: names.server,
           role: 'viewer',
-          provider: 'powerdns-authoritative',
-          provider_name: 'PowerDNS Authoritative',
+          provider: 'fixture-dns',
+          provider_name: 'Fixture DNS',
           settings: {
             base_url: 'https://dns.example.test',
             server_id: 'localhost',

@@ -14,19 +14,23 @@ import (
 
 	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/config"
-
+	connectorhost "github.com/izenadns/izena/internal/connector"
+	"github.com/izenadns/izena/internal/db"
 	dbconn "github.com/izenadns/izena/internal/db/connection"
+	"github.com/izenadns/izena/internal/secrets"
 )
 
 func TestSQLiteApplication(t *testing.T) {
-	if location, err := dbconn.ParseURL(os.Getenv("IZENA_TEST_DATABASE_URL")); err != nil || location.Engine != dbconn.SQLite {
+	if _, engine := db.TestDatabase(t); engine != dbconn.SQLite {
 		t.Skip("requires SQLite")
 	}
 	const email = "sqlite-admin@example.test"
 	directory := t.TempDir()
 	bootstrapPassword, newPassword := rand.Text(), rand.Text()
-	keyFile := writeSQLiteTestFile(t, base64.StdEncoding.EncodeToString(make([]byte, 32)))
-	passwordFile := writeSQLiteTestFile(t, bootstrapPassword)
+	key := make([]byte, secrets.MasterKeySize)
+	rand.Read(key)
+	keyFile := writeTestFile(t, base64.StdEncoding.EncodeToString(key))
+	passwordFile := writeTestFile(t, bootstrapPassword)
 	t.Setenv(config.EnvDevMode, "true")
 	databaseURL := url.URL{Scheme: "file", Path: directory}
 	t.Setenv(config.EnvDatabaseURL, databaseURL.String())
@@ -36,24 +40,19 @@ func TestSQLiteApplication(t *testing.T) {
 	t.Setenv(config.EnvBootstrapAdminPasswordFile, passwordFile)
 	t.Setenv(config.EnvBootstrapEnvironmentName, "Default")
 
-	origin, stop := startSQLiteApplication(t, "127.0.0.1:0")
-	browser := newSQLiteBrowser(t, origin)
-	page := browser.request(http.MethodGet, "/auth/login?return_to=%2Fidentities", nil, "", http.StatusOK)
-	for _, marker := range []string{`theme-navbar`, `href="/fonts.css"`, `href="/favicon.svg"`, `src="/static/browser-flow.js"`} {
-		if !bytes.Contains(page, []byte(marker)) {
-			t.Fatalf("Dex's initialization page is missing %s", marker)
-		}
-	}
+	noConnectors := func(connectorhost.HTTPOptions) ([]*connectorhost.Provider, error) { return nil, nil }
+	origin, stop := startTestApplication(t, "127.0.0.1:0", "", noConnectors)
+	browser := newIntegrationBrowser(t, origin)
 	browser.login(email, bootstrapPassword)
 	session := browser.session()
-	activity := decodeSQLiteResponse[api.SessionLifetime](t, browser.request(http.MethodPost, "/api/v1/session/activity", nil, session.CsrfToken, http.StatusOK))
+	activity := decodeResponse[api.SessionLifetime](t, browser.request(http.MethodPost, "/api/v1/session/activity", nil, session.CsrfToken, http.StatusOK))
 	if !activity.AbsoluteExpiresAt.Equal(session.AbsoluteExpiresAt) || !activity.IdleExpiresAt.After(session.IdleExpiresAt) {
 		t.Fatal("browser activity did not extend only the native idle deadline")
 	}
 	browser.request(http.MethodPost, "/api/v1/users/me/password", map[string]string{"new_password": newPassword}, session.CsrfToken, http.StatusNoContent)
 	session = browser.session()
 	result := browser.request(http.MethodPost, "/api/v1/environments", map[string]string{"name": "SQLite environment"}, session.CsrfToken, http.StatusCreated)
-	environment := decodeSQLiteResponse[api.Environment](t, result)
+	environment := decodeResponse[api.Environment](t, result)
 	environmentPath := "/api/v1/environments/" + environment.Id.String()
 	audit := browser.request(http.MethodGet, "/api/v1/audit-events?action=environment.create", nil, "", http.StatusOK)
 	if !bytes.Contains(audit, []byte(environment.Id.String())) {
@@ -67,14 +66,15 @@ func TestSQLiteApplication(t *testing.T) {
 			t.Fatalf("database file %s was not persisted: %v", name, err)
 		}
 	}
-	startSQLiteApplication(t, browser.origin.Host)
+	t.Run("installation work key", func(t *testing.T) {
+		testInstallationWorkKey(t, databaseURL.String(), key)
+	})
+	startTestApplication(t, browser.origin.Host, "", noConnectors)
 	restarted := browser.session()
 	if restarted.UserId != session.UserId {
 		t.Fatal("browser session did not survive restart")
 	}
-	browser.client.Jar.SetCookies(browser.origin, []*http.Cookie{{Name: "izena_browser_flow", Path: "/", MaxAge: -1}})
 	browser.request(http.MethodPost, "/auth/logout", nil, restarted.CsrfToken, http.StatusSeeOther)
-	browser.request(http.MethodPost, "/auth/logout", nil, restarted.CsrfToken, http.StatusUnauthorized)
 	browser.request(http.MethodGet, "/api/v1/session", nil, "", http.StatusUnauthorized)
 	browser.login(email, newPassword)
 	grants := browser.request(http.MethodGet, environmentPath+"/grants", nil, "", http.StatusOK)

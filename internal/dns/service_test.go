@@ -299,7 +299,7 @@ func TestGetDNSSECMapsCurrentStatus(t *testing.T) {
 	}
 }
 
-func TestGetDNSSECMapsUnsupportedPowerDNSBehavior(t *testing.T) {
+func TestGetDNSSECMapsUnsupportedProviderBehavior(t *testing.T) {
 	service, err := newTestService(fakeServerReader{reader: fakeZoneReader{err: &connector.Error{Kind: connector.ErrUnsupported}}}, Options{})
 	if err != nil {
 		t.Fatalf("NewService() error = %v", err)
@@ -346,7 +346,7 @@ func TestUpdateDNSSECHonorsOverallOperationTimeout(t *testing.T) {
 	}
 }
 
-func TestUpdateDNSSECMapsUnsupportedPowerDNSBehavior(t *testing.T) {
+func TestUpdateDNSSECMapsUnsupportedProviderBehavior(t *testing.T) {
 	mutator := &fakeDNSSECMutator{fakeZoneMutator: &fakeZoneMutator{}, setErr: &connector.Error{Kind: connector.ErrUnsupported}}
 	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{})
 	if err != nil {
@@ -536,7 +536,7 @@ func TestListZonesMapsUpstreamFailures(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			upstream := &connector.Error{Kind: test.kind}
 			if errors.Is(test.kind, connector.ErrValidation) {
-				upstream.Detail = "PowerDNS rejected the zone query"
+				upstream.Detail = "Provider rejected the zone query"
 			}
 			service, err := newTestService(fakeServerReader{listErr: upstream}, Options{})
 			if err != nil {

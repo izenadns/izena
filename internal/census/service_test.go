@@ -103,13 +103,13 @@ func TestServiceAuthorizesAndSummarizesEnvironment(t *testing.T) {
 		Servers: []Server{
 			{
 				ID: primaryID, EnvironmentID: environmentID, Name: "Bilbo primary",
-				Provider: "powerdns-authoritative", DaemonType: "authoritative", RecordModel: "rrsets",
+				Provider: "fixture-rrsets", DaemonType: "authoritative", RecordModel: "rrsets",
 				TestStatus: "passed", TestCode: "ok",
 				ZonesRead: true, Incomplete: false, ObservedAt: collectedAt,
 			},
 			{
 				ID: secondaryID, EnvironmentID: environmentID, Name: "Gasteiz edge",
-				Provider: "cloudflare", DaemonType: "unknown", RecordModel: "records",
+				Provider: "fixture-records", DaemonType: "unknown", RecordModel: "records",
 				TestStatus: "passed", TestCode: "ok",
 				ZonesRead: true, Incomplete: false, ObservedAt: collectedAt,
 			},
@@ -121,10 +121,10 @@ func TestServiceAuthorizesAndSummarizesEnvironment(t *testing.T) {
 			},
 		},
 		Zones: []Zone{
-			{EnvironmentID: environmentID, ServerID: primaryID, ZoneID: "z1", ZoneName: "example.test.", Provider: "powerdns-authoritative", Kind: "Native", DNSSEC: DNSSECSigned},
-			{EnvironmentID: environmentID, ServerID: primaryID, ZoneID: "z2", ZoneName: "corp.test.", Provider: "powerdns-authoritative", Kind: "Primary", DNSSEC: DNSSECUnsigned},
-			{EnvironmentID: environmentID, ServerID: secondaryID, ZoneID: "z3", ZoneName: "edge.test.", Provider: "cloudflare", Kind: "primary", DNSSEC: DNSSECSigned},
-			{EnvironmentID: otherEnvironmentID, ServerID: uuid.New(), ZoneID: "z4", ZoneName: "staging.test.", Provider: "powerdns-authoritative", Kind: "Native", DNSSEC: DNSSECSigned},
+			{EnvironmentID: environmentID, ServerID: primaryID, ZoneID: "z1", ZoneName: "example.test.", Provider: "fixture-rrsets", Kind: "Native", DNSSEC: DNSSECSigned},
+			{EnvironmentID: environmentID, ServerID: primaryID, ZoneID: "z2", ZoneName: "corp.test.", Provider: "fixture-rrsets", Kind: "Primary", DNSSEC: DNSSECUnsigned},
+			{EnvironmentID: environmentID, ServerID: secondaryID, ZoneID: "z3", ZoneName: "edge.test.", Provider: "fixture-records", Kind: "primary", DNSSEC: DNSSECSigned},
+			{EnvironmentID: otherEnvironmentID, ServerID: uuid.New(), ZoneID: "z4", ZoneName: "staging.test.", Provider: "fixture-rrsets", Kind: "Native", DNSSEC: DNSSECSigned},
 		},
 		Records: []RecordCount{
 			{EnvironmentID: environmentID, ServerID: primaryID, ZoneID: "z1", Model: "rrsets", Type: "A", Count: 3},
@@ -166,7 +166,7 @@ func TestServiceAuthorizesAndSummarizesEnvironment(t *testing.T) {
 	if summary.Zones.DNSSEC != (DNSSECSummary{Signed: 2, Unsigned: 1, Unknown: 0}) {
 		t.Fatalf("dnssec = %+v", summary.Zones.DNSSEC)
 	}
-	if len(summary.Zones.ByProvider) != 2 || summary.Zones.ByProvider[0] != (BucketCount{Key: "powerdns-authoritative", Count: 2}) || summary.Zones.ByProvider[1] != (BucketCount{Key: "cloudflare", Count: 1}) {
+	if len(summary.Zones.ByProvider) != 2 || summary.Zones.ByProvider[0] != (BucketCount{Key: "fixture-rrsets", Count: 2}) || summary.Zones.ByProvider[1] != (BucketCount{Key: "fixture-records", Count: 1}) {
 		t.Fatalf("by_provider = %+v", summary.Zones.ByProvider)
 	}
 	if len(summary.Zones.ByKind) != 2 || summary.Zones.ByKind[0] != (BucketCount{Key: "primary", Count: 2}) || summary.Zones.ByKind[1] != (BucketCount{Key: "native", Count: 1}) {
@@ -266,20 +266,20 @@ func TestServiceSummarizesScopedZonesAndServersWithoutCrossZoneDisclosure(t *tes
 		Servers: []Server{
 			{
 				ID: primaryID, EnvironmentID: environmentID, Name: "Bilbo primary",
-				Provider: "powerdns-authoritative", TestStatus: "passed", TestCode: "ok",
+				Provider: "fixture-rrsets", TestStatus: "passed", TestCode: "ok",
 				RecordModel: "rrsets", ZonesRead: true, Incomplete: true, ObservedAt: collectedAt,
 			},
 			{
 				ID: secondaryID, EnvironmentID: environmentID, Name: "Gasteiz edge",
-				Provider: "powerdns-authoritative", TestStatus: "failed", TestCode: "timeout",
+				Provider: "fixture-rrsets", TestStatus: "failed", TestCode: "timeout",
 				RecordModel: "rrsets", ZonesRead: false, Incomplete: false,
 			},
 		},
 		Zones: []Zone{
 			{EnvironmentID: uuid.New(), ServerID: primaryID, ZoneID: "allowed.test.", RecordsIncomplete: true},
-			{EnvironmentID: environmentID, ServerID: primaryID, ZoneID: "allowed.test.", ZoneName: "allowed.test.", Provider: "powerdns-authoritative", Kind: "Native", DNSSEC: DNSSECSigned, RecordsIncomplete: false},
-			{EnvironmentID: environmentID, ServerID: primaryID, ZoneID: "hidden.test.", ZoneName: "hidden.test.", Provider: "powerdns-authoritative", Kind: "Secondary", DNSSEC: DNSSECUnsigned, RecordsIncomplete: true},
-			{EnvironmentID: environmentID, ServerID: secondaryID, ZoneID: "other.test.", ZoneName: "other.test.", Provider: "powerdns-authoritative", Kind: "Primary", DNSSEC: DNSSECSigned},
+			{EnvironmentID: environmentID, ServerID: primaryID, ZoneID: "allowed.test.", ZoneName: "allowed.test.", Provider: "fixture-rrsets", Kind: "Native", DNSSEC: DNSSECSigned, RecordsIncomplete: false},
+			{EnvironmentID: environmentID, ServerID: primaryID, ZoneID: "hidden.test.", ZoneName: "hidden.test.", Provider: "fixture-rrsets", Kind: "Secondary", DNSSEC: DNSSECUnsigned, RecordsIncomplete: true},
+			{EnvironmentID: environmentID, ServerID: secondaryID, ZoneID: "other.test.", ZoneName: "other.test.", Provider: "fixture-rrsets", Kind: "Primary", DNSSEC: DNSSECSigned},
 		},
 		Records: []RecordCount{
 			{EnvironmentID: environmentID, ServerID: primaryID, ZoneID: "allowed.test.", Model: "rrsets", Type: "A", Count: 3},
@@ -323,7 +323,7 @@ func TestServiceSummarizesScopedZonesAndServersWithoutCrossZoneDisclosure(t *tes
 		t.Fatalf("scoped server counts = %+v, want 1 zone and 14 records", summary.Servers[0])
 	}
 	if !summary.Zones.Complete || summary.Zones.DNSSEC != (DNSSECSummary{Signed: 1}) ||
-		len(summary.Zones.ByProvider) != 1 || summary.Zones.ByProvider[0] != (BucketCount{Key: "powerdns-authoritative", Count: 1}) ||
+		len(summary.Zones.ByProvider) != 1 || summary.Zones.ByProvider[0] != (BucketCount{Key: "fixture-rrsets", Count: 1}) ||
 		len(summary.Zones.ByKind) != 1 || summary.Zones.ByKind[0] != (BucketCount{Key: "native", Count: 1}) {
 		t.Fatalf("scoped zones = %+v", summary.Zones)
 	}

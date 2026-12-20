@@ -148,9 +148,9 @@ func TestPersonalCredentialsUseRealDexAndOpenFGA(t *testing.T) {
 		t.Fatal(err)
 	}
 	app := newHTTPServer(&config.Config{PublicURL: issuerOrigin}, ctx, httpDependencies{Authentication: dexHandler, Sessions: sessions, PersonalTokens: personal})
-	login := func(t *testing.T, id uuid.UUID) (context.Context, sqliteBrowser) {
+	login := func(t *testing.T, id uuid.UUID) (context.Context, integrationBrowser) {
 		t.Helper()
-		browser := newSQLiteBrowser(t, issuerOrigin)
+		browser := newIntegrationBrowser(t, issuerOrigin)
 		browser.client.Transport = inProcessBrowserTransport{app.Handler}
 		browser.login(id.String()+"@example.test", passwords[id])
 		for _, cookie := range browser.client.Jar.Cookies(browser.origin) {
@@ -170,14 +170,14 @@ func TestPersonalCredentialsUseRealDexAndOpenFGA(t *testing.T) {
 	adminCtx, _ := login(t, adminID)
 	ownerSession, _ := session.BrowserSessionFromContext(ownerCtx)
 	grant := api.PersonalTokenGrant{EnvironmentId: environmentID, Role: api.PersonalTokenGrantRole(authz.RelationViewer)}
-	created := decodeSQLiteResponse[api.PersonalTokenCreation](t, ownerBrowser.request(
+	created := decodeResponse[api.PersonalTokenCreation](t, ownerBrowser.request(
 		http.MethodPost, "/api/v1/users/me/tokens", api.CreatePersonalTokenJSONRequestBody{
 			Name: "personal fixture", Grants: []api.PersonalTokenGrant{grant},
 		}, ownerSession.CSRFToken, http.StatusCreated))
 	if created.Token == nil || len(created.Grants) != 1 || created.Grants[0] != grant {
 		t.Fatal("credential creation did not return the access token and its requested scope")
 	}
-	listed := decodeSQLiteResponse[[]api.PersonalToken](t, ownerBrowser.request(http.MethodGet, "/api/v1/users/me/tokens", nil, "", http.StatusOK))
+	listed := decodeResponse[[]api.PersonalToken](t, ownerBrowser.request(http.MethodGet, "/api/v1/users/me/tokens", nil, "", http.StatusOK))
 	if len(listed) != 1 || len(listed[0].Grants) != 1 || listed[0].Grants[0] != grant {
 		t.Fatal("the persisted credential scope did not round-trip through the list endpoint")
 	}

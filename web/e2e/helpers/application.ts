@@ -27,7 +27,7 @@ export function problem(status: number) {
   }
 }
 
-export async function mockPowerDNSReads(page: Page, role = 'owner') {
+export async function mockDNSReads(page: Page, role = 'owner') {
   const serverId = '77777777-7777-4777-8777-777777777777'
   const prefix = `/api/v1/environments/${environmentId}`
   await page.route(`**${prefix}/census`, (route) =>
@@ -39,7 +39,7 @@ export async function mockPowerDNSReads(page: Page, role = 'owner') {
           {
             id: serverId,
             name: 'Primary DNS',
-            provider: 'powerdns-authoritative',
+            provider: 'fixture-dns',
             test_status: 'passed',
             test_code: 'ok',
             zones_read: true,
@@ -52,7 +52,7 @@ export async function mockPowerDNSReads(page: Page, role = 'owner') {
         zones: {
           complete: true,
           dnssec: { signed: 0, unsigned: 1, unknown: 0 },
-          by_provider: [{ key: 'powerdns-authoritative', count: 1 }],
+          by_provider: [{ key: 'fixture-dns', count: 1 }],
           by_kind: [{ key: 'native', count: 1 }],
         },
         records: {
@@ -74,8 +74,8 @@ export async function mockPowerDNSReads(page: Page, role = 'owner') {
             id: serverId,
             environment_id: environmentId,
             name: 'Primary DNS',
-            provider: 'powerdns-authoritative',
-            provider_name: 'PowerDNS Authoritative',
+            provider: 'fixture-dns',
+            provider_name: 'Fixture DNS',
             settings: {
               base_url: 'https://dns.example.test',
               server_id: 'localhost',

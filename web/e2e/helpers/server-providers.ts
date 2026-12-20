@@ -1,9 +1,9 @@
 import type { Page } from '@playwright/test'
 import type { ServerProvider } from '../../src/lib/api/openapi.gen'
 
-export const powerDNSProvider: ServerProvider = {
-  id: 'powerdns-authoritative',
-  name: 'PowerDNS Authoritative',
+export const fixtureProvider: ServerProvider = {
+  id: 'fixture-dns',
+  name: 'Fixture DNS',
   fields: [
     {
       key: 'base_url',
@@ -48,6 +48,6 @@ export const powerDNSProvider: ServerProvider = {
 
 export function mockServerProviders(page: Page) {
   return page.route('**/api/v1/server-providers', (route) =>
-    route.fulfill({ json: [powerDNSProvider] }),
+    route.fulfill({ json: [fixtureProvider] }),
   )
 }

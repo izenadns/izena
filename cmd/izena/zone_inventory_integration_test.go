@@ -82,18 +82,18 @@ func TestZoneInventoryThroughWasm(t *testing.T) {
 		return response.Body.Bytes()
 	}
 
-	environment := decodeSQLiteResponse[api.Environment](t, expect(app.do(http.MethodPost, "/api/v1/environments", `{"name":"Zone pagination"}`), http.StatusCreated))
+	environment := decodeResponse[api.Environment](t, expect(app.do(http.MethodPost, "/api/v1/environments", `{"name":"Zone pagination"}`), http.StatusCreated))
 	serversPath := "/api/v1/environments/" + environment.Id.String() + "/servers"
 	zoneConnection := fmt.Sprintf(`{"name":"Zone pagination","connection":{"provider":"fixture","settings":{"endpoint":%q}}}`, upstream.URL)
-	server := decodeSQLiteResponse[api.Server](t, expect(app.do(http.MethodPost, serversPath, zoneConnection), http.StatusCreated))
+	server := decodeResponse[api.Server](t, expect(app.do(http.MethodPost, serversPath, zoneConnection), http.StatusCreated))
 	zonesPath := serversPath + "/" + server.Id.String() + "/zones"
-	first := decodeSQLiteResponse[api.ZonePage](t, expect(app.do(http.MethodGet, zonesPath+"?limit=1", ""), http.StatusOK))
+	first := decodeResponse[api.ZonePage](t, expect(app.do(http.MethodGet, zonesPath+"?limit=1", ""), http.StatusOK))
 	if len(first.Items) != 1 || first.Items[0].Id != signed.ID || first.Items[0].Dnssec == nil || !*first.Items[0].Dnssec || first.NextCursor == nil || listReads.Load() != 1 {
 		t.Fatalf("first page = %+v, list requests = %d", first, listReads.Load())
 	}
 	nextPath := zonesPath + "?limit=1&cursor=" + url.QueryEscape(*first.NextCursor)
 	expect(app.do(http.MethodGet, nextPath, ""), http.StatusBadGateway)
-	last := decodeSQLiteResponse[api.ZonePage](t, expect(app.do(http.MethodGet, nextPath, ""), http.StatusOK))
+	last := decodeResponse[api.ZonePage](t, expect(app.do(http.MethodGet, nextPath, ""), http.StatusOK))
 	if len(last.Items) != 1 || last.Items[0].Id != unavailable.ID || last.Items[0].DnssecUnavailable == nil || !*last.Items[0].DnssecUnavailable || last.NextCursor != nil {
 		t.Fatalf("last page = %+v", last)
 	}
@@ -109,12 +109,12 @@ func TestZoneInventoryThroughWasm(t *testing.T) {
 	t.Cleanup(func() {
 		_ = app.authorization.ChangeEnvironmentGrant(app.ctx, member, authz.RelationViewer, "", environment.Id, targets, nil)
 	})
-	scoped := decodeSQLiteResponse[api.ZonePage](t, expect(app.doAs(member, http.MethodGet, zonesPath, ""), http.StatusOK))
+	scoped := decodeResponse[api.ZonePage](t, expect(app.doAs(member, http.MethodGet, zonesPath, ""), http.StatusOK))
 	if len(scoped.Items) != 1 || scoped.Items[0].Id != signed.ID || scoped.Items[0].Dnssec == nil || !*scoped.Items[0].Dnssec || scoped.NextCursor != nil {
 		t.Fatalf("selected-zone inventory = %+v", scoped)
 	}
 	expect(app.doAs(member, http.MethodGet, nextPath, ""), http.StatusBadRequest)
-	metadata := decodeSQLiteResponse[api.ZoneSummary](t, expect(app.doAs(member, http.MethodGet, zonesPath+"/"+signed.ID+"/metadata", ""), http.StatusOK))
+	metadata := decodeResponse[api.ZoneSummary](t, expect(app.doAs(member, http.MethodGet, zonesPath+"/"+signed.ID+"/metadata", ""), http.StatusOK))
 	if metadata.Id != signed.ID || metadata.Name != signed.Name || string(metadata.Role) != string(authz.RelationViewer) || metadata.Dnssec == nil || !*metadata.Dnssec {
 		t.Fatalf("authorized metadata = %+v", metadata)
 	}

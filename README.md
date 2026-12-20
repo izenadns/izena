@@ -183,39 +183,65 @@ and environment name. Counts refresh every five minutes. Check
 
 ## Develop
 
-Toolchains: Go 1.27.5, Node.js 26.13.1, pnpm 12.18.0, and Python 3.10+.
+Use Go 1.27.5, Node.js 26.13.1, pnpm 12.18.0, Python 3.10+, Make, curl,
+OpenSSL and Docker with Compose v2. The Go race detector needs a C compiler.
 
 ```sh
 make bootstrap
 make dev
 ```
 
-The development server runs at [127.0.0.1:5173](http://127.0.0.1:5173).
-The `session` process prints the sign-in credentials.
+Open [127.0.0.1:5173](http://127.0.0.1:5173). By default, the `session` process
+prints `admin@example.test` and the generated password when local sign-in is
+enabled. Supplied passwords and PowerDNS keys stay out of the session log.
 
-- `make dev-seed` loads demo data when DNS fixtures are enabled.
-- `make dev DB_ENGINE=postgresql REPLICAS=2` starts two API replicas behind
-  the development proxy.
+The API listens on port 8080. Disposable PostgreSQL uses 55432, OIDC uses
+26001 and LDAPS uses 27001. Set `IZENA_OIDC_HOST_PORT` and `IZENA_LDAP_HOST_PORT`
+to move the identity providers. Supplying `IZENA_DATABASE_URL` or
+`IZENA_IDENTITY_PROVIDERS_FILE` skips both provider fixtures.
+If you supply `IZENA_DATABASE_URL`, set a persistent `IZENA_ENCRYPTION_KEY_FILE`
+and provide bootstrap credentials for a new installation.
+
+- Run `make dev-seed` in another terminal to populate the disposable session
+  with environments, users, groups, directory mappings, service accounts,
+  tokens and grants. Use the same `IZENA_WEB_PORT` if you changed it.
+  The launcher creates a temporary administrator service account for seeding,
+  including when local sign-in is disabled. Supplying a database URL or a
+  service account secret disables seeding.
+  Demo directory users and mappings use only the disposable identity providers.
+- **Cloudflare seeding writes to your real account.** Select Cloudflare in
+  the picker or start with `make dev DNS_PROVIDERS=cloudflare`. Use a dedicated
+  test zone. In the terminal where you run `make dev-seed`, export
+  `IZENA_CLOUDFLARE_API_TOKEN`, `IZENA_CLOUDFLARE_ACCOUNT_ID` and
+  `IZENA_CLOUDFLARE_ZONE`. The seeder creates the zone if missing and adds
+  two A records and one AAAA record at `izena-demo-pool.<zone>` if absent.
+  Stopping the session leaves these resources in Cloudflare. Remove the
+  records you added and any zone created for the demo manually.
+- `make dev DB_ENGINE=sqlite` uses a private session directory for SQLite.
+  Multiple replicas require PostgreSQL.
+- `make dev REPLICAS=2` runs two API instances behind the development proxy.
   For multiple replicas, use OTLP or disable the shared Prometheus listener.
+- `make dev TELEMETRY=lgtm` adds Grafana on port 23000 and an OTLP HTTP
+  receiver on 24318. Use `make dev DEV_TUI=false` to skip the picker and
+  display plain logs.
+
+Run `make help` for all targets. Use `make generate` after changing the
+OpenAPI contract. Run `make test` for unit tests. Install Chromium with
+`make playwright-install` before running `make ci`. Run `make test-integration`
+separately against disposable PostgreSQL and repeat with `DB_ENGINE=sqlite`.
+`make test-e2e` runs the browser suite with stubbed API responses.
+Playwright starts Vite automatically unless
+`E2E_BASE_URL` points to an existing frontend.
 
 ### DNS connectors
 
-A connector is a versioned Wasm module built against
-[`izena-connector-interface`](https://github.com/izenadns/izena-connector-interface)
-(Go package `connector`, Wasm package `abi`). Izena loads the released `.wasm`
-files, compiles them with wazero at startup, and proxies origin-bound HTTP for
-the provider. The connector owns field layouts, credentials, and capability
-flags. Izena owns authz, storage, and audit.
+Start with the [connector template](https://github.com/izenadns/izena-connector-template).
+Test provider behavior in the connector repository. Izena tests the
+[shared interface](https://github.com/izenadns/izena-connector-interface)
+with `make test-integration DB_ENGINE=postgresql` or `DB_ENGINE=sqlite`.
 
-To add a provider, clone
-[`izena-connector-template`](https://github.com/izenadns/izena-connector-template),
-change the module path, rename `cmd/`, implement the provider under `internal/`,
-then run `make test` and `make build` in that repo.
-
-To ship it with Izena, append a row to [`connectors.tsv`](connectors.tsv):
-`owner/repo`, SemVer tag, SHA-256 of the `.wasm` release asset. Run
-`make prepare-connectors` so the file is downloaded, checksummed, and staged
-under `internal/connector/assets/build` before `go build` or `go test`.
+To bundle a connector, add its repository, release tag and Wasm SHA-256 to
+[`connectors.tsv`](connectors.tsv), then run `make prepare-connectors`.
 
 ## License
 

@@ -58,8 +58,8 @@ test.beforeEach(async ({ page }) => {
           id,
           environment_id: environmentId,
           name: index ? 'Second DNS' : 'First DNS',
-          provider: 'powerdns-authoritative',
-          provider_name: 'PowerDNS Authoritative',
+          provider: 'fixture-dns',
+          provider_name: 'Fixture DNS',
           settings: {
             base_url: 'https://dns.example.test',
             server_id: 'localhost',

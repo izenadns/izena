@@ -26,8 +26,6 @@ import (
 	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/config"
-	connectorhost "github.com/izenadns/izena/internal/connector"
-	"github.com/izenadns/izena/internal/connectortest"
 )
 
 const replicaOrigin = "IZENA_TEST_REPLICA_ORIGIN"
@@ -127,9 +125,7 @@ func replicaEndpoint(t *testing.T, entered, wait chan struct{}) string {
 
 func TestPostgreSQLReplicas(t *testing.T) {
 	if origin := os.Getenv(replicaOrigin); origin != "" {
-		address, stop := startTestApplication(t, "127.0.0.1:0", origin, func(options connectorhost.HTTPOptions) ([]*connectorhost.Provider, error) {
-			return []*connectorhost.Provider{connectorhost.NewProvider(connectortest.Wasm(t), options)}, nil
-		})
+		address, stop := startTestApplication(t, "127.0.0.1:0", origin, fixtureConnectors(t))
 		defer stop()
 		fmt.Println(address)
 		_, _ = io.Copy(io.Discard, os.Stdin)
@@ -148,10 +144,10 @@ func TestPostgreSQLReplicas(t *testing.T) {
 	t.Setenv(config.EnvDevMode, "true")
 	t.Setenv(config.EnvDatabaseURL, databaseURL)
 	t.Setenv(config.EnvDatabaseMaxConns, "2")
-	t.Setenv(config.EnvEncryptionKeyFile, writeSQLiteTestFile(t, base64.StdEncoding.EncodeToString(key)))
+	t.Setenv(config.EnvEncryptionKeyFile, writeTestFile(t, base64.StdEncoding.EncodeToString(key)))
 	t.Setenv(config.EnvBootstrapAdminEmail, email)
 	t.Setenv(config.EnvBootstrapAdminDisplayName, "Replica administrator")
-	t.Setenv(config.EnvBootstrapAdminPasswordFile, writeSQLiteTestFile(t, password))
+	t.Setenv(config.EnvBootstrapAdminPasswordFile, writeTestFile(t, password))
 	t.Setenv(config.EnvBootstrapEnvironmentName, "Default")
 
 	var backend atomic.Pointer[httputil.ReverseProxy]
@@ -163,19 +159,23 @@ func TestPostgreSQLReplicas(t *testing.T) {
 	defer cancel()
 	first, stop := startReplica(t, ctx, front.URL)
 	defer stop()
+	t.Run("installation work key", func(t *testing.T) {
+		testInstallationWorkKey(t, databaseURL, key)
+	})
+
 	backend.Store(first)
-	browser := newSQLiteBrowser(t, front.URL)
+	browser := newIntegrationBrowser(t, front.URL)
 	browser.login(email, password)
 	session := browser.session()
 	browser.request(http.MethodPost, "/api/v1/users/me/password", map[string]string{"new_password": rand.Text()}, session.CsrfToken, http.StatusNoContent)
 	session = browser.session()
-	env := decodeSQLiteResponse[api.Environment](t, browser.request(http.MethodPost, "/api/v1/environments", map[string]string{"name": "Replicated"}, session.CsrfToken, http.StatusCreated))
+	env := decodeResponse[api.Environment](t, browser.request(http.MethodPost, "/api/v1/environments", map[string]string{"name": "Replicated"}, session.CsrfToken, http.StatusCreated))
 	base := "/api/v1/environments/" + env.Id.String()
 	// Route one request to each process and require independent writes to overlap.
 	firstWrite, secondWrite := make(chan struct{}), make(chan struct{})
 	register := func(name string, entered, wait chan struct{}) api.Server {
 		t.Helper()
-		return decodeSQLiteResponse[api.Server](t, browser.request(http.MethodPost, base+"/servers", api.ServerCreateRequest{
+		return decodeResponse[api.Server](t, browser.request(http.MethodPost, base+"/servers", api.ServerCreateRequest{
 			Name: name, Connection: api.ServerConnectionConfiguration{Provider: "fixture",
 				Settings: &map[string]string{"endpoint": replicaEndpoint(t, entered, wait)}},
 		}, session.CsrfToken, http.StatusCreated))
@@ -184,7 +184,7 @@ func TestPostgreSQLReplicas(t *testing.T) {
 	path := base + "/servers/" + server.Id.String()
 	census := func() (api.EnvironmentCensusServer, api.EnvironmentCensusDNSSEC) {
 		t.Helper()
-		view := decodeSQLiteResponse[api.EnvironmentCensus](t, browser.request(http.MethodGet, base+"/census", nil, "", http.StatusOK))
+		view := decodeResponse[api.EnvironmentCensus](t, browser.request(http.MethodGet, base+"/census", nil, "", http.StatusOK))
 		for _, current := range view.Servers {
 			if current.Id == server.Id {
 				return current, view.Zones.Dnssec
@@ -267,7 +267,7 @@ func TestPostgreSQLReplicas(t *testing.T) {
 	}
 	backend.Store(second)
 	stop()
-	status := decodeSQLiteResponse[api.DNSSEC](t, browser.request(http.MethodGet, path+dnssec, nil, "", http.StatusOK))
+	status := decodeResponse[api.DNSSEC](t, browser.request(http.MethodGet, path+dnssec, nil, "", http.StatusOK))
 	if !status.Enabled {
 		t.Fatal("surviving replica did not read the completed mutation")
 	}

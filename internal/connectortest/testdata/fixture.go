@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"net/url"
+	"strings"
 	"unsafe"
 
 	"github.com/izenadns/izena-connector-interface/abi"
@@ -49,7 +50,7 @@ func dispatch(request abi.Request) abi.Result {
 			Description: connector.Description{ID: "fixture", Name: "Fixture DNS", ConnectionFields: []connector.ConnectionField{
 				{Key: "endpoint", URL: true},
 				{Key: "ca"},
-				{Key: "token", Secret: true},
+				{Key: "token", Secret: true, Editable: true},
 			}},
 			HTTP: abi.HTTPBinding{
 				URLSetting:  "endpoint",
@@ -58,6 +59,9 @@ func dispatch(request abi.Request) abi.Result {
 			},
 		})
 	case abi.PrepareSettings:
+		if endpoint := request.Settings["endpoint"]; endpoint != "" {
+			request.Settings["endpoint"] = strings.TrimRight(endpoint, "/")
+		}
 		return success(connector.PreparedSettings{Settings: request.Settings, TargetKey: request.Settings["endpoint"]})
 	}
 
@@ -74,16 +78,40 @@ func dispatch(request abi.Request) abi.Result {
 		query = url.Values{"cursor": {input.Cursor}}
 	case abi.GetZone:
 		query = url.Values{"id": {request.ZoneID}}
+	case abi.UpdateZone:
+		method, parts, body = "PATCH", append(parts, request.ZoneID), request.Input
+	case abi.ReplaceRRset:
+		method, parts, body = "PUT", append(parts, request.ZoneID), request.Input
+	case abi.GetRRset, abi.DeleteRRset:
+		parts = append(parts, request.ZoneID)
+		query = url.Values{"name": {request.Name}, "type": {request.Type}}
+		if request.Operation == abi.DeleteRRset {
+			method = "DELETE"
+		}
 	case abi.GetZoneMetadata, abi.CheckZoneExists, abi.GetDNSSEC:
 		parts = append(parts, request.ZoneID)
 	case abi.SetDNSSEC:
 		method, parts, body = "PUT", append(parts, request.ZoneID), request.Input
 	case abi.DeleteZone:
 		method, parts = "DELETE", append(parts, request.ZoneID)
-	case abi.CreateZone, abi.CreateRecord:
+	case abi.CreateZone:
 		method, body = "POST", request.Input
-	case abi.PatchZoneSettings, abi.UpdateRecord:
+	case abi.PatchZoneSettings:
 		method, body = "PATCH", request.Input
+	case abi.AxfrZone:
+		method, parts = "POST", append(parts, request.ZoneID)
+	case abi.CreateRecord:
+		method, parts, body = "POST", append(parts, request.ZoneID), request.Input
+	case abi.ListRecordsPage:
+		parts = append(parts, request.ZoneID)
+	case abi.GetRecord, abi.UpdateRecord, abi.DeleteRecord:
+		parts = append(parts, request.ZoneID, request.RecordID)
+		switch request.Operation {
+		case abi.UpdateRecord:
+			method, body = "PATCH", request.Input
+		case abi.DeleteRecord:
+			method = "DELETE"
+		}
 	}
 	raw, _ := abi.Marshal(abi.HTTPRequest{
 		Method: method, Parts: parts, Query: query, Body: body, Limit: 16 << 10,

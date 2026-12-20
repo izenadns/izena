@@ -136,7 +136,7 @@ func TestZoneAuditFinalizationRetainsHumanSnapshots(t *testing.T) {
 			environmentID: {ID: environmentID, Name: "Production"},
 		},
 		servers: map[uuid.UUID]db.ServerRecord{
-			serverID: {ID: serverID, EnvironmentID: environmentID, Name: "Primary DNS", ProviderID: "powerdns-authoritative"},
+			serverID: {ID: serverID, EnvironmentID: environmentID, Name: "Primary DNS", ProviderID: "fixture-rrsets"},
 		},
 	}
 	writer, err := audit.NewWriter(store)
@@ -245,7 +245,7 @@ func TestFailedZoneOperationsRetainKnownMetadata(t *testing.T) {
 	}
 }
 
-func TestAuditFailurePreventsPowerDNSMutation(t *testing.T) {
+func TestAuditFailurePreventsProviderMutation(t *testing.T) {
 	store := &auditMemoryStore{err: errors.New("audit storage unavailable")}
 	writer, err := audit.NewWriter(store)
 	if err != nil {
@@ -306,7 +306,7 @@ func TestWorkerOwnerDenialFinalizesAuditBeforeServerResolution(t *testing.T) {
 	}
 }
 
-func TestPowerDNSTimeoutIsRecordedAsOutcomeUnknown(t *testing.T) {
+func TestProviderTimeoutIsRecordedAsOutcomeUnknown(t *testing.T) {
 	store := &auditMemoryStore{}
 	writer, err := audit.NewWriter(store)
 	if err != nil {
@@ -381,7 +381,7 @@ func TestCreateZoneUnreadableResponseIsOutcomeUnknown(t *testing.T) {
 	}
 }
 
-func TestPowerDNSValidationDiagnosticIsRecordedInAudit(t *testing.T) {
+func TestProviderValidationDiagnosticIsRecordedInAudit(t *testing.T) {
 	store := &auditMemoryStore{}
 	writer, err := audit.NewWriter(store)
 	if err != nil {
@@ -401,7 +401,7 @@ func TestPowerDNSValidationDiagnosticIsRecordedInAudit(t *testing.T) {
 		t.Fatal(unmarshalErr)
 	}
 	if details["error_detail"] != "rrset content is invalid" || details["upstream_status"] != "422" {
-		t.Fatalf("failure details = %#v, want bounded PowerDNS diagnostic", details)
+		t.Fatalf("failure details = %#v, want bounded provider diagnostic", details)
 	}
 }
 

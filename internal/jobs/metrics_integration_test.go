@@ -6,7 +6,6 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -16,17 +15,14 @@ import (
 	"github.com/izenadns/izena/internal/census"
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/db/connection"
+	"github.com/izenadns/izena/internal/dbtest"
 	"github.com/izenadns/izena/internal/observability"
 )
 
 func TestMetricPublisherHandoverReusesSharedReport(t *testing.T) {
-	location, err := connection.ParseURL(os.Getenv("IZENA_TEST_DATABASE_URL"))
-	if err != nil || location.Engine != connection.PostgreSQL {
-		t.Skip("publisher handover requires PostgreSQL replicas")
-	}
+	url := db.PostgreSQLTestURL(t)
 	ctx := t.Context()
-	a, b := startPool(t), startPool(t)
+	a, b := dbtest.Open(t, url, 2), dbtest.Open(t, url, 2)
 	key := jobKey(t)
 	now := time.Now().UTC()
 	env, err := a.CreateEnvironment(ctx, db.EnvironmentRecord{ID: uuid.New(), Name: uuid.NewString(), CreatedAt: now, UpdatedAt: now})

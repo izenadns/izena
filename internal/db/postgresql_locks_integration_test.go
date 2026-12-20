@@ -18,7 +18,7 @@ import (
 )
 
 func TestPoolCloseRespectsCallerDeadlineWithCheckedOutConnection(t *testing.T) {
-	databaseURL := integrationDatabaseURL(t)
+	databaseURL := PostgreSQLTestURL(t)
 	p, err := NewPool(databaseURL, config.DatabaseConfig{
 		MaxConns:        2,
 		MinConns:        1,
@@ -58,7 +58,7 @@ func TestPoolCloseRespectsCallerDeadlineWithCheckedOutConnection(t *testing.T) {
 }
 
 func TestWithAdvisoryLockPreservesCallbackResultWhenReleaseFails(t *testing.T) {
-	p, err := NewPool(integrationDatabaseURL(t), config.DatabaseConfig{
+	p, err := NewPool(PostgreSQLTestURL(t), config.DatabaseConfig{
 		MaxConns: 2, MinConns: 1, ConnMaxLifetime: time.Minute, ConnMaxIdleTime: time.Minute,
 		StartupTimeout: 10 * time.Second, QueryTimeout: time.Second,
 	})
@@ -107,7 +107,7 @@ func TestWithAdvisoryLockPreservesCallbackResultWhenReleaseFails(t *testing.T) {
 }
 
 func TestWithAdvisoryLockKeepsTransactionOnOwningSession(t *testing.T) {
-	p, err := NewPool(integrationDatabaseURL(t), config.DatabaseConfig{
+	p, err := NewPool(PostgreSQLTestURL(t), config.DatabaseConfig{
 		MaxConns: 1, MinConns: 1, ConnMaxLifetime: time.Minute, ConnMaxIdleTime: time.Minute,
 		StartupTimeout: 10 * time.Second, QueryTimeout: time.Second,
 	})
@@ -150,7 +150,7 @@ func TestWithAdvisoryLockKeepsTransactionOnOwningSession(t *testing.T) {
 }
 
 func TestBeginWithAdvisoryLockWaitsWithoutPinningAndReusesLockConnection(t *testing.T) {
-	databaseURL := integrationDatabaseURL(t)
+	databaseURL := PostgreSQLTestURL(t)
 	p, err := NewPool(databaseURL, config.DatabaseConfig{
 		MaxConns: 2, MinConns: 1, ConnMaxLifetime: time.Minute, ConnMaxIdleTime: time.Minute,
 		StartupTimeout: 10 * time.Second, QueryTimeout: time.Second,
@@ -320,7 +320,7 @@ func TestBeginWithAdvisoryLockWaitsWithoutPinningAndReusesLockConnection(t *test
 }
 
 func TestBeginWithAdvisoryLockRespectsQueryTimeoutWhenPoolIsExhausted(t *testing.T) {
-	databaseURL := integrationDatabaseURL(t)
+	databaseURL := PostgreSQLTestURL(t)
 	p, err := NewPool(databaseURL, config.DatabaseConfig{
 		MaxConns: 1, MinConns: 1, ConnMaxLifetime: time.Minute, ConnMaxIdleTime: time.Minute,
 		StartupTimeout: 10 * time.Second, QueryTimeout: 50 * time.Millisecond,
@@ -350,7 +350,7 @@ func TestBeginWithAdvisoryLockRespectsQueryTimeoutWhenPoolIsExhausted(t *testing
 }
 
 func TestWithAdvisoryLockWaiterDoesNotPinApplicationPool(t *testing.T) {
-	databaseURL := integrationDatabaseURL(t)
+	databaseURL := PostgreSQLTestURL(t)
 	p, err := NewPool(databaseURL, config.DatabaseConfig{
 		MaxConns: 2, MinConns: 1, ConnMaxLifetime: time.Minute, ConnMaxIdleTime: time.Minute,
 		StartupTimeout: 10 * time.Second, QueryTimeout: time.Second,

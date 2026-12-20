@@ -14,7 +14,7 @@ func TestBackgroundProbePreservesConfigurationTime(t *testing.T) {
 	store := &serverTestStore{}
 	probe := &serverTestClient{profile: connector.Profile{DaemonType: "Authoritative", Version: "5.0.0"}}
 	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{}, testProviderForClient(probe))
-	created, err := service.Create(context.Background(), authz.User(uuid.New()), uuid.New(), powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
+	created, err := service.Create(context.Background(), authz.User(uuid.New()), uuid.New(), fixtureCreate("primary", "https://dns.example.test", "localhost", "secret"))
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
@@ -35,7 +35,7 @@ func TestBackgroundProbePreservesConfigurationTime(t *testing.T) {
 func TestBackgroundProbeMarksUnavailableCredentialsAsFailed(t *testing.T) {
 	store := &serverTestStore{}
 	service := newServerTestService(t, store, serverTestAuthorizer{}, &serverTestRelationships{})
-	created, err := service.Create(context.Background(), authz.User(uuid.New()), uuid.New(), powerDNSCreate("primary", "https://dns.example.test", "localhost", "secret"))
+	created, err := service.Create(context.Background(), authz.User(uuid.New()), uuid.New(), fixtureCreate("primary", "https://dns.example.test", "localhost", "secret"))
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}

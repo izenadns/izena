@@ -5,23 +5,32 @@ package db
 import (
 	"context"
 	"database/sql"
-	"os"
 	"testing"
+	"time"
 
-	"github.com/izenadns/izena/internal/db/connection"
+	"github.com/izenadns/izena/internal/config"
 )
 
-func integrationDatabaseURL(t *testing.T) string {
+func postgresTestPool(t *testing.T, size int, timeout time.Duration) *Pool {
 	t.Helper()
-	databaseURL := os.Getenv("IZENA_TEST_DATABASE_URL")
-	location, err := connection.ParseURL(databaseURL)
+	pool, err := NewPool(PostgreSQLTestURL(t), config.DatabaseConfig{
+		MaxConns: size, MinConns: 1, ConnMaxLifetime: time.Minute, ConnMaxIdleTime: time.Minute,
+		StartupTimeout: 10 * time.Second, QueryTimeout: timeout,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if location.Engine != connection.PostgreSQL {
-		t.Skip("requires PostgreSQL")
+	if err := pool.Start(t.Context()); err != nil {
+		t.Fatal(err)
 	}
-	return databaseURL
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+		defer cancel()
+		if err := pool.Close(ctx); err != nil {
+			t.Errorf("close integration pool: %v", err)
+		}
+	})
+	return pool
 }
 
 func (p *Pool) SQLDB(t *testing.T) *sql.DB {

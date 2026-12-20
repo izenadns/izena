@@ -113,11 +113,6 @@ func TestHTTPMutationsInvalidateCensusAfterAuditAndCommit(t *testing.T) {
 	provider := &stubCensusTestProvider{}
 	fixture := newEnvironmentHTTPFixture(t, provider)
 	reports := fixture.reports
-	censusSvc, err := census.NewService(reports, fixture.pool, censusAccess{fixture.dependencies.Authorizer, fixture.dependencies.Sessions}, fixture.authorization)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fixture.dependencies.Census = censusSvc
 	startBackground(t, fixture, provider)
 
 	// An unauthenticated mutation must be rejected before submission.

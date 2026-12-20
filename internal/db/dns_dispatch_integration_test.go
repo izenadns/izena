@@ -7,19 +7,18 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/db/connection"
+	"github.com/izenadns/izena/internal/dbtest"
 )
 
 func TestInterruptedMutationOnlyDelaysInventory(t *testing.T) {
 	ctx := t.Context()
-	p := startRepositoryPool(t, os.Getenv("IZENA_TEST_DATABASE_URL"))
+	p := dbtest.Open(t, db.TestDatabaseURL(t), 4)
 	for _, next := range []string{"sweep", "edit"} {
 		t.Run(next, func(t *testing.T) {
 			first := registerForWork(t, p, "test-"+next, uuid.NewString())
@@ -97,11 +96,8 @@ func TestInterruptedMutationOnlyDelaysInventory(t *testing.T) {
 }
 
 func TestDNSDispatchCancelsAfterLockSessionLoss(t *testing.T) {
-	url := os.Getenv("IZENA_TEST_DATABASE_URL")
-	if location, err := connection.ParseURL(url); err != nil || location.Engine != connection.PostgreSQL {
-		t.Skip("requires PostgreSQL session locks")
-	}
-	first, peer := startRepositoryPool(t, url), startRepositoryPool(t, url)
+	url := db.PostgreSQLTestURL(t)
+	first, peer := dbtest.Open(t, url, 4), dbtest.Open(t, url, 4)
 	server := registerForWork(t, first, "lost-session", uuid.NewString())
 	alias := registerForWork(t, first, server.ProviderID, server.TargetKey)
 	var calls atomic.Int32
@@ -169,7 +165,7 @@ func TestDNSDispatchCancelsAfterLockSessionLoss(t *testing.T) {
 
 func TestUncertainDeleteSurvivesReconnection(t *testing.T) {
 	ctx := t.Context()
-	p := startRepositoryPool(t, os.Getenv("IZENA_TEST_DATABASE_URL"))
+	p := dbtest.Open(t, db.TestDatabaseURL(t), 4)
 	server := registerForWork(t, p, "reconnect", uuid.NewString())
 	id := startDNSAudit(t, p, server, "zone.delete")
 	withDNSMutation(t, p, server, id, db.DeleteDispatch, func(ctx context.Context) error {

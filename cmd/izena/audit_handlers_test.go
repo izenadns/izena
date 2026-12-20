@@ -390,7 +390,7 @@ func TestAuditKeepsPublicRRsetRejectionDetail(t *testing.T) {
 	}
 }
 
-func TestAuditMutationMiddlewareDoesNotDuplicateOwnedPowerDNSEvent(t *testing.T) {
+func TestAuditMutationMiddlewareDoesNotDuplicateOwnedProviderEvent(t *testing.T) {
 	store := &auditHTTPStore{}
 	writer, err := audit.NewWriter(store)
 	if err != nil {
@@ -414,7 +414,7 @@ func TestAuditMutationMiddlewareDoesNotDuplicateOwnedPowerDNSEvent(t *testing.T)
 	nextHandler := openAPIValidationMiddlewareWithSpec(next, loadOpenAPIContract())
 	auditMutationMiddleware(nextHandler, writer, nil, nil).ServeHTTP(httptest.NewRecorder(), request)
 	if len(store.events) != 1 {
-		t.Fatalf("audit events = %d, want one owned PowerDNS event", len(store.events))
+		t.Fatalf("audit events = %d, want one owned provider event", len(store.events))
 	}
 }
 
@@ -479,9 +479,9 @@ func TestRecordAuditFailurePreservesDeletedServerID(t *testing.T) {
 
 func TestAuditFinalizationDetailsCarriesCreatedResourceID(t *testing.T) {
 	serverID := uuid.New()
-	response := api.CreateServer201JSONResponse{Id: openapi_types.UUID(serverID), Name: "Primary DNS", Provider: "powerdns-authoritative"}
+	response := api.CreateServer201JSONResponse{Id: openapi_types.UUID(serverID), Name: "Primary DNS", Provider: "fixture-rrsets"}
 	details := auditCompletion(audit.ActionServerCreate, response, authz.Principal{}).Details
-	if details["server_id"] != serverID.String() || details["server_name"] != "Primary DNS" || details["server_provider"] != "powerdns-authoritative" {
+	if details["server_id"] != serverID.String() || details["server_name"] != "Primary DNS" || details["server_provider"] != "fixture-rrsets" {
 		t.Fatalf("details = %#v; want created server id", details)
 	}
 }
@@ -559,7 +559,7 @@ func TestAuditPageExposesCreationScopeSnapshots(t *testing.T) {
 		result        any
 	}{
 		{audit.ActionEnvironmentCreate, "environment", nil, api.CreateEnvironment201JSONResponse{Id: environmentID, Name: "Production"}},
-		{audit.ActionServerCreate, "server", &environmentID, api.CreateServer201JSONResponse{Id: serverID, Name: "Primary DNS", Provider: "powerdns-authoritative"}},
+		{audit.ActionServerCreate, "server", &environmentID, api.CreateServer201JSONResponse{Id: serverID, Name: "Primary DNS", Provider: "fixture-rrsets"}},
 	} {
 		handle, err := writer.Start(t.Context(), audit.Input{Actor: authz.Principal{Kind: authz.PrincipalSystem}, Action: test.action, ResourceType: test.resourceType, EnvironmentID: test.environmentID, RequestID: uuid.NewString()})
 		if err != nil {

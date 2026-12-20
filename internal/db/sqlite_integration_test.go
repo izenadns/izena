@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"net/url"
-	"os"
 	"testing"
 	"time"
 
@@ -16,7 +15,7 @@ import (
 )
 
 func TestSQLiteDirectoryOwnership(t *testing.T) {
-	if location, err := connection.ParseURL(os.Getenv("IZENA_TEST_DATABASE_URL")); err != nil || location.Engine != connection.SQLite {
+	if _, engine := db.TestDatabase(t); engine != connection.SQLite {
 		t.Skip("requires SQLite")
 	}
 	ctx := t.Context()

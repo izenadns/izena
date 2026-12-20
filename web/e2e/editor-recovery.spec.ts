@@ -3,7 +3,7 @@ import { expect, test } from '@playwright/test'
 import {
   environmentId,
   mockApplicationReads,
-  mockPowerDNSReads,
+  mockDNSReads,
   problem,
   session,
 } from './helpers/application'
@@ -392,7 +392,7 @@ test('saves a restored user name after an uncertain response', async ({
 test('saves a restored connection name without sending untouched settings or credentials', async ({
   page,
 }) => {
-  await mockPowerDNSReads(page)
+  await mockDNSReads(page)
   await mockEnvironmentCatalog(page, [
     { id: environmentId, name: 'Alpha', role: 'owner' },
   ])
@@ -401,8 +401,8 @@ test('saves a restored connection name without sending untouched settings or cre
     id: accountId,
     environment_id: environmentId,
     name: 'Primary DNS',
-    provider: 'powerdns-authoritative',
-    provider_name: 'PowerDNS Authoritative',
+    provider: 'fixture-dns',
+    provider_name: 'Fixture DNS',
     settings: { base_url: 'https://dns.example.test', server_id: 'localhost' },
     credential_configured: true,
     configured_fields: ['base_url', 'server_id', 'api_key', 'ca_bundle_pem'],
@@ -461,7 +461,7 @@ test('saves a restored connection name without sending untouched settings or cre
 test('keeps the API key draft after an uncertain rotation', async ({
   page,
 }) => {
-  await mockPowerDNSReads(page)
+  await mockDNSReads(page)
   await mockEnvironmentCatalog(page, [
     { id: environmentId, name: 'Alpha', role: 'owner' },
   ])
@@ -470,8 +470,8 @@ test('keeps the API key draft after an uncertain rotation', async ({
     id: accountId,
     environment_id: environmentId,
     name: 'Primary DNS',
-    provider: 'powerdns-authoritative',
-    provider_name: 'PowerDNS Authoritative',
+    provider: 'fixture-dns',
+    provider_name: 'Fixture DNS',
     settings: { base_url: 'https://dns.example.test', server_id: 'localhost' },
     credential_configured: true,
     configured_fields: ['base_url', 'server_id', 'api_key'],
@@ -497,7 +497,7 @@ test('keeps the API key draft after an uncertain rotation', async ({
       const body = route.request().postDataJSON()
       writes.push(
         Object.keys(body).length === 1 &&
-          body.connection?.provider === 'powerdns-authoritative' &&
+          body.connection?.provider === 'fixture-dns' &&
           body.connection?.secrets?.api_key === changedKey,
       )
       return route.fulfill(

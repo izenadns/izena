@@ -11,7 +11,7 @@ import (
 	"github.com/izenadns/izena/internal/dns"
 )
 
-func TestNotifyHandlerMapsAuthorizationFailureBeforePowerDNSCall(t *testing.T) {
+func TestNotifyHandlerMapsAuthorizationFailureBeforeProviderCall(t *testing.T) {
 	writer, err := audit.NewWriter(&auditHTTPStore{})
 	if err != nil {
 		t.Fatal(err)

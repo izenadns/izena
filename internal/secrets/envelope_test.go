@@ -2,9 +2,7 @@ package secrets
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
 	"testing"
 )
@@ -21,12 +19,13 @@ func testMasterKey(t *testing.T) MasterKey {
 func TestEnvelopeRoundTripArbitraryBytes(t *testing.T) {
 	key := testMasterKey(t)
 	plaintext := []byte{0, 1, 2, 0xff, 0, 42}
-	aad := []byte("pdns-server/00000000-0000-0000-0000-000000000001/api-key")
+	aad := []byte("credential/00000000-0000-0000-0000-000000000001/api-key")
 
 	envelope, err := key.Encrypt(plaintext, aad)
 	if err != nil {
 		t.Fatalf("Encrypt() error = %v", err)
 	}
+	ciphertext := bytes.Clone(envelope.Ciphertext)
 	decrypted, err := key.Decrypt(envelope, aad)
 	if err != nil {
 		t.Fatalf("Decrypt() error = %v", err)
@@ -35,7 +34,7 @@ func TestEnvelopeRoundTripArbitraryBytes(t *testing.T) {
 		t.Fatalf("Decrypt() = %x, want %x", decrypted, plaintext)
 	}
 	decrypted[0] = 99
-	if bytes.Equal(envelope.Ciphertext, decrypted) {
+	if !bytes.Equal(envelope.Ciphertext, ciphertext) {
 		t.Fatal("decryption result unexpectedly aliases envelope data")
 	}
 }
@@ -112,25 +111,6 @@ func TestEnvelopeTamperingFailsClosed(t *testing.T) {
 				t.Fatalf("error leaked plaintext: %v", err)
 			}
 		})
-	}
-}
-
-func TestMasterKeyValidationAndRedaction(t *testing.T) {
-	if _, err := NewMasterKey([]byte("too short")); !errors.Is(err, ErrInvalidKey) {
-		t.Fatalf("NewMasterKey() error = %v, want ErrInvalidKey", err)
-	}
-	key := testMasterKey(t)
-	for _, formatted := range []string{fmt.Sprintf("%v", key), fmt.Sprintf("%+v", key), fmt.Sprintf("%#v", key), fmt.Sprintf("%q", key)} {
-		if strings.Contains(formatted, "42") {
-			t.Fatalf("master key formatting leaked key material: %s", formatted)
-		}
-	}
-	encodedJSON, err := json.Marshal(key)
-	if err != nil {
-		t.Fatalf("json.Marshal() error = %v", err)
-	}
-	if strings.Contains(string(encodedJSON), "42") {
-		t.Fatalf("master key JSON leaked key material: %s", encodedJSON)
 	}
 }
 

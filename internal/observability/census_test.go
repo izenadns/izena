@@ -24,32 +24,32 @@ func TestCensusMetricsPublishTheSnapshot(t *testing.T) {
 		Environments: []census.Environment{{ID: environmentID, Name: "Production"}},
 		Servers: []census.Server{
 			{
-				ID: serverID, EnvironmentID: environmentID, EnvironmentName: "Production", Name: "primary", Provider: "powerdns",
+				ID: serverID, EnvironmentID: environmentID, EnvironmentName: "Production", Name: "primary", Provider: "fixture-dns",
 				DaemonType: "authoritative", TestStatus: "passed", ZonesRead: true,
 			},
 			{
-				ID: failedID, EnvironmentID: environmentID, EnvironmentName: "Production", Name: "standby", Provider: "powerdns",
+				ID: failedID, EnvironmentID: environmentID, EnvironmentName: "Production", Name: "standby", Provider: "fixture-dns",
 				DaemonType: "unknown", TestStatus: "failed",
 			},
 		},
 		Zones: []census.Zone{
 			{
 				EnvironmentID: environmentID, EnvironmentName: "Production", ServerID: serverID, ServerName: "primary",
-				ZoneID: "zone", ZoneName: "example.test.", Provider: "powerdns", Kind: "Native", DNSSEC: "signed",
+				ZoneID: "zone", ZoneName: "example.test.", Provider: "fixture-dns", Kind: "Native", DNSSEC: "signed",
 			},
 			{
 				EnvironmentID: environmentID, EnvironmentName: "Production", ServerID: serverID, ServerName: "primary",
-				ZoneID: "other", ZoneName: "other.example.", Provider: "powerdns", Kind: "Native", DNSSEC: "unsigned",
+				ZoneID: "other", ZoneName: "other.example.", Provider: "fixture-dns", Kind: "Native", DNSSEC: "unsigned",
 			},
 		},
 		Records: []census.RecordCount{
 			{
 				EnvironmentID: environmentID, EnvironmentName: "Production", ServerID: serverID, ServerName: "primary",
-				ZoneID: "zone", ZoneName: "example.test.", Provider: "powerdns", Model: "rrsets", Type: "A", Count: 3,
+				ZoneID: "zone", ZoneName: "example.test.", Provider: "fixture-dns", Model: "rrsets", Type: "A", Count: 3,
 			},
 			{
 				EnvironmentID: environmentID, EnvironmentName: "Production", ServerID: serverID, ServerName: "primary",
-				ZoneID: "zone", ZoneName: "example.test.", Provider: "powerdns", Model: "records", Type: "A", Count: 7,
+				ZoneID: "zone", ZoneName: "example.test.", Provider: "fixture-dns", Model: "records", Type: "A", Count: 7,
 			},
 		},
 		Audit: []census.AuditCount{
@@ -153,18 +153,18 @@ func TestCensusMetricsKeepEveryZone(t *testing.T) {
 		zoneName := zoneID + ".example."
 		zones[index] = census.Zone{
 			EnvironmentID: environmentID, EnvironmentName: "Production", ServerID: serverID, ServerName: "primary",
-			ZoneID: zoneID, ZoneName: zoneName, Provider: "powerdns", Kind: "Native", DNSSEC: "signed",
+			ZoneID: zoneID, ZoneName: zoneName, Provider: "fixture-dns", Kind: "Native", DNSSEC: "signed",
 		}
 		records[index] = census.RecordCount{
 			EnvironmentID: environmentID, EnvironmentName: "Production", ServerID: serverID, ServerName: "primary",
-			ZoneID: zoneID, ZoneName: zoneName, Provider: "powerdns", Model: "rrsets", Type: "A", Count: 1,
+			ZoneID: zoneID, ZoneName: zoneName, Provider: "fixture-dns", Model: "rrsets", Type: "A", Count: 1,
 		}
 	}
 	if err := telemetry.RegisterCensus(fixedCensus{snapshot: census.Snapshot{
 		Environments: []census.Environment{{ID: environmentID, Name: "Production"}},
 		Servers: []census.Server{{
 			ID: serverID, EnvironmentID: environmentID, EnvironmentName: "Production", Name: "primary",
-			Provider: "powerdns", TestStatus: "passed", ZonesRead: true,
+			Provider: "fixture-dns", TestStatus: "passed", ZonesRead: true,
 		}},
 		Zones: zones, Records: records,
 	}}); err != nil {

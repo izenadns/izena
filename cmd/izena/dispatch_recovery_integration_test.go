@@ -7,13 +7,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/izenadns/izena-connector-interface/connector"
+	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/db/connection"
 )
 
@@ -69,11 +69,7 @@ func TestDeleteSenderExit(t *testing.T) {
 	provider := &interruptedDeleteProvider{stubCensusTestProvider: &stubCensusTestProvider{readback: true}}
 	f := newEnvironmentHTTPFixture(t, provider)
 	peer := f
-	location, err := connection.ParseURL(os.Getenv("IZENA_TEST_DATABASE_URL"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if location.Engine == connection.PostgreSQL {
+	if _, engine := db.TestDatabase(t); engine == connection.PostgreSQL {
 		peer = newEnvironmentHTTPFixture(t, provider)
 	}
 	record, base := dispatchTarget(t, f, provider)

@@ -10,33 +10,6 @@ import (
 	"github.com/izenadns/izena-connector-interface/connector"
 )
 
-// Bundled loads the reactors included in the executable.
-func Bundled(options HTTPOptions) ([]*Provider, error) {
-	artifacts, err := loadBundle()
-	if err != nil {
-		return nil, err
-	}
-	providers := make([]*Provider, 0, len(artifacts))
-	for _, artifact := range artifacts {
-		providers = append(providers, NewProvider(artifact.wasm, options))
-	}
-	return providers, nil
-}
-
-// OpenBundled loads one reactor by its embedded filename.
-func OpenBundled(name string, options HTTPOptions) (*Provider, error) {
-	artifacts, err := loadBundle()
-	if err != nil {
-		return nil, err
-	}
-	for _, artifact := range artifacts {
-		if artifact.name == name {
-			return NewProvider(artifact.wasm, options), nil
-		}
-	}
-	return nil, errors.New("connector is missing from the bundle")
-}
-
 // Provider presents one embedded reactor through the shared connector interface.
 type Provider struct {
 	wasm     []byte

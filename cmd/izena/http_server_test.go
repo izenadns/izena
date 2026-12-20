@@ -26,7 +26,7 @@ func TestPrometheusMetricsStayOffTheApplicationListener(t *testing.T) {
 		t.Fatalf("NewTelemetry() error = %v", err)
 	}
 	t.Cleanup(func() { _ = telemetry.Shutdown(context.Background()) })
-	telemetry.Metrics().ObserveDNSProvider(context.Background(), "powerdns-authoritative", "list_zones_page", http.StatusOK, "", time.Millisecond)
+	telemetry.Metrics().ObserveDNSProvider(context.Background(), "fixture-rrsets", "list_zones_page", http.StatusOK, "", time.Millisecond)
 
 	application := newHTTPServer(cfg, context.Background(), httpDependencies{Telemetry: telemetry}).Handler
 	for _, path := range []string{"/metrics", "/metrics/unknown"} {
@@ -57,8 +57,8 @@ func TestPrometheusMetricsStayOffTheApplicationListener(t *testing.T) {
 		if response.StatusCode != want {
 			t.Fatalf("metrics GET %s: status %d, want %d", path, response.StatusCode, want)
 		}
-		if want == http.StatusOK && !strings.Contains(string(body), `izena_dns_provider_request_duration_seconds_count{http_response_status_code="200",izena_dns_provider_id="powerdns-authoritative",izena_dns_provider_operation="list_zones_page"} 1`) {
-			t.Fatal("metrics listener did not expose the shared PowerDNS observations")
+		if want == http.StatusOK && !strings.Contains(string(body), `izena_dns_provider_request_duration_seconds_count{http_response_status_code="200",izena_dns_provider_id="fixture-rrsets",izena_dns_provider_operation="list_zones_page"} 1`) {
+			t.Fatal("metrics listener did not expose the shared provider observations")
 		}
 	}
 }

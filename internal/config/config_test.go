@@ -225,7 +225,7 @@ func TestLoadParsesDocumentedOverrides(t *testing.T) {
 		t.Fatal("trusted proxy configuration was not carried into the runtime")
 	}
 	if cfg.DNS.MutationTimeout != 2*time.Minute || cfg.DNS.HealthTimeout != 30*time.Second {
-		t.Fatal("DNS timeouts did not load independently of the PowerDNS request timeout")
+		t.Fatal("DNS timeouts did not load independently of the upstream request timeout")
 	}
 	if cfg.Database.MaxConns != 30 || cfg.Database.MinConns != 5 || cfg.Session.PasswordMinLength != 16 || cfg.UpstreamHTTP.MaxIdleConnsPerHost != 4 {
 		t.Fatalf("numeric overrides were not loaded: %+v", cfg)

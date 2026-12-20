@@ -3,30 +3,25 @@ package connector
 import (
 	"embed"
 	"io/fs"
-	"path"
 )
 
 //go:embed assets
 var bundle embed.FS
 
-type bundledArtifact struct {
-	name string
-	wasm []byte
-}
-
-func loadBundle() ([]bundledArtifact, error) {
+// Bundled loads the reactors included in the executable.
+func Bundled(options HTTPOptions) ([]*Provider, error) {
 	files, err := fs.Glob(bundle, "assets/build/*.wasm")
 	if err != nil {
 		return nil, err
 	}
 
-	artifacts := make([]bundledArtifact, 0, len(files))
+	providers := make([]*Provider, 0, len(files))
 	for _, file := range files {
 		wasm, err := bundle.ReadFile(file)
 		if err != nil {
 			return nil, err
 		}
-		artifacts = append(artifacts, bundledArtifact{name: path.Base(file), wasm: wasm})
+		providers = append(providers, NewProvider(wasm, options))
 	}
-	return artifacts, nil
+	return providers, nil
 }

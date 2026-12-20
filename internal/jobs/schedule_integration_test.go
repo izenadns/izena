@@ -16,9 +16,9 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/census"
-	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/db/connection"
+	"github.com/izenadns/izena/internal/dbtest"
 	"github.com/izenadns/izena/internal/requestcontext"
 	"github.com/izenadns/izena/internal/secrets"
 	"github.com/izenadns/izena/internal/server"
@@ -66,20 +66,7 @@ func (*testProvider) PersistHealth(context.Context, db.ServerRecord, server.Test
 
 func startPool(t *testing.T) *db.Pool {
 	t.Helper()
-	pool, err := db.NewPool(os.Getenv("IZENA_TEST_DATABASE_URL"), config.DatabaseConfig{
-		MaxConns: 2, MinConns: 1, ConnMaxIdleTime: time.Minute, ConnMaxLifetime: time.Minute, StartupTimeout: 20 * time.Second, QueryTimeout: 5 * time.Second,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := pool.Start(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = pool.Close(context.WithoutCancel(t.Context())) })
-	if err := pool.Migrate(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	return pool
+	return dbtest.Open(t, db.TestDatabaseURL(t), 2)
 }
 
 func scheduledServer(t *testing.T, pool *db.Pool) db.ServerRecord {
@@ -146,11 +133,7 @@ func TestScheduledWorkSharedAcrossClients(t *testing.T) {
 	ctx := t.Context()
 	first := startPool(t)
 	pools := []*db.Pool{first}
-	location, err := connection.ParseURL(os.Getenv("IZENA_TEST_DATABASE_URL"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if location.Engine == connection.PostgreSQL {
+	if _, engine := db.TestDatabase(t); engine == connection.PostgreSQL {
 		pools = append(pools, startPool(t))
 	}
 	record := scheduledServer(t, first)
@@ -199,16 +182,9 @@ func TestMaintenanceSurvivesLeaderLoss(t *testing.T) {
 	const childFlag = "IZENA_TEST_MAINTENANCE_CHILD"
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
-	databaseURL := os.Getenv("IZENA_TEST_DATABASE_URL")
-	target, parseErr := connection.ParseURL(databaseURL)
-	if parseErr != nil {
-		t.Fatal(parseErr)
-	}
-	if target.Engine != connection.PostgreSQL {
-		t.Skip("requires PostgreSQL")
-	}
+	databaseURL := db.PostgreSQLTestURL(t)
 	if os.Getenv(childFlag) == "1" {
-		pool := startPool(t)
+		pool := dbtest.Open(t, databaseURL, 2)
 		queue := New(pool, nil, nil, Config{})
 		if err := queue.Start(ctx); err != nil {
 			t.Fatal(err)
@@ -218,7 +194,7 @@ func TestMaintenanceSurvivesLeaderLoss(t *testing.T) {
 		_, _ = io.Copy(io.Discard, os.Stdin)
 		return
 	}
-	pool := startPool(t)
+	pool := dbtest.Open(t, databaseURL, 2)
 	probe, err := pgx.Connect(ctx, databaseURL)
 	if err != nil {
 		t.Fatal(err)

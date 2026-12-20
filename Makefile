@@ -21,7 +21,7 @@ RELEASE_ARTIFACTS := \
 SHA256 := $(shell command -v sha256sum 2>/dev/null || printf 'shasum -a 256')
 
 DEV_TUI ?= true
-export DEV_TUI PDNS_VERSION DB_ENGINE PROVIDER PROVIDER_VERSION TELEMETRY REPLICAS
+export DEV_TUI PDNS_VERSION DB_ENGINE TELEMETRY REPLICAS
 
 .PHONY: help bootstrap generate generate-check
 .PHONY: fmt fmt-backend fmt-frontend fmt-check fmt-check-backend fmt-check-frontend
@@ -37,7 +37,7 @@ help: ## Show the canonical repository commands.
 bootstrap: ## Check toolchains and install locked frontend dependencies.
 	@go_version="$$(go env GOVERSION)"; \
 	test "$$go_version" = go1.27.5 || { echo "Go 1.27.5 is required (found $$go_version)" >&2; exit 1; }
-	@node -e 'const expected = require("./web/package.json").engines.node; if (process.versions.node !== expected) { console.error(`Node.js ${expected} is required (found ${process.versions.node})`); process.exit(1) }'
+	@node -e 'const expected = require("./web/package.json").engines.node; if (process.versions.node !== expected) { console.error(`Node.js $${expected} is required (found $${process.versions.node})`); process.exit(1) }'
 	@pnpm_version="$$(pnpm --version)"; test "$$pnpm_version" = 12.18.0 || { echo "pnpm 12.18.0 is required (found $$pnpm_version)" >&2; exit 1; }
 	@pnpm --dir web install --frozen-lockfile
 
@@ -99,7 +99,7 @@ test-frontend: ## Run frontend unit tests.
 test-dev: ## Run development script tests.
 	@python3 -B -m unittest discover -s dev/session -p '*_test.py'
 
-test-integration: $(if $(filter-out generic,$(PROVIDER)),prepare-connectors) ## Run generic or provider integration tests (PROVIDER, PROVIDER_VERSION, DB_ENGINE).
+test-integration: ## Run integration tests against PostgreSQL or SQLite (DB_ENGINE).
 	@sh dev/test-integration.sh
 
 test-e2e: ## Run browser interaction tests with stubbed API responses.
@@ -172,7 +172,7 @@ image: ## Build the production container image.
 
 ci: fmt-check lint security module-check generate-check test test-e2e ## Run the repository checks currently available in CI.
 
-dev: ## Start the development environment (REPLICAS=2 for multiple PostgreSQL instances).
+dev: ## Start the development environment (REPLICAS=2 for multiple application instances).
 	@./dev/session/start.sh
 
 dev-api: ## Run the Go API with automatic rebuild and restart.

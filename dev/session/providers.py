@@ -17,6 +17,8 @@ PROVIDERS = {
         ("PDNS_DNS_HOST_PORT", 55353),
         ("PDNS_PRIMARY_HOST_PORT", 58082),
         ("PDNS_SECONDARY_HOST_PORT", 58083),
+        ("PDNS_PEER_HOST_PORT", 58084),
+        ("PDNS_EDGE_HOST_PORT", 58085),
     )),
     "cloudflare": Provider("Cloudflare", (
         "IZENA_CLOUDFLARE_API_TOKEN",

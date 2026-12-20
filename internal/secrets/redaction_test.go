@@ -1,58 +1,37 @@
 package secrets
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
-	"strings"
+	"reflect"
 	"testing"
 )
 
 func TestSecretRedactsEveryDiagnosticRepresentation(t *testing.T) {
-	const canary = "TEST-PDNS-KEY-DO-NOT-LEAK"
-	secret := NewSecret([]byte(canary))
-	for _, formatted := range []string{
-		fmt.Sprintf("%v", secret),
-		fmt.Sprintf("%+v", secret),
-		fmt.Sprintf("%#v", secret),
-		fmt.Sprintf("%s", secret),
-		fmt.Sprintf("%q", secret),
-		fmt.Sprintf("%x", secret),
+	key := testMasterKey(t)
+	secret := NewSecret([]byte("TEST-SECRET-DO-NOT-LEAK"))
+	envelope, err := key.Encrypt(secret.Bytes(), []byte("credential/api-key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		value  any
+		public any
+	}{
+		{secret, RedactedValue},
+		{key, RedactedValue},
+		{envelope, map[string]any{"version": float64(envelope.Version), "configured": true}},
 	} {
-		if strings.Contains(formatted, canary) || formatted != RedactedValue {
-			t.Fatalf("secret formatting = %q, want redacted placeholder", formatted)
+		for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q", "%x"} {
+			if fmt.Sprintf(verb, test.value) != RedactedValue {
+				t.Errorf("%T did not redact format %s", test.value, verb)
+			}
 		}
-	}
-	encoded, err := json.Marshal(secret)
-	if err != nil {
-		t.Fatalf("json.Marshal() error = %v", err)
-	}
-	if strings.Contains(string(encoded), canary) || string(encoded) != `"[REDACTED]"` {
-		t.Fatalf("secret JSON = %s, want redacted placeholder", encoded)
-	}
-}
-
-func TestEnvelopeRedactsCiphertextAndPlaintext(t *testing.T) {
-	const canary = "TEST-PDNS-KEY-DO-NOT-LEAK"
-	key, err := NewMasterKey(bytes.Repeat([]byte{0x33}, MasterKeySize))
-	if err != nil {
-		t.Fatalf("NewMasterKey() error = %v", err)
-	}
-	envelope, err := key.Encrypt([]byte(canary), []byte("server/api-key"))
-	if err != nil {
-		t.Fatalf("Encrypt() error = %v", err)
-	}
-	for _, formatted := range []string{fmt.Sprintf("%v", envelope), fmt.Sprintf("%+v", envelope), fmt.Sprintf("%#v", envelope)} {
-		if strings.Contains(formatted, canary) || strings.Contains(formatted, string(envelope.Ciphertext)) {
-			t.Fatalf("envelope formatting leaked secret: %s", formatted)
+		encoded, err := json.Marshal(test.value)
+		var public any
+		if err != nil || json.Unmarshal(encoded, &public) != nil || !reflect.DeepEqual(public, test.public) {
+			t.Errorf("%T did not redact JSON", test.value)
 		}
-	}
-	encoded, err := json.Marshal(envelope)
-	if err != nil {
-		t.Fatalf("json.Marshal() error = %v", err)
-	}
-	if strings.Contains(string(encoded), canary) || strings.Contains(string(encoded), string(envelope.Ciphertext)) {
-		t.Fatalf("envelope JSON leaked secret: %s", encoded)
 	}
 }
 

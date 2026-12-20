@@ -6,16 +6,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/db"
+	"github.com/izenadns/izena/internal/dbtest"
 )
 
 func TestCensusScopesDailyAuditCounts(t *testing.T) {
-	pool := startRepositoryPool(t, os.Getenv("IZENA_TEST_DATABASE_URL"))
+	pool := dbtest.Open(t, db.TestDatabaseURL(t), 4)
 	ctx := context.WithoutCancel(t.Context())
 	first, second := uuid.New(), uuid.New()
 	createdAt := time.Now().UTC()
@@ -119,7 +119,7 @@ func TestCensusScopesDailyAuditCounts(t *testing.T) {
 }
 
 func TestScopedAuditQueriesScalePastSQLiteExpressionDepthLimit(t *testing.T) {
-	pool := startRepositoryPool(t, os.Getenv("IZENA_TEST_DATABASE_URL"))
+	pool := dbtest.Open(t, db.TestDatabaseURL(t), 4)
 	ctx := t.Context()
 	row := registerForWork(t, pool, "audit-scale", uuid.NewString())
 	envID, targetServerID, actorID := row.EnvironmentID, row.ID, uuid.New()

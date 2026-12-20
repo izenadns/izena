@@ -7,7 +7,6 @@ const localServer = process.env.E2E_BASE_URL
       webServer: {
         command: 'pnpm dev --host 127.0.0.1',
         url: baseURL,
-        reuseExistingServer: !process.env.CI,
         timeout: 120_000,
       },
     }

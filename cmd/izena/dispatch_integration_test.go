@@ -8,7 +8,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -19,7 +18,6 @@ import (
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/db/connection"
 	"github.com/izenadns/izena/internal/dns"
 	"github.com/izenadns/izena/internal/httpserver"
 	"github.com/izenadns/izena/internal/jobs"
@@ -35,7 +33,6 @@ func expireDispatch(t *testing.T, f *environmentHTTPFixture, id uuid.UUID) {
 
 func startBackground(t *testing.T, f *environmentHTTPFixture, provider connector.Provider) {
 	t.Helper()
-	f.serve()
 	queue := jobs.New(f.pool, f.serverService, f.reports, jobs.Config{
 		Providers: []string{provider.Describe().ID}, HealthTimeout: time.Second,
 	})
@@ -196,7 +193,7 @@ func TestMutationChecksLiveOriginAndDeliversOnce(t *testing.T) {
 func TestIndividualRecords(t *testing.T) {
 	provider := &individualRecordFixture{records: make(map[string]connector.IndividualRecord)}
 	f := newEnvironmentHTTPFixture(t, provider)
-	testIndividualRecordHTTP(t, f.do, f.doAs, authz.User(f.member.ID), f.assertAuditEvent)
+	testIndividualRecordHTTP(t, f)
 }
 
 func TestMutationReloadsTheActiveBearer(t *testing.T) {
@@ -241,14 +238,7 @@ func TestMutationReloadsTheActiveBearer(t *testing.T) {
 }
 
 func TestDatabaseStartupBoundsLockWait(t *testing.T) {
-	url := os.Getenv("IZENA_TEST_DATABASE_URL")
-	location, err := connection.ParseURL(url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if location.Engine != connection.PostgreSQL {
-		t.Skip("shared PostgreSQL installation")
-	}
+	url := db.PostgreSQLTestURL(t)
 	peer := newEnvironmentHTTPFixture(t, &stubCensusTestProvider{})
 	p, err := db.NewPool(url, config.DatabaseConfig{
 		MaxConns: 3, MinConns: 1, ConnMaxLifetime: time.Minute, ConnMaxIdleTime: time.Minute,

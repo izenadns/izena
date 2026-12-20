@@ -4,13 +4,13 @@ package db_test
 
 import (
 	"context"
-	"os"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/db/connection"
+	"github.com/izenadns/izena/internal/dbtest"
 )
 
 func registerForWork(t *testing.T, pool *db.Pool, provider, target string) db.ServerRecord {
@@ -31,7 +31,7 @@ func registerForWork(t *testing.T, pool *db.Pool, provider, target string) db.Se
 
 func TestServerWorkFollowsRegistration(t *testing.T) {
 	ctx := t.Context()
-	pool := startRepositoryPool(t, os.Getenv("IZENA_TEST_DATABASE_URL"))
+	pool := dbtest.Open(t, db.TestDatabaseURL(t), 4)
 	record := registerForWork(t, pool, "work-test", "alias")
 	if err := pool.Migrate(ctx); err != nil {
 		t.Fatal(err)
@@ -52,7 +52,7 @@ func TestServerWorkFollowsRegistration(t *testing.T) {
 
 func TestServerWorkRejectsLateAndDuplicateCompletions(t *testing.T) {
 	ctx := t.Context()
-	pool := startRepositoryPool(t, os.Getenv("IZENA_TEST_DATABASE_URL"))
+	pool := dbtest.Open(t, db.TestDatabaseURL(t), 4)
 	record := registerForWork(t, pool, "work-race", "alias")
 	var jobs int64
 	reserve := func() {
@@ -126,7 +126,7 @@ func TestServerWorkRejectsLateAndDuplicateCompletions(t *testing.T) {
 
 func TestServerWorkMutationSupersedesOnlyMatchingAliases(t *testing.T) {
 	ctx := t.Context()
-	pool := startRepositoryPool(t, os.Getenv("IZENA_TEST_DATABASE_URL"))
+	pool := dbtest.Open(t, db.TestDatabaseURL(t), 4)
 	first := registerForWork(t, pool, "work-target", "shared")
 	alias := registerForWork(t, pool, first.ProviderID, "shared")
 	other := registerForWork(t, pool, first.ProviderID, "different")
@@ -181,7 +181,7 @@ func TestServerWorkMutationSupersedesOnlyMatchingAliases(t *testing.T) {
 
 func TestServerWorkReportVisibility(t *testing.T) {
 	ctx := t.Context()
-	pool := startRepositoryPool(t, os.Getenv("IZENA_TEST_DATABASE_URL"))
+	pool := dbtest.Open(t, db.TestDatabaseURL(t), 4)
 	row := registerForWork(t, pool, "work-reports", "registered")
 	check := func(serverIDs []uuid.UUID, count int, jobID int64) {
 		t.Helper()
@@ -275,7 +275,7 @@ func TestServerWorkReportVisibility(t *testing.T) {
 
 func TestPublisherLeaseFencesFormerOwner(t *testing.T) {
 	ctx := t.Context()
-	pool := startRepositoryPool(t, os.Getenv("IZENA_TEST_DATABASE_URL"))
+	pool := dbtest.Open(t, db.TestDatabaseURL(t), 4)
 	a, b := uuid.New(), uuid.New()
 	first, err := pool.TakePublisherLease(ctx, a, 0)
 	if err != nil || first < 1 {
@@ -312,12 +312,8 @@ func TestPublisherLeaseFencesFormerOwner(t *testing.T) {
 
 func TestServerWorkDoesNotQueueTheEntireBacklog(t *testing.T) {
 	ctx := t.Context()
-	url := os.Getenv("IZENA_TEST_DATABASE_URL")
-	p := startRepositoryPool(t, url)
-	location, err := connection.ParseURL(url)
-	if err != nil {
-		t.Fatal(err)
-	}
+	url, engine := db.TestDatabase(t)
+	p := dbtest.Open(t, url, 4)
 	first := registerForWork(t, p, "backlog", uuid.NewString())
 	setup, err := p.BeginLocked(ctx)
 	if err != nil {
@@ -356,7 +352,7 @@ func TestServerWorkDoesNotQueueTheEntireBacklog(t *testing.T) {
 		}
 	}
 	reserve(work)
-	if location.Engine == connection.PostgreSQL {
+	if engine == connection.PostgreSQL {
 		reserve(ctx) // Separate connection while the first sweep is uncommitted.
 	}
 	if _, err := tx.Exec(ctx, "UPDATE server_work SET lease_until = 1, due_at = 1 WHERE job_id > 0 AND kind = 'inventory' AND server_id IN (SELECT id FROM servers WHERE environment_id = ?)", first.EnvironmentID); err != nil {

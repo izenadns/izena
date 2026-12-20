@@ -7,17 +7,17 @@ import (
 	"context"
 	"errors"
 	"maps"
-	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/db"
+	"github.com/izenadns/izena/internal/dbtest"
 )
 
 func TestServerPersistenceRejectsStaleWritesAndPaginatesHealth(t *testing.T) {
-	p := startRepositoryPool(t, os.Getenv("IZENA_TEST_DATABASE_URL"))
+	p := dbtest.Open(t, db.TestDatabaseURL(t), 4)
 	ctx := context.WithoutCancel(t.Context())
 
 	environmentID := uuid.New()
@@ -71,7 +71,7 @@ func TestServerPersistenceRejectsStaleWritesAndPaginatesHealth(t *testing.T) {
 	// Exercise the database round trip with sub-microsecond input.
 	now := time.Now().UTC().Truncate(time.Microsecond).Add(time.Nanosecond)
 	created, err := p.CreateServer(ctx, db.ServerRecord{
-		ID: serverID, EnvironmentID: environmentID, Name: "primary", ProviderID: "powerdns-authoritative", TargetKey: "fixture", Settings: map[string]string{"base_url": "https://dns.example.test", "server_id": "localhost"},
+		ID: serverID, EnvironmentID: environmentID, Name: "primary", ProviderID: "fixture-rrsets", TargetKey: "fixture", Settings: map[string]string{"base_url": "https://dns.example.test", "server_id": "localhost"},
 		EncryptedSecrets: map[string]db.ServerSecret{"api_key": {Version: 1, Nonce: []byte("nonce"), Ciphertext: []byte("opaque-test-ciphertext")}},
 		CreatedAt:        now, UpdatedAt: now, ConfigurationUpdatedAt: now,
 	})

@@ -14,13 +14,14 @@ import (
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/db/connection"
+	"github.com/izenadns/izena/internal/dbtest"
 	"github.com/riverqueue/river"
 )
 
 func TestAuditIndexesMatchFilters(t *testing.T) {
 	ctx := t.Context()
 	dsn := os.Getenv("IZENA_TEST_DATABASE_URL")
-	pool := startRepositoryPool(t, dsn)
+	pool := dbtest.Open(t, dsn, 4)
 	location, err := connection.ParseURL(dsn)
 	if err != nil {
 		t.Fatal(err)
@@ -47,7 +48,7 @@ func TestAuditIndexesMatchFilters(t *testing.T) {
 func TestCoordinationMigrationCanResumeAfterSchemaCommit(t *testing.T) {
 	ctx := t.Context()
 	dsn := os.Getenv("IZENA_TEST_DATABASE_URL")
-	pool := startRepositoryPool(t, dsn)
+	pool := dbtest.Open(t, dsn, 4)
 	location, err := connection.ParseURL(dsn)
 	if err != nil {
 		t.Fatal(err)
@@ -85,7 +86,7 @@ func TestCoordinationMigrationCanResumeAfterSchemaCommit(t *testing.T) {
 func TestRiverUsesApplicationSchema(t *testing.T) {
 	ctx := t.Context()
 	dsn := os.Getenv("IZENA_TEST_DATABASE_URL")
-	pool := startRepositoryPool(t, dsn)
+	pool := dbtest.Open(t, dsn, 4)
 	if err := pool.Migrate(ctx); err != nil {
 		t.Fatalf("repeat startup: %v", err)
 	}
@@ -131,7 +132,7 @@ func (w *referenceWorker) Work(ctx context.Context, job *river.Job[referenceArgs
 func TestRiverEnqueueUsesApplicationTransaction(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	pool := startRepositoryPool(t, os.Getenv("IZENA_TEST_DATABASE_URL"))
+	pool := dbtest.Open(t, os.Getenv("IZENA_TEST_DATABASE_URL"), 4)
 	queueName := "test_" + uuid.NewString()
 	workers := river.NewWorkers()
 	seen := make(chan string, 2)

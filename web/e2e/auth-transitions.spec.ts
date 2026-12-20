@@ -4,7 +4,7 @@ import {
   environmentId,
   mockApplicationReads,
   mockSystemCapabilities,
-  mockPowerDNSReads,
+  mockDNSReads,
   problem,
   session,
 } from './helpers/application'
@@ -20,7 +20,7 @@ for (const { workflow, failure } of [
   }) => {
     await page.clock.install()
     await mockApplicationReads(page, true)
-    await mockPowerDNSReads(page)
+    await mockDNSReads(page)
     await mockEnvironmentCatalog(page, [
       { id: environmentId, name: 'Alpha', role: 'owner' },
     ])
@@ -151,7 +151,7 @@ test('browser Back pauses an RRset draft when session revalidation fails and pre
 }) => {
   await page.clock.install()
   await mockApplicationReads(page)
-  await mockPowerDNSReads(page)
+  await mockDNSReads(page)
   await mockEnvironmentCatalog(page, [
     { id: environmentId, name: 'Alpha', role: 'owner' },
   ])
@@ -262,7 +262,7 @@ test('passive session recovery preserves the overview without reporting activity
 }) => {
   await page.clock.install()
   await mockApplicationReads(page, true)
-  await mockPowerDNSReads(page)
+  await mockDNSReads(page)
   await mockEnvironmentCatalog(page, [
     { id: environmentId, name: 'Alpha', role: 'owner' },
   ])

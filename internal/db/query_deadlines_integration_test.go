@@ -12,7 +12,7 @@ import (
 )
 
 func TestPoolAppliesDefaultQueryTimeout(t *testing.T) {
-	databaseURL := integrationDatabaseURL(t)
+	databaseURL := PostgreSQLTestURL(t)
 	for _, name := range []string{"pool", "transaction"} {
 		t.Run(name, func(t *testing.T) {
 			p, err := NewPool(databaseURL, config.DatabaseConfig{
@@ -49,7 +49,7 @@ func TestPoolAppliesDefaultQueryTimeout(t *testing.T) {
 }
 
 func TestPoolQueryCancellationInterruptsLongQuery(t *testing.T) {
-	databaseURL := integrationDatabaseURL(t)
+	databaseURL := PostgreSQLTestURL(t)
 	p, err := NewPool(databaseURL, config.DatabaseConfig{
 		MaxConns:        1,
 		MinConns:        1,
