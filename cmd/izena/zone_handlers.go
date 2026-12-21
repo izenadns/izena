@@ -32,7 +32,14 @@ func (h apiHandler) ListZones(ctx context.Context, request api.ListZonesRequestO
 	}
 	items := make([]api.Zone, 0, len(page.Items))
 	for _, value := range page.Items {
-		items = append(items, zoneResponse(value))
+		item := zoneResponse(value)
+		if counts := value.ObservedCounts; counts != nil {
+			item.ObservedCounts = &api.ObservedZoneCounts{
+				ObservedAt: counts.ObservedAt, ExpiresAt: counts.ExpiresAt,
+				RecordCount: counts.RecordCount, RrsetCount: counts.RRsetCount,
+			}
+		}
+		items = append(items, item)
 	}
 	return api.ListZones200JSONResponse{Items: items, NextCursor: optionalStringPointer(page.NextCursor)}, nil
 }

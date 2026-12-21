@@ -481,6 +481,14 @@ func TestServerHierarchyReadsFailClosedOnAuthorizationDependencyFailure(t *testi
 	}
 }
 
+type testObservations map[authz.ZoneTarget]*ObservedZoneCounts
+
+func (o testObservations) AddZoneCounts(_ context.Context, _, id uuid.UUID, zones []Zone) {
+	for i := range zones {
+		zones[i].ObservedCounts = o[authz.ZoneTarget{ServerID: id, ZoneID: zones[i].ID}]
+	}
+}
+
 func newServerTestService(t *testing.T, store Store, auth authorizer, relationships serverRelationships, providers ...connector.Provider) *Service {
 	t.Helper()
 	key, err := secrets.NewMasterKey(make([]byte, secrets.MasterKeySize))
@@ -490,7 +498,7 @@ func newServerTestService(t *testing.T, store Store, auth authorizer, relationsh
 	if len(providers) == 0 {
 		providers = []connector.Provider{testProviderForClient(&serverTestClient{profile: connector.Profile{DaemonType: "Authoritative", Version: "5.0.0"}})}
 	}
-	service, err := NewService(store, auth, relationships, serverTestLocker{}, key, registryWithTestProvider(t, providers...))
+	service, err := NewService(store, auth, relationships, serverTestLocker{}, key, registryWithTestProvider(t, providers...), testObservations(nil))
 	if err != nil {
 		t.Fatalf("NewService() error = %v", err)
 	}
@@ -736,7 +744,7 @@ func TestZoneTargetValidationReadsOnlyRequestedServers(t *testing.T) {
 	}
 }
 
-func TestListZonesChecksScopeBeforeProviderAndDelivery(t *testing.T) {
+func TestListZonesChecksScopeBeforeProviderObservationAndDelivery(t *testing.T) {
 	store := &serverTestStore{records: make(map[uuid.UUID]db.ServerRecord)}
 	environmentID := uuid.New()
 	zoneID := "live.example."
@@ -797,7 +805,7 @@ func TestListZonesChecksScopeBeforeProviderAndDelivery(t *testing.T) {
 					t.Fatalf("zone %d = %+v; want %s at %s", index, values.Items[index], client.zones[index].ID, role)
 				}
 			}
-			const checks = 3 // admission, provider execution, delivery
+			const checks = 4 // admission, provider execution, shared observation, delivery
 			wantScopeReads := checks
 			if wholeServerRole == authz.RelationAdmin || wholeServerRole == authz.RelationOwner {
 				wantScopeReads = 0

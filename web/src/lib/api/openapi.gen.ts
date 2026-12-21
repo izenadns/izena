@@ -1054,6 +1054,23 @@ export interface PublishedRRset {
   records: string[];
 }
 
+/**
+ * Last complete counts for this zone, omitted when unavailable, incomplete or expired. These follow the same counting rules as zone detail.
+ */
+export interface ObservedZoneCounts {
+  /** Start of the census observation. */
+  observed_at: string;
+  /** Stop displaying these counts at this time. */
+  expires_at: string;
+  /** @minimum 0 */
+  record_count: number;
+  /**
+     * Omitted for individual-record providers.
+     * @minimum 0
+     */
+  rrset_count?: number;
+}
+
 export interface Zone {
   /**
      * Opaque DNS provider zone identifier.
@@ -1096,6 +1113,8 @@ export interface Zone {
   published_rrsets?: PublishedRRset[];
   /** Some expected records could not be read. */
   record_inventory_incomplete?: boolean;
+  /** Historical observation included only in zone lists. */
+  observed_counts?: ObservedZoneCounts;
   /**
      * Total DNS record values in this zone (stored entries plus deduplicated connector-published values) when a complete zone detail is loaded.
      * @minimum 0

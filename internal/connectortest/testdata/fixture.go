@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"net/url"
+	"strconv"
 	"strings"
 	"unsafe"
 
@@ -70,13 +71,17 @@ func dispatch(request abi.Request) abi.Result {
 	var query url.Values
 	var body []byte
 	switch request.Operation {
-	case abi.ListZonesPage:
+	case abi.ListZonesPage, abi.ListInventoryPage, abi.ListRecordsPage:
 		var input connector.PageInput
 		if err := json.Unmarshal(request.Input, &input); err != nil {
 			return abi.Result{Error: abi.EncodeFailure(connector.ErrValidation)}
 		}
 		query = url.Values{"cursor": {input.Cursor}}
-	case abi.GetZone:
+		if request.Operation == abi.ListRecordsPage {
+			parts = append(parts, request.ZoneID)
+			query.Set("limit", strconv.Itoa(input.Limit))
+		}
+	case abi.GetZone, abi.GetZoneInventory:
 		query = url.Values{"id": {request.ZoneID}}
 	case abi.UpdateZone:
 		method, parts, body = "PATCH", append(parts, request.ZoneID), request.Input
@@ -102,8 +107,6 @@ func dispatch(request abi.Request) abi.Result {
 		method, parts = "POST", append(parts, request.ZoneID)
 	case abi.CreateRecord:
 		method, parts, body = "POST", append(parts, request.ZoneID), request.Input
-	case abi.ListRecordsPage:
-		parts = append(parts, request.ZoneID)
 	case abi.GetRecord, abi.UpdateRecord, abi.DeleteRecord:
 		parts = append(parts, request.ZoneID, request.RecordID)
 		switch request.Operation {

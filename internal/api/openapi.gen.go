@@ -1336,6 +1336,19 @@ type GroupPatch struct {
 // IdentityProviderKind defines model for IdentityProviderKind.
 type IdentityProviderKind string
 
+// ObservedZoneCounts Last complete counts for this zone, omitted when unavailable, incomplete or expired. These follow the same counting rules as zone detail.
+type ObservedZoneCounts struct {
+	// ExpiresAt Stop displaying these counts at this time.
+	ExpiresAt time.Time `json:"expires_at"`
+
+	// ObservedAt Start of the census observation.
+	ObservedAt  time.Time `json:"observed_at"`
+	RecordCount int64     `json:"record_count"`
+
+	// RrsetCount Omitted for individual-record providers.
+	RrsetCount *int64 `json:"rrset_count,omitempty"`
+}
+
 // PasswordChangeRequest defines model for PasswordChangeRequest.
 type PasswordChangeRequest struct {
 	NewPassword *string `json:"new_password,omitempty"`
@@ -1733,6 +1746,9 @@ type Zone struct {
 	Id   string `json:"id"`
 	Kind string `json:"kind"`
 	Name string `json:"name"`
+
+	// ObservedCounts Historical observation included only in zone lists.
+	ObservedCounts *ObservedZoneCounts `json:"observed_counts,omitempty"`
 
 	// PublishedRrsets Read-only published values supplied by the connector alongside stored records.
 	PublishedRrsets *[]PublishedRRset `json:"published_rrsets,omitempty"`

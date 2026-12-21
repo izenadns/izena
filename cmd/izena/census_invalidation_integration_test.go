@@ -246,8 +246,19 @@ func TestHTTPMutationsInvalidateCensusAfterAuditAndCommit(t *testing.T) {
 	if totalByType != 4 {
 		t.Fatalf("census records.by_type sum = %d (%+v), want 4", totalByType, censusBody.Records.ByType)
 	}
-	// Verify zone detail endpoint reports the exact same record_count (4) and rrset_count (3).
-	zoneRes := fixture.do(http.MethodGet, "/api/v1/environments/"+envID.String()+"/servers/"+serverID.String()+"/zones/example.test.", "")
+	zonesPath := "/api/v1/environments/" + envID.String() + "/servers/" + serverID.String() + "/zones"
+	list := fixture.do(http.MethodGet, zonesPath, "")
+	var page api.ZonePage
+	if err := json.Unmarshal(list.Body.Bytes(), &page); err != nil || list.Code != http.StatusOK || len(page.Items) != 1 {
+		t.Fatalf("GET /zones status = %d, items = %d, error = %v", list.Code, len(page.Items), err)
+	}
+	row := page.Items[0]
+	counts := row.ObservedCounts
+	if counts == nil || counts.RecordCount != 4 || counts.RrsetCount == nil || *counts.RrsetCount != 3 ||
+		counts.ObservedAt.IsZero() || !counts.ExpiresAt.After(counts.ObservedAt) || row.RecordCount != nil || row.RrsetCount != nil {
+		t.Fatalf("expected observed counts only on zone list, got %+v", row)
+	}
+	zoneRes := fixture.do(http.MethodGet, zonesPath+"/example.test.", "")
 	if zoneRes.Code != http.StatusOK {
 		t.Fatalf("GET /zones/example.test. status = %d, body = %s", zoneRes.Code, zoneRes.Body.String())
 	}
@@ -255,7 +266,7 @@ func TestHTTPMutationsInvalidateCensusAfterAuditAndCommit(t *testing.T) {
 	if err := json.Unmarshal(zoneRes.Body.Bytes(), &zoneBody); err != nil {
 		t.Fatal(err)
 	}
-	if zoneBody.RecordCount == nil || *zoneBody.RecordCount != 4 || zoneBody.RrsetCount == nil || *zoneBody.RrsetCount != 3 {
+	if zoneBody.ObservedCounts != nil || zoneBody.RecordCount == nil || *zoneBody.RecordCount != 4 || zoneBody.RrsetCount == nil || *zoneBody.RrsetCount != 3 {
 		t.Fatalf("GET /zones detail counts = record_count:%v rrset_count:%v, want 4 and 3", zoneBody.RecordCount, zoneBody.RrsetCount)
 	}
 	// Earlier we created 1 server, renamed 1 server, rotated 1 server, failed 1 server update, and ran 1 server.test.

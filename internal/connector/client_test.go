@@ -11,7 +11,7 @@ import (
 func TestCollectPagesPassesOpaqueCursorUnchanged(t *testing.T) {
 	const next = "opaque+/="
 	var cursors []string
-	records, err := collectPages(func(input connector.PageInput) (connector.Page[string], error) {
+	records, err := collectPages(t.Context(), 100, func(input connector.PageInput) (connector.Page[string], error) {
 		cursors = append(cursors, input.Cursor)
 		switch input.Cursor {
 		case "":

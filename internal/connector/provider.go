@@ -78,7 +78,11 @@ func (p *Provider) Connect(config connector.ConnectionConfig) (connector.Client,
 	if err != nil {
 		return nil, err
 	}
-	return &wasmClient{reactor: p.runtime, transport: transport}, nil
+	client := &wasmClient{reactor: p.runtime, transport: transport}
+	if p.manifest.Inventory {
+		return &inventoryClient{client}, nil
+	}
+	return client, nil
 }
 
 var _ connector.Provider = (*Provider)(nil)

@@ -557,7 +557,13 @@ test('selected-zone-only users view scoped overview and audit while hiding envir
   )
   const scopedZone = { ...zone, role: 'operator' }
   await page.route(`**${prefix}/servers/${serverId}/zones`, (route) =>
-    route.fulfill({ json: { items: [{ ...scopedZone, rrsets: [] }] } }),
+    route.fulfill({
+      json: {
+        items: [
+          { ...scopedZone, rrsets: [], observed_counts: observedCounts(1, 1) },
+        ],
+      },
+    }),
   )
   await page.route(`**${zonePath}`, (route) =>
     route.fulfill({ json: scopedZone }),
@@ -615,6 +621,18 @@ test('selected-zone-only users view scoped overview and audit while hiding envir
   await expect(
     navigation.getByRole('link', { name: 'Access', exact: true }),
   ).toHaveCount(0)
+
+  await navigation.getByRole('link', { name: 'Servers', exact: true }).click()
+  const cells = page
+    .getByRole('row')
+    .filter({ hasText: zoneId })
+    .getByRole('cell')
+  await expect(cells.nth(4)).toHaveText('1')
+  await expect(cells.nth(5)).toHaveText('1')
+  for (const name of ['RRsets', 'Records'])
+    await expect(
+      page.getByRole('columnheader', { name, exact: true }),
+    ).toBeVisible()
 
   await navigation.getByRole('link', { name: 'DNS', exact: true }).click()
   await expect(
@@ -764,6 +782,15 @@ test('keeps reachable DNS zones visible while warning about a skipped failed con
   expect(failedZoneReads).toBe(0)
 })
 
+function observedCounts(records: number, rrsets?: number) {
+  return {
+    observed_at: new Date().toISOString(),
+    expires_at: new Date(Date.now() + 30 * 60_000).toISOString(),
+    record_count: records,
+    rrset_count: rrsets,
+  }
+}
+
 test('DNS and Servers share projected RRset and record totals including published key values', async ({
   page,
 }) => {
@@ -793,10 +820,15 @@ test('DNS and Servers share projected RRset and record totals including publishe
   await page.route(`**${prefix}/servers/${serverId}/zones`, (route) =>
     route.fulfill({
       json: {
-        items: [{ ...detail, dnssec: signed }, unsigned].map((item) => ({
-          ...item,
-          rrsets: [],
-        })),
+        items: [
+          {
+            ...detail,
+            dnssec: signed,
+            rrsets: [],
+            observed_counts: signed ? observedCounts(3, 3) : undefined,
+          },
+          { ...unsigned, rrsets: [], observed_counts: observedCounts(2, 2) },
+        ],
       },
     }),
   )
@@ -855,8 +887,9 @@ test('DNS and Servers share projected RRset and record totals including publishe
   await page
     .getByRole('button', { name: 'Test connection', exact: true })
     .click()
-  await expect(signedRow.getByRole('cell').nth(4)).toHaveText('2')
-  await expect(signedRow.getByRole('cell').nth(5)).toHaveText('2')
+  await expect(signedRow.getByText('Unsigned', { exact: true })).toBeVisible()
+  await expect(signedRow.getByRole('cell').nth(4)).toHaveText('—')
+  await expect(signedRow.getByRole('cell').nth(5)).toHaveText('—')
   signed = true
   await page.goto(`/environments/${environmentId}/zones`)
   await expect(
@@ -889,64 +922,52 @@ test('DNS and Servers share projected RRset and record totals including publishe
   await expect(index.getByText('2 / 2 zones')).toBeVisible()
 })
 
-test('Servers reads each visible zone once and does not show partial counts', async ({
+test('Servers shows only eligible observed counts without loading zone details', async ({
   page,
 }) => {
+  await page.clock.install()
   const items = Array.from({ length: 22 }, (_, index) => ({
     ...zone,
     id: `zone-${String(index).padStart(2, '0')}.test.`,
     name: `zone-${String(index).padStart(2, '0')}.test.`,
-    dnssec: index !== 1,
     rrsets: [],
+    observed_counts: index === 0 ? undefined : observedCounts(index),
   }))
+  items[1]!.observed_counts = {
+    ...observedCounts(0),
+    observed_at: new Date(Date.now() - 31 * 60_000).toISOString(),
+    expires_at: new Date(Date.now() + 20_000).toISOString(),
+  }
   const detailReads: string[] = []
-  let releaseDetail!: () => void
-  const detailPending = new Promise<void>((resolve) => {
-    releaseDetail = resolve
-  })
   await page.route(`**${prefix}/servers/${serverId}/zones`, (route) =>
-    route.fulfill({ json: { items: items } }),
+    route.fulfill({ json: { items } }),
   )
-  await page.route(`**${prefix}/servers/${serverId}/zones/*`, async (route) => {
-    const item = items.find((entry) => route.request().url().endsWith(entry.id))
-    if (!item) return route.fallback()
-    detailReads.push(item.id)
-    if (item.id === 'zone-00.test.') await detailPending
-    return route.fulfill({
-      json: {
-        ...item,
-        rrsets: zone.rrsets,
-        record_inventory_incomplete: item.dnssec,
-      },
-    })
+  await page.route(`**${prefix}/servers/${serverId}/zones/*`, (route) => {
+    detailReads.push(route.request().url())
+    return route.fallback()
   })
   await page.goto(`/environments/${environmentId}/servers`)
-  const first = page.getByRole('row').filter({ hasText: 'zone-00.test.' })
-  try {
-    await expect(first.getByRole('cell').nth(4)).toHaveText('…')
-    await expect(first.getByRole('cell').nth(5)).toHaveText('…')
-    await expect
-      .poll(() => [...detailReads].sort())
-      .toEqual(items.slice(0, 20).map((item) => item.id))
-    await expect(page.getByRole('row')).toHaveCount(21)
-  } finally {
-    releaseDetail()
-  }
+  const row = (name: string) => page.getByRole('row').filter({ hasText: name })
+  const first = row('zone-00.test.')
   await expect(first.getByRole('cell').nth(4)).toHaveText('—')
   await expect(first.getByRole('cell').nth(5)).toHaveText('—')
+  await expect(page.getByRole('row')).toHaveCount(21)
   await page.getByRole('button', { name: 'Next', exact: true }).click()
-  await expect(
-    page.getByRole('cell', { name: 'zone-20.test.', exact: true }),
-  ).toBeVisible()
-  await expect
-    .poll(() => [...detailReads].sort())
-    .toEqual(items.map((item) => item.id))
+  const individual = row('zone-20.test.')
+  await expect(individual.getByRole('cell').nth(4)).toHaveText('—')
+  await expect(individual.getByRole('cell').nth(5)).toHaveText('20')
   await expect(page.getByRole('row')).toHaveCount(3)
   await page.locator('#server-zone-search').fill('zone-01')
-  const unsigned = page.getByRole('row').filter({ hasText: 'zone-01.test.' })
-  await expect(unsigned.getByRole('cell').nth(4)).toHaveText('1')
-  await expect(unsigned.getByRole('cell').nth(5)).toHaveText('1')
+  const filtered = row('zone-01.test.')
+  await expect(filtered.getByRole('cell').nth(5)).toHaveText('Stale 0')
   await expect(page.getByRole('row')).toHaveCount(2)
+  const edit = filtered.getByRole('link', { name: 'Edit' })
+  await edit.focus()
+  await page.clock.fastForward(21_000)
+  await expect(filtered.getByRole('cell').nth(5)).toHaveText('—')
+  await page.clock.fastForward(10_000)
+  await expect(edit).toBeFocused()
+  expect(detailReads).toEqual([])
 })
 
 for (const response of [
@@ -958,42 +979,6 @@ for (const response of [
       response === 'missing published data' ? { enabled: true } : undefined,
     record_inventory_incomplete: true,
   }
-  test(`Servers clears cached counts after readback with ${response}`, async ({
-    page,
-  }) => {
-    let metadataUnavailable = false
-    const signedZone = { ...zone, dnssec: true }
-    await page.route(`**${prefix}/servers/${serverId}/zones`, (route) =>
-      route.fulfill({ json: { items: [{ ...signedZone, rrsets: [] }] } }),
-    )
-    await page.route(`**${zonePath}`, (route) =>
-      route.fulfill({
-        json: {
-          ...signedZone,
-          ...(metadataUnavailable
-            ? incompleteInventory
-            : {
-                dnssec_details: signedDetails,
-                published_rrsets: [publishedRRset],
-              }),
-        },
-      }),
-    )
-    await page.route(`**${prefix}/servers/${serverId}/test`, (route) =>
-      route.fulfill({ json: { status: 'passed', code: 'ok' } }),
-    )
-    await page.goto(`/environments/${environmentId}/servers`)
-    const row = page.getByRole('row').filter({ hasText: zoneId })
-    await expect(row.getByRole('cell').nth(4)).toHaveText('2')
-    await expect(row.getByRole('cell').nth(5)).toHaveText('2')
-    metadataUnavailable = true
-    await page
-      .getByRole('button', { name: 'Test connection', exact: true })
-      .click()
-    await expect(row.getByRole('cell').nth(4)).toHaveText('—')
-    await expect(row.getByRole('cell').nth(5)).toHaveText('—')
-  })
-
   test(`DNS reports incomplete record inventory with ${response}`, async ({
     page,
   }) => {

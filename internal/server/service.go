@@ -68,10 +68,21 @@ type ServerPage struct {
 // server's zone collection.
 type Zone struct {
 	connector.Zone
-	Role        authz.Relation
-	Records     []connector.IndividualRecord
-	RecordCount *int64
-	RRsetCount  *int64
+	Role           authz.Relation
+	Records        []connector.IndividualRecord
+	RecordCount    *int64
+	RRsetCount     *int64
+	ObservedCounts *ObservedZoneCounts
+}
+
+type ObservedZoneCounts struct {
+	ObservedAt, ExpiresAt time.Time
+	RecordCount           int64
+	RRsetCount            *int64
+}
+
+type ZoneObservations interface {
+	AddZoneCounts(ctx context.Context, environmentID, serverID uuid.UUID, zones []Zone)
 }
 
 type CreateInput struct {
@@ -119,17 +130,18 @@ type Service struct {
 	relationships serverRelationships
 	masterKey     secrets.MasterKey
 	registry      *Registry
+	observations  ZoneObservations
 }
 
-func NewService(store Store, authorizer authorizer, relationships serverRelationships, locker accessLocker, masterKey secrets.MasterKey, registry *Registry) (*Service, error) {
-	if store == nil || authorizer == nil || relationships == nil || locker == nil || registry == nil {
+func NewService(store Store, authorizer authorizer, relationships serverRelationships, locker accessLocker, masterKey secrets.MasterKey, registry *Registry, observations ZoneObservations) (*Service, error) {
+	if store == nil || authorizer == nil || relationships == nil || locker == nil || registry == nil || observations == nil {
 		return nil, ErrInvalidServer
 	}
 	slots := make(map[string]providerSlots, len(registry.ids))
 	for _, id := range registry.ids {
 		slots[id] = providerSlots{reads: make(chan struct{}, 6), writes: make(chan struct{}, MutationSlots(store.DNSWriteCapacity()))}
 	}
-	return &Service{slots: slots, pending: make(chan struct{}, 64),
+	return &Service{slots: slots, pending: make(chan struct{}, 64), observations: observations,
 		store: store, authorizer: authorizer, relationships: relationships,
 		locker: locker, masterKey: masterKey, registry: registry,
 	}, nil

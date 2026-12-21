@@ -32,7 +32,10 @@ import { useEnvironmentCatalog } from '@/features/environments/queries'
 import type { ServerSearch } from '@/features/servers/search'
 import type { Zone } from '@/features/zones/api'
 import { ZonePageControl } from '@/features/zones/components/zone-page-control'
-import { ZoneRecordCount } from '@/features/zones/components/zone-record-count'
+import {
+  ZoneRecordCount,
+  useZoneCountTime,
+} from '@/features/zones/components/zone-record-count'
 import { useZonePages } from '@/features/zones/hooks/use-zone-pages'
 import { availableZoneKinds } from '@/features/zones/zone-kinds'
 import { useToast } from '@/components/feedback/use-toast'
@@ -78,6 +81,7 @@ import {
 
 const zoneTableFeatures = tableFeatures({
   columnMeta: metaHelper<DataTableColumnMeta>(),
+  tableMeta: metaHelper<{ countsAt: number | undefined }>(),
   rowPaginationFeature,
   rowSortingFeature,
   sortedRowModel: createSortedRowModel(),
@@ -217,6 +221,7 @@ function ServerLandingContent({
   )
   const showSOASerial = activeZones.some((zone) => zone.serial != null)
   const activeServerId = active?.id
+  const countsAt = useZoneCountTime(filteredZones, now)
   const zoneColumns = useMemo(
     () =>
       zoneColumnHelper.columns([
@@ -307,13 +312,12 @@ function ServerLandingContent({
         }),
         zoneColumnHelper.display({
           id: 'rrsets',
-          header: () => <span className="whitespace-nowrap">RRsets</span>,
-          cell: ({ row }) => (
+          header: 'RRsets',
+          cell: ({ row, table }) => (
             <ZoneRecordCount
-              environmentId={environmentId!}
-              serverId={activeServerId!}
-              zone={row.original}
-              measure="rrsets"
+              counts={row.original.observed_counts}
+              now={table.options.meta?.countsAt}
+              measure="rrset_count"
             />
           ),
           meta: {
@@ -324,13 +328,12 @@ function ServerLandingContent({
         }),
         zoneColumnHelper.display({
           id: 'records',
-          header: () => <span className="whitespace-nowrap">Records</span>,
-          cell: ({ row }) => (
+          header: 'Records',
+          cell: ({ row, table }) => (
             <ZoneRecordCount
-              environmentId={environmentId!}
-              serverId={activeServerId!}
-              zone={row.original}
-              measure="records"
+              counts={row.original.observed_counts}
+              now={table.options.meta?.countsAt}
+              measure="record_count"
             />
           ),
           meta: {
@@ -369,6 +372,10 @@ function ServerLandingContent({
   )
   const zonesTable = useTable({
     features: zoneTableFeatures,
+    meta: {
+      countsAt:
+        zonesQuery.isSuccess && !zonesQuery.isFetching ? countsAt : undefined,
+    },
     data: filteredZones,
     columns: zoneColumns,
     getRowId: (zone) => zone.id,

@@ -225,3 +225,39 @@ func TestProjectZoneCountsMatchesSharedVectors(t *testing.T) {
 		})
 	}
 }
+
+type censusReader struct {
+	inventorySource
+}
+
+func (censusReader) ListInventoryPage(_ context.Context, _ connector.PageInput) (connector.InventoryPage, error) {
+	return connector.InventoryPage{RecordModel: connector.RecordModelIndividual, Page: connector.Page[connector.ZoneMetadata]{
+		Items: []connector.ZoneMetadata{{ID: "complete"}, {ID: "broken"}, {ID: "missing"}},
+	}}, nil
+}
+
+func (censusReader) GetZoneInventory(_ context.Context, id string) (connector.Zone, []connector.IndividualRecord, error) {
+	zone := connector.Zone{ID: id, DNSSEC: new(true), PublishedRRsets: []connector.PublishedRRset{{Name: "example.", Type: "NS", Records: []string{"ns.example."}}}}
+	if id == "broken" {
+		return zone, nil, connector.ErrMalformed
+	}
+	if id == "missing" {
+		return zone, nil, nil
+	}
+	return zone, []connector.IndividualRecord{{IndividualRecordInput: connector.IndividualRecordInput{Name: "EXAMPLE.", Type: "NS", Content: "ns.example."}}}, nil
+}
+
+func TestCensusUsesDetailSigningAndRejectsMissingRecordPages(t *testing.T) {
+	inv, err := readServerInventory(t.Context(), censusReader{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inv.Zones) != 3 || len(inv.Records) != 1 || inv.Records[0].ZoneID != "complete" || inv.Records[0].Count != 1 {
+		t.Fatalf("incomplete or overlapping records counted: %+v", inv)
+	}
+	for _, z := range inv.Zones {
+		if z.DNSSEC != DNSSECSigned || z.RecordsIncomplete != (z.ID != "complete") {
+			t.Fatalf("zone: %+v", z)
+		}
+	}
+}

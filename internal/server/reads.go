@@ -106,6 +106,13 @@ func browse[T any](ctx context.Context, s *Service, r read) (T, error) {
 		return zero, err
 	}
 	value, err := s.liveRead(ctx, r)
+
+	if page, ok := value.(ZonePage); ok && err == nil && len(page.Items) != 0 {
+		if _, _, check := s.recheckRead(ctx, &r); check != nil {
+			return zero, check
+		}
+		s.observations.AddZoneCounts(ctx, r.EnvironmentID, r.ServerID, page.Items)
+	}
 	_, _, check := s.recheckRead(ctx, &r)
 	if check != nil {
 		return zero, check

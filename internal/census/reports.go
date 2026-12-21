@@ -60,6 +60,59 @@ func (r *Reports) zoneKey(id uuid.UUID, zone string) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(mac), nil
 }
 
+// AddZoneCounts decorates only the authorized live page. An absent or changing
+// report leaves counts unknown without preventing access to the zones.
+func (r *Reports) AddZoneCounts(ctx context.Context, env, id uuid.UUID, zones []server.Zone) {
+	rows, err := r.pool.ReadServerReports(ctx, env, []uuid.UUID{id})
+	if err != nil || len(rows) != 1 {
+		return
+	}
+	row := rows[0]
+	data, err := r.open(row.ServerReport, row.ConfigurationUpdatedAt)
+	if err != nil {
+		return
+	}
+	changed, err := r.pool.SupersededReports(ctx, env, rows)
+	if err != nil || changed[id] {
+		return
+	}
+	r.applyZoneCounts(zones, row.ServerReport, data)
+}
+
+func (r *Reports) applyZoneCounts(zones []server.Zone, report db.ServerReport, data reportData) {
+	page := make(map[string]*server.Zone, len(zones))
+	for i := range zones {
+		key, err := r.zoneKey(report.ServerID, zones[i].ID)
+		if err != nil {
+			return
+		}
+		page[key] = &zones[i]
+	}
+	for _, observed := range data.Zones {
+		zone := page[observed.Key]
+		if zone == nil || observed.Incomplete {
+			continue
+		}
+		counts := &server.ObservedZoneCounts{
+			ObservedAt: time.UnixMicro(report.ObservedAt).UTC(),
+			ExpiresAt:  time.UnixMicro(report.CompletedAt).UTC().Add(db.ReportLifetime),
+		}
+		var sets int64
+		for _, count := range observed.Counts {
+			switch count.Model {
+			case "records":
+				counts.RecordCount += count.Count
+			case "rrsets":
+				sets += count.Count
+			}
+		}
+		if data.Model == "rrsets" {
+			counts.RRsetCount = &sets
+		}
+		zone.ObservedCounts = counts
+	}
+}
+
 func reportBinding(report db.ServerReport, configuredAt time.Time) []byte {
 	return fmt.Appendf(nil, "izena:inventory:v1:%s:%d:%d:%d:%d:%d", report.ServerID, configuredAt.UnixMicro(),
 		report.Generation, report.JobID, report.ObservedAt, report.CompletedAt)

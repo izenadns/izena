@@ -73,6 +73,22 @@ func (p *Pool) reportRows(q bun.IDB) *bun.SelectQuery {
 		JoinOn("r.completed_at > ? - ? AND r.completed_at <= ?", p.clockMicros(), ReportLifetime.Microseconds(), p.clockMicros())
 }
 
+// ReadServerReports fetches just the eligible publications needed for a zone
+// lookup, without loading the environment summary or opening a census transaction.
+func (p *Pool) ReadServerReports(ctx context.Context, env uuid.UUID, ids []uuid.UUID) ([]ObservedServer, error) {
+	q, err := p.queries(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var rows []ObservedServer
+	err = p.reportRows(q).Column("s.id", "s.configuration_updated_at", "r.*").
+		Where("s.environment_id = ? AND r.server_id IN (?)", env, bun.List(ids)).Scan(ctx, &rows)
+	if err != nil {
+		return nil, queryError("read zone observations", err)
+	}
+	return rows, nil
+}
+
 // SupersededReports checks the exact publications again after decryption.
 // The job ID changes even on a periodic refresh of the same generation.
 func (p *Pool) SupersededReports(ctx context.Context, env uuid.UUID, rows []ObservedServer) (map[uuid.UUID]bool, error) {

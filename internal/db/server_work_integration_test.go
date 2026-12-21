@@ -192,6 +192,14 @@ func TestServerWorkReportVisibility(t *testing.T) {
 		if len(view.Environments) != 1 || view.Now.IsZero() || len(view.Servers) != count {
 			t.Fatalf("read returned %d servers and %d environments", len(view.Servers), len(view.Environments))
 		}
+		ids := serverIDs
+		if ids == nil {
+			ids = []uuid.UUID{row.ID}
+		}
+		reports, err := pool.ReadServerReports(ctx, row.EnvironmentID, ids)
+		if err != nil || (jobID == 0 && len(reports) != 0) || (jobID > 0 && (len(reports) != 1 || reports[0].JobID != jobID)) {
+			t.Fatalf("zone lookup returned %d reports, want job %d, error %v", len(reports), jobID, err)
+		}
 		if count > 0 {
 			s := view.Servers[0]
 			if s.ID != row.ID || s.JobID != jobID || s.Name != row.Name || s.Settings != nil || s.EncryptedSecrets != nil {

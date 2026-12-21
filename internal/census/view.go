@@ -165,15 +165,12 @@ func (r *Reports) InvalidateUntrackedZones(ctx context.Context, env uuid.UUID, t
 		}
 		expected[target.ServerID][key] = true
 	}
-	rows, err := r.pool.ReadCensus(ctx, env, ids, 0)
+	rows, err := r.pool.ReadServerReports(ctx, env, ids)
 	if err != nil {
 		return
 	}
-	for i := range rows.Servers {
-		row := &rows.Servers[i]
-		if row.JobID == 0 {
-			continue
-		}
+	for i := range rows {
+		row := &rows[i]
 		report, err := r.open(row.ServerReport, row.ConfigurationUpdatedAt)
 		if err != nil {
 			continue

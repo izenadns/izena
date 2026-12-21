@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/izenadns/izena-connector-interface/abi"
 	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/connectortest"
 	"github.com/izenadns/izena/internal/locking"
@@ -404,5 +405,102 @@ func TestReactorCancellationStopsHostHTTP(t *testing.T) {
 	case <-stopped:
 	case <-time.After(5 * time.Second):
 		t.Fatal("cancellation did not stop the host HTTP request")
+	}
+}
+
+func TestRecordContinuationAndSizeFallback(t *testing.T) {
+	var detailPages atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		switch r.URL.Path {
+		case "/list_records_page/detail":
+			switch detailPages.Add(1) {
+			case 1:
+				if q.Get("limit") == "1000" && q.Get("cursor") == "" {
+					_, _ = fmt.Fprint(w, `{"Value":{"Items":[{"ID":"discard"}],"NextCursor":"next+/"}}`)
+					return
+				}
+			case 2:
+				if q.Get("limit") == "1000" && q.Get("cursor") == "next+/" {
+					_, _ = fmt.Fprint(w, `{"Error":{"Kind":"too_large"}}`)
+					return
+				}
+			case 3:
+				if q.Get("limit") == "100" && q.Get("cursor") == "" {
+					_, _ = fmt.Fprint(w, `{"Value":{"Items":[{"ID":"restarted"}]}}`)
+					return
+				}
+			}
+		case "/get_zone_inventory":
+			switch q.Get("id") {
+			case "first":
+				_, _ = fmt.Fprint(w, `{"Value":{"Zone":{"ID":"first","DNSSEC":true},"RecordLimit":500},"Error":{"Kind":"too_large"}}`)
+			case "broken":
+				_, _ = fmt.Fprint(w, `{"Value":{"Zone":{"ID":"broken","DNSSEC":true},"RecordLimit":500},"Error":{"Kind":"malformed"}}`)
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]abi.ZoneInventory{"Value": {
+					Zone:        connector.Zone{ID: q.Get("id"), DNSSEC: new(true)},
+					RecordLimit: 500,
+					Records: connector.Page[connector.IndividualRecord]{
+						Items: []connector.IndividualRecord{{ID: "original"}}, NextCursor: "next+/",
+					},
+				}})
+			}
+			return
+		case "/list_records_page/later", "/list_records_page/paged", "/list_records_page/missing":
+			if q.Get("cursor") == "next+/" && q.Get("limit") == "500" {
+				switch r.URL.Path {
+				case "/list_records_page/later":
+					_, _ = fmt.Fprint(w, `{"Error":{"Kind":"too_large"}}`)
+				case "/list_records_page/missing":
+					_, _ = fmt.Fprint(w, `{"Value":{}}`)
+				default:
+					_, _ = fmt.Fprint(w, `{"Value":{"Items":[{"ID":"last"}]}}`)
+				}
+				return
+			}
+			fallthrough
+		case "/list_records_page/first":
+			if q.Get("cursor") == "" && q.Get("limit") == "100" {
+				_, _ = fmt.Fprint(w, `{"Value":{"Items":[{"ID":"restarted"}]}}`)
+				return
+			}
+		}
+		t.Errorf("unexpected inventory read %s", r.URL)
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(upstream.Close)
+	provider := startedFixture(t)
+	provider.manifest.Inventory = true
+	client, err := provider.Connect(connector.ConnectionConfig{Settings: map[string]string{"endpoint": upstream.URL}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := client.(connector.InventoryReader)
+	detail, err := client.(connector.IndividualRecordOperations).ListRecords(t.Context(), "detail")
+	if err != nil || len(detail) != 1 || detail[0].ID != "restarted" {
+		t.Fatalf("detail restart = %+v, %v", detail, err)
+	}
+	for _, id := range []string{"paged", "first", "later", "broken", "missing"} {
+		zone, records, err := reader.GetZoneInventory(t.Context(), id)
+		if zone.DNSSEC == nil || !*zone.DNSSEC {
+			t.Fatalf("%s lost signing on record read: %v", id, err)
+		}
+		if id == "broken" || id == "missing" {
+			if !errors.Is(err, connector.ErrMalformed) || len(records) != 0 {
+				t.Fatalf("expected malformed: %v", err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if id == "paged" {
+			if len(records) != 2 || records[0].ID != "original" || records[1].ID != "last" {
+				t.Fatalf("combined pages: %+v", records)
+			}
+		} else if len(records) != 1 || records[0].ID != "restarted" {
+			t.Fatalf("%s retained partial results: %+v", id, records)
+		}
 	}
 }

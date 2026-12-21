@@ -1665,7 +1665,7 @@ paths:
           schema: { type: string, minLength: 1, maxLength: 4096 }
       responses:
         '200':
-          description: One page of current authorized zones with effective roles. Selected-zone scopes include only those exact zones.
+          description: One page of current authorized zones with effective roles. Selected-zone scopes include only those exact zones. Optional observed counts come from the latest eligible census and can be older than the live listing.
           content:
             application/json:
               schema:
@@ -3538,6 +3538,16 @@ components:
         next_cursor:
           type: string
           description: Continuation for the next page, omitted at the end of the inventory.
+    ObservedZoneCounts:
+      type: object
+      additionalProperties: false
+      description: Last complete counts for this zone, omitted when unavailable, incomplete or expired. These follow the same counting rules as zone detail.
+      required: [observed_at, expires_at, record_count]
+      properties:
+        observed_at: { type: string, format: date-time, description: Start of the census observation. }
+        expires_at: { type: string, format: date-time, description: Stop displaying these counts at this time. }
+        record_count: { type: integer, format: int64, minimum: 0 }
+        rrset_count: { type: integer, format: int64, minimum: 0, description: Omitted for individual-record providers. }
     ZoneSummary:
       type: object
       additionalProperties: false
@@ -3585,6 +3595,9 @@ components:
         record_inventory_incomplete:
           type: boolean
           description: Some expected records could not be read.
+        observed_counts:
+          $ref: '#/components/schemas/ObservedZoneCounts'
+          description: Historical observation included only in zone lists.
         record_count:
           type: [integer, 'null']
           format: int64

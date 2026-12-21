@@ -44,6 +44,14 @@ func TestReportRetainsOnlyCountsAndBindsPublication(t *testing.T) {
 			t.Fatalf("read aggregate: %v", err)
 		}
 		z := value.Zones[0]
+		page := make([]server.Zone, 2)
+		page[0].ID, page[1].ID = "opaque/scope-A", "opaque/Scope-A"
+		reports.applyZoneCounts(page, report, value)
+		counts := page[1].ObservedCounts
+		if page[0].ObservedCounts != nil || counts == nil || counts.RecordCount != 3 || counts.RRsetCount != nil ||
+			!counts.ObservedAt.Equal(time.UnixMicro(a.StartedAt)) || !counts.ExpiresAt.Equal(now.Add(db.ReportLifetime)) {
+			t.Fatalf("incorrect individual record observation: %+v", counts)
+		}
 		if (z.ID == "opaque/Scope-A") != labels || (z.Name == "name.example.") != labels || bytes.Contains(report.Ciphertext, []byte("name.example.")) {
 			t.Fatal("provider identifiers escaped the label policy")
 		}
@@ -79,6 +87,7 @@ func TestEncryptedProjectionUsesOnlyTheAuthorizedPair(t *testing.T) {
 	inventory := server.ServerInventory{RecordModel: "rrsets", Zones: []server.InventoryZone{
 		{ID: "scope/a", Kind: "Native", DNSSEC: server.DNSSECUnknown},
 		{ID: "scope/A", Kind: "Primary", DNSSEC: server.DNSSECSigned, RecordsIncomplete: true},
+		{ID: "empty", Kind: "Native", DNSSEC: server.DNSSECUnsigned},
 	}, Records: []server.InventoryRecord{
 		{ZoneID: "scope/a", Type: "TXT", Model: "records", Count: 7},
 		{ZoneID: "scope/a", Type: "TXT", Model: "rrsets", Count: 1},
@@ -91,8 +100,16 @@ func TestEncryptedProjectionUsesOnlyTheAuthorizedPair(t *testing.T) {
 			t.Fatal(err)
 		}
 		reader := NewReports(nil, writer.key, !labels)
-		if _, err := reader.open(report, configured); err != nil {
+		data, err := reader.open(report, configured)
+		if err != nil {
 			t.Fatal("a different local exporter changed overview availability")
+		}
+		page := make([]server.Zone, 2)
+		page[0].ID, page[1].ID = "scope/A", "empty"
+		reader.applyZoneCounts(page, report, data)
+		empty := page[1].ObservedCounts
+		if page[0].ObservedCounts != nil || empty == nil || empty.RecordCount != 0 || empty.RRsetCount == nil || *empty.RRsetCount != 0 {
+			t.Fatal("incomplete and measured empty zones must remain distinct")
 		}
 		key, err := reader.zoneKey(id, "scope/a")
 		if err != nil {

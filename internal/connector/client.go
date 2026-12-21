@@ -138,7 +138,7 @@ func (c *wasmClient) ListRRsetsPage(ctx context.Context, zoneID string, input co
 }
 
 func (c *wasmClient) ListRecords(ctx context.Context, zoneID string) ([]connector.IndividualRecord, error) {
-	return collectPages(func(input connector.PageInput) (connector.Page[connector.IndividualRecord], error) {
+	return collectPages(ctx, recordPageSize, func(input connector.PageInput) (connector.Page[connector.IndividualRecord], error) {
 		return c.ListRecordsPage(ctx, zoneID, input)
 	})
 }
@@ -164,9 +164,23 @@ func (c *wasmClient) DeleteRecord(ctx context.Context, zoneID, recordID string) 
 	return err
 }
 
+const (
+	recordPageSize = 1000
+	smallPageSize  = 100
+)
+
+func collectPages[T any](ctx context.Context, limit int, read func(connector.PageInput) (connector.Page[T], error)) ([]T, error) {
+	items, err := readPages(limit, read)
+	if errors.Is(err, connector.ErrResponseTooLarge) && limit > smallPageSize && ctx.Err() == nil {
+		// Never combine an oversized traversal's prefix or cursor with a new scan.
+		return readPages(smallPageSize, read)
+	}
+	return items, err
+}
+
 // Each page gets its own invocation and HTTP call budget.
-func collectPages[T any](read func(connector.PageInput) (connector.Page[T], error)) ([]T, error) {
-	input := connector.PageInput{Limit: 100}
+func readPages[T any](limit int, read func(connector.PageInput) (connector.Page[T], error)) ([]T, error) {
+	input := connector.PageInput{Limit: limit}
 	items := make([]T, 0)
 	seen := make(map[string]struct{})
 	for {
@@ -176,6 +190,9 @@ func collectPages[T any](read func(connector.PageInput) (connector.Page[T], erro
 				return nil, connector.ErrMalformed
 			}
 			return nil, err
+		}
+		if page.Items == nil {
+			return nil, connector.ErrMalformed
 		}
 		items = append(items, page.Items...)
 		if page.NextCursor == "" {

@@ -41,6 +41,9 @@ func TestZoneInventoryReadsOnePageAndReauthorizesContinuation(t *testing.T) {
 				client.nextCursor = opaqueCursor
 				client.zones = client.zones[:1]
 			}
+			service.observations = testObservations{
+				{ServerID: server.ID, ZoneID: firstGrant.ZoneID}: {RecordCount: 3},
+			}
 			page, err := service.ListZones(t.Context(), actor, environmentID, server.ID, connector.PageInput{Limit: 1})
 			if err != nil || len(page.Items) != 1 || page.Items[0].ID != firstGrant.ZoneID || page.Items[0].Role != authz.RelationAdmin ||
 				page.Items[0].DNSSEC == nil || !*page.Items[0].DNSSEC || page.NextCursor == "" {
@@ -54,6 +57,9 @@ func TestZoneInventoryReadsOnePageAndReauthorizesContinuation(t *testing.T) {
 			if err != nil || len(second.Items) != 1 || second.Items[0].ID != secondGrant.ZoneID || !second.Items[0].DNSSECUnavailable ||
 				second.Items[0].Role != authz.RelationOperator || second.NextCursor != "" {
 				t.Fatalf("second page = %+v, %v", second, err)
+			}
+			if counts := page.Items[0].ObservedCounts; counts == nil || counts.RecordCount != 3 || second.Items[0].ObservedCounts != nil {
+				t.Fatal("zone observations did not reflect the report at delivery")
 			}
 			if inheritedRole == "" {
 				if client.zoneReads != 0 || client.metadataReads != 2 {

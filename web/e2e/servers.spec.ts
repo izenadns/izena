@@ -90,7 +90,7 @@ test.describe('Server administration', () => {
         rrsets: [],
       }))
       const probes: string[] = []
-      const detailReads: string[] = []
+      const zoneLists: string[] = []
       const inventoryReads: number[] = []
       let releaseFinalProbe!: () => void
       const finalProbe = new Promise<void>((resolve) => {
@@ -141,25 +141,18 @@ test.describe('Server administration', () => {
       )
       await page.route(
         `**/api/v1/environments/${environmentId}/servers/*/zones`,
-        (route) => route.fulfill({ json: { items: zones } }),
-      )
-      await page.route(
-        `**/api/v1/environments/${environmentId}/servers/*/zones/*`,
         (route) => {
-          const path = new URL(route.request().url()).pathname
-          detailReads.push(path)
-          return route.fulfill({
-            json: zones.find((zone) => path.endsWith(`/zones/${zone.id}`)),
-          })
+          zoneLists.push(new URL(route.request().url()).pathname)
+          return route.fulfill({ json: { items: zones } })
         },
       )
       await page.goto(
         `/environments/${environmentId}/servers?server=${activeServer.id}`,
       )
       await expect(
-        page.getByRole('cell', { name: '0', exact: true }),
-      ).toHaveCount(10)
-      detailReads.length = 0
+        page.getByRole('cell', { name: 'zone-0.test.' }),
+      ).toBeVisible()
+      zoneLists.length = 0
       inventoryReads.length = 0
 
       await page.getByRole('button', { name: 'Check all', exact: true }).click()
@@ -198,12 +191,9 @@ test.describe('Server administration', () => {
               `/api/v1/environments/${environmentId}/servers/${server.id}/test`,
           ),
       )
-      expect(detailReads).toHaveLength(zones.length)
-      expect(
-        detailReads.every((path) =>
-          path.includes(`/servers/${activeServer.id}/`),
-        ),
-      ).toBe(true)
+      expect(zoneLists).toEqual([
+        `/api/v1/environments/${environmentId}/servers/${activeServer.id}/zones`,
+      ])
       expect(inventoryReads).toEqual([0, 100])
       if (middleProbeFails) {
         await expect(
