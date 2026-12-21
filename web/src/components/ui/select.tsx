@@ -49,7 +49,7 @@ export function SelectTrigger({
         selectTriggerClassName,
         '[&>span]:truncate',
         widthClass,
-        density === 'compact' && 'text-[11px]',
+        density === 'compact' && 'text-[length:var(--text-control)]',
       )}
       {...props}
     >

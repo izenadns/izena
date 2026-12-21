@@ -11,6 +11,7 @@ function parseReason(value: unknown): SessionEndReason | undefined {
   return value === 'expired' ||
     value === 'signed_out' ||
     value === 'authentication_failed' ||
+    value === 'logout_unconfirmed' ||
     value === 'logout_incomplete'
     ? value
     : undefined

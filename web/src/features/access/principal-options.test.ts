@@ -34,17 +34,19 @@ describe('grant identity labels', () => {
   it('disambiguates colliding readable identities with their IDs', () => {
     expect(
       principalOptions(
-        ['first', 'second'].map((id) => ({
+        ['first', 'second', 'literal'].map((id) => ({
           principal_kind: 'user',
           principal_id: id,
-          name: 'Avery',
-          email: 'avery@example.test',
+          name:
+            id === 'literal' ? 'Avery · avery@example.test · first' : 'Avery',
+          email: id === 'literal' ? '' : 'avery@example.test',
           status: 'active',
         })),
       ),
     ).toEqual([
-      { value: 'first', label: 'Avery · avery@example.test · first' },
+      { value: 'first', label: 'Avery · avery@example.test · first · 2' },
       { value: 'second', label: 'Avery · avery@example.test · second' },
+      { value: 'literal', label: 'Avery · avery@example.test · first' },
     ])
   })
 })

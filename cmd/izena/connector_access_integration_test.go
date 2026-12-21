@@ -201,7 +201,7 @@ func TestConnectorScopedDiscovery(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = f.pool.DeleteAPIToken(f.ctx, actor.CredentialID) })
 			deps := f.dependencies
-			deps.Bearer = securityTestBearer{principal: actor}
+			deps.Bearer = &testBearer{principal: actor}
 			app := newHTTPServer(&config.Config{PublicURL: "http://izena.test", HTTP: config.HTTPConfig{WriteTimeout: time.Minute}}, f.ctx, deps)
 			hierarchy(t, func(path string) *httptest.ResponseRecorder {
 				req := httptest.NewRequestWithContext(f.ctx, http.MethodGet, "http://izena.test"+path, nil)

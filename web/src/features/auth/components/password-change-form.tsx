@@ -1,3 +1,5 @@
+import { useLogoutAction } from '@/contexts/logout'
+import { Button } from '@/components/ui/button'
 import { useAppForm } from '@/components/forms/use-app-form'
 import {
   AuthFrame,
@@ -19,6 +21,7 @@ export function PasswordChangeForm({
   returnTo: string
   passwordPolicy: PasswordPolicy
 }) {
+  const logoutMutation = useLogoutAction()
   const mutation = useChangePassword(returnTo)
   const form = useAppForm({
     defaultValues: { password: '', confirmation: '' },
@@ -37,6 +40,21 @@ export function PasswordChangeForm({
   return (
     <AuthFrame>
       <AuthPanel title="Set a new password">
+        {logoutMutation.isError && (
+          <AuthNotice
+            title="Sign out could not be completed."
+            body={
+              <Button
+                variant="outline"
+                type="button"
+                disabled={mutation.isPending}
+                onClick={() => logoutMutation.mutate()}
+              >
+                Try signing out again
+              </Button>
+            }
+          />
+        )}
         {mutation.isError ? (
           <AuthNotice
             title="Password not changed"
@@ -68,10 +86,9 @@ export function PasswordChangeForm({
                     label="New password"
                     type="password"
                     autoComplete="new-password"
-                    maxLength={passwordPolicy.max_length}
                     error={
                       mutation.error instanceof ApiError
-                        ? mutation.error.fieldErrors.password
+                        ? mutation.error.fieldErrors.new_password
                         : undefined
                     }
                   />

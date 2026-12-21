@@ -119,7 +119,9 @@ for (const outcome of ['success', 'failure'] as const) {
     )
     await page.goto(`/environments/${beta}/servers`)
     await page.getByRole('button', { name: /Environment.*Beta/ }).click()
+    const switchRefresh = page.waitForResponse('**/api/v1/environments?*')
     await page.getByRole('button', { name: 'Alpha', exact: true }).click()
+    await switchRefresh
     await expect(page).toHaveURL(`/environments/${environmentId}`)
     const selection = page.getByRole('button', { name: /Environment.*Alpha/ })
     await expect(selection).toBeVisible()
@@ -188,6 +190,9 @@ test('known environment filters remain responsive during a catalog refresh', asy
   )
   try {
     await input.press('a')
+    await expect(page).toHaveURL(`/environments/${environmentId}/audit?q=a`)
+    expect(heldReads).toBe(0)
+    await page.clock.fastForward(30_001)
     await expect.poll(() => heldReads).toBeGreaterThan(0)
     await expect(input).toHaveValue('a')
     await input.press('b')

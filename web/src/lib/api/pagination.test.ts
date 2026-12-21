@@ -4,7 +4,9 @@ import { collectPaginatedItems } from './pagination'
 
 describe('complete API catalogs', () => {
   it('includes entries beyond the first public API page', async () => {
-    const entries = Array.from({ length: 201 }, (_, index) => index)
+    const entries = Array.from({ length: 201 }, (_, index) => ({
+      id: String(index),
+    }))
     const offsets: number[] = []
     const result = await collectPaginatedItems(async ({ limit, offset }) => {
       offsets.push(offset)
@@ -17,9 +19,17 @@ describe('complete API catalogs', () => {
     expect(offsets).toEqual([0, 100, 200])
   })
 
-  it('does not present a prematurely empty page as a complete catalog', async () => {
+  it.each([
+    { items: [], total: 2 },
+    { items: [], total: 1 },
+    { items: [{ id: 'a' }], total: 2 },
+    { items: [{ id: 'b' }], total: 3 },
+    { items: [{ id: 'b' }, { id: 'c' }], total: 2 },
+  ])('rejects an inconsistent continuation %o', async (page) => {
     await expect(
-      collectPaginatedItems(async () => ({ items: [], total: 1 })),
+      collectPaginatedItems(async ({ offset }) =>
+        offset ? page : { items: [{ id: 'a' }], total: 2 },
+      ),
     ).rejects.toThrow('directory changed')
   })
 
@@ -30,7 +40,7 @@ describe('complete API catalogs', () => {
       collectPaginatedItems(async () => {
         reads++
         controller.abort()
-        return { items: [1], total: 2 }
+        return { items: [{ id: 'a' }], total: 2 }
       }, controller.signal),
     ).rejects.toThrow()
     expect(reads).toBe(1)

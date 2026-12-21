@@ -20,15 +20,17 @@ import {
 import { ApiError } from '@/lib/api/errors'
 import type { User, UserCreateRequest } from '../api'
 
+export type UserForm =
+  | { mode: 'create'; user?: never }
+  | { mode: 'edit' | 'reset'; user: User }
+
 export function UserFormSheet({
   mode,
   user,
   onClose,
   session,
-}: {
-  mode: 'create' | 'edit' | 'reset'
+}: UserForm & {
   session: Session
-  user: User | undefined
   onClose: () => void
 }) {
   const create = useCreateUser()
@@ -47,7 +49,7 @@ export function UserFormSheet({
   const form = useAppForm({
     defaultValues: {
       email: '',
-      display_name: editing ? (user?.display_name ?? '') : '',
+      display_name: editing ? user.display_name : '',
       password: '',
       confirmation: '',
       identity_provider: (enabledProviderKinds[0] ??
@@ -69,14 +71,14 @@ export function UserFormSheet({
               ...(identity_provider === 'local' ? { password } : {}),
             },
           })
-        } else if (mode === 'edit' && user) {
+        } else if (mode === 'edit') {
           if (formApi.getFieldMeta('display_name')?.isDirty) {
             await update.mutateAsync({
               userId: user.id,
               data: { display_name: value.display_name },
             })
           }
-        } else if (mode === 'reset' && user) {
+        } else {
           await reset.mutateAsync({
             userId: user.id,
             data: { password: value.password },
@@ -195,7 +197,6 @@ export function UserFormSheet({
                                 label="Temporary password"
                                 type="password"
                                 autoComplete="new-password"
-                                maxLength={passwordPolicy.max_length}
                                 error={apiError?.fieldErrors.password}
                                 description="The user will be required to change it after sign-in."
                               />
@@ -220,7 +221,6 @@ export function UserFormSheet({
                         label="New password"
                         type="password"
                         autoComplete="new-password"
-                        maxLength={passwordPolicy.max_length}
                         error={apiError?.fieldErrors.password}
                       />
                     )}

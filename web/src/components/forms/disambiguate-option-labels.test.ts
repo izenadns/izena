@@ -4,11 +4,11 @@ import { disambiguateOptionLabels } from './disambiguate-option-labels'
 describe('disambiguateOptionLabels', () => {
   it('keeps existing and generated labels distinct without changing option identities', () => {
     const options = [
-      { value: 'first', label: 'Primary DNS', group: 'Production' },
-      { value: 'second', label: 'Primary DNS', group: 'Staging' },
-      { value: 'numbered-first', label: 'Primary DNS · 1' },
-      { value: 'numbered-second', label: 'Primary DNS · 1' },
-      { value: 'nested', label: 'Primary DNS · 1 · 1' },
+      { value: 'first', label: 'Operations', group: 'Production' },
+      { value: 'second', label: 'Operations', group: 'Staging' },
+      { value: 'numbered-first', label: 'Operations · 1' },
+      { value: 'numbered-second', label: 'Operations · 1' },
+      { value: 'nested', label: 'Operations · 1 · 1' },
     ]
     const original = structuredClone(options)
     const result = disambiguateOptionLabels(options)

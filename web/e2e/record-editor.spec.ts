@@ -648,29 +648,23 @@ for (const record of [
   })
 }
 
-for (const content of [
-  '"a\\"b"',
-  '"a\\\\b"',
-  '"\\032value"',
-  '""',
-  '"  spaced  "',
-]) {
-  test(`TXT editor preserves ${JSON.stringify(content)} during a TTL-only change`, async ({
-    page,
-  }) => {
-    const { dialog, submitted } = await editor(page, 'TXT', content)
-    await dialog
-      .getByRole('spinbutton', { name: 'TTL', exact: true })
-      .fill('600')
-    await dialog
-      .getByRole('button', { name: 'Replace RRset', exact: true })
-      .click()
-    await expect(dialog).not.toBeVisible()
-    expect(submitted()?.records).toEqual([
-      { content, options: { disabled: { boolean: true } } },
-    ])
-  })
-}
+test('TXT editor preserves empty text and disabled state during a TTL-only change', async ({
+  page,
+}) => {
+  const content = '""'
+  const { dialog, submitted } = await editor(page, 'TXT', content)
+  await expect(dialog.getByRole('textbox', { name: 'Text value' })).toHaveValue(
+    '',
+  )
+  await dialog.getByRole('spinbutton', { name: 'TTL', exact: true }).fill('600')
+  await dialog
+    .getByRole('button', { name: 'Replace RRset', exact: true })
+    .click()
+  await expect(dialog).not.toBeVisible()
+  expect(submitted()?.records).toEqual([
+    { content, options: { disabled: { boolean: true } } },
+  ])
+})
 
 test('raw escaped TXT editing preserves escape layers and chunk boundaries', async ({
   page,

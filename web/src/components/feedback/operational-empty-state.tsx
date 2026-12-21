@@ -8,8 +8,7 @@ type OperationalEmptyStep = {
 }
 
 /**
- * Shared empty-state geometry for operational resources such as environments,
- * DNS connections, and zones. The content remains page-owned while the
+ * Shared empty state for operational resources. Pages provide the content while the
  * hatch rail, blocked callout, and connected action guide stay consistent.
  */
 export function OperationalEmptyState({

@@ -54,9 +54,12 @@ func openAPIValidationMiddlewareWithSpec(next http.Handler, spec *openapi3.T) ht
 		input := &openapi3filter.RequestValidationInput{Request: request, PathParams: params, Route: route, Options: options}
 		if err := openapi3filter.ValidateRequest(ctx, input); err != nil {
 			status := http.StatusInternalServerError
+			var tooLarge *http.MaxBytesError
 			var requestErr *openapi3filter.RequestError
 			var securityErr *openapi3filter.SecurityRequirementsError
 			switch {
+			case errors.As(err, &tooLarge):
+				status = http.StatusRequestEntityTooLarge
 			case errors.As(err, &requestErr):
 				status = http.StatusBadRequest
 			case errors.As(err, &securityErr):

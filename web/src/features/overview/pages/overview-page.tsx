@@ -16,13 +16,11 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { AuditTrailLink } from '@/features/audit/components/audit-trail-link'
 import { auditResourceLabel, auditStatusTone } from '@/features/audit/display'
-import { useSystemAdminCapability } from '@/features/auth/queries'
+import { useSystemAccess } from '@/features/auth/queries'
 import { NoEnvironmentsState } from '@/features/environments/components/no-environments-state'
-import {
-  readRememberedEnvironment,
-  resolveEnvironmentSelection,
-  type EnvironmentSummary,
-} from '@/features/environments/context'
+import { useContext } from 'react'
+import { SelectedEnvironmentContext } from '@/contexts/selected-environment'
+import type { EnvironmentSummary } from '@/features/environments/context'
 import { NoServersState } from '@/features/servers/components/no-servers-state'
 import { useNow } from '@/hooks/use-now'
 import { isApiError } from '@/lib/api/errors'
@@ -233,16 +231,11 @@ export function OverviewPage({
   environmentId,
 }: { environmentId?: string } = {}) {
   const catalog = useEnvironmentCatalog()
-  const canCreate = useSystemAdminCapability({
+  const access = useSystemAccess({
     enabled: catalog.isSuccess && catalog.data.items.length === 0,
   })
-  const selectedEnvironmentId =
-    environmentId ??
-    resolveEnvironmentSelection(
-      catalog.data?.items ?? [],
-      undefined,
-      readRememberedEnvironment(),
-    )
+  const selected = useContext(SelectedEnvironmentContext)
+  const selectedEnvironmentId = environmentId ?? selected ?? undefined
   const environment = catalog.data?.items.find(
     ({ id }) => id === selectedEnvironmentId,
   )
@@ -252,7 +245,7 @@ export function OverviewPage({
 
   if (catalog.isPending && !catalog.data)
     return <LoadingState title="Loading environment overview…" />
-  if (catalog.isError && !catalog.data) {
+  if (catalog.isError && !catalog.data?.items.length) {
     return (
       <ErrorState
         title="Environment overview is unavailable"
@@ -303,7 +296,7 @@ export function OverviewPage({
   if (!catalog.data || catalog.data.items.length === 0)
     return (
       <NoEnvironmentsState
-        canCreate={canCreate}
+        access={access}
         actions={
           <Button asChild>
             <Link to="/environments">Create environment</Link>

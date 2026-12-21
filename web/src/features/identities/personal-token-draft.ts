@@ -85,15 +85,6 @@ export function personalTokenGrants(
   )
 }
 
-export function validatePersonalTokenDraft(value: {
-  name: string
-  allAccess: boolean
-  grants: TokenGrantDraft[]
-}): string | undefined {
-  if (!value.name.trim()) return 'Enter a token name.'
-  return validateTokenPermissions(value)
-}
-
 export function validateTokenPermissions(value: {
   allAccess: boolean
   grants: TokenGrantDraft[]

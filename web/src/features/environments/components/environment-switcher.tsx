@@ -32,6 +32,7 @@ export function EnvironmentSwitcher({
         ref={triggerRef}
         type="button"
         aria-expanded={open}
+        title={selectedEnvironment?.name}
         className="hover:bg-chrome-raised flex h-full w-full items-center justify-between gap-2.5 px-4 text-left transition-colors"
         onClick={() => setOpen((value) => !value)}
       >
@@ -64,7 +65,9 @@ export function EnvironmentSwitcher({
                   void selectEnvironment(environment.id)
                 }}
               >
-                {environment.name}
+                <span className="wrap-anywhere whitespace-normal">
+                  {environment.name}
+                </span>
               </ChromeMenuItem>
             )
           })}

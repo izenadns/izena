@@ -21,15 +21,15 @@ describe('ConfirmDialog', () => {
       <ConfirmDialog
         open
         onOpenChange={vi.fn()}
-        title="Remove server?"
+        title="Remove account?"
         content="The definition will be removed."
-        confirmLabel="Remove server"
+        confirmLabel="Remove account"
         pending
         onConfirm={onConfirm}
       />,
     )
 
-    expect(screen.getByRole('dialog')).toHaveTextContent('Remove server?')
+    expect(screen.getByRole('dialog')).toHaveTextContent('Remove account?')
     expect(screen.getByRole('button', { name: 'Working…' })).toBeDisabled()
     expect(onConfirm).not.toHaveBeenCalled()
   })
@@ -40,19 +40,19 @@ describe('ConfirmDialog', () => {
       <ConfirmDialog
         open
         onOpenChange={vi.fn()}
-        title="Remove server?"
+        title="Remove account?"
         content="The definition will be removed."
-        confirmLabel="Remove server"
+        confirmLabel="Remove account"
         onConfirm={onConfirm}
       />,
     )
 
-    fireEvent.click(screen.getByRole('button', { name: 'Remove server' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Remove account' }))
     expect(await screen.findByRole('alert')).toHaveTextContent(
       'The request could not be completed. Try again.',
     )
     expect(screen.getByRole('dialog')).not.toHaveTextContent('private detail')
-    expect(screen.getByRole('button', { name: 'Remove server' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Remove account' })).toBeEnabled()
   })
 
   it('guards dismissal and repeat confirmation while its promise is pending', async () => {
@@ -68,22 +68,23 @@ describe('ConfirmDialog', () => {
       <ConfirmDialog
         open
         onOpenChange={onOpenChange}
-        title="Remove server?"
+        title="Remove account?"
         content="The definition will be removed."
-        confirmLabel="Remove server"
+        confirmLabel="Remove account"
         onConfirm={onConfirm}
       />,
     )
 
-    fireEvent.click(screen.getByRole('button', { name: 'Remove server' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Remove account' }))
     expect(screen.getByRole('button', { name: 'Working…' })).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Working…' }))
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
     expect(onOpenChange).not.toHaveBeenCalled()
     expect(onConfirm).toHaveBeenCalledTimes(1)
     complete()
     await waitFor(() =>
       expect(
-        screen.getByRole('button', { name: 'Remove server' }),
+        screen.getByRole('button', { name: 'Remove account' }),
       ).toBeEnabled(),
     )
   })

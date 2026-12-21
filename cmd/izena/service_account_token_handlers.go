@@ -8,7 +8,6 @@ import (
 	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/httpserver"
 	"github.com/izenadns/izena/internal/serviceaccount"
 	openapi_types "github.com/oapi-codegen/runtime/types"
 )
@@ -99,8 +98,6 @@ func globalTokenError(err error, operation string) error {
 	switch {
 	case operation == "change" && errors.Is(err, serviceaccount.ErrTokenLifecycleConflict):
 		return tokenLifecycleConflict()
-	case operation == "change" && errors.Is(err, httpserver.ErrAuthenticationRequired):
-		return problemError(401, "authentication_required", "Authentication required")
 	case errors.Is(err, authz.ErrForbidden):
 		return problemError(403, "forbidden", "You are not allowed to manage identities")
 	case operation == "create" && errors.Is(err, serviceaccount.ErrInvalidAPIToken):

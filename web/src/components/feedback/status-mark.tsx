@@ -26,7 +26,7 @@ export function StatusIndicator({
   )
 }
 
-/** The only boxed status presentation; categories and roles use Badge. */
+/** Use StatusMark for state and Badge for categories and roles. */
 export function StatusMark({
   label,
   tone = 'muted',

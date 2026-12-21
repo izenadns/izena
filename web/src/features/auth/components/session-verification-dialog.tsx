@@ -8,27 +8,33 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import type { useLogout } from '../hooks/use-logout'
+import { useLogoutAction } from '@/contexts/logout'
 
 /** Pause the page, including any portaled editor, without discarding its draft. */
 export function SessionVerificationDialog({
+  checkingAccess = false,
   pending,
-  logoutMutation,
   onRetry,
 }: {
+  checkingAccess?: boolean
   pending: boolean
-  logoutMutation: ReturnType<typeof useLogout>
   onRetry: () => void
 }) {
+  const logoutMutation = useLogoutAction()
   return (
     <Dialog open>
       <DialogContent size="compact" closeDisabled>
         <DialogHeader>
-          <DialogTitle>Session could not be verified</DialogTitle>
+          <DialogTitle>
+            {checkingAccess
+              ? 'Administrator access could not be verified'
+              : 'Session could not be verified'}
+          </DialogTitle>
         </DialogHeader>
         <DialogBody>
           <DialogDescription>
-            Your work stays open. Check your session again to continue.
+            Your work stays open. Check your{' '}
+            {checkingAccess ? 'access' : 'session'} again to continue.
           </DialogDescription>
           {logoutMutation.isError ? (
             <p className="text-error" role="alert">
@@ -41,7 +47,11 @@ export function SessionVerificationDialog({
             disabled={pending || logoutMutation.isPending}
             onClick={onRetry}
           >
-            {pending ? 'Checking…' : 'Retry session check'}
+            {pending
+              ? 'Checking…'
+              : checkingAccess
+                ? 'Retry access check'
+                : 'Retry session check'}
           </Button>
           <Button
             variant="secondary"

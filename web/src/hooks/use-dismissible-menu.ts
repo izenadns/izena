@@ -10,7 +10,7 @@ export function useDismissibleMenu(
   useEffect(() => {
     if (!open) return
 
-    const closeOnOutsidePointer = (event: PointerEvent) => {
+    const closeOutside = (event: Event) => {
       if (
         containerRef.current &&
         !containerRef.current.contains(event.target as Node)
@@ -27,10 +27,12 @@ export function useDismissibleMenu(
       triggerRef.current?.focus()
     }
 
-    document.addEventListener('pointerdown', closeOnOutsidePointer)
+    document.addEventListener('pointerdown', closeOutside)
+    document.addEventListener('focusin', closeOutside)
     window.addEventListener('keydown', closeOnEscape, true)
     return () => {
-      document.removeEventListener('pointerdown', closeOnOutsidePointer)
+      document.removeEventListener('pointerdown', closeOutside)
+      document.removeEventListener('focusin', closeOutside)
       window.removeEventListener('keydown', closeOnEscape, true)
     }
   }, [open, setOpen])

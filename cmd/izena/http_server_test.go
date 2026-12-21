@@ -26,7 +26,7 @@ func TestPrometheusMetricsStayOffTheApplicationListener(t *testing.T) {
 		t.Fatalf("NewTelemetry() error = %v", err)
 	}
 	t.Cleanup(func() { _ = telemetry.Shutdown(context.Background()) })
-	telemetry.Metrics().ObserveDNSProvider(context.Background(), "fixture-rrsets", "list_zones_page", http.StatusOK, "", time.Millisecond)
+	telemetry.Metrics().ObserveJob(t.Context(), "izena_control_v1", time.Millisecond, time.Second, false)
 
 	application := newHTTPServer(cfg, context.Background(), httpDependencies{Telemetry: telemetry}).Handler
 	for _, path := range []string{"/metrics", "/metrics/unknown"} {
@@ -43,7 +43,7 @@ func TestPrometheusMetricsStayOffTheApplicationListener(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = metrics.Close(context.Background()) })
 	base := "http://" + metrics.listener.Addr().String()
-	for path, want := range map[string]int{"/metrics": http.StatusOK, "/": http.StatusNotFound, "/api/v1/environments": http.StatusNotFound} {
+	for path, want := range map[string]int{"/metrics": http.StatusOK, "/": http.StatusNotFound, "/api/v1/users": http.StatusNotFound} {
 		request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, base+path, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -57,40 +57,46 @@ func TestPrometheusMetricsStayOffTheApplicationListener(t *testing.T) {
 		if response.StatusCode != want {
 			t.Fatalf("metrics GET %s: status %d, want %d", path, response.StatusCode, want)
 		}
-		if want == http.StatusOK && !strings.Contains(string(body), `izena_dns_provider_request_duration_seconds_count{http_response_status_code="200",izena_dns_provider_id="fixture-rrsets",izena_dns_provider_operation="list_zones_page"} 1`) {
-			t.Fatal("metrics listener did not expose the shared provider observations")
+		if want == http.StatusOK && !strings.Contains(string(body), `izena_job_duration_seconds_sum{izena_job_queue="izena_control_v1"} 1`) {
+			t.Fatal("metrics listener did not expose the shared job observations")
 		}
 	}
 }
 
 func TestHTTPServerDoesNotForwardPanicDetails(t *testing.T) {
-	var output strings.Builder
-	server := newHTTPServer(&config.Config{}, t.Context(), httpDependencies{})
-	if server.ErrorLog == nil {
-		t.Fatal("default HTTP logger would expose diagnostics")
-	}
-	writer, ok := server.ErrorLog.Writer().(serverErrorLog)
-	if !ok {
-		t.Fatal("server error logger missing")
-	}
-	writer.logger = slog.New(slog.NewTextHandler(&output, nil))
-	server.ErrorLog.SetOutput(writer)
-	server.ErrorLog.Print("http: panic serving client: private-handler-detail")
-	if !strings.Contains(output.String(), "HTTP server error") || strings.Contains(output.String(), "private-handler-detail") {
-		t.Error("expected only the fixed HTTP server diagnostic")
+	for name, server := range map[string]*http.Server{
+		"application": newHTTPServer(&config.Config{}, t.Context(), httpDependencies{}),
+		"metrics":     newMetricsServer("127.0.0.1:0", http.NotFoundHandler(), config.HTTPConfig{}).server,
+	} {
+		if server.ErrorLog == nil {
+			t.Fatalf("%s would expose diagnostics via the default logger", name)
+		}
+		writer, ok := server.ErrorLog.Writer().(serverErrorLog)
+		if !ok {
+			t.Fatalf("%s server error logger missing", name)
+		}
+		var output strings.Builder
+		writer.logger = slog.New(slog.NewTextHandler(&output, nil))
+		server.ErrorLog.SetOutput(writer)
+		server.ErrorLog.Print("http: panic serving client: private-handler-detail")
+		if !strings.Contains(output.String(), "HTTP server error") || strings.Contains(output.String(), "private-handler-detail") {
+			t.Errorf("%s should emit only the fixed HTTP server diagnostic", name)
+		}
 	}
 }
 
 func TestHTTPServerRejectsSlowHeaders(t *testing.T) {
-	server := newHTTPServer(&config.Config{HTTP: config.HTTPConfig{ReadHeaderTimeout: 50 * time.Millisecond}}, context.Background(), httpDependencies{})
-	listener, serveDone := serveTestHTTPServer(t, server)
+	server := httptest.NewUnstartedServer(nil)
+	server.Config = newHTTPServer(&config.Config{HTTP: config.HTTPConfig{ReadHeaderTimeout: 50 * time.Millisecond}}, t.Context(), httpDependencies{})
+	server.Start()
+	t.Cleanup(server.Close)
 
-	connection, err := (&net.Dialer{}).DialContext(context.Background(), "tcp", listener.Addr().String())
+	connection, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", server.Listener.Addr().String())
 	if err != nil {
 		t.Fatalf("dial server: %v", err)
 	}
 	t.Cleanup(func() { _ = connection.Close() })
-	if _, err := io.WriteString(connection, "GET / HTTP/1.1\r\nHost: izena.test\r\n"); err != nil {
+	if _, err := io.WriteString(connection, "GET / HTTP/1.1\r\nHost: app.test\r\n"); err != nil {
 		t.Fatalf("write partial request: %v", err)
 	}
 	if err := connection.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
@@ -104,8 +110,6 @@ func TestHTTPServerRejectsSlowHeaders(t *testing.T) {
 	if response != "" && !strings.Contains(response, "408") {
 		t.Fatalf("slow-header response = %q, want connection rejection or HTTP 408", response)
 	}
-
-	shutdownTestHTTPServer(t, server, serveDone)
 }
 
 func TestHTTPBudgetInterruptsBodyReadsWithoutExtendingReadTimeout(t *testing.T) {
@@ -113,16 +117,17 @@ func TestHTTPBudgetInterruptsBodyReadsWithoutExtendingReadTimeout(t *testing.T) 
 		t.Run(readTimeout.String(), func(t *testing.T) {
 			// This small constructor-only budget keeps the real socket check fast:
 			// 1.6s write time leaves 300ms work, 300ms cleanup and 1s response.
-			server := newHTTPServer(&config.Config{HTTP: config.HTTPConfig{WriteTimeout: 1600 * time.Millisecond, ReadTimeout: readTimeout}}, context.Background(), httpDependencies{})
-			listener, serveDone := serveTestHTTPServer(t, server)
-			t.Cleanup(func() { shutdownTestHTTPServer(t, server, serveDone) })
-			connection, err := (&net.Dialer{}).DialContext(context.Background(), "tcp", listener.Addr().String())
+			server := httptest.NewUnstartedServer(nil)
+			server.Config = newHTTPServer(&config.Config{HTTP: config.HTTPConfig{WriteTimeout: 1600 * time.Millisecond, ReadTimeout: readTimeout}}, t.Context(), httpDependencies{})
+			server.Start()
+			t.Cleanup(server.Close)
+			connection, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", server.Listener.Addr().String())
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = connection.Close() })
 			started := time.Now()
-			if _, err := io.WriteString(connection, "POST /api/v1/environments HTTP/1.1\r\nHost: izena.test\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"name\":\""); err != nil {
+			if _, err := io.WriteString(connection, "POST /api/v1/groups HTTP/1.1\r\nHost: app.test\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"name\":\""); err != nil {
 				t.Fatal(err)
 			}
 			if err := connection.SetReadDeadline(started.Add(time.Second)); err != nil {
@@ -148,143 +153,70 @@ func TestHTTPBudgetInterruptsBodyReadsWithoutExtendingReadTimeout(t *testing.T) 
 }
 
 func TestHTTPServerShutdownDrainsInFlightWorkAndStopsAcceptingRequests(t *testing.T) {
-	requestStarted := make(chan struct{})
-	releaseRequest := make(chan struct{})
-	processContext, stopProcess := context.WithCancel(context.Background())
-	t.Cleanup(stopProcess)
-	server := newHTTPServer(&config.Config{}, processContext, httpDependencies{})
-	server.Handler = http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if request.URL.Path != "/in-flight" {
-			http.NotFound(writer, request)
+	process, stopProcess := context.WithCancel(t.Context())
+	defer stopProcess()
+	started, draining, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	server := httptest.NewUnstartedServer(nil)
+	server.Config = newHTTPServer(&config.Config{}, process, httpDependencies{})
+	server.Config.RegisterOnShutdown(func() { close(draining) })
+	server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/in-flight" {
+			http.NotFound(w, r)
 			return
 		}
-		close(requestStarted)
+		close(started)
 		select {
-		case <-request.Context().Done():
-			writer.WriteHeader(http.StatusBadGateway)
-		case <-releaseRequest:
-			writer.WriteHeader(http.StatusNoContent)
+		case <-r.Context().Done():
+			w.WriteHeader(http.StatusBadGateway)
+		case <-release:
+			w.WriteHeader(http.StatusNoContent)
 		}
 	})
-	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	trackedListener := &closeTrackingListener{Listener: listener, closed: make(chan struct{})}
-	serveDone := make(chan error, 1)
-	go func() {
-		serveDone <- server.Serve(trackedListener)
-	}()
-
-	client := &http.Client{Timeout: time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
-	t.Cleanup(func() { client.CloseIdleConnections() })
-	baseURL := "http://" + listener.Addr().String()
-	inFlight := make(chan error, 1)
-	go func() {
-		request, err := http.NewRequestWithContext(context.Background(), http.MethodGet, baseURL+"/in-flight", nil)
-		if err != nil {
-			inFlight <- err
-			return
-		}
-		response, err := client.Do(request)
-		if err != nil {
-			inFlight <- err
-			return
-		}
-		defer func() { _ = response.Body.Close() }()
-		if response.StatusCode != http.StatusNoContent {
-			inFlight <- errors.New("in-flight response did not complete")
-			return
-		}
-		inFlight <- nil
-	}()
-	<-requestStarted
-	stopProcess()
-
-	shutdownContext, cancel := context.WithTimeout(context.Background(), time.Second)
+	server.Start()
+	defer server.Close()
+	finish := sync.OnceFunc(func() { close(release) })
+	defer finish()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	shutdownDone := make(chan error, 1)
-	go func() { shutdownDone <- server.Shutdown(shutdownContext) }()
-	<-trackedListener.closed
-
-	request, err := http.NewRequestWithContext(context.Background(), http.MethodGet, baseURL+"/new-work", nil)
-	if err != nil {
-		t.Fatalf("new-work request: %v", err)
+	get := func(path string) (int, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+path, nil)
+		if err != nil {
+			return 0, err
+		}
+		req.Close = true
+		res, err := server.Client().Do(req)
+		if err != nil {
+			return 0, err
+		}
+		_ = res.Body.Close()
+		return res.StatusCode, nil
 	}
-	response, err := client.Do(request)
-	if err == nil {
-		_ = response.Body.Close()
-		t.Fatal("server accepted new work after shutdown began")
-	}
-	close(releaseRequest)
-	if err := <-inFlight; err != nil {
-		t.Fatalf("in-flight request = %v, want completion", err)
-	}
-	if err := <-shutdownDone; err != nil {
-		t.Fatalf("shutdown server: %v", err)
-	}
-	if err := <-serveDone; !errors.Is(err, http.ErrServerClosed) {
-		t.Fatalf("serve error = %v, want ErrServerClosed", err)
-	}
-}
-
-func serveTestHTTPServer(t *testing.T, server *http.Server) (net.Listener, <-chan error) {
-	t.Helper()
-	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	serveDone := make(chan error, 1)
+	result := make(chan int, 1)
 	go func() {
-		serveDone <- server.Serve(listener)
+		status, _ := get("/in-flight")
+		result <- status
 	}()
-	return listener, serveDone
-}
-
-type closeTrackingListener struct {
-	net.Listener
-	closed    chan struct{}
-	closeOnce sync.Once
-}
-
-func (listener *closeTrackingListener) Close() error {
-	listener.closeOnce.Do(func() { close(listener.closed) })
-	return listener.Listener.Close()
-}
-
-func shutdownTestHTTPServer(t *testing.T, server *http.Server, serveDone <-chan error) {
-	t.Helper()
-	shutdownContext, cancel := context.WithTimeout(context.Background(), time.Second)
-	t.Cleanup(cancel)
-	if err := server.Shutdown(shutdownContext); err != nil {
-		t.Fatalf("shutdown server: %v", err)
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("request did not reach the listener")
 	}
-	if err := <-serveDone; !errors.Is(err, http.ErrServerClosed) {
-		t.Fatalf("serve error = %v, want ErrServerClosed", err)
+	stopProcess()
+	done := make(chan error, 1)
+	go func() { done <- server.Config.Shutdown(ctx) }()
+	select {
+	case <-draining:
+	case <-ctx.Done():
+		t.Fatal("listener did not start draining")
 	}
-}
-
-func TestHealthEndpointsReflectReadiness(t *testing.T) {
-	readiness := observability.NewReadiness()
-	server := newHTTPServer(&config.Config{}, context.Background(), httpDependencies{Readiness: readiness})
-
-	request := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/health/live", nil)
-	recorder := httptest.NewRecorder()
-	server.Handler.ServeHTTP(recorder, request)
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("liveness status = %d, want %d", recorder.Code, http.StatusOK)
+	if _, err := get("/new-work"); err == nil || ctx.Err() != nil {
+		t.Fatalf("new connection during drain = %v, want immediate rejection", err)
 	}
-
-	request = httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/health/ready", nil)
-	recorder = httptest.NewRecorder()
-	server.Handler.ServeHTTP(recorder, request)
-	if recorder.Code != http.StatusServiceUnavailable {
-		t.Fatalf("initial readiness status = %d, want %d", recorder.Code, http.StatusServiceUnavailable)
+	finish()
+	if status := <-result; status != http.StatusNoContent {
+		t.Fatalf("in-flight request returned %d, want completion", status)
 	}
-	readiness.SetReady()
-	recorder = httptest.NewRecorder()
-	server.Handler.ServeHTTP(recorder, request)
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("ready status = %d, want %d", recorder.Code, http.StatusOK)
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }

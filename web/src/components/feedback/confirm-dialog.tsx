@@ -21,6 +21,7 @@ type ConfirmDialogProps = {
   pending?: boolean
   confirmDisabled?: boolean
   pendingLabel?: string
+  errorTitle?: string
   error?: ReactNode
   onConfirm: () => void | Promise<void>
 }
@@ -39,6 +40,7 @@ function OpenConfirmDialog({
   pending = false,
   confirmDisabled = false,
   pendingLabel,
+  errorTitle = 'Request failed',
   error,
   onConfirm,
 }: ConfirmDialogProps) {
@@ -77,7 +79,7 @@ function OpenConfirmDialog({
           {visibleError ? (
             <div className="mt-3">
               <Alert variant="error">
-                <AlertTitle>Request failed</AlertTitle>
+                <AlertTitle>{errorTitle}</AlertTitle>
                 <AlertDescription>{visibleError}</AlertDescription>
               </Alert>
             </div>

@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/izenadns/izena/internal/access"
@@ -76,23 +77,20 @@ func newHTTPServer(cfg *config.Config, ctx context.Context, dependencies httpDep
 	if dependencies.Audits != nil {
 		strictMiddlewares = []api.StrictMiddlewareFunc{strictAuditMiddleware(dependencies.Audits.Writer()), strictMiddlewares[0]}
 	}
-	apiHandler := api.NewStrictHandlerWithOptions(strictHandler, strictMiddlewares, api.StrictHTTPServerOptions{
-		RequestErrorHandlerFunc: func(writer http.ResponseWriter, request *http.Request, _ error) {
-			httpserver.WriteError(writer, request, problemError(http.StatusBadRequest, "invalid_request", "Invalid request"))
-		},
-		ResponseErrorHandlerFunc: func(writer http.ResponseWriter, request *http.Request, err error) {
-			httpserver.WriteError(writer, request, err)
-		},
-	})
-	api.HandlerWithOptions(apiHandler, api.ChiServerOptions{BaseURL: "/api/v1", BaseRouter: router})
-	router.Get("/health/live", observability.LivenessHandler().ServeHTTP)
-	if dependencies.Readiness != nil {
-		router.Get("/health/ready", dependencies.Readiness.Handler().ServeHTTP)
-	} else {
-		router.Get("/health/ready", observability.NewReadiness().Handler().ServeHTTP)
+	invalidRequest := func(writer http.ResponseWriter, request *http.Request, _ error) {
+		httpserver.WriteError(writer, request, problemError(http.StatusBadRequest, "invalid_request", "Invalid request"))
 	}
+	apiHandler := api.NewStrictHandlerWithOptions(strictHandler, strictMiddlewares, api.StrictHTTPServerOptions{
+		RequestErrorHandlerFunc:  invalidRequest,
+		ResponseErrorHandlerFunc: httpserver.WriteError,
+	})
+	api.HandlerWithOptions(apiHandler, api.ChiServerOptions{
+		BaseURL: "/api/v1", BaseRouter: router, ErrorHandlerFunc: invalidRequest,
+	})
+	router.Get("/health/live", observability.LivenessHandler().ServeHTTP)
+	router.Get("/health/ready", dependencies.Readiness.Handler().ServeHTTP)
 	if dependencies.Authentication != nil {
-		mountDexRoutes(router, dependencies.Authentication)
+		mountDexRoutes(router, dependencies.Authentication, cfg.PublicURL)
 	}
 	if dependencies.Sessions != nil {
 		login := loginHandler(cfg, dependencies.Sessions, dependencies.Authentication)
@@ -102,9 +100,15 @@ func newHTTPServer(cfg *config.Config, ctx context.Context, dependencies httpDep
 		router.Post("/auth/logout", logoutHandler(cfg, dependencies.Sessions))
 	}
 	spa := webassets.Handler()
-	router.NotFound(httpserver.SPAFallback(spa).ServeHTTP)
-	handler := http.Handler(router)
-	handler = openAPIValidationMiddlewareWithSpec(handler, spec)
+	browser := httpserver.SPAFallback(spa)
+	router.NotFound(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/") {
+			httpserver.WriteError(w, r, problemError(http.StatusNotFound, "not_found", "Not Found"))
+			return
+		}
+		browser.ServeHTTP(w, r)
+	})
+	handler := openAPIValidationMiddlewareWithSpec(router, spec)
 	if dependencies.Audits != nil {
 		handler = auditMutationMiddleware(handler, dependencies.Audits.Writer(), dependencies.Sessions, dependencies.Bearer)
 	}
@@ -128,7 +132,7 @@ func newHTTPServer(cfg *config.Config, ctx context.Context, dependencies httpDep
 		ErrorLog: log.New(serverErrorLog{slog.Default()}, "", 0),
 		Handler:  handler,
 		BaseContext: func(net.Listener) context.Context {
-			// Process cancellation initiates graceful shutdown; it must not cancel
+			// Process cancellation initiates graceful shutdown. It must not cancel
 			// requests before http.Server.Shutdown has had a chance to drain them.
 			return context.WithoutCancel(ctx)
 		},

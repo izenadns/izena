@@ -8,6 +8,13 @@ export function searchText(value: unknown): string {
   return typeof value === 'string' ? value : ''
 }
 
+export function directorySearchError(term: string) {
+  if (term.includes('\0')) return 'Remove the null character from the search.'
+  if (Array.from(term).length > 128)
+    return 'Use 128 characters or fewer for search.'
+  return undefined
+}
+
 export function searchChoice<T extends string>(
   value: unknown,
   choices: readonly T[],

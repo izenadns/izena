@@ -11,6 +11,7 @@ import { retainSelectedOptions } from '@/components/forms/retain-selected-option
 import { useAppForm } from '@/components/forms/use-app-form'
 import { Button } from '@/components/ui/button'
 import { SheetFooter } from '@/components/ui/sheet'
+import { accessError } from '@/features/access/mutation-error'
 import { invalidateAuthorizationQueries } from '@/features/access/queries'
 import { userCatalogQueryOptions } from '@/features/users/queries'
 import { useStore } from '@tanstack/react-form'
@@ -38,7 +39,10 @@ export function GroupFormSheet({
   const update = useUpdateGroup()
   const replace = useReplaceGroupMembers()
   const directoryMembers = useDirectoryGroupMembers(
-    group?.directory_source ? group.id : undefined,
+    group?.directory_source &&
+      directoryProviders.includes(group.directory_source.provider)
+      ? group.id
+      : undefined,
   )
   // Creating a group and replacing its members are two public mutations. Keep
   // the created identity in local state so a membership failure can be retried
@@ -162,9 +166,13 @@ export function GroupFormSheet({
         error ? (
           <MutationErrorAlert
             failed={Boolean(error)}
-            error={error}
-            title="Request rejected"
-            fallback="The request could not be completed."
+            {...(error === replace.error
+              ? accessError(error, 'Request rejected')
+              : {
+                  error,
+                  title: 'Request rejected',
+                  fallback: 'The request could not be completed.',
+                })}
           />
         ) : null
       }

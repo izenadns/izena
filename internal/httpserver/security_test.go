@@ -9,7 +9,7 @@ import (
 )
 
 func TestSecurityHeadersApplyWithoutCORSOrWildcards(t *testing.T) {
-	handler := SecurityHeaders("default-src 'self'; script-src 'self' 'sha256-example'; frame-ancestors 'none'", "https://izena.example.test")(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+	handler := SecurityHeaders("default-src 'self'; script-src 'self' 'sha256-example'; frame-ancestors 'none'", "https://app.example.test")(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 		writer.WriteHeader(http.StatusNoContent)
 	}))
 	request, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "/api/v1/system/version", nil)
@@ -64,14 +64,15 @@ func TestIsSameOriginUsesConfiguredPublicOrigin(t *testing.T) {
 		headers   http.Header
 		want      bool
 	}{
-		{name: "matching origin", publicURL: "https://izena.example.test", headers: http.Header{"Origin": []string{"https://izena.example.test"}}, want: true},
-		{name: "matching referer", publicURL: "https://izena.example.test", headers: http.Header{"Referer": []string{"https://izena.example.test/environments/acme"}}, want: true},
-		{name: "normalizes host and default port", publicURL: "https://IZENA.example.test:443", headers: http.Header{"Origin": []string{"https://izena.example.test"}}, want: true},
-		{name: "rejects cross origin", publicURL: "https://izena.example.test", headers: http.Header{"Origin": []string{"https://evil.example.test"}}},
-		{name: "rejects malformed port", publicURL: "https://izena.example.test", headers: http.Header{"Origin": []string{"https://izena.example.test:invalid"}}},
-		{name: "rejects no browser origin", publicURL: "https://izena.example.test"},
-		{name: "rejects multiple origins", publicURL: "https://izena.example.test", headers: http.Header{"Origin": []string{"https://izena.example.test", "https://evil.example.test"}}},
-		{name: "rejects invalid configured origin", publicURL: "not-a-url", headers: http.Header{"Origin": []string{"https://izena.example.test"}}},
+		{name: "matching origin", publicURL: "https://app.example.test", headers: http.Header{"Origin": []string{"https://app.example.test"}}, want: true},
+		{name: "international host in browser spelling", publicURL: "https://xn--mnich-kva.example.test", headers: http.Header{"Origin": []string{"https://xn--mnich-kva.example.test"}}, want: true},
+		{name: "matching referer", publicURL: "https://app.example.test", headers: http.Header{"Referer": []string{"https://app.example.test/identities?tab=groups"}}, want: true},
+		{name: "normalizes host and default port", publicURL: "https://APP.example.test:443", headers: http.Header{"Origin": []string{"https://app.example.test"}}, want: true},
+		{name: "rejects cross origin", publicURL: "https://app.example.test", headers: http.Header{"Origin": []string{"https://evil.example.test"}}},
+		{name: "rejects malformed port", publicURL: "https://app.example.test", headers: http.Header{"Origin": []string{"https://app.example.test:invalid"}}},
+		{name: "rejects no browser origin", publicURL: "https://app.example.test"},
+		{name: "rejects multiple origins", publicURL: "https://app.example.test", headers: http.Header{"Origin": []string{"https://app.example.test", "https://evil.example.test"}}},
+		{name: "rejects invalid configured origin", publicURL: "not-a-url", headers: http.Header{"Origin": []string{"https://app.example.test"}}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

@@ -5,7 +5,7 @@ import { useState } from 'react'
 
 import { ConfirmDialog } from '@/components/feedback/confirm-dialog'
 import { useAppForm } from '@/components/forms/use-app-form'
-import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+import { Alert } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import {
   Sheet,
@@ -17,7 +17,10 @@ import {
 } from '@/components/ui/sheet'
 import { ApiError } from '@/lib/api/errors'
 import type { GlobalServiceAccount } from '../api'
-import { useOneTimeCredential } from '../hooks/use-one-time-credential'
+import {
+  useOneTimeCredential,
+  validateTokenName,
+} from '../hooks/use-one-time-credential'
 import {
   useCreateGlobalServiceAccountToken,
   useDeleteGlobalServiceAccountToken,
@@ -25,26 +28,32 @@ import {
   useSetGlobalServiceAccountTokenStatus,
 } from '../queries'
 import { OneTimeCredentialDetails } from './one-time-credential-details'
+import { TokenListError } from './token-list-error'
 
 export function ServiceAccountTokensSheet({
   account,
+  canManage,
   onClose,
 }: {
   account: GlobalServiceAccount
+  canManage: boolean
   onClose: () => void
 }) {
-  const tokens = useGlobalServiceAccountTokens(account.id)
+  const tokens = useGlobalServiceAccountTokens(account.id, canManage)
   const issue = useCreateGlobalServiceAccountToken(account.id)
   const setStatus = useSetGlobalServiceAccountTokenStatus()
   const deleteToken = useDeleteGlobalServiceAccountToken()
   const {
     pending,
+    notice,
     protectedWork,
     secret,
     issueCredential,
     acknowledge,
     forgetRevoked,
   } = useOneTimeCredential(issue, setStatus.isPending || deleteToken.isPending)
+  const listAvailable = canManage && tokens.isSuccess
+  const readOnly = !listAvailable || tokens.fetchStatus !== 'idle'
   const [deleteTarget, setDeleteTarget] = useState<{
     id: string
     name: string
@@ -64,7 +73,7 @@ export function ServiceAccountTokensSheet({
     defaultValues: { name: '' },
     onSubmit: async ({ value }) => {
       const name = value.name.trim()
-      if (!name) return
+      if (readOnly || account.status !== 'active' || !name) return
       await issueCredential({ serviceAccountId: account.id, data: { name } })
     },
   })
@@ -83,6 +92,7 @@ export function ServiceAccountTokensSheet({
           </SheetHeader>
           <SheetBody>
             <div className="grid gap-5 px-5 py-4">
+              {notice && <Alert variant="warn">{notice}</Alert>}
               {pending ? (
                 <p role="status" className="secondary-note">
                   Wait for this token operation to finish before leaving.
@@ -93,7 +103,7 @@ export function ServiceAccountTokensSheet({
                   <div className="mt-3">
                     <Button
                       variant="outline"
-                      disabled={pending || secretDisabled}
+                      disabled={readOnly || pending || secretDisabled}
                       onClick={() =>
                         setStatus.mutate({
                           serviceAccountId: account.id,
@@ -106,7 +116,7 @@ export function ServiceAccountTokensSheet({
                     </Button>
                   </div>
                 </OneTimeCredentialDetails>
-              ) : account.status === 'active' ? (
+              ) : canManage && account.status === 'active' ? (
                 <form
                   className="grid gap-3"
                   onSubmit={(event) => {
@@ -115,13 +125,10 @@ export function ServiceAccountTokensSheet({
                   }}
                 >
                   <form.AppForm>
-                    <form.FormFields disabled={pending}>
+                    <form.FormFields disabled={readOnly || pending}>
                       <form.AppField
                         name="name"
-                        validators={{
-                          onChange: ({ value }) =>
-                            value.trim() ? undefined : 'Enter a token name.',
-                        }}
+                        validators={{ onChange: validateTokenName }}
                       >
                         {(field) => (
                           <field.TextField
@@ -130,7 +137,7 @@ export function ServiceAccountTokensSheet({
                           />
                         )}
                       </form.AppField>
-                      <form.SubmitButton disabled={pending}>
+                      <form.SubmitButton disabled={readOnly || pending}>
                         Issue token
                       </form.SubmitButton>
                     </form.FormFields>
@@ -145,29 +152,22 @@ export function ServiceAccountTokensSheet({
               />
               <section className="token-section-separator">
                 <h2 className="label mb-3">Existing tokens</h2>
-                {tokens.isPending ? (
+                {!canManage ? (
+                  <p className="secondary-note">
+                    The token list is hidden until access is verified.
+                  </p>
+                ) : tokens.isPending ? (
                   <p className="secondary-note">Loading tokens…</p>
                 ) : tokens.isError ? (
-                  <Alert variant="error">
-                    <AlertTitle>Tokens unavailable</AlertTitle>
-                    <AlertDescription>
-                      Refresh the token list before changing credentials.
-                    </AlertDescription>
-                    <Button
-                      variant="outline"
-                      onClick={() => void tokens.refetch()}
-                    >
-                      Refresh tokens
-                    </Button>
-                  </Alert>
+                  <TokenListError retry={() => void tokens.refetch()} />
                 ) : tokens.data?.length ? (
                   <div className="field-stack">
                     {tokens.data.map((token) => (
                       <div
                         key={token.id}
-                        className="flex items-center justify-between gap-3 text-[12px]"
+                        className="flex flex-wrap items-center justify-between gap-3 text-[12px]"
                       >
-                        <span>
+                        <span className="min-w-0 flex-1 basis-36 [overflow-wrap:anywhere]">
                           <span className="font-semibold">{token.name}</span>
                           <span className="text-text-muted ml-2">
                             {formatDate(token.created_at)}
@@ -180,6 +180,7 @@ export function ServiceAccountTokensSheet({
                               size="compact"
                               variant="outline"
                               disabled={
+                                readOnly ||
                                 pending ||
                                 (token.status === 'disabled' &&
                                   account.status !== 'active')
@@ -200,7 +201,7 @@ export function ServiceAccountTokensSheet({
                         <Button
                           size="compact"
                           variant="destructive"
-                          disabled={pending}
+                          disabled={readOnly || pending}
                           onClick={() =>
                             setDeleteTarget({ id: token.id, name: token.name })
                           }
@@ -218,7 +219,7 @@ export function ServiceAccountTokensSheet({
                 failed={setStatus.isError}
                 error={setStatus.error}
                 title="Token update failed"
-                fallback="The token could not be updated. Refresh the list and try again."
+                fallback="The token could not be updated. Check its status before retrying."
               />
             </div>
           </SheetBody>
@@ -241,7 +242,8 @@ export function ServiceAccountTokensSheet({
         </SheetContent>
       </Sheet>
       <ConfirmDialog
-        open={deleteTarget !== null}
+        open={listAvailable && deleteTarget !== null}
+        confirmDisabled={readOnly}
         onOpenChange={(open) => {
           if (!open && !deleteToken.isPending) {
             deleteToken.reset()
@@ -257,11 +259,11 @@ export function ServiceAccountTokensSheet({
           deleteToken.isError
             ? deleteToken.error instanceof ApiError
               ? deleteToken.error.message
-              : 'Deletion could not be confirmed. Refresh the token list before retrying.'
+              : 'Deletion could not be confirmed. Check the token status before retrying.'
             : undefined
         }
         onConfirm={async () => {
-          if (!deleteTarget) return
+          if (readOnly || !deleteTarget) return
           await deleteToken.mutateAsync({
             serviceAccountId: account.id,
             tokenId: deleteTarget.id,

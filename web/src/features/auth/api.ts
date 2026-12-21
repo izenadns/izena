@@ -1,12 +1,10 @@
-import { clearCsrfToken, getCsrfToken, setCsrfToken } from '@/lib/api/client'
+import { clearCsrfToken, getCsrfToken } from '@/lib/api/client'
 import { isUnauthorized, normalizeApiError } from '@/lib/api/errors'
 import * as api from '@/lib/api/openapi.gen'
 export type Session = api.Session
 
-export async function getSession(signal?: AbortSignal): Promise<Session> {
-  const session = await api.getSession(signal ? { signal } : {})
-  setCsrfToken(session.csrf_token)
-  return session
+export function getSession(signal?: AbortSignal): Promise<Session> {
+  return api.getSession(signal ? { signal } : {})
 }
 export async function changePassword(newPassword: string): Promise<void> {
   await api.changeMyPassword({ new_password: newPassword })
@@ -23,6 +21,8 @@ export async function logoutSession(): Promise<
   }
   const response = await globalThis.fetch('/auth/logout', {
     method: 'POST',
+    mode: 'same-origin',
+    signal: AbortSignal.timeout(60_000),
     credentials: 'same-origin',
     headers: {
       'X-CSRF-Token': token,

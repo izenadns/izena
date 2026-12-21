@@ -9,14 +9,14 @@ export function PageHeader({
 }) {
   return (
     <header>
-      {eyebrow ? <p className="label text-primary mb-3">{eyebrow}</p> : null}
+      {eyebrow ? <p className="label text-eyebrow mb-3">{eyebrow}</p> : null}
       <div className="flex flex-wrap items-start justify-between gap-4">
-        <h1 className="text-[32px] leading-none font-semibold tracking-[-0.02em]">
+        <h1 className="page-heading font-display font-semibold tracking-[-0.02em]">
           {title}
         </h1>
       </div>
       {description ? (
-        <p className="text-text-muted mt-5 max-w-140 text-lg leading-6">
+        <p className="page-description text-text-muted max-w-140">
           {description}
         </p>
       ) : null}

@@ -12,28 +12,28 @@ describe('FieldShell', () => {
   it('keeps the label, control, messages, and invalid state linked', () => {
     render(
       <FieldShell
-        fieldId="server-name"
-        label="Server name"
-        description="Shown in the server list."
+        fieldId="group-name"
+        label="Group name"
+        description="Shown in the group list."
         error="Enter a name."
       >
         <input
-          id="server-name"
-          aria-describedby="server-name-description server-name-error"
+          id="group-name"
+          aria-describedby="group-name-description group-name-error"
         />
       </FieldShell>,
     )
 
-    expect(screen.getByLabelText('Server name')).toHaveAttribute(
-      'id',
-      'server-name',
+    const field = screen.getByRole('textbox', { name: 'Group name' })
+    expect(field).toHaveAccessibleDescription(
+      'Shown in the group list. Enter a name.',
     )
-    expect(screen.getByText('Shown in the server list.')).toHaveAttribute(
+    expect(screen.getByText('Shown in the group list.')).toHaveAttribute(
       'id',
-      'server-name-description',
+      'group-name-description',
     )
-    expect(screen.getByRole('alert')).toHaveAttribute('id', 'server-name-error')
-    expect(screen.getByText('Server name').parentElement).toHaveAttribute(
+    expect(screen.getByRole('alert')).toHaveAttribute('id', 'group-name-error')
+    expect(screen.getByText('Group name').parentElement).toHaveAttribute(
       'data-invalid',
       'true',
     )

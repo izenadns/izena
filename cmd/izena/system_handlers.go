@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/izenadns/izena/internal/api"
+	"github.com/izenadns/izena/internal/auth/session"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/buildinfo"
 )
@@ -19,7 +20,10 @@ func (apiHandler) GetSystemVersion(_ context.Context, _ api.GetSystemVersionRequ
 }
 
 func (h apiHandler) GetSystemCapabilities(ctx context.Context, _ api.GetSystemCapabilitiesRequestObject) (api.GetSystemCapabilitiesResponseObject, error) {
-	principal, _ := requestPrincipal(ctx)
+	principal, ok := requestPrincipal(ctx)
+	if !ok {
+		return nil, session.ErrUnauthenticated
+	}
 	err := h.authorizer.RequireGlobalAdministrator(ctx, principal)
 	if err != nil && !errors.Is(err, authz.ErrForbidden) {
 		return nil, err

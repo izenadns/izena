@@ -29,7 +29,8 @@ func (f *fakeCensusService) Environment(_ context.Context, actor authz.Principal
 }
 
 func TestGetEnvironmentCensusHandler(t *testing.T) {
-	sessions, user := newSecurityTestSessionWithPasswordGate(t, false)
+	browser, sessions := newSecurityTestBrowser(t, "")
+	user := browser.user
 	environmentID := uuid.New()
 	serverID := uuid.New()
 	collectedAt := time.Date(2026, time.December, 7, 19, 5, 0, 0, time.UTC)

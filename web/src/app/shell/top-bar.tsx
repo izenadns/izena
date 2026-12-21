@@ -1,6 +1,5 @@
 import { Link } from '@tanstack/react-router'
 import type { Session } from '@/features/auth/api'
-import type { useLogout } from '@/features/auth/hooks/use-logout'
 import type { useEnvironmentContext } from '@/features/environments/hooks/use-environment-context'
 import { UserMenu } from './user-menu'
 import { PrimaryNavigation } from './primary-navigation'
@@ -10,12 +9,10 @@ import { BrandMark, BrandWordmark } from '@/components/ui/brand-mark'
 export function TopBar({
   session,
   isSystemAdmin,
-  logoutMutation,
   environmentContext,
 }: {
   session: Session
   isSystemAdmin: boolean
-  logoutMutation: ReturnType<typeof useLogout>
   environmentContext: ReturnType<typeof useEnvironmentContext>
 }) {
   const environmentSelection = {
@@ -41,7 +38,7 @@ export function TopBar({
           environmentSelection={environmentSelection}
           isSystemAdmin={isSystemAdmin}
         />
-        <UserMenu session={session} logoutMutation={logoutMutation} />
+        <UserMenu session={session} />
       </div>
     </header>
   )

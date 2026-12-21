@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 
+import { mockApplicationReads, session } from './helpers/application'
 import { mockEnvironmentCatalog } from './helpers/environment-catalog'
 
 const environment = '11111111-1111-4111-8111-111111111111'
@@ -29,9 +30,15 @@ function auditEvent(pageName: string, status = 'succeeded') {
 }
 
 async function mockAudit(page: Page) {
+  await mockApplicationReads(page, true)
   const choices: URL[] = [],
     events: URL[] = [],
     directory: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (/^\/api\/v1\/(users|groups|service-accounts)(\/|$)/.test(url.pathname))
+      directory.push(url)
+  })
   const state = {
     rejectSecond: false,
     failedChoiceRequests: 0,
@@ -40,133 +47,136 @@ async function mockAudit(page: Page) {
     slow: Promise.resolve(),
     slowStarted: false,
   }
-  await page.route('**/api/v1/**', async (route) => {
-    const url = new URL(route.request().url()),
-      path = url.pathname
-    if (url.pathname === '/api/v1/system/capabilities')
-      return route.fulfill({ json: { is_system_admin: true } })
-    if (path === '/api/v1/session')
-      return route.fulfill({
-        json: {
-          user_id: actorId(0),
-          email: 'review@example.test',
-          display_name: 'Review',
-          csrf_token: 'csrf',
-          identity_provider: 'local',
-          password_change_required: false,
-        },
-      })
-    if (path.endsWith('/audit-filter-choices')) {
-      choices.push(url)
-      const dimension = url.searchParams.get('dimension'),
-        query = url.searchParams.get('q')
-      if (query === 'slow') {
-        state.slowStarted = true
-        await state.slow
-      }
-      if (
-        state.rejectSecond &&
-        dimension === 'actor' &&
-        url.searchParams.has('cursor')
-      ) {
-        state.failedChoiceRequests++
-        return route.fulfill({
-          status: 503,
-          json: {
-            type: 'about:blank',
-            title: 'Unavailable',
-            detail: 'Filter history unavailable',
+  await page.route('**/api/v1/session', (route) =>
+    route.fulfill({
+      json: {
+        ...session,
+        user_id: actorId(0),
+        email: 'review@example.test',
+        display_name: 'Review',
+      },
+    }),
+  )
+  await page.route(
+    `**/api/v1/environments/${environment}/**`,
+    async (route) => {
+      const url = new URL(route.request().url()),
+        path = url.pathname
+      if (path.endsWith('/audit-filter-choices')) {
+        choices.push(url)
+        const dimension = url.searchParams.get('dimension'),
+          query = url.searchParams.get('q')
+        if (query === 'slow') {
+          state.slowStarted = true
+          await state.slow
+        }
+        if (
+          state.rejectSecond &&
+          dimension === 'actor' &&
+          url.searchParams.has('cursor')
+        ) {
+          state.failedChoiceRequests++
+          return route.fulfill({
             status: 503,
-            errors: [],
-          },
-        })
-      }
-      const all =
-        dimension === 'actor'
-          ? [
-              ...Array.from({ length: 101 }, (_, index) => ({
-                value: `user:${actorId(index)}`,
-                label:
-                  index === 100
-                    ? 'Deleted historical user'
-                    : `Historical ${index}`,
-              })),
-              { value: 'system', label: 'System' },
-            ]
-          : dimension === 'action'
+            json: {
+              type: 'about:blank',
+              title: 'Unavailable',
+              detail: 'Filter history unavailable',
+              status: 503,
+              errors: [],
+            },
+          })
+        }
+        const all =
+          dimension === 'actor'
             ? [
-                { value: 'zones.update', label: 'zones.update' },
-                { value: 'zones.delete', label: 'zones.delete' },
+                ...Array.from({ length: 101 }, (_, index) => ({
+                  value: `user:${actorId(index)}`,
+                  label:
+                    index === 100
+                      ? 'Deleted historical user'
+                      : `Historical ${index}`,
+                })),
+                { value: 'system', label: 'System' },
               ]
-            : dimension === 'server'
-              ? [{ value: server, label: 'Detached primary' }]
-              : [
-                  { value: 'started', label: 'Started' },
-                  { value: 'succeeded', label: 'Succeeded' },
-                  { value: 'failed', label: 'Failed' },
+            : dimension === 'action'
+              ? [
+                  { value: 'zones.update', label: 'zones.update' },
+                  { value: 'zones.delete', label: 'zones.delete' },
                 ]
-      const filtered =
-        query === 'narrow' && dimension === 'actor'
-          ? all.slice(0, 1)
-          : query === 'fast' && dimension === 'action'
-            ? [{ value: 'fast.action', label: 'fast.action' }]
-            : all
-      const cursor = url.searchParams.get('cursor'),
-        offset = cursor ? 100 : 0
-      return route
-        .fulfill({
+              : dimension === 'server'
+                ? [{ value: server, label: 'Detached primary' }]
+                : [
+                    { value: 'started', label: 'Started' },
+                    { value: 'succeeded', label: 'Succeeded' },
+                    { value: 'failed', label: 'Failed' },
+                  ]
+        const filtered =
+          query === 'narrow' && dimension === 'actor'
+            ? all.slice(0, 1)
+            : (query === 'slow' || query === 'fast') && dimension === 'actor'
+              ? [
+                  {
+                    value: `user:${actorId(query === 'slow' ? 1 : 2)}`,
+                    label: `${query} actor`,
+                  },
+                ]
+              : all
+        const cursor = url.searchParams.get('cursor'),
+          offset = cursor ? 100 : 0
+        return route
+          .fulfill({
+            json: {
+              items: filtered.slice(offset, offset + 100),
+              next_cursor:
+                filtered.length > offset + 100 ? 'distinct-next' : null,
+            },
+          })
+          .catch(() => {})
+      }
+      if (path.endsWith('/audit-events')) {
+        events.push(url)
+        const cursor = url.searchParams.get('cursor')
+        const pageName =
+          cursor === 'event-third' ? 'three' : cursor ? 'two' : 'one'
+        if (url.searchParams.has('cursor') && state.nextPageStatus) {
+          return route.fulfill({
+            status: state.nextPageStatus,
+            json: {
+              type: 'about:blank',
+              title: 'Audit request failed',
+              detail: 'Audit page could not be read.',
+              status: state.nextPageStatus,
+              errors: [],
+            },
+          })
+        }
+        return route.fulfill({
           json: {
-            items: filtered.slice(offset, offset + 100),
-            next_cursor:
-              filtered.length > offset + 100 ? 'distinct-next' : null,
+            items: [auditEvent(pageName)],
+            next_cursor: cursor
+              ? state.thirdPage && cursor === 'event-next'
+                ? 'event-third'
+                : null
+              : 'event-next',
           },
         })
-        .catch(() => {})
-    }
-    if (path.endsWith('/audit-events')) {
-      events.push(url)
-      const cursor = url.searchParams.get('cursor')
-      const pageName =
-        cursor === 'event-third' ? 'three' : cursor ? 'two' : 'one'
-      if (url.searchParams.has('cursor') && state.nextPageStatus) {
+      }
+      if (path.includes('/servers')) {
+        directory.push(url)
         return route.fulfill({
-          status: state.nextPageStatus,
+          status: 404,
           json: {
-            type: 'about:blank',
-            title: 'Audit request failed',
-            detail: 'Audit page could not be read.',
-            status: state.nextPageStatus,
+            status: 404,
+            title: 'Not found',
+            detail: 'Server removed',
             errors: [],
           },
         })
       }
-      return route.fulfill({
-        json: {
-          items: [auditEvent(pageName)],
-          next_cursor: cursor
-            ? state.thirdPage && cursor === 'event-next'
-              ? 'event-third'
-              : null
-            : 'event-next',
-        },
-      })
-    }
-    if (path.includes('/servers')) {
-      directory.push(url)
-      return route.fulfill({
-        status: 404,
-        json: {
-          status: 404,
-          title: 'Not found',
-          detail: 'Server removed',
-          errors: [],
-        },
-      })
-    }
-    return route.fulfill({
-      json: { items: [], total: 0, limit: 100, offset: 0 },
-    })
-  })
+      return route.fallback()
+    },
+  )
   await mockEnvironmentCatalog(page, [
     { id: environment, name: 'Alpha', role: 'owner' },
   ])
@@ -516,6 +526,28 @@ test('colliding server names remain distinct from generated labels and the aggre
     .toBe(false)
 })
 
+test('identical historical actor labels select distinct subjects', async ({
+  page,
+}) => {
+  const fixture = await mockAudit(page)
+  const actors = [0, 1].map((index) => ({
+    value: `user:${actorId(index)}`,
+    label: 'Former member',
+  }))
+  await page.route('**/audit-filter-choices?*', (route) =>
+    new URL(route.request().url()).searchParams.get('dimension') === 'actor'
+      ? route.fulfill({ json: { items: actors, next_cursor: null } })
+      : route.fallback(),
+  )
+  await page.goto(auditPath)
+  for (const index of [0, 1]) {
+    await pick(page, 'Actor', `Former member · User · ${index + 1}`)
+    await expect
+      .poll(() => fixture.events.at(-1)?.searchParams.get('actor'))
+      .toBe(actorId(index))
+  }
+})
+
 test('resource searches preserve literal all and words beginning with it', async ({
   page,
 }) => {
@@ -760,10 +792,13 @@ test('obsolete contextual choice requests abort and cannot overwrite newer choic
     .toBe('fast')
   await expect.poll(() => aborted.length).toBeGreaterThan(0)
   releaseSlow()
-  await pick(page, 'Action', 'fast.action')
+  await pick(page, 'Actor', 'fast actor · User')
   await expect
-    .poll(() => fixture.events.at(-1)?.searchParams.get('action'))
-    .toBe('fast.action')
+    .poll(() => fixture.events.at(-1)?.searchParams.get('actor'))
+    .toBe(actorId(2))
+  await expect(
+    page.getByRole('combobox', { name: 'Actor', exact: true }),
+  ).toContainText('fast actor · User')
 })
 
 test('a pending event cursor cannot advance the new filter context', async ({

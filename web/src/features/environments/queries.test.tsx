@@ -40,7 +40,7 @@ describe('environment mutations', () => {
           activity: queryKeys.audit.all('environment'),
           server: queryKeys.servers.detail('environment', 'server'),
           zones: queryKeys.zones.all('environment', 'server'),
-          dnssec: queryKeys.dnssec.detail('environment', 'server', 'example.'),
+          zone: queryKeys.zones.detail('environment', 'server', 'example.'),
           otherActivity: queryKeys.audit.all('other-environment'),
           otherDNS: queryKeys.zones.detail(
             'other-environment',
@@ -79,7 +79,7 @@ describe('environment mutations', () => {
           for (const name of [
             'server',
             'zones',
-            'dnssec',
+            'zone',
             'otherActivity',
             'otherDNS',
           ] as const)
@@ -106,7 +106,6 @@ describe('environment mutations', () => {
         queryKeys.environments.grants('environment'),
         queryKeys.servers.catalog('environment'),
         queryKeys.zones.detail('environment', 'server', 'example.'),
-        queryKeys.dnssec.detail('environment', 'server', 'example.'),
         queryKeys.audit.all('environment'),
       ]
       const inventoryKeys = [

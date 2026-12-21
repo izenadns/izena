@@ -15,22 +15,8 @@ import (
 
 func (h apiHandler) ListUsers(ctx context.Context, request api.ListUsersRequestObject) (api.ListUsersResponseObject, error) {
 	principal, _ := requestPrincipal(ctx)
-	search := ""
-	if request.Params.Search != nil {
-		search = *request.Params.Search
-	}
-	status := ""
-	if request.Params.Status != nil {
-		status = string(*request.Params.Status)
-	}
-	limit, offset := 0, 0
-	if request.Params.Limit != nil {
-		limit = int(*request.Params.Limit)
-	}
-	if request.Params.Offset != nil {
-		offset = int(*request.Params.Offset)
-	}
-	page, err := h.users.List(ctx, principal, search, status, limit, offset)
+	params := request.Params
+	page, err := h.users.List(ctx, principal, stringValue(params.Search), stringValue(params.Status), intValue(params.Limit), intValue(params.Offset))
 	if err != nil {
 		return nil, listUsersError(err)
 	}
@@ -158,11 +144,10 @@ func createUserError(err error) error {
 
 func getUserError(err error) error {
 	switch {
-	case errors.Is(err, identity.ErrUserNotFound), errors.Is(err, authz.ErrNotFound):
+	case errors.Is(err, identity.ErrUserNotFound):
 		return problemError(404, "user_not_found", "User not found")
 	case errors.Is(err, authz.ErrForbidden):
 		return problemError(403, "forbidden", "You are not allowed to manage users")
-
 	default:
 		return operationFallbackError(err, "user_service_unavailable", "User service is temporarily unavailable")
 	}

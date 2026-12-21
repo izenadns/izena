@@ -1,5 +1,5 @@
 import * as DialogPrimitive from '@radix-ui/react-dialog'
-import type { ComponentPropsWithoutRef } from 'react'
+import { useRef, type ComponentPropsWithoutRef } from 'react'
 
 import { cn } from '@/lib/utils'
 
@@ -28,6 +28,26 @@ function DialogOverlay({
   )
 }
 
+// Controlled panels may be launched by a table action outside Radix's trigger.
+export function usePanelFocusReturn() {
+  const launcher = useRef<HTMLElement | null>(null)
+  return {
+    onOpenAutoFocus() {
+      const current = document.activeElement
+      launcher.current = current instanceof HTMLElement ? current : null
+    },
+    onCloseAutoFocus(event: Event) {
+      if (
+        document.activeElement !== document.body ||
+        !launcher.current?.isConnected
+      )
+        return
+      event.preventDefault()
+      launcher.current.focus({ preventScroll: true })
+    },
+  }
+}
+
 export function DialogContent({
   closeDisabled = false,
   size,
@@ -40,6 +60,7 @@ export function DialogContent({
   closeDisabled?: boolean
   size: 'compact' | 'medium' | 'editor'
 }) {
+  const focusReturn = usePanelFocusReturn()
   const sizeClasses = {
     compact: 'sm:max-w-[460px]',
     medium: 'sm:max-w-[640px]',
@@ -54,6 +75,7 @@ export function DialogContent({
         }}
       />
       <DialogPrimitive.Content
+        {...focusReturn}
         {...props}
         className={cn(
           'modal-top-aligned bg-background text-foreground border-border-strong fixed inset-x-0 bottom-0 flex w-full max-w-none translate-x-0 flex-col overflow-hidden border-0 outline-none sm:right-auto sm:left-1/2 sm:w-[calc(100%-3rem)] sm:-translate-x-1/2 sm:border',
@@ -87,7 +109,7 @@ export function PanelCloseControl({
       aria-label="Close"
       {...props}
     >
-      ESC ✕
+      Close
     </DialogPrimitive.Close>
   )
 }
@@ -119,7 +141,12 @@ export function DialogTitle({
   ComponentPropsWithoutRef<typeof DialogPrimitive.Title>,
   'className' | 'style'
 >) {
-  return <DialogPrimitive.Title className="overlay-panel-title" {...props} />
+  return (
+    <DialogPrimitive.Title
+      className="overlay-panel-title min-w-0 [overflow-wrap:anywhere]"
+      {...props}
+    />
+  )
 }
 
 export function DialogDescription({
@@ -130,7 +157,7 @@ export function DialogDescription({
 >) {
   return (
     <DialogPrimitive.Description
-      className="text-text-muted block font-sans text-[12.5px] leading-relaxed tracking-normal normal-case"
+      className="text-text-muted block font-sans text-[12.5px] leading-relaxed tracking-normal [overflow-wrap:anywhere] normal-case"
       {...props}
     />
   )

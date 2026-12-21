@@ -24,7 +24,7 @@ import { GroupFormSheet } from './group-form-sheet'
 const group: Group = {
   id: 'group',
   name: 'Operators',
-  description: 'DNS operators',
+  description: 'Incident operators',
   member_ids: [],
   created_at: '2026-01-01T00:00:00Z',
   updated_at: '2026-01-01T00:00:00Z',
@@ -52,29 +52,44 @@ function setup(existing?: Group, refreshGate?: Promise<void>) {
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   })
   client.setQueryData(userCatalogQueryOptions().queryKey, { items: [member] })
-  const serverKey = queryKeys.servers.detail('alpha', 'server')
-  const zoneKey = queryKeys.zones.detail('alpha', 'server', 'example.')
+  const accessKeys = [
+    queryKeys.environments.detail('alpha'),
+    queryKeys.environments.grants('alpha'),
+    queryKeys.servers.detail('alpha', 'server'),
+    queryKeys.zones.detail('alpha', 'server', 'example.'),
+  ]
   const auditKeys = ['alpha', 'beta'].map((environmentId) => [
     ...queryKeys.audit.all(environmentId),
     'filter-choices',
     'actor',
   ])
   for (const key of auditKeys) client.setQueryData(key, [])
-  let role = 'owner'
+  const capabilityKey = queryKeys.auth.capabilities('actor')
+  const administratorsKey = queryKeys.identities.globalAdministrators
+  let isAdmin = true
+  const access = () => ({ role: isAdmin ? 'owner' : 'viewer' })
   let rejectMembership = false
+  const capabilities = () => ({ is_system_admin: isAdmin })
+  const administrators = () =>
+    isAdmin ? [{ principal_kind: 'group', principal_id: group.id }] : []
   const refresh = vi.fn(async () => {
-    if (role === 'viewer') await refreshGate
-    return { role }
+    if (!isAdmin) await refreshGate
   })
-  for (const queryKey of [serverKey, zoneKey]) {
+  function observe<T>(queryKey: readonly unknown[], read: () => T) {
     const observer = new QueryObserver(client, {
       queryKey,
-      queryFn: refresh,
-      initialData: { role },
+      queryFn: async () => {
+        await refresh()
+        return read()
+      },
+      initialData: read(),
       staleTime: Infinity,
     })
     dispose.push(observer.subscribe(() => {}))
   }
+  observe(capabilityKey, capabilities)
+  observe(administratorsKey, administrators)
+  for (const key of accessKeys) observe(key, access)
   dispose.push(() => client.clear())
   const writes: { method: string; body: unknown }[] = []
   vi.spyOn(transport, 'apiFetch').mockImplementation(async (_url, options) => {
@@ -84,16 +99,19 @@ function setup(existing?: Group, refreshGate?: Promise<void>) {
     if (method === 'PUT') {
       if (rejectMembership)
         throw new ApiError(503, {
+          code: 'identity_service_unavailable',
           detail: 'Membership unavailable',
           errors: [],
         })
-      role = 'viewer'
+      isAdmin = false
     }
     return group as never
   })
   const onClose = vi.fn(() => {
-    expect(client.getQueryData(serverKey)).toEqual({ role })
-    expect(client.getQueryData(zoneKey)).toEqual({ role })
+    expect(client.getQueryData(capabilityKey)).toEqual(capabilities())
+    expect(client.getQueryData(administratorsKey)).toEqual(administrators())
+    for (const key of accessKeys)
+      expect(client.getQueryData(key)).toEqual(access())
   })
   render(
     <QueryClientProvider client={client}>
@@ -103,6 +121,7 @@ function setup(existing?: Group, refreshGate?: Promise<void>) {
   return {
     writes,
     refresh,
+    readsPerRefresh: accessKeys.length + 2,
     onClose,
     client,
     auditKeys,
@@ -117,7 +136,7 @@ function setup(existing?: Group, refreshGate?: Promise<void>) {
 
 function editGroup() {
   fireEvent.change(screen.getByRole('textbox', { name: /^Name$/ }), {
-    target: { value: 'DNS operators' },
+    target: { value: 'Incident operators' },
   })
   fireEvent.click(screen.getByRole('button', { name: 'Choose members' }))
   fireEvent.click(screen.getByRole('checkbox', { name: /Avery/ }))
@@ -146,8 +165,8 @@ it.each(['create', 'update'] as const)(
     expect(result.onClose).not.toHaveBeenCalled()
     release()
     await waitFor(() => expect(result.onClose).toHaveBeenCalledOnce())
-    // Each mounted resource reads once, after the composed save finishes.
-    expect(result.refresh).toHaveBeenCalledTimes(2)
+    // Each mounted query reads once, after the composed save finishes.
+    expect(result.refresh).toHaveBeenCalledTimes(result.readsPerRefresh)
     for (const key of result.auditKeys)
       expect(result.client.getQueryState(key)?.isInvalidated).toBe(true)
   },
@@ -159,22 +178,24 @@ it('refreshes a partial save and retries membership without creating or renaming
   editGroup()
   fireEvent.click(screen.getByRole('button', { name: 'Create group' }))
   await waitFor(() =>
-    expect(screen.getByText('Membership unavailable')).toBeVisible(),
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'Membership unavailable',
+    ),
   )
   await waitFor(() =>
     expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled(),
   )
   expect(result.onClose).not.toHaveBeenCalled()
-  expect(result.refresh).toHaveBeenCalledTimes(2)
+  expect(result.refresh).toHaveBeenCalledTimes(result.readsPerRefresh)
   result.acceptMembership()
   fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
   await waitFor(() => expect(result.onClose).toHaveBeenCalledOnce())
   expect(result.writes).toEqual([
-    { method: 'POST', body: { name: 'DNS operators', description: '' } },
+    { method: 'POST', body: { name: 'Incident operators', description: '' } },
     { method: 'PUT', body: { user_ids: ['member'] } },
     { method: 'PUT', body: { user_ids: ['member'] } },
   ])
-  expect(result.refresh).toHaveBeenCalledTimes(4)
+  expect(result.refresh).toHaveBeenCalledTimes(2 * result.readsPerRefresh)
 })
 
 it('closes an unchanged group without writing or refreshing permissions', async () => {

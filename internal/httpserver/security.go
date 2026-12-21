@@ -8,7 +8,7 @@ import (
 
 const (
 	contentSecurityPolicyHeader = "Content-Security-Policy"
-	referrerPolicy              = "strict-origin-when-cross-origin"
+	referrerPolicy              = "same-origin"
 )
 
 // SecurityHeaders sets the default browser protections. Dex replaces the CSP

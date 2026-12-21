@@ -1,13 +1,14 @@
 import { randomUUID } from 'node:crypto'
 import { expect, test, type Page } from '@playwright/test'
+import { mockApplicationReads, session } from './helpers/application'
 
 async function mockTokenScopeNames(
   page: Page,
   scope: 'environment' | 'server' | 'zone',
   distinctZones = false,
 ) {
-  const userId = randomUUID(),
-    environmentId = randomUUID(),
+  await mockApplicationReads(page)
+  const environmentId = randomUUID(),
     serverId = randomUUID()
   const zoneId = 'opaque-zone-id'
   const names = {
@@ -17,7 +18,7 @@ async function mockTokenScopeNames(
   }
   const tokens = Array.from({ length: 13 }, (_, index) => ({
     id: randomUUID(),
-    user_id: userId,
+    user_id: session.user_id,
     name: `credential-${index + 1}`,
     created_at: '2026-01-01T00:00:00Z',
     status: 'active',
@@ -42,25 +43,9 @@ async function mockTokenScopeNames(
     unavailable: false,
     zoneReads: [] as string[],
   }
-  let release = () => {}
-  const gate = new Promise<void>((resolve) => {
-    release = resolve
-  })
+  const { promise: gate, resolve: release } = Promise.withResolvers<void>()
   await page.route('**/api/v1/**', async (route) => {
     const path = new URL(route.request().url()).pathname
-    if (path === '/api/v1/system/capabilities')
-      return route.fulfill({ json: { is_system_admin: false } })
-    if (path === '/api/v1/session')
-      return route.fulfill({
-        json: {
-          user_id: userId,
-          email: 'operator@example.test',
-          display_name: 'Operator',
-          identity_provider: 'local',
-          password_change_required: false,
-          csrf_token: 'csrf',
-        },
-      })
     if (path === '/api/v1/users/me/tokens') {
       state.tokenReads++
       return route.fulfill({ json: tokens })
@@ -78,7 +63,7 @@ async function mockTokenScopeNames(
           : zoneTarget
             ? 'zone'
             : undefined
-    if (!dimension) return route.abort('blockedbyclient')
+    if (!dimension) return route.fallback()
     if (zoneTarget) state.zoneReads.push(zoneTarget)
     if (dimension === scope) {
       state.waiting = true
@@ -281,9 +266,19 @@ test('browser Back restores personal-token search and pagination together', asyn
   page,
 }) => {
   await page.clock.install()
-  const fixture = await mockTokenScopeNames(page, 'server')
-  fixture.release()
-  const url = `/tokens?q=${encodeURIComponent(fixture.name)}&page=2&pageSize=10`
+  await mockApplicationReads(page)
+  const tokens = Array.from({ length: 13 }, (_, index) => ({
+    id: randomUUID(),
+    user_id: session.user_id,
+    name: 'credential-' + (index + 1),
+    created_at: '2026-01-01T00:00:00Z',
+    status: 'disabled',
+    grants: [],
+  }))
+  await page.route('**/api/v1/users/me/tokens', (route) =>
+    route.fulfill({ json: tokens }),
+  )
+  const url = '/tokens?q=Disabled&page=2&pageSize=10'
   await page.goto(url)
   await expect(
     page.getByText('Showing 11–13 of 13', { exact: true }),
@@ -298,14 +293,19 @@ test('browser Back restores personal-token search and pagination together', asyn
     name: 'Search tokens',
     exact: true,
   })
-  await search.fill('credential-1')
+  await expect(search).toHaveValue('')
+  await search.focus()
+  await page.keyboard.type('credential-1')
+  await expect
+    .poll(() => new URL(page.url()).searchParams.get('q'))
+    .toBe('credential-1')
   await page.clock.runFor(500)
   await expect(
     page.getByText('Showing 1–5 of 5', { exact: true }),
   ).toBeVisible()
   await page.goBack()
   await page.clock.runFor(1_000)
-  await expect(search).toHaveValue(fixture.name)
+  await expect(search).toHaveValue('Disabled')
   await expect(
     page.getByText('Showing 11–13 of 13', { exact: true }),
   ).toBeVisible()
@@ -327,7 +327,7 @@ for (const kind of ['empty', 'inherited'] as const) {
       await expect.poll(() => fixture.state.waiting).toBe(true)
       if (kind === 'empty') {
         await expect(
-          page.getByText('No personal token issued.', { exact: true }),
+          page.getByText('No personal tokens issued.', { exact: true }),
         ).toBeVisible()
         await expect
           .poll(() => new URL(page.url()).searchParams.has('page'))
@@ -376,4 +376,51 @@ test('a token request failure remains recoverable while permission names load', 
   } finally {
     fixture.release()
   }
+})
+
+test('token search matches status and corrects an out-of-range page', async ({
+  page,
+}) => {
+  await mockApplicationReads(page)
+  const tokens = Array.from({ length: 12 }, (_, index) => ({
+    id: randomUUID(),
+    user_id: session.user_id,
+    name: 'Report ' + (index + 1),
+    created_at: '2026-01-01T00:00:00Z',
+    status: index === 0 ? 'provisioning' : 'disabled',
+    grants: [],
+  }))
+  await page.route('**/api/v1/users/me/tokens', (route) =>
+    route.fulfill({ json: tokens }),
+  )
+  await page.goto('/tokens?q=Disabled&page=3&pageSize=10')
+  await expect(
+    page.getByText('Showing 11–11 of 11', { exact: true }),
+  ).toBeVisible()
+  await expect(page.getByText('Report 12', { exact: true })).toBeVisible()
+  await expect
+    .poll(() => new URL(page.url()).searchParams.get('page'))
+    .toBe('2')
+
+  await page.goto('/tokens?q=Disabled&state=provisioning')
+  await expect(
+    page.getByText('No tokens match the current filters.'),
+  ).toBeVisible()
+
+  await page.goto('/tokens?q=1+provisioning')
+  await expect(
+    page.getByText('No tokens match the current filters.'),
+  ).toBeVisible()
+
+  await page.goto('/tokens?q=provisioning')
+  await expect(page.getByText('Report 1', { exact: true })).toBeVisible()
+
+  await page.goto('/tokens?q=Pending+setup')
+  await expect(page.getByText('Report 1', { exact: true })).toBeVisible()
+  await page.reload()
+  const search = page.getByRole('searchbox', { name: 'Search tokens' })
+  await expect(search).toHaveValue('Pending setup')
+  await expect(
+    page.getByText('Showing 1–1 of 1', { exact: true }),
+  ).toBeVisible()
 })

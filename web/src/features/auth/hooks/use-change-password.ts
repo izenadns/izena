@@ -23,6 +23,9 @@ export function useChangePassword(returnTo: string) {
   return useMutation({
     gcTime: 0,
     mutationFn: changePassword,
+    onMutate: () =>
+      queryClient.getQueryData(sessionQueryOptions().queryKey)
+        ?.password_change_required,
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: queryKeys.auth.session })
       await navigate({
@@ -30,7 +33,7 @@ export function useChangePassword(returnTo: string) {
         replace: true,
       })
     },
-    onError: async (error) => {
+    onError: async (error, _newPassword, wasRequired) => {
       if (isUnauthorized(error)) {
         await navigateToSessionEnded()
         return
@@ -43,7 +46,7 @@ export function useChangePassword(returnTo: string) {
           ...sessionQueryOptions(),
           staleTime: 0,
         })
-        if (!session.password_change_required) {
+        if (wasRequired && !session.password_change_required) {
           await navigate({
             href: safeReturnTo,
             replace: true,

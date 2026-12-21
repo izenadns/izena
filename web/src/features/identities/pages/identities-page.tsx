@@ -3,6 +3,7 @@ import { ErrorState } from '@/components/feedback/error-state'
 import { ForbiddenState } from '@/components/feedback/forbidden-state'
 import { DataPageShell } from '@/components/layout/data-page-shell'
 import { PageViewport } from '@/components/layout/page-viewport'
+import { distinguishById } from '@/components/forms/disambiguate-option-labels'
 import { PrincipalName } from '@/components/data-display/principal-name'
 import { SegmentedTabs } from '@/components/navigation/segmented-tabs'
 import { StatusMark } from '@/components/feedback/status-mark'
@@ -13,14 +14,20 @@ import {
   type DataTableColumnMeta,
 } from '@/components/collections/data-table'
 import { TableActions } from '@/components/ui/table'
-import { useAuthSession } from '@/features/auth/queries'
+import { LoadingState } from '@/components/feedback/loading-state'
+import { accessError } from '@/features/access/mutation-error'
+import { SessionVerificationDialog } from '@/features/auth/components/session-verification-dialog'
+import { useAuthSession, useSystemAccess } from '@/features/auth/queries'
 import { GroupFormSheet } from '@/features/identities/components/group-form-sheet'
 import { ServiceAccountFormSheet } from '@/features/identities/components/service-account-form-sheet'
 import { ServiceAccountTokensSheet } from '@/features/identities/components/service-account-tokens-sheet'
 import type { IdentitySearch } from '@/features/identities/identity-search'
 import type { User } from '@/features/users/api'
 import { UserActions } from '@/features/users/components/user-actions'
-import { UserFormSheet } from '@/features/users/components/user-form-sheet'
+import {
+  UserFormSheet,
+  type UserForm,
+} from '@/features/users/components/user-form-sheet'
 import { IdentityStatusMark } from '@/features/identities/components/identity-status-mark'
 import {
   useDeleteUser,
@@ -30,8 +37,11 @@ import {
 } from '@/features/users/queries'
 import { useDebouncedValue } from '@/hooks/use-debounced-value'
 import { useOneTimeSecretGuard } from '@/contexts/one-time-secret-guard/use-one-time-secret-guard'
-import { ApiError } from '@/lib/api/errors'
-import { tablePagination } from '@/lib/routing/table-search'
+import { ApiError, isReadDenied } from '@/lib/api/errors'
+import {
+  directorySearchError,
+  tablePagination,
+} from '@/lib/routing/table-search'
 import {
   createColumnHelper,
   functionalUpdate,
@@ -39,6 +49,8 @@ import {
   rowPaginationFeature,
   tableFeatures,
   useTable,
+  type PaginationState,
+  type Updater,
 } from '@tanstack/react-table'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { GlobalAdministrator, GlobalServiceAccount, Group } from '../api'
@@ -80,19 +92,18 @@ function principalKey(
 
 function GlobalAdminCell({
   granted,
-  onGrant,
-  onRevoke,
+  label,
+  onChange,
   loading = false,
   unavailable = false,
 }: {
   granted: boolean
-  onGrant?: (() => void) | undefined
-  onRevoke?: (() => void) | undefined
+  label?: string | undefined
+  onChange: (() => void) | undefined
   loading?: boolean
   unavailable?: boolean
 }) {
   const known = !loading && !unavailable
-  const change = granted ? onRevoke : onGrant
   return (
     <TableActions>
       {!known ? (
@@ -102,15 +113,20 @@ function GlobalAdminCell({
         />
       ) : (
         <StatusMark
-          label={granted ? 'Global admin' : 'Not global admin'}
+          label={granted ? 'Direct grant' : 'No direct grant'}
           tone={granted ? 'success' : 'muted'}
         />
       )}
-      {change && (
+      {onChange && (
         <Button
           size="compact"
           variant={granted ? 'outline-destructive' : 'outline-primary'}
-          onClick={change}
+          onClick={onChange}
+          aria-label={
+            known && label
+              ? `${granted ? 'Revoke' : 'Grant'} · ${label}`
+              : undefined
+          }
           disabled={!known}
         >
           {!known
@@ -126,43 +142,103 @@ function GlobalAdminCell({
   )
 }
 
-export function IdentitiesPage({
+type UserConfirmation = Pick<User, 'id' | 'identity_provider'> & {
+  label: string
+}
+
+type IdentitiesPageProps = {
+  search: IdentitySearch
+  onSearchChange: (patch: Partial<IdentitySearch>) => Promise<void>
+}
+
+export function IdentitiesPage(props: IdentitiesPageProps) {
+  const guard = useOneTimeSecretGuard()
+  const held = guard.phase !== 'idle'
+  const { available, capability, denied, isSystemAdmin } = useSystemAccess({
+    enabled: !guard.notice,
+  })
+  const [tokensFor, setTokensFor] = useState<GlobalServiceAccount | null>(null)
+  const { pageSize, pageIndex } = tablePagination(props.search)
+  const search = useDebouncedValue(props.search.q.trim(), 300)
+  const accounts = useIdentityServiceAccounts(
+    { search, limit: pageSize, offset: pageIndex * pageSize },
+    isSystemAdmin && !directorySearchError(search),
+  )
+  const selected =
+    tokensFor && accounts.data?.items.find(({ id }) => id === tokensFor.id)
+  if (denied && !held) {
+    if (tokensFor) setTokensFor(null)
+    return (
+      <ForbiddenState
+        title="Identity administration is restricted"
+        description="Global administrator access is required to manage identities."
+        retry={() => void capability.refetch()}
+      />
+    )
+  }
+
+  // The issuing sheet must outlive the directory when access is withdrawn.
+  return (
+    <>
+      {held && !isSystemAdmin ? null : capability.data ? (
+        <IdentityDirectory
+          {...props}
+          accounts={accounts}
+          debouncedSearch={search}
+          onManageTokens={setTokensFor}
+        />
+      ) : (
+        <LoadingState title="Checking administrator access…" />
+      )}
+      {tokensFor && (
+        <ServiceAccountTokensSheet
+          account={selected ?? tokensFor}
+          canManage={isSystemAdmin && accounts.isSuccess && Boolean(selected)}
+          onClose={() => setTokensFor(null)}
+        />
+      )}
+      {available && capability.isError && !held && (
+        <SessionVerificationDialog
+          checkingAccess
+          pending={capability.isFetching}
+          onRetry={() => void capability.refetch()}
+        />
+      )}
+    </>
+  )
+}
+
+function IdentityDirectory({
   search: view,
   onSearchChange,
-}: {
-  search: IdentitySearch
-  onSearchChange: (patch: Partial<IdentitySearch>) => void
+  onManageTokens,
+  accounts,
+  debouncedSearch,
+}: IdentitiesPageProps & {
+  accounts: ReturnType<typeof useIdentityServiceAccounts>
+  debouncedSearch: string
+  onManageTokens: (account: GlobalServiceAccount) => void
 }) {
-  const secretGuard = useOneTimeSecretGuard()
   const tab = view.tab
   const search = view.q
   const pagination = tablePagination(view)
   const { pageSize } = pagination
   const offset = pagination.pageIndex * pageSize
   const status = view.status
-  const debouncedSearch = useDebouncedValue(search.trim(), 300)
   const session = useAuthSession()
   const currentUserId = session.data?.user_id
-  const users = useUsers({
-    search: debouncedSearch,
-    ...(status === 'all' ? {} : { status }),
-    limit: pageSize,
-    offset,
-  })
-  const groups = useGroups({ search: debouncedSearch, limit: pageSize, offset })
-  const directoryProviders = groups.data?.directory_providers
-  const accounts = useIdentityServiceAccounts({
-    search: debouncedSearch,
-    limit: pageSize,
-    offset,
-  })
-  const active = tab === 'users' ? users : tab === 'groups' ? groups : accounts
-  const [userForm, setUserForm] = useState<'create' | 'edit' | 'reset' | null>(
-    null,
+  const list = { search: debouncedSearch, limit: pageSize, offset }
+  const searchError = directorySearchError(debouncedSearch)
+  const users = useUsers(
+    { ...list, ...(status === 'all' ? {} : { status }) },
+    !searchError,
   )
-  const [selectedUser, setSelectedUser] = useState<User | undefined>()
-  const [disableUser, setDisableUser] = useState<User | null>(null)
-  const [deleteUser, setDeleteUser] = useState<User | null>(null)
+  const groups = useGroups(list, !searchError)
+  const directoryProviders = groups.data?.directory_providers
+  const active = tab === 'users' ? users : tab === 'groups' ? groups : accounts
+  const [userForm, setUserForm] = useState<UserForm | null>(null)
+  const [disableUser, setDisableUser] = useState<UserConfirmation | null>(null)
+  const [deleteUser, setDeleteUser] = useState<UserConfirmation | null>(null)
   const [groupForm, setGroupForm] = useState<Group | 'create' | null>(null)
   const [accountForm, setAccountForm] = useState<
     GlobalServiceAccount | 'create' | null
@@ -170,7 +246,6 @@ export function IdentitiesPage({
   const [deleteGroup, setDeleteGroup] = useState<Group | null>(null)
   const [deleteAccount, setDeleteAccount] =
     useState<GlobalServiceAccount | null>(null)
-  const [tokensFor, setTokensFor] = useState<GlobalServiceAccount | null>(null)
   const [disableAccount, setDisableAccount] =
     useState<GlobalServiceAccount | null>(null)
   const disable = useDisableUser()
@@ -193,27 +268,26 @@ export function IdentitiesPage({
     setAccountStatus
   const [globalAdminAction, setGlobalAdminAction] = useState<{
     kind: 'grant' | 'revoke'
-    target: Pick<
-      GlobalAdministrator,
-      'principal_kind' | 'principal_id' | 'principal_name'
-    >
+    principalKind: GlobalAdministrator['principal_kind']
+    principalId: string
+    principalName: string
   } | null>(null)
   const globalAdminMutation =
     globalAdminAction?.kind === 'grant'
       ? grantAdministrator
       : revokeAdministrator
-
-  const retainTokenWork =
-    tokensFor !== null && (secretGuard.pending || secretGuard.visible)
+  const adminError = accessError(globalAdminMutation.error, 'Request failed')
 
   const total = active.data?.total ?? 0
   const items = active.data?.items ?? []
   const globalAdministratorIDs = useMemo(
     () =>
       new Set(
-        (administrators.data ?? []).map(
-          (administrator) =>
-            `${administrator.principal_kind}:${administrator.principal_id}`,
+        (administrators.data ?? []).map((administrator) =>
+          principalKey(
+            administrator.principal_kind,
+            administrator.principal_id,
+          ),
         ),
       ),
     [administrators.data],
@@ -224,25 +298,58 @@ export function IdentitiesPage({
       : tab === 'groups'
         ? 'Create group'
         : 'Create service account'
-  const requestGlobalAdminChange = useCallback(
+  const userLabel = useMemo(
+    () =>
+      distinguishById(
+        (users.data?.items ?? []).map((user) => user.display_name),
+      ),
+    [users.data],
+  )
+  const checkingAdministrators =
+    administrators.isPending || administrators.isFetching || active.isFetching
+  const adminUnavailable = administrators.isError || active.isError
+  const renderAdminCell = useCallback(
     (
-      action: 'grant' | 'revoke',
       principalKind: GlobalAdministrator['principal_kind'],
       principalId: string,
       principalName: string,
+      canGrant: boolean,
+      label?: string,
     ) => {
-      resetGrantAdministrator()
-      resetRevokeAdministrator()
-      setGlobalAdminAction({
-        kind: action,
-        target: {
-          principal_kind: principalKind,
-          principal_id: principalId,
-          principal_name: principalName,
-        },
-      })
+      const granted = globalAdministratorIDs.has(
+        principalKey(principalKind, principalId),
+      )
+      const canRevoke =
+        principalKind !== 'user' || principalId !== currentUserId
+      const canChange = granted ? canRevoke : canGrant
+      const change = () => {
+        resetGrantAdministrator()
+        resetRevokeAdministrator()
+        setGlobalAdminAction({
+          kind: granted ? 'revoke' : 'grant',
+          principalKind,
+          principalId,
+          principalName,
+        })
+      }
+      return (
+        <GlobalAdminCell
+          granted={granted}
+          label={label}
+          loading={checkingAdministrators}
+          unavailable={adminUnavailable}
+          onChange={canChange ? change : undefined}
+        />
+      )
     },
-    [resetGrantAdministrator, resetRevokeAdministrator],
+    [
+      currentUserId,
+      globalAdministratorIDs,
+      checkingAdministrators,
+      adminUnavailable,
+      resetGrantAdministrator,
+      resetRevokeAdministrator,
+    ],
   )
   const userColumns = useMemo(
     () =>
@@ -253,11 +360,9 @@ export function IdentitiesPage({
             const user = row.original
 
             return (
-              <>
-                <PrincipalName kind="user" detail={user.email}>
-                  {user.display_name}
-                </PrincipalName>
-              </>
+              <PrincipalName kind="user" detail={user.email}>
+                {userLabel(user.display_name, user.id)}
+              </PrincipalName>
             )
           },
         }),
@@ -282,39 +387,14 @@ export function IdentitiesPage({
         userColumn.display({
           id: 'global_admin',
           header: 'Global admin',
-          cell: ({ row }) => {
-            const user = row.original
-
-            return (
-              <GlobalAdminCell
-                granted={globalAdministratorIDs.has(
-                  principalKey('user', user.id),
-                )}
-                loading={administrators.isPending}
-                unavailable={administrators.isError}
-                onGrant={
-                  user.status === 'deleting'
-                    ? undefined
-                    : () =>
-                        requestGlobalAdminChange(
-                          'grant',
-                          'user',
-                          user.id,
-                          user.display_name,
-                        )
-                }
-                onRevoke={
-                  user.id === currentUserId
-                    ? undefined
-                    : () =>
-                        requestGlobalAdminChange(
-                          'revoke',
-                          'user',
-                          user.id,
-                          user.display_name,
-                        )
-                }
-              />
+          cell: ({ row: { original: user } }) => {
+            const label = userLabel(user.display_name, user.id)
+            return renderAdminCell(
+              'user',
+              user.id,
+              label,
+              user.status === 'active',
+              label === user.display_name ? undefined : label,
             )
           },
         }),
@@ -322,6 +402,11 @@ export function IdentitiesPage({
           id: 'actions',
           cell: ({ row }) => {
             const user = row.original
+            const target = {
+              id: user.id,
+              identity_provider: user.identity_provider,
+              label: userLabel(user.display_name, user.id),
+            }
 
             return (
               <UserActions
@@ -334,20 +419,14 @@ export function IdentitiesPage({
                     ? undefined
                     : () => {
                         resetRemoveUser()
-                        setDeleteUser(user)
+                        setDeleteUser(target)
                       }
                 }
-                onEdit={() => {
-                  setSelectedUser(user)
-                  setUserForm('edit')
-                }}
+                onEdit={() => setUserForm({ mode: 'edit', user })}
                 onResetPassword={
                   user.id === currentUserId
                     ? undefined
-                    : () => {
-                        setSelectedUser(user)
-                        setUserForm('reset')
-                      }
+                    : () => setUserForm({ mode: 'reset', user })
                 }
                 onEnable={() => {
                   resetEnableUser()
@@ -358,7 +437,7 @@ export function IdentitiesPage({
                     ? undefined
                     : () => {
                         resetDisableUser()
-                        setDisableUser(user)
+                        setDisableUser(target)
                       }
                 }
               />
@@ -372,10 +451,8 @@ export function IdentitiesPage({
       ]),
     [
       currentUserId,
-      globalAdministratorIDs,
-      administrators.isPending,
-      administrators.isError,
-      requestGlobalAdminChange,
+      renderAdminCell,
+      userLabel,
       disable.isPending,
       enable.isPending,
       removeUser.isPending,
@@ -413,45 +490,14 @@ export function IdentitiesPage({
         groupColumn.display({
           id: 'members',
           header: 'Members',
-          cell: ({ row }) => {
-            const group = row.original
-
-            return <>{group.member_ids.length} directory users</>
-          },
+          cell: ({ row }) => row.original.member_ids.length,
           meta: { cell: { variant: 'muted' } },
         }),
         groupColumn.display({
           id: 'global_admin',
           header: 'Global admin',
-          cell: ({ row }) => {
-            const group = row.original
-
-            return (
-              <GlobalAdminCell
-                granted={globalAdministratorIDs.has(
-                  principalKey('group', group.id),
-                )}
-                loading={administrators.isPending}
-                unavailable={administrators.isError}
-                onGrant={() =>
-                  requestGlobalAdminChange(
-                    'grant',
-                    'group',
-                    group.id,
-                    group.name,
-                  )
-                }
-                onRevoke={() =>
-                  requestGlobalAdminChange(
-                    'revoke',
-                    'group',
-                    group.id,
-                    group.name,
-                  )
-                }
-              />
-            )
-          },
+          cell: ({ row: { original: group } }) =>
+            renderAdminCell('group', group.id, group.name, true),
         }),
         groupColumn.display({
           id: 'actions',
@@ -486,13 +532,7 @@ export function IdentitiesPage({
           },
         }),
       ]),
-    [
-      globalAdministratorIDs,
-      administrators.isPending,
-      administrators.isError,
-      requestGlobalAdminChange,
-      resetRemoveGroup,
-    ],
+    [renderAdminCell, resetRemoveGroup],
   )
   const accountColumns = useMemo(
     () =>
@@ -521,38 +561,13 @@ export function IdentitiesPage({
         accountColumn.display({
           id: 'global_admin',
           header: 'Global admin',
-          cell: ({ row }) => {
-            const account = row.original
-
-            return (
-              <GlobalAdminCell
-                granted={globalAdministratorIDs.has(
-                  principalKey('service_account', account.id),
-                )}
-                loading={administrators.isPending}
-                unavailable={administrators.isError}
-                onGrant={
-                  account.status === 'deleting'
-                    ? undefined
-                    : () =>
-                        requestGlobalAdminChange(
-                          'grant',
-                          'service_account',
-                          account.id,
-                          account.name,
-                        )
-                }
-                onRevoke={() =>
-                  requestGlobalAdminChange(
-                    'revoke',
-                    'service_account',
-                    account.id,
-                    account.name,
-                  )
-                }
-              />
-            )
-          },
+          cell: ({ row: { original: account } }) =>
+            renderAdminCell(
+              'service_account',
+              account.id,
+              account.name,
+              account.status === 'active',
+            ),
         }),
         accountColumn.display({
           id: 'actions',
@@ -573,7 +588,7 @@ export function IdentitiesPage({
                 <Button
                   size="compact"
                   variant="outline"
-                  onClick={() => setTokensFor(account)}
+                  onClick={() => onManageTokens(account)}
                 >
                   Tokens
                 </Button>
@@ -619,80 +634,58 @@ export function IdentitiesPage({
         }),
       ]),
     [
-      globalAdministratorIDs,
-      administrators.isPending,
-      administrators.isError,
-      requestGlobalAdminChange,
+      renderAdminCell,
       setAccountStatus.isPending,
       resetAccountStatus,
       changeAccountStatus,
       resetRemoveAccount,
+      onManageTokens,
     ],
   )
-  const userTable = useTable({
+  const tableOptions = {
     features: identityTableFeatures,
+    getRowId: ({ id }: { id: string }) => id,
+    manualPagination: true,
+    state: { pagination },
+    onPaginationChange: (updater: Updater<PaginationState>) => {
+      const next = functionalUpdate(updater, pagination)
+      void onSearchChange({ page: next.pageIndex + 1, pageSize: next.pageSize })
+    },
+  }
+  const userTable = useTable({
+    ...tableOptions,
     columns: userColumns,
     data: users.data?.items ?? [],
-    getRowId: (user) => user.id,
-    manualPagination: true,
     rowCount: users.data?.total ?? 0,
-    state: { pagination },
-    onPaginationChange: (updater) => {
-      const next = functionalUpdate(updater, pagination)
-      onSearchChange({ page: next.pageIndex + 1, pageSize: next.pageSize })
-    },
   })
   const groupTable = useTable({
-    features: identityTableFeatures,
+    ...tableOptions,
     columns: groupColumns,
     data: groups.data?.items ?? [],
-    getRowId: (group) => group.id,
-    manualPagination: true,
     rowCount: groups.data?.total ?? 0,
-    state: { pagination },
-    onPaginationChange: (updater) => {
-      const next = functionalUpdate(updater, pagination)
-      onSearchChange({ page: next.pageIndex + 1, pageSize: next.pageSize })
-    },
   })
   const accountTable = useTable({
-    features: identityTableFeatures,
+    ...tableOptions,
     columns: accountColumns,
     data: accounts.data?.items ?? [],
-    getRowId: (account) => account.id,
-    manualPagination: true,
     rowCount: accounts.data?.total ?? 0,
-    state: { pagination },
-    onPaginationChange: (updater) => {
-      const next = functionalUpdate(updater, pagination)
-      onSearchChange({ page: next.pageIndex + 1, pageSize: next.pageSize })
-    },
   })
   const activeTable =
     tab === 'users' ? userTable : tab === 'groups' ? groupTable : accountTable
   const lastPageIndex = Math.max(0, activeTable.getPageCount() - 1)
   useEffect(() => {
-    if (
-      active.isSuccess &&
-      !active.isPlaceholderData &&
-      pagination.pageIndex > lastPageIndex
-    )
-      onSearchChange({ page: lastPageIndex + 1 })
-  }, [
-    active.isSuccess,
-    active.isPlaceholderData,
-    pagination.pageIndex,
-    lastPageIndex,
-    onSearchChange,
-  ])
+    if (active.isSuccess && pagination.pageIndex > lastPageIndex)
+      void onSearchChange({ page: lastPageIndex + 1 })
+  }, [active.isSuccess, pagination.pageIndex, lastPageIndex, onSearchChange])
   const renderDirectory = () => {
-    if (!retainTokenWork && active.isError) {
+    if (active.isError) {
       const error = active.error
       if (error instanceof ApiError && error.status === 403)
         return (
           <ForbiddenState
             title="Identity administration is restricted"
             description="Global administrator access is required to manage identities."
+            retry={() => void active.refetch()}
           />
         )
       return (
@@ -707,7 +700,7 @@ export function IdentitiesPage({
         />
       )
     }
-    const loadingDirectory = !retainTokenWork && active.isPending
+    const loadingDirectory = active.isPending && !searchError
 
     return (
       <PageViewport>
@@ -728,7 +721,7 @@ export function IdentitiesPage({
             loadingDirectory ? undefined : (
               <Button
                 onClick={() => {
-                  if (tab === 'users') setUserForm('create')
+                  if (tab === 'users') setUserForm({ mode: 'create' })
                   else if (tab === 'groups') setGroupForm('create')
                   else setAccountForm('create')
                 }}
@@ -746,28 +739,22 @@ export function IdentitiesPage({
                   {
                     id: 'users',
                     label: 'Users',
-                    ...(users.data && !users.isPlaceholderData
-                      ? { count: users.data.total }
-                      : {}),
+                    ...(users.data ? { count: users.data.total } : {}),
                   },
                   {
                     id: 'groups',
                     label: 'Groups',
-                    ...(groups.data && !groups.isPlaceholderData
-                      ? { count: groups.data.total }
-                      : {}),
+                    ...(groups.data ? { count: groups.data.total } : {}),
                   },
                   {
                     id: 'service-accounts',
                     label: 'Service accounts',
-                    ...(accounts.data && !accounts.isPlaceholderData
-                      ? { count: accounts.data.total }
-                      : {}),
+                    ...(accounts.data ? { count: accounts.data.total } : {}),
                   },
                 ]}
                 value={tab}
                 onChange={(value) => {
-                  onSearchChange({ tab: value, page: 1 })
+                  void onSearchChange({ tab: value, page: 1 })
                 }}
               />
             </div>
@@ -775,13 +762,12 @@ export function IdentitiesPage({
           filters={[
             {
               id: 'identity-search',
+              invalid: Boolean(searchError),
               label: 'Search',
               type: 'text',
               value: search,
               placeholder: 'Name, email, description…',
-              onValueChange: (value) => {
-                onSearchChange({ q: value, page: 1 })
-              },
+              onValueChange: (value) => onSearchChange({ q: value, page: 1 }),
               span: 'two',
             },
             ...(tab === 'users'
@@ -798,7 +784,7 @@ export function IdentitiesPage({
                       { value: 'deleting', label: 'Deleting' },
                     ],
                     onValueChange: (value: string) => {
-                      onSearchChange({
+                      void onSearchChange({
                         status: value as typeof status,
                         page: 1,
                       })
@@ -807,30 +793,27 @@ export function IdentitiesPage({
                 ]
               : []),
           ]}
-          pagination={
-            loadingDirectory
-              ? undefined
-              : {
-                  summary:
-                    items.length === 0
-                      ? `No ${tab === 'service-accounts' ? 'service accounts' : tab}`
-                      : `Showing ${offset + 1}–${Math.min(offset + items.length, total)} of ${total}`,
-                  pageSize,
-                  pageSizeId: 'identities-page-size',
-                  onPageSizeChange: (value) => {
-                    onSearchChange({ pageSize: value, page: 1 })
-                  },
-                  clearFiltersDisabled:
-                    !search && status === 'all' && offset === 0,
-                  onClearFilters: () => {
-                    onSearchChange({ q: '', status: 'all', page: 1 })
-                  },
-                  canPrevious: activeTable.getCanPreviousPage(),
-                  canNext: activeTable.getCanNextPage(),
-                  onPrevious: () => activeTable.previousPage(),
-                  onNext: () => activeTable.nextPage(),
-                }
-          }
+          pagination={{
+            pending: loadingDirectory,
+            summary: loadingDirectory
+              ? 'Loading…'
+              : items.length === 0
+                ? `No ${tab === 'service-accounts' ? 'service accounts' : tab}`
+                : `Showing ${offset + 1}–${Math.min(offset + items.length, total)} of ${total}`,
+            pageSize,
+            pageSizeId: 'identities-page-size',
+            onPageSizeChange: (value) => {
+              void onSearchChange({ pageSize: value, page: 1 })
+            },
+            clearFiltersDisabled: !search && status === 'all' && offset === 0,
+            onClearFilters: () => {
+              void onSearchChange({ q: '', status: 'all', page: 1 })
+            },
+            canPrevious: activeTable.getCanPreviousPage(),
+            canNext: activeTable.getCanNextPage(),
+            onPrevious: () => activeTable.previousPage(),
+            onNext: () => activeTable.nextPage(),
+          }}
         >
           <div
             id="identity-types-panel"
@@ -838,7 +821,11 @@ export function IdentitiesPage({
             aria-labelledby={`identity-types-${tab}-tab`}
             tabIndex={0}
           >
-            {loadingDirectory ? (
+            {searchError ? (
+              <p role="alert" className="page-message">
+                {searchError}
+              </p>
+            ) : loadingDirectory ? (
               <div role="status" className="page-message">
                 Loading identities…
               </div>
@@ -863,12 +850,29 @@ export function IdentitiesPage({
     )
   }
   const directory = renderDirectory()
-  if (
-    !retainTokenWork &&
-    active.error instanceof ApiError &&
-    active.error.status === 403
-  )
-    return directory
+  let adminTargetChanged = false
+  if (globalAdminAction) {
+    const { principalKind, principalId, kind } = globalAdminAction
+    const target = items.find(({ id }) => id === principalId)
+    const granted = globalAdministratorIDs.has(
+      principalKey(principalKind, principalId),
+    )
+    adminTargetChanged =
+      (administrators.isSuccess && granted !== (kind === 'revoke')) ||
+      (active.isSuccess &&
+        (!target ||
+          (kind === 'grant' &&
+            'status' in target &&
+            target.status !== 'active')))
+    if (
+      isReadDenied(active.error) ||
+      isReadDenied(administrators.error) ||
+      (adminTargetChanged && globalAdminMutation.isIdle)
+    ) {
+      setGlobalAdminAction(null)
+    }
+  }
+  if (isReadDenied(active.error)) return directory
 
   return (
     <>
@@ -882,13 +886,13 @@ export function IdentitiesPage({
           }}
           title={
             globalAdminAction.kind === 'grant'
-              ? `Grant global administration to ${globalAdminAction.target.principal_name}?`
-              : `Revoke global administration from ${globalAdminAction.target.principal_name}?`
+              ? `Grant global administration to ${globalAdminAction.principalName}?`
+              : `Revoke global administration from ${globalAdminAction.principalName}?`
           }
           content={
             globalAdminAction.kind === 'grant'
-              ? `This gives ${globalAdminAction.target.principal_name} organization-wide administration, including environment and identity management.`
-              : `This removes organization-wide administration from ${globalAdminAction.target.principal_name} but leaves its environment grants intact.`
+              ? `This gives ${globalAdminAction.principalName} organization-wide administration, including environment and identity management.`
+              : `This removes the direct administrator grant from ${globalAdminAction.principalName}. Group memberships and other grants remain in effect.`
           }
           confirmLabel={
             globalAdminAction.kind === 'grant'
@@ -896,25 +900,33 @@ export function IdentitiesPage({
               : 'Revoke administrator'
           }
           pending={globalAdminMutation.isPending}
-          error={globalAdminMutation.error?.message}
+          confirmDisabled={
+            checkingAdministrators || adminUnavailable || adminTargetChanged
+          }
+          errorTitle={adminError.title}
+          error={
+            globalAdminMutation.isError
+              ? (adminError.error?.message ?? adminError.fallback)
+              : adminUnavailable
+                ? 'Close this dialog and refresh the directory before trying again.'
+                : null
+          }
           onConfirm={async () => {
             await globalAdminMutation.mutateAsync({
-              principalKind: globalAdminAction.target.principal_kind,
-              principalId: globalAdminAction.target.principal_id,
+              principalKind: globalAdminAction.principalKind,
+              principalId: globalAdminAction.principalId,
             })
-            setGlobalAdminAction(null)
+            setGlobalAdminAction((active) =>
+              active === globalAdminAction ? null : active,
+            )
           }}
         />
       ) : null}
       {userForm && session.data ? (
         <UserFormSheet
           session={session.data}
-          mode={userForm}
-          user={selectedUser}
-          onClose={() => {
-            setUserForm(null)
-            setSelectedUser(undefined)
-          }}
+          {...userForm}
+          onClose={() => setUserForm(null)}
         />
       ) : null}
       {groupForm ? (
@@ -930,18 +942,12 @@ export function IdentitiesPage({
           onClose={() => setAccountForm(null)}
         />
       ) : null}
-      {tokensFor ? (
-        <ServiceAccountTokensSheet
-          account={tokensFor}
-          onClose={() => setTokensFor(null)}
-        />
-      ) : null}
       <ConfirmDialog
         open={Boolean(disableUser)}
         onOpenChange={(open) => {
           if (!open && !disable.isPending) setDisableUser(null)
         }}
-        title={`Disable ${disableUser?.display_name ?? 'user'}?`}
+        title={`Disable ${disableUser?.label ?? 'user'}?`}
         content="This stops sign-in and disables personal tokens. Grants and group memberships are retained."
         confirmLabel="Disable user"
         pending={disable.isPending}
@@ -957,7 +963,7 @@ export function IdentitiesPage({
         onOpenChange={(open) => {
           if (!open && !removeUser.isPending) setDeleteUser(null)
         }}
-        title={`Delete ${deleteUser?.display_name ?? 'user'}?`}
+        title={`Delete ${deleteUser?.label ?? 'user'}?`}
         content={
           deleteUser?.identity_provider === 'local'
             ? 'Permanently delete this user, access grants and credentials. Audit history is retained.'
@@ -1007,7 +1013,7 @@ export function IdentitiesPage({
           if (!open) setDeleteGroup(null)
         }}
         title={`Delete ${deleteGroup?.name ?? 'group'}?`}
-        content="The group and its environment grants will be removed. Member users are untouched."
+        content="This deletes the group and all its access grants. Member accounts will remain."
         confirmLabel="Delete group"
         pending={removeGroup.isPending}
         error={removeGroup.error?.message}
@@ -1023,7 +1029,7 @@ export function IdentitiesPage({
           if (!open) setDeleteAccount(null)
         }}
         title={`Delete ${deleteAccount?.name ?? 'service account'}?`}
-        content="The account, tokens, and environment grants will be removed."
+        content="This deletes the service account, its tokens and all its access grants."
         confirmLabel="Delete service account"
         pending={removeAccount.isPending}
         error={removeAccount.error?.message}

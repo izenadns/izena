@@ -1,5 +1,6 @@
+import { distinguishById } from '@/components/forms/disambiguate-option-labels'
 import { ConfirmDialog } from '@/components/feedback/confirm-dialog'
-import { ErrorState } from '@/components/feedback/error-state'
+import { ErrorState, RefreshError } from '@/components/feedback/error-state'
 import { LoadingState } from '@/components/feedback/loading-state'
 import { OperationalEmptyState } from '@/components/feedback/operational-empty-state'
 import { DataPageShell } from '@/components/layout/data-page-shell'
@@ -12,15 +13,18 @@ import {
   type DataTableColumnMeta,
 } from '@/components/collections/data-table'
 import { TableActions } from '@/components/ui/table'
-import { useSystemAdminCapability } from '@/features/auth/queries'
+import { accessError } from '@/features/access/mutation-error'
+import { useSystemAccess } from '@/features/auth/queries'
 import { EnvironmentFormSheet } from '@/features/environments/components/environment-form-sheet'
-import { useEnvironmentCatalog } from '@/features/environments/queries'
+import { SelectedEnvironmentContext } from '@/contexts/selected-environment'
 import type { EnvironmentSearch } from '@/features/environments/search'
 import { useDebouncedValue } from '@/hooks/use-debounced-value'
-import { ApiError, isApiError } from '@/lib/api/errors'
+import { isApiError } from '@/lib/api/errors'
 import { formatDate } from '@/lib/format/date'
-import { tablePagination } from '@/lib/routing/table-search'
-import { keepPreviousData, useQuery } from '@tanstack/react-query'
+import {
+  directorySearchError,
+  tablePagination,
+} from '@/lib/routing/table-search'
 import {
   createColumnHelper,
   functionalUpdate,
@@ -29,14 +33,10 @@ import {
   tableFeatures,
   useTable,
 } from '@tanstack/react-table'
-import { useEffect, useMemo, useState } from 'react'
+import { useContext, useEffect, useMemo, useState } from 'react'
 import type { Environment } from '../api'
 import { NoEnvironmentsState } from '../components/no-environments-state'
-import {
-  readRememberedEnvironment,
-  resolveEnvironmentSelection,
-} from '../context'
-import { environmentsQueryOptions, useDeleteEnvironment } from '../queries'
+import { useDeleteEnvironment, useEnvironmentDirectory } from '../queries'
 
 const tableFeatureSet = tableFeatures({
   rowPaginationFeature,
@@ -45,8 +45,12 @@ const tableFeatureSet = tableFeatures({
 
 const environmentColumn = createColumnHelper<
   typeof tableFeatureSet,
-  Environment
+  Environment & { displayName: string; selected: boolean; pending: boolean }
 >()
+
+function nameWithId(name: string, id: string) {
+  return `${name} · ${id}`
+}
 
 function formatEnvironmentDate(value: string): string {
   return Number.isNaN(Date.parse(value)) ? 'Unknown date' : formatDate(value)
@@ -57,37 +61,56 @@ export function EnvironmentLandingPage({
   onSearchChange,
 }: {
   search: EnvironmentSearch
-  onSearchChange: (patch: Partial<EnvironmentSearch>) => void
+  onSearchChange: (patch: Partial<EnvironmentSearch>) => Promise<void>
 }) {
   const search = view.q
   const debouncedSearch = useDebouncedValue(search.trim(), 300)
+  const searchError = directorySearchError(debouncedSearch)
   const pagination = tablePagination(view)
   const { pageSize } = pagination
   const offset = pagination.pageIndex * pageSize
   const [form, setForm] = useState<Environment | 'create' | null>(null)
-  const [removing, setRemoving] = useState<Environment | null>(null)
-
-  const environmentsQuery = useQuery({
-    ...environmentsQueryOptions({
-      search: debouncedSearch,
-      limit: pageSize,
-      offset,
-    }),
-    placeholderData: keepPreviousData,
-  })
-  const canCreate = useSystemAdminCapability()
+  const [removing, setRemoving] = useState<Pick<
+    Environment,
+    'id' | 'name'
+  > | null>(null)
+  const { page: environmentsQuery, catalog } = useEnvironmentDirectory(
+    { search: debouncedSearch, limit: pageSize, offset },
+    !searchError,
+  )
+  const access = useSystemAccess()
+  const canCreate = access.isSystemAdmin
   const remove = useDeleteEnvironment()
-  const catalog = useEnvironmentCatalog()
-  const selectedEnvironmentId = resolveEnvironmentSelection(
-    catalog.data?.items ?? [],
-    undefined,
-    readRememberedEnvironment(),
-  )
-  const rows = useMemo(
-    () => environmentsQuery.data?.items ?? [],
-    [environmentsQuery.data?.items],
-  )
-  const total = environmentsQuery.data?.total ?? 0
+  const { reset: resetRemoval } = remove
+  const selectedEnvironmentId = useContext(SelectedEnvironmentContext)
+  const { data } = environmentsQuery
+  const total = data?.total ?? 0
+  const current =
+    environmentsQuery.isSuccess && !environmentsQuery.isPlaceholderData
+  const partial = debouncedSearch !== '' || total > (data?.items.length ?? 0)
+  // During a refresh the old page supplies positions only. The new catalog
+  // decides which of those rows and roles can still be displayed.
+  const rows = useMemo(() => {
+    const items = data?.items ?? []
+    const byId = new Map(catalog?.items.map((item) => [item.id, item]))
+    if (current) for (const item of items) byId.set(item.id, item)
+    const label =
+      !catalog && partial
+        ? nameWithId
+        : distinguishById(Array.from(byId.values(), (item) => item.name))
+    return items.flatMap(({ id }) => {
+      const item = byId.get(id)
+      if (!item) return []
+      return [
+        {
+          ...item,
+          displayName: label(item.name, id),
+          selected: id === selectedEnvironmentId,
+          pending: !current,
+        },
+      ]
+    })
+  }, [catalog, current, data?.items, partial, selectedEnvironmentId])
   const hasManagementActions = rows.some(
     ({ role }) => role === 'owner' || role === 'admin',
   )
@@ -96,10 +119,10 @@ export function EnvironmentLandingPage({
       environmentColumn.columns([
         environmentColumn.accessor('name', {
           header: 'Environment',
-          cell: ({ row, getValue }) => (
+          cell: ({ row }) => (
             <div className="flex flex-wrap items-center gap-2.5">
-              <span className="font-semibold">{getValue()}</span>
-              {row.original.id === selectedEnvironmentId ? (
+              <span className="font-semibold">{row.original.displayName}</span>
+              {row.original.selected ? (
                 <StatusMark label="current environment" tone="primary" />
               ) : null}
             </div>
@@ -158,7 +181,10 @@ export function EnvironmentLandingPage({
                         <Button
                           size="compact"
                           variant="outline"
-                          onClick={() => setForm(environment)}
+                          aria-disabled={environment.pending}
+                          onClick={() => {
+                            if (!environment.pending) setForm(environment)
+                          }}
                         >
                           Edit
                         </Button>
@@ -168,7 +194,17 @@ export function EnvironmentLandingPage({
                           size="compact"
                           variant="destructive"
                           disabled={remove.isPending}
-                          onClick={() => setRemoving(environment)}
+                          aria-disabled={
+                            environment.pending || remove.isPending
+                          }
+                          onClick={() => {
+                            if (environment.pending) return
+                            resetRemoval()
+                            setRemoving({
+                              id: environment.id,
+                              name: environment.displayName,
+                            })
+                          }}
                         >
                           Delete
                         </Button>
@@ -185,7 +221,7 @@ export function EnvironmentLandingPage({
             ]
           : []),
       ]),
-    [selectedEnvironmentId, hasManagementActions, remove.isPending],
+    [hasManagementActions, remove.isPending, resetRemoval],
   )
   const table = useTable({
     features: tableFeatureSet,
@@ -196,7 +232,7 @@ export function EnvironmentLandingPage({
     rowCount: total,
     onPaginationChange: (updater) => {
       const next = functionalUpdate(updater, pagination)
-      onSearchChange({ page: next.pageIndex + 1, pageSize: next.pageSize })
+      void onSearchChange({ page: next.pageIndex + 1, pageSize: next.pageSize })
     },
     state: { pagination },
   })
@@ -207,7 +243,7 @@ export function EnvironmentLandingPage({
       !environmentsQuery.isPlaceholderData &&
       pagination.pageIndex > lastPageIndex
     )
-      onSearchChange({ page: lastPageIndex + 1 })
+      void onSearchChange({ page: lastPageIndex + 1 })
   }, [
     environmentsQuery.isSuccess,
     environmentsQuery.isPlaceholderData,
@@ -216,9 +252,7 @@ export function EnvironmentLandingPage({
     onSearchChange,
   ])
 
-  const content = environmentsQuery.isPending ? (
-    <LoadingState title="Loading environments…" />
-  ) : environmentsQuery.isError ? (
+  const content = environmentsQuery.isError ? (
     <ErrorState
       title="Environments could not be loaded"
       description={
@@ -228,9 +262,13 @@ export function EnvironmentLandingPage({
       }
       retry={() => void environmentsQuery.refetch()}
     />
-  ) : total === 0 && !search.trim() && !environmentsQuery.isFetching ? (
+  ) : environmentsQuery.isSuccess &&
+    total === 0 &&
+    !search.trim() &&
+    !debouncedSearch &&
+    (current || catalog?.items.length === 0) ? (
     <NoEnvironmentsState
-      canCreate={canCreate}
+      access={access}
       actions={
         <Button onClick={() => setForm('create')}>Create environment</Button>
       }
@@ -249,12 +287,11 @@ export function EnvironmentLandingPage({
         filters={[
           {
             id: 'environment-search',
+            invalid: Boolean(searchError),
             label: 'Search',
             type: 'text',
             value: search,
-            onValueChange: (value) => {
-              onSearchChange({ q: value, page: 1 })
-            },
+            onValueChange: (value) => onSearchChange({ q: value, page: 1 }),
             placeholder: 'environment name…',
             span: 'two',
           },
@@ -263,14 +300,15 @@ export function EnvironmentLandingPage({
           pageSize,
           pageSizeId: 'environment-page-size',
           onPageSizeChange: (nextPageSize) => {
-            onSearchChange({ pageSize: nextPageSize, page: 1 })
+            void onSearchChange({ pageSize: nextPageSize, page: 1 })
           },
           clearFiltersDisabled: !search && offset === 0,
           onClearFilters: () => {
-            onSearchChange({ q: '', page: 1 })
+            void onSearchChange({ q: '', page: 1 })
           },
-          summary:
-            rows.length === 0
+          summary: !current
+            ? null
+            : rows.length === 0
               ? search
                 ? 'No matching environments'
                 : 'No environments'
@@ -282,7 +320,13 @@ export function EnvironmentLandingPage({
           onNext: () => table.nextPage(),
         }}
       >
-        {rows.length === 0 ? (
+        {searchError ? (
+          <p role="alert" className="page-message">
+            {searchError}
+          </p>
+        ) : !current && !rows.length ? (
+          <LoadingState title="Loading environments…" />
+        ) : rows.length === 0 ? (
           <OperationalEmptyState
             title={
               search
@@ -293,13 +337,6 @@ export function EnvironmentLandingPage({
               !search && !canCreate
                 ? 'Ask a system administrator to create the first environment.'
                 : undefined
-            }
-            actions={
-              !search && canCreate ? (
-                <Button onClick={() => setForm('create')}>
-                  Create environment
-                </Button>
-              ) : undefined
             }
           />
         ) : (
@@ -314,11 +351,39 @@ export function EnvironmentLandingPage({
     </PageViewport>
   )
 
-  if (
+  const denied =
     isApiError(environmentsQuery.error) &&
     environmentsQuery.error.status === 403
+  const refresh = form === 'create' ? access.capability : environmentsQuery
+  const refreshError = refresh.isError ? (
+    <RefreshError
+      pending={refresh.isFetching}
+      retry={() => void refresh.refetch()}
+    />
+  ) : null
+  const rolesKnown =
+    current || (environmentsQuery.isPlaceholderData && catalog !== undefined)
+  if (form === 'create') {
+    if (access.denied || denied) setForm(null)
+  } else if (form) {
+    const target =
+      rows.find(({ id }) => id === form.id) ??
+      (partial ? catalog?.items.find(({ id }) => id === form.id) : undefined)
+    if (
+      denied ||
+      (rolesKnown && target?.role !== 'owner' && target?.role !== 'admin')
+    )
+      setForm(null)
+  }
+  const deleteError = accessError(remove.error, 'Request failed')
+  const canDeleteTarget = rows.some(
+    ({ id, role, displayName }) =>
+      id === removing?.id && role === 'owner' && displayName === removing.name,
   )
-    return content
+  // A refresh can remove the row before the deletion outcome arrives.
+  if (removing && (denied || (rolesKnown && !canDeleteTarget && remove.isIdle)))
+    setRemoving(null)
+  if (denied) return content
 
   return (
     <>
@@ -326,35 +391,40 @@ export function EnvironmentLandingPage({
       {form ? (
         <EnvironmentFormSheet
           environment={form === 'create' ? undefined : form}
+          readOnly={form === 'create' ? !canCreate : !current}
+          refreshError={refreshError}
           onClose={() => setForm(null)}
         />
       ) : null}
       <ConfirmDialog
         open={Boolean(removing)}
+        confirmDisabled={
+          !current || !canDeleteTarget || remove.error?.kind === 'transient'
+        }
         onOpenChange={(open) => {
-          if (!open && !remove.isPending) {
-            remove.reset()
-            setRemoving(null)
-          }
+          if (!open) setRemoving(null)
         }}
         title={`Delete ${removing?.name ?? 'environment'}?`}
         content="This removes the environment metadata and access grants from Izena. DNS zones stay with their providers."
         confirmLabel="Delete environment"
         pendingLabel="Deleting…"
         pending={remove.isPending}
+        errorTitle={deleteError.title}
         error={
-          remove.isError
-            ? remove.error instanceof ApiError
-              ? remove.error.message
-              : 'The environment could not be deleted.'
-            : undefined
+          remove.isError ? (
+            <>
+              {deleteError.error?.message ?? deleteError.fallback}
+              {refreshError}
+            </>
+          ) : (
+            refreshError
+          )
         }
         onConfirm={() => {
           if (!removing) return
-          return remove.mutateAsync({ environmentId: removing.id }).then(() => {
-            remove.reset()
-            setRemoving(null)
-          })
+          return remove
+            .mutateAsync({ environmentId: removing.id })
+            .then(() => setRemoving(null))
         }}
       />
     </>

@@ -19,14 +19,14 @@ func TestDeleteEnvironmentErrorMapsInvalidIdentifierToNotFound(t *testing.T) {
 }
 
 func TestEnvironmentSearchRejectsInvalidUTF8BeforeDependencies(t *testing.T) {
-	sessions, _ := newSecurityTestSessionWithPasswordGate(t, false)
+	browser, sessions := newSecurityTestBrowser(t, "")
 	authorization := &authz.RelationshipAdapter{}
 	authorizer, err := authz.NewRequestAuthorizer(authorization.ResourceRole, auditHTTPChecker{}.AllowsBrowserPrincipal, unavailableTestCredential, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Invalid search text must be rejected even when dependencies are unavailable.
-	environments, err := environment.NewEnvironmentService(&db.Pool{}, authorizer, authorization, securityTestLocker{})
+	environments, err := environment.NewEnvironmentService(&db.Pool{}, authorizer, authorization, browser)
 	if err != nil {
 		t.Fatal(err)
 	}

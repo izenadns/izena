@@ -28,7 +28,7 @@ function ListRoute() {
       }
       search={search}
       onSearchChange={(patch) =>
-        void navigate({
+        navigate({
           search: (current) => ({ ...current, ...patch }),
           replace: true,
         })

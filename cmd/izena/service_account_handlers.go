@@ -6,6 +6,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/api"
+	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/serviceaccount"
 	openapi_types "github.com/oapi-codegen/runtime/types"
@@ -13,17 +14,8 @@ import (
 
 func (h apiHandler) ListGlobalServiceAccounts(ctx context.Context, request api.ListGlobalServiceAccountsRequestObject) (api.ListGlobalServiceAccountsResponseObject, error) {
 	actor, _ := requestPrincipal(ctx)
-	search, limit, offset := "", 0, 0
-	if request.Params.Search != nil {
-		search = *request.Params.Search
-	}
-	if request.Params.Limit != nil {
-		limit = int(*request.Params.Limit)
-	}
-	if request.Params.Offset != nil {
-		offset = int(*request.Params.Offset)
-	}
-	page, err := h.globalAccounts.List(ctx, actor, search, limit, offset)
+	params := request.Params
+	page, err := h.globalAccounts.List(ctx, actor, stringValue(params.Search), intValue(params.Limit), intValue(params.Offset))
 	if err != nil {
 		return nil, globalServiceAccountError(err, "list")
 	}
@@ -39,10 +31,7 @@ func (h apiHandler) CreateGlobalServiceAccount(ctx context.Context, request api.
 	if request.Body == nil {
 		return nil, problemError(400, "invalid_service_account", "The service-account request is invalid")
 	}
-	description := ""
-	if request.Body.Description != nil {
-		description = *request.Body.Description
-	}
+	description := stringValue(request.Body.Description)
 	value, err := h.globalAccounts.Create(ctx, actor, request.Body.Name, description)
 	if err != nil {
 		return nil, globalServiceAccountError(err, "create")
@@ -123,7 +112,12 @@ func globalServiceAccountError(err error, operation string) error {
 		return fallback
 	}
 	if operation == "delete" || operation == "disable" {
-		return retentionRemovalError(err, preserveSessionError(err, fallback))
+		if errors.Is(err, authz.ErrLastOwner) {
+			return problemError(409, "last_owner", "The last environment owner cannot be removed")
+		}
+		if errors.Is(err, authz.ErrLastGlobalAdmin) {
+			return problemError(409, "last_global_admin", "The last global administrator cannot be removed")
+		}
 	}
 	return preserveSessionError(err, fallback)
 }

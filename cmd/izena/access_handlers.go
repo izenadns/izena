@@ -13,13 +13,6 @@ import (
 	openapi_types "github.com/oapi-codegen/runtime/types"
 )
 
-func principalFromGrant(kind api.PrincipalKind, id api.PrincipalId) (authz.Principal, error) {
-	if id == uuid.Nil || !kind.Valid() {
-		return authz.Principal{}, access.ErrInvalid
-	}
-	return authz.Principal{Kind: authz.PrincipalKind(kind), ID: id}, nil
-}
-
 func (h apiHandler) ListEnvironmentGrants(ctx context.Context, request api.ListEnvironmentGrantsRequestObject) (api.ListEnvironmentGrantsResponseObject, error) {
 	actor, _ := requestPrincipal(ctx)
 	items, err := h.access.List(ctx, actor, uuid.UUID(request.EnvironmentId))

@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react'
 import { MutationErrorAlert } from '@/components/feedback/mutation-error-alert'
 import {
   FormSheet,
@@ -13,34 +14,42 @@ import { useCreateEnvironment, useUpdateEnvironment } from '../queries'
 
 export function EnvironmentFormSheet({
   environment,
+  readOnly,
+  refreshError,
   onClose,
 }: {
   environment: Environment | undefined
+  readOnly: boolean
+  refreshError: ReactNode
   onClose: () => void
 }) {
   const create = useCreateEnvironment()
   const update = useUpdateEnvironment()
   const editing = environment !== undefined
+  const mutation = editing ? update : create
+  const error = mutation.error instanceof ApiError ? mutation.error : undefined
+  const unconfirmed = !editing && error?.kind === 'transient'
   const form = useAppForm({
     defaultValues: {
       name: environment?.name ?? '',
     },
     onSubmit: async ({ value }) => {
+      if (readOnly || unconfirmed) return
       try {
         if (environment)
-          await update.mutateAsync({
-            environmentId: environment.id,
-            data: value,
-          })
-        else await create.mutateAsync({ data: value })
-        onClose()
+          await update.mutateAsync(
+            {
+              environmentId: environment.id,
+              data: value,
+            },
+            { onSuccess: onClose },
+          )
+        else await create.mutateAsync({ data: value }, { onSuccess: onClose })
       } catch {
-        // Keep the draft editable; the mutation error is rendered below.
+        // Keep the draft and show the result in the sheet.
       }
     },
   })
-  const mutation = editing ? update : create
-  const error = mutation.error instanceof ApiError ? mutation.error : undefined
   const close = () => {
     if (mutation.isPending) return
     mutation.reset()
@@ -54,14 +63,17 @@ export function EnvironmentFormSheet({
       title={editing ? 'Edit environment' : 'Create environment'}
       closeDisabled={mutation.isPending}
       error={
-        mutation.isError ? (
-          <MutationErrorAlert
-            failed={mutation.isError}
-            error={mutation.error}
-            title="Request rejected"
-            fallback="The environment request could not be completed. Refresh the list before retrying."
-          />
-        ) : null
+        (mutation.isError || refreshError) && (
+          <>
+            <MutationErrorAlert
+              failed={mutation.isError}
+              error={unconfirmed ? undefined : mutation.error}
+              title={unconfirmed ? 'Creation unconfirmed' : 'Request rejected'}
+              fallback="Check the environment list before trying again."
+            />
+            {refreshError}
+          </>
+        )
       }
     >
       <FormSheetForm onSubmit={() => form.handleSubmit()}>
@@ -78,6 +90,7 @@ export function EnvironmentFormSheet({
                 {(field) => (
                   <field.TextField
                     label="Name"
+                    readOnly={unconfirmed}
                     autoComplete="organization"
                     error={error?.fieldErrors.name}
                   />
@@ -93,7 +106,7 @@ export function EnvironmentFormSheet({
               >
                 Cancel
               </Button>
-              <form.SubmitButton>
+              <form.SubmitButton disabled={readOnly || unconfirmed}>
                 {editing ? 'Save changes' : 'Create environment'}
               </form.SubmitButton>
             </SheetFooter>

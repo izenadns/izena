@@ -1,0 +1,100 @@
+@utility field-display {
+  @apply border-border bg-surface text-foreground flex h-[30px] items-center border px-[0.6rem] font-mono text-[13px] leading-none;
+}
+
+@layer components {
+  .brand-mark {
+    @apply border-chrome-border bg-chrome-raised text-chrome-accent font-display flex w-14 shrink-0 items-center justify-center border-r text-[17px] leading-none font-bold;
+  }
+
+  .brand-wordmark {
+    @apply font-display text-[13px] font-semibold tracking-[0.28em] uppercase;
+  }
+
+  .auth-frame {
+    @apply bg-chrome text-chrome-text;
+  }
+  .auth-panel {
+    @apply border-chrome-border bg-canvas;
+  }
+  .page-heading {
+    @apply text-[32px] leading-none;
+  }
+  .section-heading {
+    @apply text-[26px] leading-none md:text-[32px];
+  }
+  .page-description {
+    @apply mt-5 text-lg leading-6;
+  }
+  .tab-label {
+    @apply tracking-[0.1em] uppercase;
+  }
+  .action-button {
+    @apply focus-visible:outline-primary-deep tracking-[0.08em] uppercase focus-visible:outline-offset-2 disabled:opacity-55;
+  }
+  .action-regular {
+    @apply text-control h-[30px] px-[0.7rem];
+  }
+  .action-compact {
+    @apply h-[22px] text-[10px];
+  }
+  .action-primary {
+    @apply border-primary hover:border-primary-deep;
+  }
+  .action-destructive {
+    @apply bg-error text-primary-foreground hover:bg-error/90;
+  }
+  .action-destructive-outline {
+    @apply text-error;
+  }
+  .legend-control {
+    @apply focus-visible:outline-primary-deep focus-visible:-outline-offset-2;
+  }
+  .audit-summary,
+  .overlay-close-control {
+    @apply focus-visible:outline-primary-deep focus-visible:outline-2 focus-visible:outline-offset-2;
+  }
+  .overlay-close-control {
+    @apply focus-visible:border-primary-deep;
+  }
+  .overview-heading {
+    --grid-rule: color-mix(in oklab, var(--border) 40%, transparent);
+    background-image:
+      linear-gradient(to right, var(--grid-rule) 1px, transparent 1px),
+      linear-gradient(to bottom, var(--grid-rule) 1px, transparent 1px);
+    background-size: 28px 28px;
+  }
+  .record-type-label {
+    @apply inline-flex min-w-0 items-center gap-1.5 font-mono text-[11px] tracking-[0.04em] uppercase;
+  }
+
+  .record-type-marker {
+    @apply h-[11px] w-[3px] shrink-0;
+  }
+
+  .rrset-comment {
+    @apply text-text-faint mt-1 block font-sans text-[11px] italic;
+
+    font-synthesis: style;
+  }
+
+  .record-value-disabled {
+    @apply text-text-faint line-through;
+  }
+}
+
+@layer utilities {
+  .selection-control {
+    @apply disabled:opacity-55;
+  }
+  .field-control {
+    @apply bg-surface;
+  }
+  .selection-control,
+  .field-control {
+    @apply focus-visible:border-primary-deep outline-none focus-visible:shadow-[inset_0_0_0_1px_var(--primary-deep)];
+  }
+  .selection-option {
+    @apply outline-none;
+  }
+}

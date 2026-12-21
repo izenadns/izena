@@ -8,7 +8,7 @@ const Input = forwardRef<
   }
 >(({ type, variant = 'default', ...props }, ref) => (
   <input
-    className={`field-control flex h-[30px] px-[0.6rem] leading-none ${variant === 'technical' ? 'mono text-[12px]' : `font-sans ${variant === 'compact' ? 'text-[11px]' : 'text-[13px]'}`}`}
+    className={`field-control flex h-[30px] px-[0.6rem] leading-none ${variant === 'technical' ? 'mono text-[12px]' : `font-sans ${variant === 'compact' ? 'text-control' : 'text-field'}`}`}
     ref={ref}
     type={type}
     {...props}

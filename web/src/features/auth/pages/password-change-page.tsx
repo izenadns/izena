@@ -1,3 +1,4 @@
+import { LogoutContext } from '@/contexts/logout'
 import { Button } from '@/components/ui/button'
 import {
   AuthFrame,
@@ -87,7 +88,7 @@ export function PasswordChangePage({ returnTo = '/' }: { returnTo?: string }) {
   }
 
   return (
-    <>
+    <LogoutContext value={logoutMutation}>
       <div inert={sessionQuery.revalidationUnavailable}>
         <PasswordChangeForm
           returnTo={safeReturnTo}
@@ -97,10 +98,9 @@ export function PasswordChangePage({ returnTo = '/' }: { returnTo?: string }) {
       {sessionQuery.revalidationUnavailable ? (
         <SessionVerificationDialog
           pending={sessionQuery.isFetching}
-          logoutMutation={logoutMutation}
           onRetry={() => void sessionQuery.refetch()}
         />
       ) : null}
-    </>
+    </LogoutContext>
   )
 }

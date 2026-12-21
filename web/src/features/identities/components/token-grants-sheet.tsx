@@ -9,7 +9,11 @@ import { Button } from '@/components/ui/button'
 import { SheetFooter } from '@/components/ui/sheet'
 import { type PersonalToken } from '@/features/identities/api'
 import { TokenPermissionFields } from '@/features/identities/components/token-permission-fields'
-import { useReplacePersonalTokenGrants } from '@/features/identities/queries'
+import {
+  type usePersonalTokens,
+  useReplacePersonalTokenGrants,
+} from '../queries'
+import { TokenListError } from './token-list-error'
 import { useStore } from '@tanstack/react-form'
 import { useState } from 'react'
 import {
@@ -20,16 +24,19 @@ import {
 
 export function TokenGrantsSheet({
   token,
+  tokens,
   userId,
   environments,
   onClose,
 }: {
   token: PersonalToken
+  tokens: ReturnType<typeof usePersonalTokens>
   userId: string
   environments: { id: string; name: string }[]
   onClose: () => void
 }) {
   const replace = useReplacePersonalTokenGrants(userId)
+  const readOnly = !tokens.isSuccess || tokens.fetchStatus !== 'idle'
   const [defaults] = useState(() => grantDraftsFromToken(token))
   const form = useAppForm({
     defaultValues: defaults,
@@ -38,6 +45,7 @@ export function TokenGrantsSheet({
       onSubmit: ({ value }) => validateTokenPermissions(value),
     },
     onSubmit: async ({ value }) => {
+      if (readOnly) return
       try {
         await replace.mutateAsync({
           tokenId: token.id,
@@ -62,7 +70,9 @@ export function TokenGrantsSheet({
       title={`Edit ${token.name}`}
       closeDisabled={submitting}
       error={
-        replace.isError ? (
+        tokens.isError ? (
+          <TokenListError retry={() => void tokens.refetch()} />
+        ) : replace.isError ? (
           <MutationErrorAlert
             failed={replace.isError}
             error={replace.error}
@@ -113,7 +123,7 @@ export function TokenGrantsSheet({
               >
                 Cancel
               </Button>
-              <form.SubmitButton disabled={submitting}>
+              <form.SubmitButton disabled={submitting || readOnly}>
                 Save permissions
               </form.SubmitButton>
             </SheetFooter>

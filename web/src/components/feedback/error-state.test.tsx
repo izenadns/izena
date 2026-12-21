@@ -12,8 +12,8 @@ describe('ErrorState', () => {
   it('renders contextual failures through the shared notice treatment', () => {
     render(
       <ErrorState
-        title="Environments could not be loaded"
-        description="The environment service is unavailable."
+        title="Groups could not be loaded"
+        description="The identity service is unavailable."
       />,
     )
 
@@ -22,10 +22,10 @@ describe('ErrorState', () => {
       screen.getByRole('heading', { name: 'Unable to continue' }),
     ).toBeVisible()
     expect(
-      screen.getByRole('heading', { name: 'Environments could not be loaded' }),
+      screen.getByRole('heading', { name: 'Groups could not be loaded' }),
     ).toBeVisible()
     expect(screen.getByRole('alert')).toHaveTextContent(
-      'The environment service is unavailable.',
+      'The identity service is unavailable.',
     )
   })
 })

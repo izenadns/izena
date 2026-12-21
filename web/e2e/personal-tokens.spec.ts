@@ -1,46 +1,32 @@
 import { randomUUID } from 'node:crypto'
-import { mockSystemCapabilities } from './helpers/application'
 import { expect, test } from '@playwright/test'
 import { expectBlockedBackNavigation } from './helpers/navigation'
+import { mockApplicationReads, problem, session } from './helpers/application'
+import { mockEnvironmentCatalog } from './helpers/environment-catalog'
 
 // One-time credentials must not appear in browser traces or screenshots.
 test.use({ trace: 'off', screenshot: 'off', video: 'off' })
 
+test.beforeEach(async ({ page }) => mockApplicationReads(page))
+
 test('keeps unavailable personal-token environments identifiable in the editor', async ({
   page,
 }) => {
-  const userId = randomUUID(),
-    environmentId = randomUUID(),
+  await page.clock.install()
+  let available = true
+  const environmentId = randomUUID(),
     tokenId = randomUUID()
   const unavailable = [randomUUID(), randomUUID()]
-  await page.route('**/api/v1/**', (route) => route.abort('blockedbyclient'))
-  await mockSystemCapabilities(page)
-  await page.route('**/api/v1/session', (route) =>
-    route.fulfill({
-      json: {
-        user_id: userId,
-        email: 'operator@example.test',
-        display_name: 'Operator',
-        csrf_token: 'csrf',
-        identity_provider: 'local',
-        password_change_required: false,
-      },
-    }),
-  )
-  await page.route('**/api/v1/environments?*', (route) =>
-    route.fulfill({
-      json: {
-        items: [{ id: environmentId, name: 'Current environment' }],
-        total: 1,
-      },
-    }),
-  )
-  await page.route('**/api/v1/users/me/tokens', (route) =>
-    route.fulfill({
+  await mockEnvironmentCatalog(page, [
+    { id: environmentId, name: 'Current environment' },
+  ])
+  await page.route('**/api/v1/users/me/tokens', (route) => {
+    if (!available) return route.fulfill({ status: 503, json: problem(503) })
+    return route.fulfill({
       json: [
         {
           id: tokenId,
-          user_id: userId,
+          user_id: session.user_id,
           name: 'Historical access',
           created_at: '2026-01-01T00:00:00Z',
           status: 'active',
@@ -51,16 +37,9 @@ test('keeps unavailable personal-token environments identifiable in the editor',
           })),
         },
       ],
-    }),
-  )
+    })
+  })
   await page.goto('/tokens?q=Historical&state=active')
-  await expect(page.getByLabel('Search tokens', { exact: true })).toHaveValue(
-    'Historical',
-  )
-  await page.reload()
-  await expect(page.getByLabel('Search tokens', { exact: true })).toHaveValue(
-    'Historical',
-  )
   await page
     .getByRole('row')
     .filter({ hasText: 'Historical access' })
@@ -111,19 +90,30 @@ test('keeps unavailable personal-token environments identifiable in the editor',
   await expect(environments.nth(1)).toContainText(
     `Unavailable environment · ${unavailable[1]}`,
   )
+  const save = dialog.getByRole('button', { name: 'Save permissions' })
+  await expect(save).toBeEnabled()
+  available = false
+  await page.clock.fastForward(16_000)
+  await page.evaluate(() => window.dispatchEvent(new Event('visibilitychange')))
+  const refresh = dialog.getByRole('button', { name: 'Refresh tokens' })
+  await expect(refresh).toBeVisible()
+  await expect(save).toBeDisabled()
+  available = true
+  await refresh.click()
+  await expect(save).toBeEnabled()
+  await expect(environments.nth(0)).toContainText('Current environment')
   await dialog.getByRole('button', { name: 'Cancel', exact: true }).click()
 })
 
-test('issues an explicit ceiling and retains the one-time secret through pending work and failures', async ({
+test('retains the one-time secret through pending work and failures', async ({
   page,
-}, testInfo) => {
+}) => {
   await page.setViewportSize({ width: 375, height: 667 })
-  const userId = randomUUID(),
-    environmentId = randomUUID(),
+  const environmentId = randomUUID(),
     tokenId = randomUUID()
-  const csrf = randomUUID()
   const token = randomUUID(),
     clientSecret = randomUUID()
+  let listUnavailable = true
   let issued = false,
     disabled = false,
     deleted = false,
@@ -132,73 +122,46 @@ test('issues an explicit ceiling and retains the one-time secret through pending
     revoking = false
   let body: unknown
   let deleteStarted = false
-  let releaseDelete = () => {}
-  const deleteGate = new Promise<void>((resolve) => {
-    releaseDelete = resolve
-  })
-  let releaseIssue = () => {}
-  const issueGate = new Promise<void>((resolve) => {
-    releaseIssue = resolve
-  })
-  const metadata = () => ({
+  const deleteGate = Promise.withResolvers<void>()
+  const issueGate = Promise.withResolvers<void>()
+  const tokenFields = {
     id: tokenId,
-    user_id: userId,
+    user_id: session.user_id,
     name: 'Daily report',
     created_at: '2026-01-01T00:00:00Z',
+    grants: [{ environment_id: environmentId, role: 'viewer' }],
+  }
+  const metadata = () => ({
+    ...tokenFields,
     status: revoking ? 'revoking' : disabled ? 'disabled' : 'active',
     disabled_at: revoking || disabled ? '2026-01-02T00:00:00Z' : null,
-    grants: [{ environment_id: environmentId, role: 'viewer' }],
   })
   const unavailable = {
-    type: 'about:blank',
-    title: 'Unavailable',
-    status: 503,
+    ...problem(503),
     detail: 'Operation unavailable',
     code: 'operation_unavailable',
-    request_id: '',
-    errors: [],
   }
-  await page.route('**/api/v1/**', (route) => route.abort('blockedbyclient'))
-  await mockSystemCapabilities(page)
-  await page.route('**/api/v1/session', (route) =>
-    route.fulfill({
-      json: {
-        user_id: userId,
-        email: 'operator@example.test',
-        display_name: 'Operator',
-        identity_provider: 'local',
-        password_change_required: false,
-        csrf_token: csrf,
-      },
-    }),
-  )
-  await page.route('**/api/v1/environments?*', (route) =>
-    route.fulfill({
-      json: {
-        items: [{ id: environmentId, name: 'Alpha' }],
-        total: 1,
-        limit: 100,
-        offset: 0,
-      },
-    }),
-  )
-  await page.route('**/api/v1/environments/*/servers?*', (route) =>
-    route.fulfill({ json: { items: [], total: 0, limit: 100, offset: 0 } }),
-  )
+  await mockEnvironmentCatalog(page, [
+    { id: environmentId, name: 'Alpha', role: 'viewer' },
+  ])
   await page.route('**/api/v1/users/me/tokens', async (route) => {
-    if (route.request().method() === 'GET')
+    if (route.request().method() === 'GET') {
+      if (listUnavailable)
+        return route.fulfill({ status: 503, json: unavailable })
       return route.fulfill({ json: issued && !deleted ? [metadata()] : [] })
+    }
+    expect(route.request().method()).toBe('POST')
     body = route.request().postDataJSON()
-    await issueGate
+    await issueGate.promise
     issued = true
     return route.fulfill({
       status: 201,
       json: {
-        ...metadata(),
+        ...tokenFields,
         token,
         client_id: tokenId,
         client_secret: clientSecret,
-        token_endpoint: 'https://izena.example.test/dex/token',
+        token_endpoint: 'https://dex.example.test/token',
       },
     })
   })
@@ -213,11 +176,20 @@ test('issues an explicit ceiling and retains the one-time secret through pending
       return route.fulfill({ status: 503, json: unavailable })
     }
     deleteStarted = true
-    await deleteGate
+    await deleteGate.promise
     deleted = true
     return route.fulfill({ status: 204 })
   })
-  await page.goto('/tokens?state=active')
+  await page.goto('/tokens?state=active&q=Production&page=2&pageSize=10')
+  await expect(
+    page.getByText('Tokens could not be loaded.', { exact: true }),
+  ).toBeVisible()
+  await expect(page.getByText('No tokens', { exact: true })).toHaveCount(0)
+  await expect(
+    page.getByRole('button', { name: 'Issue personal token' }),
+  ).toBeDisabled()
+  listUnavailable = false
+  await page.getByRole('button', { name: 'Refresh tokens' }).click()
   await page.getByRole('button', { name: 'Open session menu' }).click()
   await page
     .getByRole('button', { name: 'Personal tokens', exact: true })
@@ -230,19 +202,15 @@ test('issues an explicit ceiling and retains the one-time secret through pending
   await expect(
     dialog.getByRole('button', { name: 'Remove', exact: true }),
   ).toHaveCount(0)
-  await dialog
-    .getByRole('textbox', { name: 'Token name', exact: true })
-    .fill('Daily report')
+  const name = dialog.getByLabel('Token name')
+  const issue = dialog.getByRole('button', { name: 'Issue token', exact: true })
+  await name.fill('Daily report')
   await dialog.getByRole('button', { name: 'Cancel', exact: true }).click()
   await page
     .getByRole('button', { name: 'Issue personal token', exact: true })
     .click()
-  await expect(
-    dialog.getByRole('textbox', { name: 'Token name', exact: true }),
-  ).toHaveValue('Daily report')
-  await expect(
-    dialog.getByRole('button', { name: 'Issue token', exact: true }),
-  ).toBeDisabled()
+  await expect(name).toHaveValue('Daily report')
+  await expect(issue).toBeDisabled()
   await dialog
     .getByRole('combobox', { name: 'Environment', exact: true })
     .click()
@@ -251,9 +219,7 @@ test('issues an explicit ceiling and retains the one-time secret through pending
   await page
     .getByRole('option', { name: 'Selected zones', exact: true })
     .click()
-  await expect(
-    dialog.getByRole('button', { name: 'Issue token', exact: true }),
-  ).toBeDisabled()
+  await expect(issue).toBeDisabled()
   await dialog.getByRole('combobox', { name: 'Scope', exact: true }).click()
   await page
     .getByRole('option', {
@@ -261,23 +227,36 @@ test('issues an explicit ceiling and retains the one-time secret through pending
       exact: true,
     })
     .click()
-  await dialog.getByRole('button', { name: 'Issue token', exact: true }).click()
+  await name.fill('   ')
+  await expect(issue).toBeDisabled()
+  await name.fill('Daily report')
+  await issue.click()
   await expect(
     dialog.getByRole('button', { name: 'Cancel', exact: true }),
   ).toBeDisabled()
   await page.keyboard.press('Escape')
   await expect(dialog).toBeVisible()
-  releaseIssue()
+  listUnavailable = true
+  issueGate.resolve()
   await expect(
     dialog.getByRole('heading', { name: 'Token issued', exact: true }),
   ).toBeVisible()
+  const refresh = dialog.getByRole('button', { name: 'Refresh tokens' })
+  await expect(refresh).toBeVisible()
+  await expect(
+    dialog.getByRole('button', { name: 'Disable this token' }),
+  ).toBeDisabled()
+  await expect(
+    dialog.getByRole('button', { name: 'I stored it' }),
+  ).toBeEnabled()
+  listUnavailable = false
+  await refresh.click()
+  await expect(
+    dialog.getByRole('button', { name: 'Disable this token' }),
+  ).toBeEnabled()
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
     375,
   )
-  await page.screenshot({
-    path: testInfo.outputPath('token-issued-masked.png'),
-    mask: [dialog.locator('pre')],
-  })
   expect(body).toEqual({
     name: 'Daily report',
     grants: [{ environment_id: environmentId, role: 'viewer' }],
@@ -292,10 +271,14 @@ test('issues an explicit ceiling and retains the one-time secret through pending
   await page.keyboard.press('Escape')
   await expect(dialog).toBeVisible()
   expect(
-    await page.evaluate(() =>
-      Object.values(localStorage)
-        .join('')
-        .includes(document.querySelector('pre')?.textContent ?? 'missing'),
+    await page.evaluate(
+      (secrets) =>
+        [localStorage, sessionStorage].some((storage) =>
+          Object.values(storage).some((value) =>
+            secrets.some((secret) => value.includes(secret)),
+          ),
+        ),
+      [token, clientSecret],
     ),
   ).toBe(false)
   await dialog
@@ -358,9 +341,6 @@ test('issues an explicit ceiling and retains the one-time secret through pending
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
     375,
   )
-  await page.screenshot({
-    path: testInfo.outputPath('personal-tokens-populated.png'),
-  })
   await page.getByRole('button', { name: 'Delete', exact: true }).click()
   const confirmation = page.getByRole('dialog', {
     name: 'Delete Daily report?',
@@ -397,11 +377,111 @@ test('issues an explicit ceiling and retains the one-time secret through pending
   ).toBeDisabled()
   await expectBlockedBackNavigation(page)
   await expect(confirmation).toBeVisible()
-  releaseDelete()
+  deleteGate.resolve()
   await expect(confirmation).not.toBeVisible()
   await expect(
-    page.getByText('No personal token issued.', { exact: true }),
+    page.getByText('No personal tokens issued.', { exact: true }),
   ).toBeVisible()
+})
+
+test('keeps only the personal receipt while switching accounts', async ({
+  page,
+}) => {
+  await page.clock.install()
+  const next = { ...session, user_id: randomUUID(), csrf_token: randomUUID() }
+  let changed = false
+  let available = true
+  let nextReads = 0
+  await page.route('**/api/v1/session', (route) =>
+    route.fulfill({ json: changed ? next : session }),
+  )
+  const list = Promise.withResolvers<void>()
+  const tokenFields = {
+    id: randomUUID(),
+    user_id: session.user_id,
+    name: 'Personal',
+    grants: [],
+    created_at: '2026-01-01T00:00:00Z',
+  }
+  const metadata = { ...tokenFields, status: 'active', disabled_at: null }
+  const receipt = {
+    token: randomUUID(),
+    client_secret: randomUUID(),
+    client_id: randomUUID(),
+    token_endpoint: 'https://dex.example.test/token',
+  }
+  let issued = false
+  await page.route('**/api/v1/users/me/tokens', async (route) => {
+    if (route.request().method() === 'GET') {
+      if (!available) return route.fulfill({ status: 503, json: problem(503) })
+      if (changed) nextReads++
+      if (issued) await list.promise
+      return route.fulfill({ json: issued && !changed ? [metadata] : [] })
+    }
+    expect(route.request().method()).toBe('POST')
+    expect(route.request().postDataJSON()).toEqual({
+      name: 'Personal',
+      grants: [],
+    })
+    issued = true
+    return route.fulfill({
+      status: 201,
+      json: { ...tokenFields, ...receipt },
+    })
+  })
+  await page.goto('/tokens')
+  await page.getByRole('button', { name: 'Issue personal token' }).click()
+  const sheet = page.getByRole('dialog')
+  const name = sheet.getByLabel('Token name')
+  const issue = sheet.getByRole('button', { name: 'Issue token', exact: true })
+  await sheet.getByLabel('Use all my current permissions').check()
+  await name.fill('   ')
+  await expect(issue).toBeDisabled()
+  await name.fill('Personal')
+  await expect(issue).toBeEnabled()
+  available = false
+  await page.clock.fastForward(16_000)
+  await page.evaluate(() => window.dispatchEvent(new Event('visibilitychange')))
+  const refresh = sheet.getByRole('button', { name: 'Refresh tokens' })
+  await expect(refresh).toBeVisible()
+  await expect(issue).toBeDisabled()
+  available = true
+  await refresh.click()
+  await expect(name).toHaveValue('Personal')
+  const disable = sheet.getByRole('button', { name: 'Disable this token' })
+  try {
+    await issue.click()
+    await expect(sheet.locator('pre')).toBeVisible()
+    const displayed = await sheet.locator('pre').textContent()
+    expect(
+      Object.values(receipt).every((value) => displayed?.includes(value)),
+    ).toBe(true)
+    await expect(
+      sheet.getByRole('button', { name: 'I stored it' }),
+    ).toBeEnabled()
+    await expect(disable).toBeDisabled()
+  } finally {
+    list.resolve()
+  }
+  await expect(disable).toBeEnabled()
+  const originalToken = page
+    .locator('table')
+    .getByText(metadata.name, { exact: true })
+  await expect(originalToken).toBeVisible()
+  changed = true
+  await page.clock.fastForward(31_000)
+  await expect(
+    sheet.getByRole('alert').filter({ hasText: /Your session changed/ }),
+  ).toBeVisible()
+  await expect(originalToken).toHaveCount(0)
+  await expect(disable).toBeDisabled()
+  expect(nextReads).toBe(0)
+  const reloaded = page.waitForEvent('load')
+  await sheet.getByRole('button', { name: 'I stored it' }).click()
+  await reloaded
+  await expect(page.getByText('No personal tokens issued.')).toBeVisible()
+  await expect(page.locator('pre')).toHaveCount(0)
+  expect(nextReads).toBeGreaterThan(0)
 })
 
 test('offers a personal-token environment beyond the first hundred entries', async ({
@@ -409,25 +489,9 @@ test('offers a personal-token environment beyond the first hundred entries', asy
 }) => {
   const environmentId = randomUUID()
   const firstEnvironmentId = randomUUID()
-  const userId = randomUUID()
   const inheritedTokenId = randomUUID()
   const explicitTokenId = randomUUID()
-  const csrf = randomUUID()
   const offsets: number[] = []
-  await page.route('**/api/v1/**', (route) => route.abort('blockedbyclient'))
-  await mockSystemCapabilities(page)
-  await page.route('**/api/v1/session', (route) =>
-    route.fulfill({
-      json: {
-        user_id: userId,
-        email: 'review@example.test',
-        display_name: 'Review',
-        identity_provider: 'local',
-        password_change_required: false,
-        csrf_token: csrf,
-      },
-    }),
-  )
   await page.route('**/api/v1/environments?*', (route) => {
     const offset = Number(
       new URL(route.request().url()).searchParams.get('offset'),
@@ -453,7 +517,7 @@ test('offers a personal-token environment beyond the first hundred entries', asy
       json: [
         {
           id: inheritedTokenId,
-          user_id: userId,
+          user_id: session.user_id,
           name: 'Inherited report',
           created_at: '2026-01-01T00:00:00Z',
           status: 'active',
@@ -462,7 +526,7 @@ test('offers a personal-token environment beyond the first hundred entries', asy
         },
         {
           id: explicitTokenId,
-          user_id: userId,
+          user_id: session.user_id,
           name: 'Multi-environment report',
           created_at: '2026-01-01T00:00:00Z',
           status: 'active',
@@ -502,11 +566,66 @@ test('offers a personal-token environment beyond the first hundred entries', asy
   expect(offsets).toEqual([0, 100])
 })
 
+test('replaces personal-token permissions and can return to inherited access', async ({
+  page,
+}) => {
+  const environmentId = randomUUID()
+  const tokenId = randomUUID()
+  const token = {
+    id: tokenId,
+    user_id: session.user_id,
+    name: 'Scoped report',
+    created_at: '2026-01-01T00:00:00Z',
+    status: 'active',
+    disabled_at: null,
+    grants: [{ environment_id: environmentId, role: 'viewer' }],
+  }
+  await mockEnvironmentCatalog(page, [{ id: environmentId, name: 'Alpha' }])
+  await page.route('**/api/v1/users/me/tokens', (route) =>
+    route.fulfill({ json: [token] }),
+  )
+  const writes: unknown[] = []
+  await page.route(
+    `**/api/v1/users/me/tokens/${tokenId}/grants`,
+    async (route) => {
+      expect(route.request().method()).toBe('PUT')
+      const body = route.request().postDataJSON()
+      writes.push(body)
+      token.grants = body.grants
+      await route.fulfill({ json: token })
+    },
+  )
+  await page.goto('/tokens')
+  const row = page.getByRole('row').filter({ hasText: token.name })
+  const edit = row.getByRole('button', { name: 'Edit', exact: true })
+  const dialog = page.getByRole('dialog', {
+    name: 'Edit Scoped report',
+    exact: true,
+  })
+  const save = dialog.getByRole('button', { name: 'Save permissions' })
+  await edit.click()
+  await dialog.getByRole('combobox', { name: 'Role', exact: true }).click()
+  await page.getByRole('option', { name: 'Operator' }).click()
+  await save.click()
+  await expect(dialog).toBeHidden()
+  await expect(row).toContainText(/operator/i)
+  await edit.click()
+  await dialog
+    .getByRole('checkbox', { name: 'Use all my current permissions' })
+    .check()
+  await save.click()
+  await expect(dialog).toBeHidden()
+  await expect(row).toContainText('All current access')
+  expect(writes).toEqual([
+    { grants: [{ environment_id: environmentId, role: 'operator' }] },
+    { grants: [] },
+  ])
+})
+
 test('changing a token grant environment waits for its inventory before requesting zones', async ({
   page,
 }) => {
-  const userId = randomUUID(),
-    firstEnvironment = randomUUID(),
+  const firstEnvironment = randomUUID(),
     secondEnvironment = randomUUID()
   const firstServer = randomUUID(),
     secondServer = randomUUID()
@@ -538,19 +657,6 @@ test('changing a token grant environment waits for its inventory before requesti
   await page.route('**/api/v1/**', (route) => {
     const url = new URL(route.request().url()),
       path = url.pathname
-    if (url.pathname === '/api/v1/system/capabilities')
-      return route.fulfill({ json: { is_system_admin: false } })
-    if (path === '/api/v1/session')
-      return route.fulfill({
-        json: {
-          user_id: userId,
-          email: 'operator@example.test',
-          display_name: 'Operator',
-          identity_provider: 'local',
-          password_change_required: false,
-          csrf_token: 'csrf',
-        },
-      })
     if (path === '/api/v1/environments')
       return route.fulfill({
         json: {
@@ -595,7 +701,7 @@ test('changing a token grant environment waits for its inventory before requesti
         json: { items: [firstZone], next_cursor: 'alpha-next' },
       })
     }
-    return route.abort('blockedbyclient')
+    return route.fallback()
   })
   await page.goto('/tokens')
   await page
@@ -663,8 +769,7 @@ test('changing a token grant environment waits for its inventory before requesti
 test('identifies personal-token zone targets for selected-zone access', async ({
   page,
 }) => {
-  const userId = randomUUID(),
-    environmentId = randomUUID(),
+  const environmentId = randomUUID(),
     serverId = randomUUID(),
     tokenId = randomUUID()
   const zoneId = 'opaque/zone?one,two'
@@ -678,31 +783,13 @@ test('identifies personal-token zone targets for selected-zone access', async ({
     rrsets: [],
   }
   const prefix = `/api/v1/environments/${environmentId}`
-  await page.route('**/api/v1/**', (route) => route.abort('blockedbyclient'))
-  await mockSystemCapabilities(page)
-  await page.route('**/api/v1/session', (route) =>
-    route.fulfill({
-      json: {
-        user_id: userId,
-        email: 'operator@example.test',
-        display_name: 'Operator',
-        identity_provider: 'local',
-        password_change_required: false,
-        csrf_token: 'csrf',
-      },
-    }),
-  )
-  await page.route('**/api/v1/environments?*', (route) =>
-    route.fulfill({
-      json: { items: [{ id: environmentId, name: 'Alpha' }], total: 1 },
-    }),
-  )
+  await mockEnvironmentCatalog(page, [{ id: environmentId, name: 'Alpha' }])
   await page.route('**/api/v1/users/me/tokens', (route) =>
     route.fulfill({
       json: [
         {
           id: tokenId,
-          user_id: userId,
+          user_id: session.user_id,
           name: 'Scoped report',
           created_at: '2026-01-01T00:00:00Z',
           status: 'active',
@@ -737,8 +824,7 @@ for (const scope of ['zone', 'server'] as const) {
   test(`keeps unavailable personal-token ${scope} targets identifiable in the editor`, async ({
     page,
   }) => {
-    const userId = randomUUID(),
-      environmentId = randomUUID(),
+    const environmentId = randomUUID(),
       serverId = randomUUID(),
       tokenId = randomUUID()
     const zoneId = 'opaque/zone?one,two'
@@ -757,7 +843,7 @@ for (const scope of ['zone', 'server'] as const) {
     }))
     const token = {
       id: tokenId,
-      user_id: userId,
+      user_id: session.user_id,
       name: 'Scoped report',
       created_at: '2026-01-01T00:00:00Z',
       status: 'active',
@@ -765,25 +851,7 @@ for (const scope of ['zone', 'server'] as const) {
       grants,
     }
     let saved: unknown
-    await page.route('**/api/v1/**', (route) => route.abort('blockedbyclient'))
-    await mockSystemCapabilities(page)
-    await page.route('**/api/v1/session', (route) =>
-      route.fulfill({
-        json: {
-          user_id: userId,
-          email: 'operator@example.test',
-          display_name: 'Operator',
-          identity_provider: 'local',
-          password_change_required: false,
-          csrf_token: 'csrf',
-        },
-      }),
-    )
-    await page.route('**/api/v1/environments?*', (route) =>
-      route.fulfill({
-        json: { items: [{ id: environmentId, name: 'Alpha' }], total: 1 },
-      }),
-    )
+    await mockEnvironmentCatalog(page, [{ id: environmentId, name: 'Alpha' }])
     await page.route('**/api/v1/users/me/tokens', (route) =>
       route.fulfill({
         json: [token],

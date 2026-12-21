@@ -20,7 +20,7 @@ function EnvironmentAuditRoute() {
       environmentId={environmentId}
       search={search}
       onSearchChange={(next) =>
-        void navigate({
+        navigate({
           search: next,
           replace: true,
         })

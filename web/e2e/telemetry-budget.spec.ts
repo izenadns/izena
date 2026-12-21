@@ -200,6 +200,7 @@ test('directory and shell issue no DNS reads', async ({ page }) => {
   ).toBeVisible()
   await page.waitForLoadState('networkidle')
   expect(requests.filter((path) => path.includes('/zones'))).toEqual([])
+  expect(requests.filter((path) => path.includes('/audit-'))).toEqual([])
   expect(requests.length).toBeLessThanOrEqual(8)
 })
 

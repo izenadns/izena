@@ -95,6 +95,17 @@ typography:
     fontWeight: 600
     lineHeight: 1
     letterSpacing: 0.14em
+  brand-mark:
+    fontFamily: Space Grotesk
+    fontSize: 17px
+    fontWeight: 700
+    lineHeight: 1
+  provider-divider:
+    fontFamily: Space Grotesk
+    fontSize: 9px
+    fontWeight: 500
+    lineHeight: 1
+    letterSpacing: 0.16em
   nav-label:
     fontFamily: Space Grotesk
     fontSize: 10px
@@ -316,26 +327,32 @@ Space Grotesk owns titles, navigation, buttons, tabs, filters, status words, rol
 - **Metric** `{typography.metric-lg}` — large operational numbers
 - **Body** `{typography.body-sm}` — explanatory prose
 - **Control / nav / label-caps** — compact uppercase UI chrome
+- **Brand mark** `{typography.brand-mark}` — the IZ initials in both the application and Dex headers
+- **Provider divider** `{typography.provider-divider}` — the uppercase separator before the external sign-in option in Dex
 - **Data md/sm** — technical table cells and secondary machine values
 
-**The Two-Face Rule.** Do not monospacing decorative labels, buttons, navigation, or status words. Do not replace the pair with a single generic sans.
+Keep both typefaces in the interface.
 
 ## Layout
 
 Desktop-first, responsive stacking for dense inner panes. No left chrome strip.
 
-**Shell.** 44px sticky dark header: brand, environment navigation, Identities (admin), environment selector, session menu. Horizontal nav at large widths; below that breakpoint, a Menu sheet. Global sheet order: Identities, Environment, Manage environments. Keep session-menu items identical across breakpoints. Same 44px chrome height on app auth and Dex pages.
+**Shell.** Use a sticky 44px header. Keep Overview in primary navigation and show Identities in global navigation for administrators. At 64rem and wider, place both beside the brand with global navigation next to the session menu. On narrower screens, open primary and global navigation in a left sheet from Menu. Close the sheet on navigation and return focus to Menu on dismissal. Keep the session menu available at every width with the same actions and wrap the full signed-in address.
+
+Keep environment links in primary navigation. In the global section of the sheet, show Identities when authorized, then Environment and Manage environments. Use the same 44px header height on app authentication and Dex pages.
 
 **Page families**
 
-- Overview: fluid main + 320px status rail (`DashboardLayout`); sticky rail on desktop, stacked below `xl`, shared 64px hatch terminus
-- Workbench: 300px index + fluid main + 260px inspector (`WorkbenchLayout`); sticky panes on desktop, stack on small screens
-- Directory / audit / access / identities: `DataPageShell` — title, optional summary band, filters/pagination, independently scrolling results, shared 64px hatch terminus
-- Secondary panels: fluid primary + ~360px inspector when needed
+- **Dashboard.** [DashboardLayout](web/src/components/layout/dashboard-layout.tsx) places a 320px status rail beside the main area from `xl` (80rem) up. Below that, stack the rail under the main area. The rail sticks when the viewport is at least 1280px wide and 704px tall.
+- **Workbench.** [WorkbenchLayout](web/src/components/layout/workbench-layout.tsx) places a flexible main area between a 300px index and a 260px inspector from `lg` (64rem) up. Below that, stack the panes. The side panes stick when the viewport is at least 1024px wide and 704px tall.
+- **Operational lists.** In [DataPageShell](web/src/components/layout/data-page-shell.tsx), place the optional summary below the title and above the filters and pagination. End the results with a decorative 64px [hatched separator](web/src/components/layout/hatch-separator.tsx) hidden from assistive technology.
+- **Operational empty states.** Use the two-step layout described under Empty states when the first connection still needs configuration.
+
+Use the dashboard layout for Overview and end its main area with the same 64px hatched separator. Use the list layout for directories, audit, access and identities. For secondary panels outside the workbench, allow about 360px for an optional inspector.
 
 **Gutters and rhythm.** Page gutter 20px compact / 32px from `md` up. Align title, metrics, filters, pagination, and first table column to that gutter. Index/inspector columns use 16px internal gutter. Common stack: 4–20px; hero 28–36px. Fine-grained spacing — large gaps only for major sections.
 
-**Scroll.** On capable desktop heights, directory/audit keep heading/filters/pagination fixed while results scroll; table heads stick inside that viewport. Short/narrow viewports return to document flow so controls cannot consume the results area. Horizontal table overflow stays inside the results region.
+**Scrolling.** On list pages at least 768px wide and 704px tall, keep the heading, filters and pagination above the scrolling results. Keep table headers visible inside the results. On narrower or shorter screens, let the document scroll.
 
 **Overview content.** The environment hero (role or `Scoped access` badge, plain-language freshness note, primary actions) sits above a bounded multi-column `Zones by configured server` row. Use static telemetry cells without navigation links and sort errors first without a separate alert band. Measure DNS volume in records. The status rail holds `RecentActivityPanel` without duplicating chart metrics. Keep `census` out of UI copy.
 
@@ -370,7 +387,7 @@ Quick and mechanical. Hover ≈ 100ms; control border/background ≈ 120ms. Live
 
 **Headers.** Shared border-bottom section header: large title, compact right actions. Add eyebrow/subtitle only when it adds information not already in title, controls, or nav. Overview may use a larger editorial statement over faint grid.
 
-**Buttons.** Primary `{components.button-primary}` (30px, emerald, uppercase control type). Secondary bordered surface. Compact filters may use ~22px height.
+**Buttons.** Primary `{components.button-primary}` (30px, emerald, uppercase control type). Secondary bordered surface. Compact buttons are 22px high. Keep search fields at 30px.
 
 **Inputs.** 30px square. Administrative fields → `{components.input}`; DNS/IP/serial/TTL/literal fields → `{components.input-technical}`. Focus: primary-deep border + inset 1px reinforcement, not an outer glow. Dropdowns stay viewport-bounded; long labels wrap in the panel.
 
@@ -378,37 +395,49 @@ Quick and mechanical. Hover ≈ 100ms; control border/background ≈ 120ms. Live
 
 **Tables and rows.** Border-separated rows, muted header surface, compact uppercase headings, shared action-column treatment. Technical columns unbroken where needed; primary name column takes remaining width. Hover = light primary tint. Shared table primitives own density; features supply column meaning only.
 
+- **Sorting and spans.** In [DataTable](web/src/components/collections/data-table.tsx), use a keyboard-operable button for each sortable header. Set `aria-sort` only on the primary sort column. Keep route sorting in the URL. Omit cells covered by a span.
+
 **Record-type labels.** Mono mnemonic + category color via `rrColor`. Unknown `TYPE####` uses `{colors.record-unknown}` and shows the numeric type.
 
 **Indexes and inspectors.** Selection: canvas row, 3px primary edge, primary text; health square stays separate. Inspectors use `InspectorSection` bands on a light surface rail — not floating cards. DNS zone inspector order: Server connection → SOA → Signing → Recent activity → Delete zone (omit unread sections).
 
 **Empty states.** Shared operational empty state: two action-oriented steps, hairline connector, square markers, primary CTA (“Configure server” for first connection).
 
-**Dialogs and sheets.** Top-aligned dialogs on desktop (~6rem from top, ≤460px confirmations). Sheets: one accessible title + close; guidance and errors beside controls, not product essays in footers. Shared components own styling — no caller `className` / `style` overrides; recurring modes become named variants.
+- **Dialogs and sheets.** Position desktop dialogs 6rem from the top and limit compact confirmations to 460px wide. Give each panel an accessible title and a close control. Keep guidance and errors beside the relevant controls. Use named variants on shared components instead of caller `className` or `style` overrides.
+- **Sign-in.** Use one email and password form for local and LDAP sign-in. Show the OIDC action below the form when available.
+- **Directory groups.** Use “Local”, “LDAP” and “OIDC” in the Source column for both users and groups. Offer only configured providers when creating a [group](web/src/features/identities/components/group-form-sheet.tsx). Lock “Group source” and “Directory group” after creation. Keep linked membership read-only and distinguish an unavailable source from an empty group. If saving local members fails, retry on the saved group.
+- **Administrator grants.** In the Global admin column, show “Direct grant” or “No direct grant”. A user can also inherit access through a group. Hide self-revocation and omit Grant for inactive users and service accounts. Disable changes while checking access or when the result is unavailable. Name the affected principal in the confirmation. Revoking a direct grant leaves group memberships and other grants intact.
 
-**Sign-in.** One email/password form for local and LDAP; optional OIDC action below.
+**Telemetry.** Shared `data-display/` primitives (`BarChart`, `CategoryBarChart`, `TreemapChart`, `DonutChart`, `ChartTooltip`, `ChartLegend`, `MeterBar`) own plots using CSS tokens, zero radius, and no animation, framed by `DashboardGrid` and `DashboardSection`. Legends use hairline `surface` cells with tabulated count and share. Partial snapshots (`complete: false`) withhold environment-wide `%` shares and unread zero counts as `—` with an explicit partial-coverage note. Tooltip rows flow inline (never in columns) as 6px indicator square, capitalized muted label, mono count, and mono share. Area: 2px primary line, ~35%→0 fade, 28px grid; bars: square ends, ~2px gaps; treemap: ~12% `rrColor` tint, 1px border, mnemonic labels when they fit; rings: 176px height; meters: 6px track, hatched when unknown. Stat blocks: label-caps over metric value. Hatch/grid textures stay sparse backgrounds.
 
-**Directory groups.** Show Group source (and Directory group when applicable) on create/edit; disable after creation. Groups table Source column uses the same Local / LDAP / OIDC labels as Users.
-
-**Telemetry.** Shared `data-display/` primitives (`BarChart`, `CategoryBarChart`, `TreemapChart`, `DonutChart`, `ChartTooltip`, `ChartLegend`, `MeterBar`) own plots using CSS tokens, zero radius, and no animation, framed by `DashboardGrid` and `DashboardSection`. Legends use hairline `surface` cells with tabulated count + share, separating hover/focus preview from click-pinned selection (`aria-pressed`); partial snapshots (`complete: false`) withhold environment-wide `%` shares and unread zero counts as `—` with an explicit partial-coverage note. Tooltip rows flow inline (never in columns) as 6px indicator square, capitalized muted label, mono count, and mono share. Area: 2px primary line, ~35%→0 fade, 28px grid; bars: square ends, ~2px gaps; treemap: ~12% `rrColor` tint, 1px border, mnemonic labels when they fit; rings: 176px height; meters: 6px track, hatched when unknown. Stat blocks: label-caps over metric value. Hatch/grid textures stay sparse backgrounds.
-
-**Chart interaction.** Ring panels use the same heading style and gutters as the other charts. Tooltips follow the pointer across bars, treemap tiles and ring slices. Hovering a date dims other dates and leaves the outcome legend unchanged. Hovering a resource row dims other rows and highlights its legend item. Hovering or focusing a legend item shades every matching column or row.
+- **Chart legends.** Hover or focus to preview a series and highlight its matching columns or rows. Activate a legend item to pin or unpin it. Keep `aria-pressed` on the pinned item during previews and restore its highlight when the preview ends. Escape clears the preview and unpins the focused item if pinned.
+- **Chart interaction.** Use the same headings and gutters for ring charts as for other charts. Tooltips follow the pointer within treemap tiles and ring slices. On bar charts, the whole column or row triggers the tooltip, including empty space. Hovering a stacked column dims other columns and leaves the legend unchanged. Hovering a category row dims other rows and highlights its legend item.
 
 **Iconography.** Text-first and nearly iconless. Add an icon only when it removes ambiguity.
 
 ## States & Feedback
 
-- **Pending:** disable editable controls together while submitting; keep drafts on failure.
+- **Session verification.** Show startup failures in the standalone frame. If a previously verified session cannot be rechecked, hide the shell and pause interaction. Keep drafts mounted and offer “Retry session check” and “Sign out”.
+- **Administrator access.** If the administrator check fails temporarily, keep directory drafts behind “Retry access check” unless a credential receipt is open. Discard drafts when access is revoked.
+- **Sign-out.** Disable interaction during menu sign-out. On the password page, show “Signing out…” in the verification dialog if it is open. Otherwise show progress in `AuthFrame`. Distinguish expiry, rejected sign-in and successful sign-out on the [session end page](web/src/features/auth/pages/session-ended-page.tsx).
+- **Uncertain outcomes.** A partial sign-out confirms local sign-out and identifies Dex as the remaining problem. If the response is lost, recheck the session without repeating sign-out. A 401 on that check leaves provider sign-out unconfirmed. After a successful check, treat a later 401 as ordinary expiry.
+- **Environment access.** Show Access only with an environment role. Keep the current selection on a failed catalog refresh. Clear it on confirmed loss of access.
+- **Navigation.** On a recoverable page failure, show “Unable to continue”, a contextual alert and a temporary “Error” title. Restore the route title on recovery and preserve the destination title on navigation. Offer “Try again” for failed or denied directory reads. Link to the overview on unmatched routes. Keep dependency details, credentials and authentication identifiers out of error copy.
+- **Pending forms.** Disable editable controls together and preserve the draft on failure. Keep the submit button in place, mark it busy and show “Saving…” with a wait cursor. Preserve search focus and typed text while list filters settle.
+- **Confirmations.** Block dismissal and repeat submission while working. Keep errors in the dialog. Use “Access change unconfirmed” when the outcome of an authorization write is unknown.
 - **Empty / unavailable:** operational empty state or restrained hatch; unknown values as em dash, never zero.
 - **Error:** recoverable errors at the action boundary; confirmation/request errors stay inside the open dialog. Background telemetry or activity poll failures retain the last loaded snapshot with an inline retry notice unless authorization was revoked (`403`).
-- **Toast:** viewport-bounded completion notices; wrap long names; do not carry toasts across authenticated ↔ standalone boundaries.
-- **Destructive:** shared confirmation with in-dialog pending/error; guard repeat submit until settled.
-- **One-time secrets:** keep the dialog open until explicit acknowledgment; never put secrets in URLs or persistent browser storage.
+- **Toasts.** Keep completion notices within the viewport and wrap long names. Clear notices when switching between authenticated and standalone layouts.
+- **Directory tabs.** Keep each count inside its tab. Stack the count below the label on narrow screens and place them side by side from 40rem.
+- **Personal token search.** Match each token name, displayed state label and API state value separately. Also match the displayed permission summary as a separate field. Keep the selected state filter active while searching. Hide the result count when the list fails to load.
+- **Token changes.** If the token list fails to refresh, keep the draft open, offer “Refresh tokens” in the sheet and block submission until the list is current.
+- **One-time credentials.** Show the receipt as soon as issuance succeeds. Keep it open until the user acknowledges it. For service accounts, also close the receipt when the server confirms deletion of that token. Allow acknowledgment while the token list refreshes. Never put secrets in URLs or persistent browser storage. If the session changes or access becomes uncertain or is lost, hide the directory and token list. Keep the receipt read-only and show the warning inside its dialog.
 
 ## Accessibility & Responsiveness
 
-- Preserve visible focus (`primary-deep` outline). Pair every color status with readable text or a labeled mark.
-- Keep keyboard paths for menus, dialogs, sheets, and multi-select (Escape/outside dismiss, focus return).
+- Preserve visible focus. Use a 2px `primary-deep` outline on buttons, inset reinforcement on fields and `chrome-accent` on Dex links. Pair every color status with readable text or a labeled mark.
+- **Keyboard and dismissal.** Support keyboard navigation in menus, dialogs, sheets and multi-selects. When dismissal is allowed, Escape or an outside click closes the active layer and returns focus to its trigger.
+- **Member picker.** Wrap long options. Enter in the search field keeps the sheet open. Escape closes the list and returns focus to the trigger.
 - Icon-only controls need accessible names; status squares that convey meaning need labels.
 - Stack workbench panes and collapse chrome nav before sacrificing readable density; do not invent a second visual language for mobile.
 - Minimum practical text sizing in compact chrome; do not shrink mono data below `{typography.data-sm}` for ornament.
@@ -448,3 +477,5 @@ Update this file in the same change when work alters:
 - product-specific visual decisions future agents must preserve
 
 Also update it when design complaints, UI polish requests, or implementation drift reveal a missing reusable rule. If code and this document disagree, decide which is intentional and reconcile explicitly — mark aspirational direction as a migration target rather than implying it already ships.
+
+Run `make test-frontend` for state transitions and `make test-e2e` for browser flows against Vite with stubbed API responses. Inspect both React and Dex at narrow and desktop sizes after changing their shared styles.

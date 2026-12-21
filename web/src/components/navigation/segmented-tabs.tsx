@@ -9,11 +9,7 @@ interface SegmentedTabOption<T extends string> {
   count?: number
 }
 
-/**
- * The application's squared segmented control. It keeps the compact visual
- * language of the dashboard mock while retaining the keyboard behaviour of a
- * real tablist.
- */
+/** Arrow keys cycle through the tabs while keeping focus on the active tab. */
 export function SegmentedTabs<T extends string>({
   id,
   options,
@@ -57,7 +53,7 @@ export function SegmentedTabs<T extends string>({
   return (
     <div
       id={id}
-      className="border-border bg-surface-muted flex items-stretch border"
+      className="border-border bg-surface-muted rounded-control flex max-w-full min-w-0 items-stretch border"
       role="tablist"
       aria-label={ariaLabel}
     >
@@ -78,10 +74,10 @@ export function SegmentedTabs<T extends string>({
             onClick={() => onChange(option.id)}
             onKeyDown={(event) => handleKeyDown(event, index)}
             className={cn(
-              'border-border relative flex items-center gap-2 border-r px-4 py-2 text-[11px] font-medium tracking-[0.1em] uppercase last:border-r-0',
+              'border-border relative flex min-w-0 flex-col items-center justify-center gap-1 border-r px-2 py-2 tab-label text-control font-medium leading-tight [overflow-wrap:anywhere] last:border-r-0 sm:flex-row sm:gap-2 sm:px-4',
               selected
                 ? 'bg-surface text-foreground'
-                : 'text-text-faint hover:bg-surface-muted hover:text-text-muted',
+                : 'text-muted-foreground hover:bg-surface-muted hover:text-foreground',
             )}
           >
             {selected ? (
@@ -92,7 +88,13 @@ export function SegmentedTabs<T extends string>({
             ) : null}
             {option.label}
             {option.count !== undefined ? (
-              <span className={selected ? 'text-primary' : 'text-text-faint'}>
+              <span
+                className={
+                  selected
+                    ? 'text-emphasis tabular-nums'
+                    : 'text-muted-foreground tabular-nums'
+                }
+              >
                 {option.count}
               </span>
             ) : null}

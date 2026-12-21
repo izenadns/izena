@@ -12,7 +12,8 @@ import (
 func TestHandlerServesImmutableAssetsAndRevalidatableShell(t *testing.T) {
 	handler := NewHandler(fstest.MapFS{
 		"assets/build/index.html":       &fstest.MapFile{Data: []byte("<html>shell</html>")},
-		"assets/build/assets/app.js":    &fstest.MapFile{Data: []byte("console.log('izena')")},
+		"assets/build/manifest.json":    &fstest.MapFile{Data: []byte("{}")},
+		"assets/build/assets/app.js":    &fstest.MapFile{Data: []byte("console.log('app')")},
 		"assets/build/assets/app.woff2": &fstest.MapFile{Data: []byte("font")},
 		"assets/build/assets/logo.webp": &fstest.MapFile{Data: []byte("image")},
 	})
@@ -26,12 +27,19 @@ func TestHandlerServesImmutableAssetsAndRevalidatableShell(t *testing.T) {
 		bodyMatch string
 	}{
 		{name: "shell", method: http.MethodGet, path: "/", status: http.StatusOK, cache: "no-cache", bodyMatch: "shell"},
-		{name: "deep link", method: http.MethodGet, path: "/environments/example/zones", status: http.StatusOK, cache: "no-cache", bodyMatch: "shell"},
+		{name: "deep link", method: http.MethodGet, path: "/missing/example.com", status: http.StatusOK, cache: "no-cache", bodyMatch: "shell"},
+		{name: "bundle file", method: http.MethodGet, path: "/manifest.json", status: http.StatusOK, cache: "no-cache", bodyMatch: "{}"},
 		{name: "hashed asset", method: http.MethodGet, path: "/assets/app.js", status: http.StatusOK, cache: "public, max-age=31536000, immutable", bodyMatch: "console.log"},
 		{name: "font asset", method: http.MethodGet, path: "/assets/app.woff2", status: http.StatusOK, cache: "public, max-age=31536000, immutable", bodyMatch: "font"},
 		{name: "image asset", method: http.MethodGet, path: "/assets/logo.webp", status: http.StatusOK, cache: "public, max-age=31536000, immutable", bodyMatch: "image"},
+		{name: "asset root", method: http.MethodGet, path: "/assets", status: http.StatusNotFound},
+		{name: "empty asset", method: http.MethodGet, path: "/assets/", status: http.StatusNotFound},
+		{name: "unbuilt stylesheet", method: http.MethodGet, path: "/fonts.css", status: http.StatusNotFound},
+		{name: "missing favicon", method: http.MethodGet, path: "/favicon.svg", status: http.StatusNotFound},
+		{name: "parent directory", method: http.MethodGet, path: "/assets/../index.html", status: http.StatusNotFound},
+		{name: "HEAD", method: http.MethodHead, path: "/", status: http.StatusOK, cache: "no-cache"},
 		{name: "missing asset", method: http.MethodGet, path: "/assets/missing.js", status: http.StatusNotFound},
-		{name: "unsafe navigation", method: http.MethodPost, path: "/zones", status: http.StatusNotFound},
+		{name: "unsafe navigation", method: http.MethodPost, path: "/somewhere", status: http.StatusNotFound},
 	}
 
 	for _, test := range tests {

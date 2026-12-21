@@ -28,7 +28,7 @@ func strictSessionMiddleware(sessions *session.Service, publicURL string, bearer
 	return func(next api.StrictHandlerFunc, operationID string) api.StrictHandlerFunc {
 		return func(ctx context.Context, writer http.ResponseWriter, request *http.Request, value any) (any, error) {
 			route, _ := ctx.Value(validatedRouteKey{}).(*routers.Route)
-			if route == nil || !strings.EqualFold(route.Operation.OperationID, operationID) {
+			if route == nil || route.Operation == nil || !strings.EqualFold(route.Operation.OperationID, operationID) {
 				return nil, httpserver.ErrAuthenticationRequired
 			}
 			authenticated, err := authenticateAPIRequest(ctx, request, route, sessions, publicURL, bearer, tracer)
@@ -58,7 +58,7 @@ func authenticateAPIRequest(ctx context.Context, request *http.Request, route *r
 	if marker != nil {
 		marker.authenticationAttempted = true
 	}
-	csrf := request.Header.Get(session.CSRFHeaderName)
+	csrf := csrfToken(request)
 	mutation := unsafeMethod(request.Method)
 	sameOrigin := !mutation || httpserver.IsSameOrigin(request, publicURL)
 	var activityCSRF string
@@ -121,14 +121,8 @@ func identifyAPIRequest(request *http.Request, requirements openapi3.SecurityReq
 		return nil, authz.Principal{}, httpserver.ErrAuthenticationRequired
 	}
 	browser, err := sessions.Current(request.Context(), proof, activityCSRF)
-	if errors.Is(err, session.ErrActivityUnavailable) {
-		return nil, authz.Principal{}, err
-	}
-	if errors.Is(err, session.ErrOIDCProvider) {
-		return nil, authz.Principal{}, httpserver.ErrOperationUnavailable
-	}
 	if err != nil {
-		return nil, authz.Principal{}, httpserver.ErrAuthenticationRequired
+		return nil, authz.Principal{}, err
 	}
 	return session.WithBrowserSession(request.Context(), browser), authz.User(browser.User.ID), nil
 }
@@ -144,6 +138,13 @@ func allowsCredential(requirements openapi3.SecurityRequirements, scheme string)
 
 func unsafeMethod(method string) bool {
 	return method != http.MethodGet && method != http.MethodHead && method != http.MethodOptions
+}
+
+func csrfToken(r *http.Request) string {
+	if values := r.Header.Values(session.CSRFHeaderName); len(values) == 1 {
+		return values[0]
+	}
+	return ""
 }
 
 func allowsBrowserPrincipal(ctx context.Context, principal authz.Principal) bool {

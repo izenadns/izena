@@ -4,7 +4,6 @@ import {
   grantDraftsFromToken,
   newGrantDraft,
   personalTokenGrants,
-  validatePersonalTokenDraft,
   validateTokenPermissions,
 } from './personal-token-draft'
 
@@ -214,8 +213,7 @@ describe('personal token permission drafts', () => {
 
   it('rejects incomplete and duplicate grants', () => {
     expect(
-      validatePersonalTokenDraft({
-        name: 'automation',
+      validateTokenPermissions({
         allAccess: false,
         grants: [newGrantDraft()],
       }),
@@ -228,8 +226,7 @@ describe('personal token permission drafts', () => {
       selectedTargets: [zoneTarget],
     }
     expect(
-      validatePersonalTokenDraft({
-        name: 'automation',
+      validateTokenPermissions({
         allAccess: false,
         grants: [grant, { ...grant, key: 'another-row' }],
       }),
@@ -248,8 +245,5 @@ describe('personal token permission drafts', () => {
         grants: [{ ...newGrantDraft(), environmentId: 'production' }],
       }),
     ).toBeUndefined()
-    expect(
-      validatePersonalTokenDraft({ name: '', allAccess: true, grants: [] }),
-    ).toMatch(/token name/)
   })
 })

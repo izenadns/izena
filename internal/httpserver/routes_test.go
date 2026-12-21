@@ -19,10 +19,11 @@ func TestSPAFallbackReservesPublicServerPaths(t *testing.T) {
 		path       string
 		wantStatus int
 	}{
-		{name: "application route", method: http.MethodGet, path: "/zones", wantStatus: http.StatusTeapot},
-		{name: "application deep link", method: http.MethodGet, path: "/environments/example/zones", wantStatus: http.StatusTeapot},
+		{name: "application route", method: http.MethodGet, path: "/identities", wantStatus: http.StatusTeapot},
+		{name: "application deep link", method: http.MethodGet, path: "/missing/example.test", wantStatus: http.StatusTeapot},
 		{name: "password change browser route", method: http.MethodGet, path: "/session/password-change", wantStatus: http.StatusTeapot},
 		{name: "session ended browser route", method: http.MethodGet, path: "/session/ended", wantStatus: http.StatusTeapot},
+		{name: "debug root", method: http.MethodGet, path: "/debug", wantStatus: http.StatusNotFound},
 		{name: "api root", method: http.MethodGet, path: "/api/v1", wantStatus: http.StatusNotFound},
 		{name: "unknown api route", method: http.MethodGet, path: "/api/v1/not-found", wantStatus: http.StatusNotFound},
 		{name: "unknown authentication route", method: http.MethodGet, path: "/auth/not-found", wantStatus: http.StatusNotFound},
@@ -36,7 +37,7 @@ func TestSPAFallbackReservesPublicServerPaths(t *testing.T) {
 		{name: "oidc logout root", method: http.MethodGet, path: "/logout", wantStatus: http.StatusNotFound},
 		{name: "unknown oidc logout route", method: http.MethodGet, path: "/logout/not-found", wantStatus: http.StatusNotFound},
 		{name: "dex auth asset", method: http.MethodGet, path: "/theme/styles.css", wantStatus: http.StatusNotFound},
-		{name: "mutation cannot become a browser route", method: http.MethodPost, path: "/zones", wantStatus: http.StatusNotFound},
+		{name: "mutation cannot become a browser route", method: http.MethodPost, path: "/identities", wantStatus: http.StatusNotFound},
 	}
 
 	for _, test := range tests {

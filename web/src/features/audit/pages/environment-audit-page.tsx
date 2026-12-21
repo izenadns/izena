@@ -38,7 +38,7 @@ import type { EnvironmentAuditSearch } from '../search'
 type EnvironmentAuditPageProps = {
   environmentId: string
   search: EnvironmentAuditSearch
-  onSearchChange: (search: EnvironmentAuditSearch) => void
+  onSearchChange: (search: EnvironmentAuditSearch) => Promise<void>
 }
 
 function exportCsv(environmentName: string, rows: readonly AuditEvent[]) {
@@ -156,19 +156,19 @@ export function EnvironmentAuditPage({
     if (key === 'server') {
       delete next.zone
     }
-    onSearchChange(next)
+    void onSearchChange(next)
   }
   const clearZoneFilter = () => {
     const next = { ...search }
     delete next.zone
-    onSearchChange(next)
+    void onSearchChange(next)
   }
   const setPageSize = (nextPageSize: number) => {
-    onSearchChange({ ...search, pageSize: nextPageSize })
+    void onSearchChange({ ...search, pageSize: nextPageSize })
   }
   const clearFilters = () => {
     table.setPageIndex(0)
-    onSearchChange(
+    void onSearchChange(
       search.pageSize === undefined ? {} : { pageSize: search.pageSize },
     )
   }
@@ -189,7 +189,7 @@ export function EnvironmentAuditPage({
     delete updated.actor_kind
     if (next.actor) updated.actor = next.actor
     if (next.actorKind) updated.actor_kind = next.actorKind
-    onSearchChange(updated)
+    void onSearchChange(updated)
   }
   const choiceOptions = (
     dimension: 'actor' | 'action' | 'server' | 'status',
@@ -343,7 +343,7 @@ export function EnvironmentAuditPage({
               const next = { ...search }
               if (value) next.q = value
               else delete next.q
-              onSearchChange(next)
+              return onSearchChange(next)
             },
           },
         ]}

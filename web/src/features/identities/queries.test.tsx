@@ -5,26 +5,26 @@ import { clearCsrfToken, setCsrfToken } from '@/lib/api/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, cleanup, renderHook } from '@testing-library/react'
 import type { ReactNode } from 'react'
-import { afterEach, beforeEach, expect, it, vi } from 'vite-plus/test'
+import { afterEach, expect, it, vi } from 'vite-plus/test'
 
-import { useCreateGlobalServiceAccountToken } from './queries'
+import {
+  useCreateGlobalServiceAccountToken,
+  useIssuePersonalToken,
+} from './queries'
 
 afterEach(() => {
   clearCsrfToken()
-
   cleanup()
   vi.restoreAllMocks()
   vi.useRealTimers()
 })
 
-it('does not retain a one-time result in mutation history after its owner unmounts', async () => {
+it('releases personal and service-account token results when their owners unmount before issuance', async () => {
+  setCsrfToken('test-csrf-token')
   vi.useFakeTimers()
-  let release!: () => void
-  const pending = new Promise<void>((resolve) => {
-    release = resolve
-  })
+  const pending = Promise.withResolvers<void>()
   vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
-    await pending
+    await pending.promise
     return Response.json(
       {
         id: 'token-id',
@@ -32,28 +32,34 @@ it('does not retain a one-time result in mutation history after its owner unmoun
         token: 'request-only-placeholder',
       },
       { status: 201 },
-    ) as never
+    )
   })
   const client = new QueryClient()
   const wrapper = ({ children }: { children: ReactNode }) => (
     <QueryClientProvider client={client}>{children}</QueryClientProvider>
   )
   const { result, unmount } = renderHook(
-    () => useCreateGlobalServiceAccountToken('account-id'),
-    {
-      wrapper,
-    },
+    () => ({
+      service: useCreateGlobalServiceAccountToken('account-id'),
+      personal: useIssuePersonalToken('user-id'),
+    }),
+    { wrapper },
   )
-  let issued!: ReturnType<typeof result.current.mutateAsync>
+  let issued!: Promise<unknown>
   act(() => {
-    issued = result.current.mutateAsync({
-      serviceAccountId: 'account-id',
-      data: { name: 'automation' },
-    })
+    issued = Promise.all([
+      result.current.service.mutateAsync({
+        serviceAccountId: 'account-id',
+        data: { name: 'automation' },
+      }),
+      result.current.personal.mutateAsync({
+        data: { name: 'personal', grants: [] },
+      }),
+    ])
   })
   unmount()
   await act(async () => {
-    release()
+    pending.resolve()
     await issued
     await vi.advanceTimersByTimeAsync(0)
   })
@@ -61,5 +67,3 @@ it('does not retain a one-time result in mutation history after its owner unmoun
   expect(client.getQueryCache().getAll()).toHaveLength(0)
   client.clear()
 })
-
-beforeEach(() => setCsrfToken('test-csrf-token'))

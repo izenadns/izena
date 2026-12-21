@@ -93,3 +93,7 @@ export function isApiError(error: unknown): error is ApiError {
 export function isUnauthorized(error: unknown): boolean {
   return isApiError(error) && error.status === 401
 }
+
+export function isReadDenied(error: unknown): boolean {
+  return isApiError(error) && [401, 403, 404].includes(error.status)
+}

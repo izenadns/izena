@@ -4,8 +4,8 @@ import {
   environmentId,
   mockApplicationReads,
   mockDNSReads,
+  mockEmptyDirectory,
   problem,
-  session,
 } from './helpers/application'
 import { mockEnvironmentCatalog } from './helpers/environment-catalog'
 
@@ -32,12 +32,7 @@ const uncertainWrite = {
 
 test.beforeEach(async ({ page }) => {
   await mockApplicationReads(page, true)
-  await page.route('**/api/v1/session', (route) =>
-    route.fulfill({ json: session }),
-  )
-  await page.route('**/api/v1/system/administrators', (route) =>
-    route.fulfill({ json: [] }),
-  )
+  await mockEmptyDirectory(page)
   await page.route('**/api/v1/users?*', (route) =>
     route.fulfill({
       json: { items: [openingUser], total: 1, limit: 100, offset: 0 },
@@ -52,7 +47,7 @@ for (const editing of [false, true]) {
     let group = {
       id: groupId,
       name: 'Operators',
-      description: 'DNS operations',
+      description: 'Incident operations',
       member_ids: editing ? [memberId] : [],
     }
     const writes: { method: string; body: unknown }[] = []

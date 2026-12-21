@@ -3,8 +3,8 @@ import { createContext } from 'react'
 export type OneTimeSecretPhase = 'idle' | 'pending' | 'visible'
 
 type OneTimeSecretGuardValue = {
-  visible: boolean
-  pending: boolean
+  phase: OneTimeSecretPhase
+  notice: string | undefined
   setPhase: (phase: OneTimeSecretPhase) => void
 }
 

@@ -10,7 +10,7 @@ export function SectionHeader({
   return (
     <header className="border-border px-page-gutter flex flex-wrap items-end justify-between gap-4 border-b py-4">
       <div className="min-w-0">
-        <h1 className="font-display truncate text-[26px] leading-none font-semibold tracking-tight md:text-[32px]">
+        <h1 className="section-heading font-display font-semibold tracking-tight">
           {title}
         </h1>
       </div>

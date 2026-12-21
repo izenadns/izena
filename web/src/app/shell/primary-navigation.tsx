@@ -7,6 +7,7 @@ import {
   SheetContent,
   SheetHeader,
   SheetTitle,
+  SheetTrigger,
 } from '@/components/ui/sheet'
 import type { EnvironmentSummary } from '@/features/environments/context'
 import type { EnvironmentSwitcherProps } from '@/features/environments/components/environment-switcher'
@@ -16,31 +17,15 @@ import { GlobalNavigation } from './global-navigation'
 
 function NavigationLinks({
   items,
-  pathname,
-  environmentRoot,
+  isActive,
   onNavigate,
   layout,
 }: {
   items: NavigationItem[]
-  pathname: string
-  environmentRoot: string | undefined
+  isActive: (item: NavigationItem) => boolean
   onNavigate?: () => void
   layout: 'horizontal' | 'vertical'
 }) {
-  const isActive = (item: NavigationItem) => {
-    if (item.to === '/' || item.to === '/environments/$environmentId') {
-      return (
-        pathname === '/' ||
-        pathname === environmentRoot ||
-        pathname === `${environmentRoot}/`
-      )
-    }
-    const href = item.params
-      ? item.to.replace('$environmentId', item.params.environmentId)
-      : item.to
-    return pathname === href || pathname.startsWith(`${href}/`)
-  }
-
   return (
     <nav
       aria-label="Primary navigation"
@@ -82,7 +67,7 @@ export function PrimaryNavigation({
 }) {
   const [open, setOpen] = useState(false)
   const pathname = useRouterState({
-    select: (state) => state.location.pathname,
+    select: (state) => state.location.pathname.toLowerCase(),
   })
   const environmentId = selectedEnvironment?.id
   const environmentRoot = environmentId
@@ -129,34 +114,38 @@ export function PrimaryNavigation({
     })
   }
 
+  const isActive = (item: NavigationItem) => {
+    if (item.to === '/' || item.to === '/environments/$environmentId') {
+      return (
+        pathname === '/' ||
+        pathname === environmentRoot ||
+        pathname === `${environmentRoot}/`
+      )
+    }
+    const href = item.params
+      ? item.to.replace('$environmentId', item.params.environmentId)
+      : item.to
+    return pathname === href || pathname.startsWith(`${href}/`)
+  }
+
   return (
     <>
-      <NavigationLinks
-        items={items}
-        pathname={pathname}
-        environmentRoot={environmentRoot}
-        layout="horizontal"
-      />
-      <button
-        type="button"
-        aria-expanded={open}
-        aria-haspopup="dialog"
-        aria-label="Open primary navigation"
-        className="border-chrome-border text-chrome-text-muted hover:bg-chrome-raised hover:text-chrome-text flex items-center border-r px-4 text-[10px] font-semibold tracking-[0.14em] uppercase transition-colors lg:hidden"
-        onClick={() => setOpen(true)}
-      >
-        Menu
-      </button>
+      <NavigationLinks items={items} isActive={isActive} layout="horizontal" />
       <Sheet open={open} onOpenChange={setOpen}>
-        <SheetContent side="left" aria-describedby={undefined}>
+        <SheetTrigger
+          aria-label="Open primary navigation"
+          className="border-chrome-border text-chrome-text-muted hover:bg-chrome-raised hover:text-chrome-text flex items-center border-r px-4 text-[10px] font-semibold tracking-[0.14em] uppercase transition-colors lg:hidden"
+        >
+          Menu
+        </SheetTrigger>
+        <SheetContent side="left">
           <SheetHeader>
             <SheetTitle>Navigation</SheetTitle>
           </SheetHeader>
           <SheetBody>
             <NavigationLinks
               items={items}
-              pathname={pathname}
-              environmentRoot={environmentRoot}
+              isActive={isActive}
               layout="vertical"
               onNavigate={() => setOpen(false)}
             />

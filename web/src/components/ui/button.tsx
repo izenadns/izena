@@ -6,26 +6,25 @@ import { forwardRef } from 'react'
 import { cn } from '@/lib/utils'
 
 const buttonVariants = cva(
-  'inline-flex h-[30px] shrink-0 items-center justify-center whitespace-nowrap border px-[0.7rem] font-sans text-[11px] font-semibold uppercase tracking-[0.08em] transition-[background-color,border-color,color] duration-120 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-deep disabled:pointer-events-none disabled:cursor-wait disabled:opacity-55',
+  'action-button rounded-control inline-flex shrink-0 items-center justify-center whitespace-nowrap border font-sans font-semibold motion-safe:transition-colors motion-safe:duration-[120ms] focus-visible:outline-2 disabled:pointer-events-none disabled:aria-busy:pointer-events-auto disabled:aria-busy:cursor-wait',
   {
     variants: {
       variant: {
         default:
-          'border-primary bg-primary text-primary-foreground hover:border-primary-deep hover:bg-primary-deep',
+          'action-primary bg-primary text-primary-foreground hover:bg-primary-deep',
         secondary:
-          'border-border bg-surface text-text-muted hover:border-border-strong hover:bg-surface-muted hover:text-foreground',
-        destructive:
-          'border-error bg-error text-primary-foreground hover:border-error hover:bg-error/90',
+          'border-input bg-surface text-text-muted hover:border-border-strong hover:bg-surface-muted hover:text-foreground',
+        destructive: 'action-destructive border-error',
         outline:
-          'border-border bg-transparent text-text-muted hover:border-border-strong hover:bg-surface-muted hover:text-foreground',
+          'border-input bg-transparent text-text-muted hover:border-border-strong hover:bg-surface-muted hover:text-foreground',
         'outline-primary':
-          'border-border bg-transparent text-primary-deep hover:border-border-strong hover:bg-surface-muted',
+          'border-input bg-transparent text-emphasis hover:border-border-strong hover:bg-surface-muted',
         'outline-destructive':
-          'border-error bg-surface text-error hover:bg-error/10',
+          'action-destructive-outline border-error bg-surface hover:bg-error/10',
       },
       size: {
-        default: '',
-        compact: 'h-[22px] px-2 text-[10px]',
+        default: 'action-regular',
+        compact: 'action-compact px-2',
       },
     },
     defaultVariants: {

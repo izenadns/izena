@@ -9,27 +9,10 @@ import {
 } from '@tanstack/react-query'
 
 import { queryKeys } from '@/lib/query/query-keys'
-import type { Server, ServerListOptions } from './api'
+import type { Server } from './api'
 
 /** Refresh persisted probe diagnostics while a server-backed view is open. */
 const serverStatusRefreshIntervalMs = 60_000
-
-export const serversQueryOptions = (
-  environmentId: string,
-  { limit = 50, offset = 0 }: ServerListOptions = {},
-) =>
-  generated.getListServersQueryOptions(
-    environmentId,
-    { limit, offset },
-    {
-      query: {
-        queryKey: queryKeys.servers.list(environmentId, limit, offset),
-        enabled: Boolean(environmentId),
-        staleTime: 15_000,
-        refetchInterval: serverStatusRefreshIntervalMs,
-      },
-    },
-  )
 
 export const serverQueryOptions = (environmentId: string, serverId: string) =>
   generated.getGetServerQueryOptions(environmentId, serverId, {
@@ -115,7 +98,7 @@ function invalidateServerInventoryAndActivity(
 ): Promise<void> {
   return Promise.all([
     queryClient.invalidateQueries({
-      queryKey: queryKeys.servers.inventories(environmentId),
+      queryKey: queryKeys.servers.catalog(environmentId),
     }),
     queryClient.invalidateQueries({
       queryKey: queryKeys.environments.census(environmentId),

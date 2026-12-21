@@ -41,7 +41,9 @@ export function PrincipalName({
         <div className="technical-value [overflow-wrap:anywhere]">{detail}</div>
       ) : null}
       {description ? (
-        <div className="text-text-muted mt-1 text-[11px]">{description}</div>
+        <div className="text-text-muted text-control mt-1 [overflow-wrap:anywhere]">
+          {description}
+        </div>
       ) : null}
     </div>
   )

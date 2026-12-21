@@ -1,7 +1,7 @@
 import * as DialogPrimitive from '@radix-ui/react-dialog'
 import type { ComponentPropsWithoutRef } from 'react'
 
-import { PanelCloseControl } from '@/components/ui/dialog'
+import { PanelCloseControl, usePanelFocusReturn } from '@/components/ui/dialog'
 import { cn } from '@/lib/utils'
 
 export function Sheet(
@@ -12,6 +12,8 @@ export function Sheet(
 ) {
   return <DialogPrimitive.Root {...props} />
 }
+
+export const SheetTrigger = DialogPrimitive.Trigger
 
 export function SheetContent({
   side = 'right',
@@ -25,12 +27,14 @@ export function SheetContent({
   side?: 'left' | 'right'
   closeDisabled?: boolean
 }) {
+  const focusReturn = usePanelFocusReturn()
   return (
     <DialogPrimitive.Portal>
       <DialogPrimitive.Overlay className="bg-chrome/[0.58] fixed inset-0 z-50" />
       <DialogPrimitive.Content
+        {...focusReturn}
         className={cn(
-          'bg-canvas text-foreground border-border-strong fixed inset-y-0 z-50 flex h-full w-full flex-col overflow-hidden shadow-none outline-none sm:w-[480px]',
+          'bg-canvas text-foreground border-border-strong fixed inset-y-0 z-50 flex h-dvh w-full flex-col overflow-hidden shadow-none outline-none sm:w-[480px]',
           side === 'right' ? 'right-0 border-l' : 'left-0 border-r',
         )}
         {...props}
@@ -63,14 +67,19 @@ export function SheetTitle({
   ComponentPropsWithoutRef<typeof DialogPrimitive.Title>,
   'className' | 'style'
 >) {
-  return <DialogPrimitive.Title className="overlay-panel-title" {...props} />
+  return (
+    <DialogPrimitive.Title
+      className="overlay-panel-title min-w-0 [overflow-wrap:anywhere]"
+      {...props}
+    />
+  )
 }
 
 /** Scrollable sheet body that keeps the footer pinned to the viewport. */
 export function SheetBody({
   ...props
 }: Omit<ComponentPropsWithoutRef<'div'>, 'className' | 'style'>) {
-  return <div className="min-h-0 flex-1 overflow-y-auto" {...props} />
+  return <div className="min-h-0 min-w-0 flex-1 overflow-y-auto" {...props} />
 }
 
 export function SheetFooter({

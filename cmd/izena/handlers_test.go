@@ -16,7 +16,7 @@ import (
 	"github.com/izenadns/izena/internal/serviceaccount"
 )
 
-func TestIdentityReadAndDeleteErrorMappings(t *testing.T) {
+func TestIdentityErrorMappings(t *testing.T) {
 	for _, operation := range []struct {
 		name         string
 		mapError     func(error) error
@@ -32,6 +32,7 @@ func TestIdentityReadAndDeleteErrorMappings(t *testing.T) {
 		{"replace group members", func(err error) error { return groupError(err, "replace_members") }, group.ErrInvalid, "invalid_group_members", group.ErrNotFound, "group_not_found", "identity_service_unavailable"},
 		{"get user", getUserError, identity.ErrInvalidUserInput, "invalid_request", identity.ErrUserNotFound, "user_not_found", "user_service_unavailable"},
 		{"list service account tokens", func(err error) error { return globalTokenError(err, "list") }, serviceaccount.ErrInvalidAPIToken, "invalid_request", db.ErrServiceAccountNotFound, "service_account_not_found", "token_service_unavailable"},
+		{"create service account token", func(err error) error { return globalTokenError(err, "create") }, serviceaccount.ErrInvalidAPIToken, "invalid_api_token", db.ErrServiceAccountNotFound, "service_account_not_found", "token_service_unavailable"},
 	} {
 		t.Run(operation.name, func(t *testing.T) {
 			for _, failure := range []struct {
@@ -64,7 +65,7 @@ func TestIdentityReadAndDeleteErrorMappings(t *testing.T) {
 }
 
 func TestNilIdentityIdentifiersReturnBadRequest(t *testing.T) {
-	bearer := securityTestBearer{principal: authz.ServiceAccount(uuid.New())}
+	bearer := &testBearer{principal: authz.ServiceAccount(uuid.New())}
 	server := newHTTPServer(&config.Config{}, t.Context(), httpDependencies{
 		Groups: &group.Service{}, GlobalAccounts: &serviceaccount.GlobalService{}, Bearer: bearer,
 	})
@@ -79,9 +80,7 @@ func TestNilIdentityIdentifiersReturnBadRequest(t *testing.T) {
 			request.Header.Set("Authorization", "Bearer fixture")
 			recorder := httptest.NewRecorder()
 			server.Handler.ServeHTTP(recorder, request)
-			if recorder.Code != http.StatusBadRequest {
-				t.Fatalf("nil identifier returned HTTP %d: %s", recorder.Code, recorder.Body.String())
-			}
+			assertProblem(t, recorder, http.StatusBadRequest, "invalid_request")
 		})
 	}
 }
@@ -103,6 +102,7 @@ func TestProtectedAPIRequiresAuthentication(t *testing.T) {
 		{http.MethodDelete, "/service-accounts/" + id + "/tokens/" + id},
 		{http.MethodGet, "/system/administrators"},
 		{http.MethodGet, "/audit-events"},
+		{http.MethodGet, "/audit-filter-choices?dimension=actor"},
 		{http.MethodGet, environment + "/audit-filter-choices?dimension=actor"},
 	} {
 		t.Run(operation.method+" "+operation.path, func(t *testing.T) {

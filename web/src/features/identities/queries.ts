@@ -1,11 +1,13 @@
+import { useEffect } from 'react'
+import { useSystemAccess } from '@/features/auth/queries'
+import { isUnauthorized } from '@/lib/api/errors'
 import * as generated from '@/lib/api/openapi.gen'
-import { invalidateAuthorizationQueries } from '@/features/access/queries'
+import { useAuthorizationMutationOptions } from '@/features/access/queries'
 import { invalidateAuditQueries } from '@/features/audit/queries'
 import { queryKeys } from '@/lib/query/query-keys'
 import {
-  keepPreviousData,
+  type QueryKey,
   useMutation,
-  useQuery,
   useQueryClient,
 } from '@tanstack/react-query'
 import {
@@ -21,18 +23,36 @@ export {
   useUpdateGroup,
 } from '@/lib/api/openapi.gen'
 
-export function useGroups({
-  search = '',
-  limit = 20,
-  offset = 0,
-}: IdentityListOptions = {}) {
+// The navigation observer stays mounted even after leaving the directory.
+export function useIdentityNavigation(enabled: boolean) {
+  const client = useQueryClient()
+  const { capability, denied, isSystemAdmin } = useSystemAccess({
+    enabled,
+    poll: true,
+  })
+  useEffect(() => {
+    if (!denied) return
+    client.removeQueries({
+      predicate: (query) => query.meta?.identityDirectory === true,
+    })
+    if (isUnauthorized(capability.error))
+      void client.invalidateQueries({ queryKey: queryKeys.auth.session })
+  }, [client, denied, capability.error])
+  return isSystemAdmin
+}
+
+export function useGroups(
+  { search = '', limit = 20, offset = 0 }: IdentityListOptions,
+  enabled: boolean,
+) {
   return generated.useListGroups(
     { search, limit, offset },
     {
       query: {
+        enabled,
         queryKey: queryKeys.identities.groups(search, limit, offset),
+        meta: { identityDirectory: true },
         staleTime: 15_000,
-        placeholderData: keepPreviousData,
       },
     },
   )
@@ -40,22 +60,26 @@ export function useGroups({
 
 export function useDirectoryGroupMembers(groupId?: string) {
   return generated.useListGroupMembers(groupId ?? '', {
-    query: { enabled: Boolean(groupId) },
+    query: {
+      enabled: Boolean(groupId),
+      queryKey: queryKeys.identities.groupMembers(groupId ?? ''),
+      meta: { identityDirectory: true },
+    },
   })
 }
 
-export function useIdentityServiceAccounts({
-  search = '',
-  limit = 20,
-  offset = 0,
-}: IdentityListOptions = {}) {
+export function useIdentityServiceAccounts(
+  { search, limit, offset }: Required<IdentityListOptions>,
+  enabled: boolean,
+) {
   return generated.useListGlobalServiceAccounts(
     { search, limit, offset },
     {
       query: {
+        enabled,
         queryKey: queryKeys.identities.serviceAccounts(search, limit, offset),
+        meta: { identityDirectory: true },
         staleTime: 15_000,
-        placeholderData: keepPreviousData,
       },
     },
   )
@@ -65,84 +89,93 @@ export function useGlobalAdministrators() {
   return generated.useListGlobalAdministrators({
     query: {
       queryKey: queryKeys.identities.globalAdministrators,
+      meta: { identityDirectory: true },
       staleTime: 15_000,
     },
   })
 }
 
 export function useDeleteGroup() {
-  const client = useQueryClient()
   return generated.useDeleteGroup({
-    mutation: { onSettled: () => invalidateAuthorizationQueries(client) },
+    mutation: useAuthorizationMutationOptions(),
   })
 }
 
 export function useGrantGlobalAdministrator() {
-  const client = useQueryClient()
   return generated.useGrantGlobalAdministrator({
-    mutation: { onSettled: () => invalidateAuthorizationQueries(client) },
+    mutation: useAuthorizationMutationOptions(),
   })
 }
 
 export function useRevokeGlobalAdministrator() {
-  const client = useQueryClient()
   return generated.useRevokeGlobalAdministrator({
-    mutation: { onSettled: () => invalidateAuthorizationQueries(client) },
+    mutation: useAuthorizationMutationOptions(),
   })
 }
 
 export function useCreateIdentityServiceAccount() {
-  const client = useQueryClient()
   return generated.useCreateGlobalServiceAccount({
-    mutation: { onSettled: () => invalidateAuthorizationQueries(client) },
+    mutation: useAuthorizationMutationOptions(),
   })
 }
 
 export function useUpdateIdentityServiceAccount() {
-  const client = useQueryClient()
   return generated.useUpdateGlobalServiceAccount({
-    mutation: { onSettled: () => invalidateAuthorizationQueries(client) },
+    mutation: useAuthorizationMutationOptions(),
   })
 }
 
 export function useDeleteIdentityServiceAccount() {
-  const client = useQueryClient()
   return generated.useDeleteGlobalServiceAccount({
-    mutation: { onSettled: () => invalidateAuthorizationQueries(client) },
+    mutation: useAuthorizationMutationOptions(),
   })
 }
 
 export function useSetIdentityServiceAccountStatus() {
-  const client = useQueryClient()
   return useMutation({
     mutationFn: ({ id, enabled }: { id: string; enabled: boolean }) =>
       setGlobalServiceAccountStatus(id, enabled),
-    onSettled: () => invalidateAuthorizationQueries(client),
+    ...useAuthorizationMutationOptions(),
   })
 }
 
-export function useGlobalServiceAccountTokens(serviceAccountId: string) {
-  return useQuery(
-    generated.getListGlobalServiceAccountTokensQueryOptions(serviceAccountId, {
-      query: {
-        queryKey: queryKeys.identities.serviceAccountTokens(serviceAccountId),
-        enabled: Boolean(serviceAccountId),
-        staleTime: 15_000,
-      },
-    }),
-  )
+export function useGlobalServiceAccountTokens(
+  serviceAccountId: string,
+  enabled: boolean,
+) {
+  return generated.useListGlobalServiceAccountTokens(serviceAccountId, {
+    query: {
+      meta: { identityDirectory: true },
+      queryKey: queryKeys.identities.serviceAccountTokens(serviceAccountId),
+      enabled: enabled && Boolean(serviceAccountId),
+      staleTime: 15_000,
+    },
+  })
 }
 
-function invalidateServiceAccountTokens(
+async function invalidateTokens(
   client: ReturnType<typeof useQueryClient>,
-  serviceAccountId: string,
+  queryKey: QueryKey,
 ) {
-  return Promise.all([
-    client.invalidateQueries({
-      queryKey: queryKeys.identities.serviceAccountTokens(serviceAccountId),
-    }),
+  await Promise.all([
+    client.invalidateQueries({ queryKey }),
     invalidateAuditQueries(client),
-  ]).then(() => undefined)
+  ])
+}
+
+// Do not hold a one-time receipt open while the list and audit refresh.
+// Only a status change returns a token suitable for the list cache.
+function applyTokenStatus<T extends { id: string }>(
+  client: ReturnType<typeof useQueryClient>,
+  queryKey: QueryKey,
+  token: T | undefined,
+) {
+  if (token) {
+    client.setQueryData<T[]>(queryKey, (tokens) =>
+      tokens?.map((row) => (row.id === token.id ? token : row)),
+    )
+  }
+  void invalidateTokens(client, queryKey)
 }
 
 export function useCreateGlobalServiceAccountToken(serviceAccountId: string) {
@@ -152,8 +185,13 @@ export function useCreateGlobalServiceAccountToken(serviceAccountId: string) {
       scope: { id: `issue-service-account-token:${serviceAccountId}` },
       retry: false,
       gcTime: 0,
-      onSettled: (_value, _error, variables) =>
-        invalidateServiceAccountTokens(client, variables.serviceAccountId),
+      onSettled: (_value, error, variables) => {
+        const refresh = invalidateTokens(
+          client,
+          queryKeys.identities.serviceAccountTokens(variables.serviceAccountId),
+        )
+        return error ? refresh : undefined
+      },
     },
   })
 }
@@ -171,8 +209,12 @@ export function useSetGlobalServiceAccountTokenStatus() {
       enabled: boolean
     }) =>
       setGlobalServiceAccountTokenStatus(serviceAccountId, tokenId, enabled),
-    onSettled: (_value, _error, variables) =>
-      invalidateServiceAccountTokens(client, variables.serviceAccountId),
+    onSettled: (token, _error, variables) =>
+      applyTokenStatus(
+        client,
+        queryKeys.identities.serviceAccountTokens(variables.serviceAccountId),
+        token,
+      ),
   })
 }
 
@@ -181,7 +223,10 @@ export function useDeleteGlobalServiceAccountToken() {
   return generated.useDeleteGlobalServiceAccountToken({
     mutation: {
       onSettled: (_value, _error, variables) =>
-        invalidateServiceAccountTokens(client, variables.serviceAccountId),
+        void invalidateTokens(
+          client,
+          queryKeys.identities.serviceAccountTokens(variables.serviceAccountId),
+        ),
     },
   })
 }
@@ -196,18 +241,6 @@ export function usePersonalTokens(userId: string) {
   })
 }
 
-function invalidatePersonalTokens(
-  client: ReturnType<typeof useQueryClient>,
-  userId: string,
-) {
-  return Promise.all([
-    client.invalidateQueries({
-      queryKey: queryKeys.users.personalTokens(userId),
-    }),
-    invalidateAuditQueries(client),
-  ]).then(() => undefined)
-}
-
 export function useIssuePersonalToken(userId: string) {
   const client = useQueryClient()
   return generated.useCreatePersonalToken({
@@ -215,7 +248,13 @@ export function useIssuePersonalToken(userId: string) {
       scope: { id: `personal-credentials:${userId}` },
       retry: false,
       gcTime: 0,
-      onSettled: () => invalidatePersonalTokens(client, userId),
+      onSettled: (_value, error) => {
+        const refresh = invalidateTokens(
+          client,
+          queryKeys.users.personalTokens(userId),
+        )
+        return error ? refresh : undefined
+      },
     },
   })
 }
@@ -227,7 +266,8 @@ export function useSetPersonalTokenStatus(userId: string) {
     retry: false,
     mutationFn: ({ tokenId, enabled }: { tokenId: string; enabled: boolean }) =>
       setPersonalTokenStatus(tokenId, enabled),
-    onSettled: () => invalidatePersonalTokens(client, userId),
+    onSettled: (token) =>
+      applyTokenStatus(client, queryKeys.users.personalTokens(userId), token),
   })
 }
 
@@ -237,7 +277,8 @@ export function useDeletePersonalToken(userId: string) {
     mutation: {
       scope: { id: `personal-credentials:${userId}` },
       retry: false,
-      onSettled: () => invalidatePersonalTokens(client, userId),
+      onSettled: () =>
+        invalidateTokens(client, queryKeys.users.personalTokens(userId)),
     },
   })
 }
@@ -248,7 +289,8 @@ export function useReplacePersonalTokenGrants(userId: string) {
     mutation: {
       scope: { id: `personal-credentials:${userId}` },
       retry: false,
-      onSettled: () => invalidatePersonalTokens(client, userId),
+      onSettled: () =>
+        invalidateTokens(client, queryKeys.users.personalTokens(userId)),
     },
   })
 }

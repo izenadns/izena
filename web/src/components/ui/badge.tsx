@@ -6,7 +6,7 @@ export function Badge(
 ) {
   return (
     <div
-      className="label-chip border-primary/30 bg-primary/10 text-primary-deep"
+      className="label-chip border-primary/30 bg-primary/10 text-emphasis"
       {...props}
     />
   )

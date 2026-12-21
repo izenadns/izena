@@ -1,5 +1,5 @@
 import { clearCsrfToken } from '@/lib/api/client'
-import { isApiError } from '@/lib/api/errors'
+import { isApiError, isReadDenied } from '@/lib/api/errors'
 import { useGetSystemCapabilities } from '@/lib/api/openapi.gen'
 import { queryKeys } from '@/lib/query/query-keys'
 import { queryOptions, useQuery, type QueryClient } from '@tanstack/react-query'
@@ -13,6 +13,7 @@ export const sessionQueryOptions = () =>
   queryOptions({
     queryKey: queryKeys.auth.session,
     queryFn: ({ signal }) => getSession(signal),
+    networkMode: 'always',
     staleTime: 30_000,
     retry: (failureCount, error) =>
       isTransientSessionError(error) && failureCount < 1,
@@ -46,20 +47,35 @@ export function useAuthSession({ poll = false }: { poll?: boolean } = {}) {
   })
 }
 
-export function useSystemAdminCapability({
+export function useSystemAccess({
   enabled = true,
   poll = false,
-}: { enabled?: boolean; poll?: boolean } = {}): boolean {
+}: { enabled?: boolean; poll?: boolean } = {}) {
   const session = useAuthSession()
   const available =
     enabled && session.isSuccess && !session.data.password_change_required
   const capability = useGetSystemCapabilities({
     query: {
       queryKey: queryKeys.auth.capabilities(session.data?.user_id),
+      gcTime: 0,
+      meta: { discardOnDenied: true },
       enabled: available,
+      networkMode: 'always',
       staleTime: 30_000,
       refetchInterval: available && poll ? 30_000 : false,
     },
   })
-  return available && capability.isSuccess && capability.data.is_system_admin
+  const denied =
+    isReadDenied(capability.error) || capability.data?.is_system_admin === false
+  return {
+    available,
+    capability,
+    denied,
+    isSystemAdmin:
+      available && capability.isSuccess && capability.data.is_system_admin,
+  }
+}
+
+export function useSystemAdminCapability(options?: { enabled?: boolean }) {
+  return useSystemAccess(options).isSystemAdmin
 }

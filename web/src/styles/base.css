@@ -63,12 +63,12 @@
 }
 
 @utility label {
-  color: var(--text-faint);
+  color: var(--label-color);
   font-family: var(--font-sans);
   font-size: 10px;
   font-weight: 600;
   line-height: 1;
-  letter-spacing: 0.14em;
+  letter-spacing: var(--label-spacing);
   text-transform: uppercase;
 }
 
@@ -181,7 +181,7 @@
 }
 
 @utility label-chip {
-  @apply chip-frame inline-flex h-[21px] max-w-full min-w-0 items-center gap-1.5 px-1.5 py-0.5 font-sans text-[10px] leading-[15px] font-semibold tracking-[0.12em] uppercase;
+  @apply chip-frame inline-flex h-[21px] max-w-full min-w-0 items-center gap-1.5 px-1.5 py-0.5 font-sans text-[10px] leading-[15px] font-semibold tracking-[var(--chip-spacing)] uppercase;
 }
 
 @utility status-indicator {
@@ -190,11 +190,7 @@
 }
 
 @utility field-control {
-  @apply border-input bg-surface text-foreground placeholder:text-text-faint focus-visible:border-primary-deep w-full border outline-none focus-visible:shadow-[inset_0_0_0_1px_var(--primary-deep)] disabled:cursor-not-allowed disabled:opacity-55;
-}
-
-@utility field-display {
-  @apply border-border bg-surface text-foreground flex h-[30px] items-center border px-[0.6rem] font-mono text-[13px] leading-none;
+  @apply border-input text-foreground placeholder:text-text-faint rounded-control w-full border disabled:cursor-not-allowed disabled:opacity-55;
 }
 
 @utility mono {
@@ -209,13 +205,6 @@
     var(--border) 0 1px,
     transparent 1px 7px
   );
-}
-
-@utility gridlines {
-  background-image:
-    linear-gradient(to right, var(--border) 1px, transparent 1px),
-    linear-gradient(to bottom, var(--border) 1px, transparent 1px);
-  background-size: 28px 28px;
 }
 
 @keyframes sweep {
@@ -247,14 +236,6 @@
 
   .principal-name {
     @apply flex items-center gap-2 font-semibold;
-  }
-
-  .record-type-label {
-    @apply inline-flex min-w-0 items-center gap-1.5 font-mono text-[11px] tracking-[0.04em] uppercase;
-  }
-
-  .record-type-marker {
-    @apply h-[11px] w-[3px] shrink-0;
   }
 
   .recent-activity-entry {
@@ -294,7 +275,7 @@
   }
 
   .overlay-close-control {
-    @apply text-text-faint hover:border-border-strong hover:text-foreground focus-visible:border-primary-deep border-border absolute top-3 right-4 border px-2 py-1 font-mono text-[11px] uppercase transition-colors focus-visible:outline-none disabled:pointer-events-none disabled:cursor-wait disabled:opacity-50;
+    @apply text-muted-foreground hover:text-foreground hover:border-border-strong border-input absolute top-3 right-4 border px-2 py-1 font-sans text-xs uppercase transition-colors disabled:pointer-events-none disabled:cursor-wait disabled:opacity-50;
   }
 
   .modal-top-aligned {
@@ -320,7 +301,7 @@
   }
 
   .inline-key-value-label {
-    @apply bg-primary/10 text-primary-deep inline-flex items-center px-1.5 py-0.5 font-sans text-[10px] leading-none font-semibold;
+    @apply bg-primary/10 text-metadata inline-flex items-center px-1.5 py-0.5 font-sans text-[10px] leading-none font-semibold;
   }
 
   .inline-key-value-value {
@@ -339,30 +320,12 @@
     @apply bg-background text-foreground px-page-gutter py-14;
   }
 
-  .rrset-comment {
-    @apply text-text-faint mt-1 block font-sans text-[11px] italic;
-
-    font-synthesis: style;
-  }
-
-  .record-value-disabled {
-    @apply text-text-faint line-through;
-  }
-
   .token-secret-value {
     @apply mt-2 font-mono break-all whitespace-pre-wrap select-all;
   }
 
   .token-section-separator {
     @apply border-border mt-6 border-t pt-4;
-  }
-
-  .brand-mark {
-    @apply border-chrome-border bg-chrome-raised text-chrome-accent font-display flex w-14 shrink-0 items-center justify-center border-r text-[17px] leading-none font-bold;
-  }
-
-  .brand-wordmark {
-    @apply font-display text-[13px] font-semibold tracking-[0.28em] uppercase;
   }
 
   .table-sort-button {

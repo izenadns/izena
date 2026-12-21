@@ -2,18 +2,13 @@ import { useNavigate } from '@tanstack/react-router'
 import { useState } from 'react'
 
 import type { Session } from '@/features/auth/api'
-import type { useLogout } from '@/features/auth/hooks/use-logout'
+import { useLogoutAction } from '@/contexts/logout'
 import { useDismissibleMenu } from '@/hooks/use-dismissible-menu'
 import { ChromeMenuPanel } from '@/components/navigation/chrome-menu-panel'
 import { ChromeMenuItem } from '@/components/navigation/chrome-menu-item'
 
-export function UserMenu({
-  session,
-  logoutMutation,
-}: {
-  session: Session
-  logoutMutation: ReturnType<typeof useLogout>
-}) {
+export function UserMenu({ session }: { session: Session }) {
+  const logoutMutation = useLogoutAction()
   const navigate = useNavigate()
   const [open, setOpen] = useState(false)
   const { containerRef, triggerRef } = useDismissibleMenu(open, setOpen)
@@ -41,6 +36,9 @@ export function UserMenu({
 
       {open ? (
         <ChromeMenuPanel label="Session menu">
+          <p className="mono border-chrome-border text-chrome-text-muted border-b px-3 py-2.5 text-[11px] wrap-anywhere">
+            {session.email}
+          </p>
           {session.identity_provider === 'local' ? (
             <ChromeMenuItem
               onClick={() => {

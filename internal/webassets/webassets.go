@@ -16,7 +16,7 @@ import (
 const (
 	buildDirectory = "assets/build"
 	shellFile      = "index.html"
-	browserCSP     = "base-uri 'self'; connect-src 'self'; default-src 'self'; font-src 'self' data:; form-action 'self'; frame-ancestors 'none'; img-src 'self' data:; object-src 'none'; script-src 'self'; style-src 'self'"
+	browserCSP     = "base-uri 'none'; connect-src 'self'; default-src 'self'; font-src 'self'; form-action 'self'; frame-ancestors 'none'; img-src 'self'; object-src 'none'; script-src 'self'; style-src 'self'"
 )
 
 // files includes a committed marker before the browser build runs. make build
@@ -58,7 +58,8 @@ func (handler *AssetHandler) ContentSecurityPolicy() string {
 
 func (handler *AssetHandler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	if handler.assets == nil {
-		unavailableHandler().ServeHTTP(writer, request)
+		writer.Header().Set("Cache-Control", "no-store")
+		http.Error(writer, "web application assets are unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	if request.Method != http.MethodGet && request.Method != http.MethodHead {
@@ -66,23 +67,23 @@ func (handler *AssetHandler) ServeHTTP(writer http.ResponseWriter, request *http
 		return
 	}
 
-	name := requestedAssetName(request.URL.Path)
+	name := strings.TrimPrefix(request.URL.Path, "/")
+	if name != "" && !fs.ValidPath(strings.TrimSuffix(name, "/")) {
+		http.NotFound(writer, request)
+		return
+	}
 	if name != "" {
 		if info, err := fs.Stat(handler.assets, name); err == nil && !info.IsDir() {
 			handler.serveFile(writer, request, name, strings.HasPrefix(name, "assets/"))
 			return
 		}
-		if strings.HasPrefix(name, "assets/") {
+		if name == "assets" || name == "favicon.svg" || name == "fonts.css" || strings.HasPrefix(name, "assets/") {
 			http.NotFound(writer, request)
 			return
 		}
 	}
 
 	handler.serveFile(writer, request, shellFile, false)
-}
-
-func requestedAssetName(requestPath string) string {
-	return strings.TrimPrefix(path.Clean("/"+requestPath), "/")
 }
 
 func (handler *AssetHandler) serveFile(writer http.ResponseWriter, request *http.Request, name string, immutable bool) {
@@ -100,11 +101,4 @@ func (handler *AssetHandler) serveFile(writer http.ResponseWriter, request *http
 		writer.Header().Set("Cache-Control", "no-cache")
 	}
 	http.ServeContent(writer, request, path.Base(name), time.Time{}, bytes.NewReader(contents))
-}
-
-func unavailableHandler() http.Handler {
-	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		writer.Header().Set("Cache-Control", "no-store")
-		http.Error(writer, "web application assets are unavailable", http.StatusServiceUnavailable)
-	})
 }

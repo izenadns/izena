@@ -10,7 +10,7 @@ afterEach(cleanup)
 
 describe('AuthLoadingState', () => {
   it('announces application loading', () => {
-    const { container } = render(<AuthLoadingState />)
+    const { container, unmount } = render(<AuthLoadingState />)
 
     expect(document.title).toBe('Loading – Izena')
     expect(container.firstElementChild).toHaveAttribute('aria-busy', 'true')
@@ -18,5 +18,7 @@ describe('AuthLoadingState', () => {
       screen.getByRole('heading', { name: 'Starting Izena' }),
     ).toBeInTheDocument()
     expect(screen.getByRole('status')).toHaveTextContent('Starting Izena…')
+    unmount()
+    expect(document.head.querySelector('title')).toBeNull()
   })
 })

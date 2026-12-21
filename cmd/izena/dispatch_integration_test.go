@@ -201,7 +201,7 @@ func TestMutationReloadsTheActiveBearer(t *testing.T) {
 	f := newEnvironmentHTTPFixture(t, provider)
 	actor := f.adminPrincipal
 	actor.CredentialID = uuid.New()
-	f.dependencies.Bearer = securityTestBearer{principal: actor}
+	f.dependencies.Bearer = &testBearer{principal: actor}
 	f.serve()
 	record, base := dispatchTarget(t, f, provider)
 	err := f.pool.CreateAPIToken(f.ctx, db.APITokenRecord{

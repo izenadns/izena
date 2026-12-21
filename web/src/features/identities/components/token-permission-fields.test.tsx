@@ -28,7 +28,7 @@ it.each(['servers', 'zones'] as const)(
     const read = vi.spyOn(globalThis, 'fetch').mockImplementation(((
       path: string,
     ) => {
-      path = new URL(path, 'https://izena.test').pathname
+      path = new URL(path, 'https://app.test').pathname
 
       const data = path.endsWith('/zones')
         ? [{ id: 'example.test.', name: 'example.test.', kind: 'native' }]
@@ -50,7 +50,7 @@ it.each(['servers', 'zones'] as const)(
         {
           key: 'grant',
           environmentId: 'environment',
-          role: 'viewer',
+          role: 'operator',
           scope,
           selectedServers: ['server'],
           selectedTargets: [JSON.stringify(['server', 'example.test.'])],
@@ -79,6 +79,7 @@ it.each(['servers', 'zones'] as const)(
     })
     expect(read).not.toHaveBeenCalled()
     fireEvent.click(allAccess)
+    expect(screen.getByRole('combobox', { name: 'Role' })).toBeEnabled()
     const pickerName = `Choose ${scope} · 1 selected`
     await waitFor(() =>
       expect(screen.getByRole('button', { name: pickerName })).toBeEnabled(),
@@ -86,6 +87,7 @@ it.each(['servers', 'zones'] as const)(
     expect(read).toHaveBeenCalledTimes(scope === 'zones' ? 2 : 1)
     const requests = read.mock.calls.length
     fireEvent.click(allAccess)
+    expect(screen.queryByRole('combobox', { name: 'Role' })).toBeNull()
     await act(async () => {
       await client.invalidateQueries()
     })
@@ -93,6 +95,12 @@ it.each(['servers', 'zones'] as const)(
     fireEvent.click(allAccess)
     await waitFor(() =>
       expect(screen.getByRole('button', { name: pickerName })).toBeEnabled(),
+    )
+    expect(
+      screen.getByRole('combobox', { name: 'Environment' }),
+    ).toHaveTextContent('Production')
+    expect(screen.getByRole('combobox', { name: 'Role' })).toHaveTextContent(
+      'Operator',
     )
     fireEvent.click(screen.getByRole('button', { name: pickerName }))
     expect(

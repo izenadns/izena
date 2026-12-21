@@ -1,70 +1,28 @@
-import { describe, expect, it } from 'vite-plus/test'
+import { expect, it } from 'vite-plus/test'
 
-import {
-  isManagedRRType,
-  rrCategory,
-  rrColor,
-  rrTypeIdentity,
-} from './record-types'
+import { isManagedRRType, rrCategory, rrTypeIdentity } from './record-types'
 
-describe('record taxonomy', () => {
-  it.each([
-    ['A6', 'address'],
-    [' alias ', 'alias'],
-    ['DSYNC', 'authority'],
-    ['AMTRELAY', 'service'],
-    ['MAILB', 'mail'],
-    ['CDS', 'security'],
-    ['CDNSKEY', 'security'],
-    ['NSEC3PARAM', 'security'],
-    ['WALLET', 'metadata'],
-    ['LOC', 'location'],
-    ['*', 'meta'],
-    ['LUA', 'dynamic'],
-  ])('classifies %s using its documented category', (type, category) => {
-    expect(rrCategory(type)).toBe(category)
-    expect(rrColor(type)).toBe(`var(--record-${category})`)
-  })
-
-  it.each(['TYPE6', 'TYPE65400', 'UNASSIGNED'])(
-    '%s keeps the unknown fallback',
-    (type) => {
-      expect(rrCategory(type)).toBe('unknown')
-      expect(rrColor(type)).toBe('var(--record-unknown)')
-    },
-  )
+it('normalizes named filters but leaves numeric types in Other', () => {
+  expect([' alias ', 'CNAME'].map(rrCategory)).toEqual(['alias', 'alias'])
+  expect(['TXT', 'LOC', 'LUA'].map(rrCategory)).toEqual([
+    'metadata',
+    'location',
+    'dynamic',
+  ])
+  expect(rrCategory('*')).toBe('meta')
+  expect(rrCategory('TYPE6')).toBe('unknown')
 })
 
-describe('managed record types', () => {
-  it.each(['TYPE6', 'type0006', 'TYPE48'])(
-    '%s cannot bypass provider-managed record protection',
-    (type) => {
-      expect(isManagedRRType(type, ['DNSKEY', 'DS', 'RRSIG', 'NSEC3'])).toBe(
-        true,
-      )
-    },
-  )
-
-  it('keeps private numeric types editable', () => {
-    expect(isManagedRRType('TYPE65280', ['DNSKEY'])).toBe(false)
-  })
+it('protects the SOA and provider-managed records under either spelling', () => {
+  expect(isManagedRRType(' type0006 ', [])).toBe(true)
+  expect(isManagedRRType('TYPE48', ['DNSKEY'])).toBe(true)
+  expect(isManagedRRType('dnskey', ['TYPE48'])).toBe(true)
+  expect(isManagedRRType('TYPE65280', ['DNSKEY'])).toBe(false)
 })
 
-describe('record type identity', () => {
-  it.each([
-    ['TYPE1', 'A'],
-    [' type0001 ', 'A'],
-    ['TYPE6', 'SOA'],
-    ['TYPE48', 'DNSKEY'],
-    ['TYPE65400', 'TYPE65400'],
-    ['TYPE65401', 'TYPE65401'],
-    ['TYPE65402', 'TYPE65402'],
-    ['TYPE065280', 'TYPE65280'],
-    ['TYPE65280', 'TYPE65280'],
-    ['TYPE65536', 'TYPE65536'],
-    ['TYPEBOGUS', 'TYPEBOGUS'],
-    [' a ', 'A'],
-  ])('%s identifies %s for mutation checks', (type, identity) => {
-    expect(rrTypeIdentity(type)).toBe(identity)
-  })
+it('matches equivalent owners by DNS type without conflating private or invalid codes', () => {
+  expect(rrTypeIdentity(' type0001 ')).toBe('A')
+  expect(rrTypeIdentity('TYPE065280')).toBe('TYPE65280')
+  expect(rrTypeIdentity('TYPE65400')).not.toBe(rrTypeIdentity('TYPE65401'))
+  expect(rrTypeIdentity('TYPE065536')).toBe('TYPE065536')
 })

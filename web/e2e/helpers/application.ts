@@ -1,10 +1,34 @@
+import { randomUUID } from 'node:crypto'
 import { mockServerProviders } from './server-providers'
+import type { Problem, Session } from '../../src/lib/api/openapi.gen'
 import type { Page } from '@playwright/test'
 import { serverCapabilities } from './dns-capabilities'
 import { mockEnvironmentCatalog } from './environment-catalog'
 export const environmentId = '11111111-1111-4111-8111-111111111111'
 
-export const session = {
+export function environmentList(count: number) {
+  return Array.from({ length: count }, (_, index) => ({
+    id:
+      index === 0
+        ? environmentId
+        : `11111111-1111-4111-8111-${String(index).padStart(12, '0')}`,
+    name: `Environment ${index + 1}`,
+    role: 'owner',
+    created_at: '2026-01-01T00:00:00Z',
+    updated_at: '2026-01-01T00:00:00Z',
+  }))
+}
+
+export const applicationName = 'Izena'
+export const emptyOverviewHeading = 'No environments configured'
+
+const lifetime = {
+  idle_expires_at: '2099-01-01T10:00:00Z',
+  absolute_expires_at: '2099-01-01T18:00:00Z',
+}
+
+export const session: Session = {
+  ...lifetime,
   user_id: '11111111-1111-4111-8111-111111111111',
   email: 'operator@example.test',
   display_name: 'Operator',
@@ -15,16 +39,50 @@ export const session = {
   csrf_token: 'csrf-token',
 }
 
-export function problem(status: number) {
+const failures: Record<number, [string, string]> = {
+  401: ['authentication_required', 'Authentication required'],
+  403: ['forbidden', 'Forbidden'],
+  404: ['not_found', 'Not found'],
+  409: ['conflict', 'Conflict'],
+  503: [
+    'dependency_unavailable',
+    'A required service is temporarily unavailable',
+  ],
+}
+
+export function problem(status: number, detail?: string): Problem {
+  const [code, message] = failures[status] ?? [
+    'request_failed',
+    'Request failed',
+  ]
   return {
     type: 'about:blank',
-    title: status === 401 ? 'Unauthorized' : 'Request failed',
+    title: detail ?? message,
     status,
-    detail: 'Authentication required',
-    code: 'authentication_required',
-    request_id: '',
+    detail: detail ?? message,
+    code,
+    request_id: randomUUID(),
     errors: [],
   }
+}
+
+export const emptyCensus = {
+  refresh_pending: false,
+  collected_at: '2026-01-01T00:00:00Z',
+  servers: [],
+  zones: {
+    complete: true,
+    dnssec: { signed: 0, unsigned: 0, unknown: 0 },
+    by_provider: [],
+    by_kind: [],
+  },
+  records: {
+    complete: true,
+    models: [],
+    by_type: [],
+  },
+  audit_activity: [],
+  audit_by_resource: [],
 }
 
 export async function mockDNSReads(page: Page, role = 'owner') {
@@ -133,6 +191,16 @@ export async function mockApplicationReads(page: Page, isSystemAdmin = false) {
   // an unrelated real 401 would clear the mocked session's CSRF state.
   // Scenario-specific handlers registered later take precedence.
   await page.route('**/api/v1/**', (route) => route.abort('blockedbyclient'))
+  await page.route('**/api/v1/session/activity', (route) =>
+    route.fulfill({ json: lifetime }),
+  )
+  await page.route(
+    (url) => url.pathname.startsWith('/auth/'),
+    (route) => route.abort('blockedbyclient'),
+  )
+  await page.route('**/api/v1/session', (route) =>
+    route.fulfill({ json: session }),
+  )
   await mockServerProviders(page)
   await mockSystemCapabilities(page, isSystemAdmin)
   await page.route(
@@ -157,31 +225,25 @@ export async function mockApplicationReads(page: Page, isSystemAdmin = false) {
       if (route.request().method() !== 'GET') return route.fallback()
       const pathname = new URL(route.request().url()).pathname
       if (pathname.endsWith('/census'))
-        return route.fulfill({
-          json: {
-            refresh_pending: false,
-            collected_at: '2026-01-01T00:00:00Z',
-            servers: [],
-            zones: {
-              complete: true,
-              dnssec: { signed: 0, unsigned: 0, unknown: 0 },
-              by_provider: [],
-              by_kind: [],
-            },
-            records: {
-              complete: true,
-              models: [],
-              by_type: [],
-            },
-            audit_activity: [],
-            audit_by_resource: [],
-          },
-        })
+        return route.fulfill({ json: emptyCensus })
       if (pathname.endsWith('/audit-events'))
         return route.fulfill({ json: { items: [], next_cursor: null } })
       return route.fulfill({
         json: { items: [], total: 0, limit: 100, offset: 0 },
       })
     },
+  )
+}
+
+export async function mockEmptyDirectory(page: Page) {
+  for (const resource of ['users', 'groups', 'service-accounts']) {
+    await page.route(`**/api/v1/${resource}?*`, (route) =>
+      route.fulfill({
+        json: { items: [], total: 0, limit: 100, offset: 0 },
+      }),
+    )
+  }
+  await page.route('**/api/v1/system/administrators', (route) =>
+    route.fulfill({ json: [] }),
   )
 }

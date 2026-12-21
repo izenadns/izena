@@ -26,17 +26,19 @@ describe('application pending boundary', () => {
       </main>,
     )
 
-    expect(screen.getByRole('status')).toHaveTextContent('Loading…')
-    expect(screen.queryByText('IZENA')).not.toBeInTheDocument()
-    expect(screen.getAllByRole('main')).toHaveLength(1)
-    expect(screen.queryByText('Starting Izena')).not.toBeInTheDocument()
+    const status = screen.getByRole('status')
+    expect(screen.getByRole('main')).toContainElement(status)
+    expect(status).toHaveTextContent(/^Loading…$/)
+    expect(screen.queryByText(/^Izena$/i)).not.toBeInTheDocument()
   })
 
   it('keeps standalone initialization in the authentication frame', () => {
     vi.mocked(useMatches).mockReturnValue(false as never)
     render(<ApplicationPending />)
 
-    expect(screen.getByRole('status')).toHaveTextContent('Starting Izena…')
+    const status = screen.getByRole('status')
+    expect(status).toHaveTextContent('Starting Izena…')
+    expect(status.closest('[aria-busy="true"]')).not.toBeNull()
     expect(screen.getByRole('banner')).toBeVisible()
     expect(screen.getAllByRole('main')).toHaveLength(1)
   })

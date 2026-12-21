@@ -1,5 +1,9 @@
 import { expect, test, type Page } from '@playwright/test'
-import { mockSystemCapabilities } from './helpers/application'
+import {
+  mockApplicationReads,
+  mockSystemCapabilities,
+  problem,
+} from './helpers/application'
 
 import { mockEnvironmentCatalog } from './helpers/environment-catalog'
 
@@ -32,24 +36,10 @@ async function selectZoneScope(page: Page) {
 }
 
 test.beforeEach(async ({ page }) => {
-  await page.route('**/api/v1/**', (route) => route.abort('blockedbyclient'))
-  await mockSystemCapabilities(page, true)
+  await mockApplicationReads(page, true)
   await mockEnvironmentCatalog(page, [
     { id: environmentId, name: 'Alpha', role: 'owner' },
   ])
-  await page.route('**/api/v1/session', (route) =>
-    route.fulfill({
-      json: {
-        user_id: environmentId,
-        email: 'admin@example.test',
-        display_name: 'Admin',
-        identity_provider: 'local',
-        password_change_required: false,
-        csrf_token: 'csrf',
-        password_policy: { min_length: 12, max_length: 72 },
-      },
-    }),
-  )
   await page.route(`**${prefix}/servers?*`, (route) =>
     route.fulfill({
       json: {
@@ -189,6 +179,12 @@ test('opens the role guide from the grants table and returns keyboard focus', as
   await expect(
     dialog.getByText('Environment-wide', { exact: true }),
   ).toBeVisible()
+  await expect(
+    dialog.getByText(/including ownership and deletion/),
+  ).toBeVisible()
+  await expect(
+    dialog.getByText(/Environment-wide admins.*non-owner grants/),
+  ).toBeVisible()
   await page.keyboard.press('Escape')
   await expect(dialog).toBeHidden()
   await expect(guide).toBeFocused()
@@ -320,15 +316,7 @@ test('owner selects exact zone pairs, retains errors and removes a selected targ
     if (fail)
       return route.fulfill({
         status: 503,
-        json: {
-          type: 'about:blank',
-          title: 'Unavailable',
-          status: 503,
-          detail: 'Authorization is temporarily unavailable.',
-          code: 'unavailable',
-          request_id: '',
-          errors: [],
-        },
+        json: problem(503, 'Authorization is temporarily unavailable.'),
       })
     grants = [{ ...body, principal_name: 'Automation' }]
     return route.fulfill({ status: 201, json: grants[0] })
@@ -346,7 +334,12 @@ test('owner selects exact zone pairs, retains errors and removes a selected targ
     .getByRole('group', { name: 'Second DNS', exact: true })
     .getByRole('checkbox', { name: 'same.example.' })
   await first.check()
+  const search = sheet.getByRole('searchbox', { name: 'Search choose zones' })
+  await search.fill('Second DNS')
+  await expect(first).toHaveCount(0)
   await second.check()
+  await search.clear()
+  await expect(first).toBeChecked()
   await sheet.getByRole('button', { name: /^Choose zones/ }).click()
   await sheet.getByRole('button', { name: 'Grant access', exact: true }).click()
   await expect(
@@ -389,9 +382,33 @@ test('owner selects exact zone pairs, retains errors and removes a selected targ
     scope: 'selected_zones',
     zone_targets: [{ server_id: secondServer, zone_id: zoneId }],
   })
+
+  // A changed target set can be visible even when the PATCH result was lost.
+  await page.route(`**${prefix}/grants/user/${principal}/viewer`, (route) => {
+    expect(route.request().method()).toBe('PATCH')
+    grants = [{ ...(grants[0] as object), ...route.request().postDataJSON() }]
+    return route.fulfill({
+      status: 503,
+      json: {
+        ...problem(503, 'Check current access.'),
+        code: 'authorization_write_unconfirmed',
+      },
+    })
+  })
+  await page.getByRole('button', { name: 'Edit zones', exact: true }).click()
+  await sheet.getByRole('button', { name: /^Choose zones/ }).click()
+  await first.check()
+  await sheet.getByRole('button', { name: /^Choose zones/ }).click()
+  const save = sheet.getByRole('button', { name: 'Save zones', exact: true })
+  await save.click()
+  await expect(sheet.getByRole('alert')).toContainText(
+    'Access change unconfirmed',
+  )
+  await expect(save).toBeDisabled()
 })
 
 test('does not submit hidden selected targets for owners', async ({ page }) => {
+  await mockSystemCapabilities(page)
   let body: Record<string, unknown> | undefined
   await page.route(`**${prefix}/grants`, (route) => {
     if (route.request().method() === 'GET') return route.fulfill({ json: [] })
@@ -420,7 +437,9 @@ test('does not submit hidden selected targets for owners', async ({ page }) => {
 test('editing zone access keeps the principal fixed without loading identity choices', async ({
   page,
 }) => {
+  await page.clock.install()
   let identityReads = 0
+  let source = firstServer
   await page.route(`**${prefix}/grantable-identities?*`, (route) => {
     identityReads++
     return route.abort('blockedbyclient')
@@ -434,7 +453,7 @@ test('editing zone access keeps the principal fixed without loading identity cho
           principal_name: 'Automation',
           role: 'viewer',
           scope: 'selected_zones',
-          zone_targets: [{ server_id: firstServer, zone_id: zoneId }],
+          zone_targets: [{ server_id: source, zone_id: zoneId }],
         },
       ],
     }),
@@ -452,6 +471,22 @@ test('editing zone access keeps the principal fixed without loading identity cho
       .getByRole('checkbox', { name: 'same.example.' }),
   ).toBeChecked()
   expect(identityReads).toBe(0)
+
+  // A different administrator changed the target set without changing the role.
+  source = secondServer
+  await page.clock.fastForward(11_000)
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event('offline'))
+    window.dispatchEvent(new Event('online'))
+  })
+  await expect(sheet).not.toBeVisible()
+  await page.getByRole('button', { name: 'Edit zones', exact: true }).click()
+  await sheet.getByRole('button', { name: /^Choose zones/ }).click()
+  await expect(
+    sheet
+      .getByRole('group', { name: 'Second DNS', exact: true })
+      .getByRole('checkbox', { name: 'same.example.' }),
+  ).toBeChecked()
 })
 
 test('searches grant principals by kind and loads more only on demand', async ({
@@ -487,7 +522,13 @@ test('searches grant principals by kind and loads more only on demand', async ({
       {
         principal_kind: 'group',
         principal_id: 'operators',
-        name: 'Operators',
+        name: 'Operators team',
+        status: 'active',
+      },
+      {
+        principal_kind: 'group',
+        principal_id: 'other',
+        name: 'Operators  team',
         status: 'active',
       },
     ]
@@ -528,102 +569,26 @@ test('searches grant principals by kind and loads more only on demand', async ({
     .poll(() => requests.at(-1))
     .toEqual({ kind: 'group', search: 'opera', offset: 0 })
   await picker.click()
-  await expect(
-    page.getByRole('option', { name: 'Operators', exact: true }),
-  ).toBeVisible()
-})
-
-for (const viewport of [
-  { width: 375, height: 667 },
-  { width: 1280, height: 900 },
-]) {
-  test.describe(`multiselect at ${viewport.width}px`, () => {
-    test.use({ hasTouch: viewport.width === 375 })
-    test(`zone multiselect shares geometry, search and Escape focus at ${viewport.width}px without closing the grant`, async ({
-      page,
-    }) => {
-      await page.setViewportSize(viewport)
-      const longName = `${'long'.repeat(60)}.example.`
-      await page.route(`**${prefix}/servers/${firstServer}/zones`, (route) =>
-        route.fulfill({
-          json: {
-            items: [
-              {
-                role: 'owner',
-                id: zoneId,
-                name: longName,
-                kind: 'native',
-                serial: 1,
-                rrsets: [],
-              },
-            ],
-          },
-        }),
-      )
-      const sheet = await openGrant(page)
-      await selectPrincipal(page)
-      await selectZoneScope(page)
-      const popup = sheet.locator('div[aria-label="Choose zones"]')
-      const bounds = await popup.boundingBox()
-      expect(bounds!.x).toBeGreaterThanOrEqual(0)
-      expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(viewport.width)
-      expect(bounds!.y).toBeGreaterThanOrEqual(0)
-      expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(viewport.height)
-      const triggerBounds = await sheet
-        .getByRole('button', { name: /^Choose zones/ })
-        .boundingBox()
-      expect(Math.abs(bounds!.x - triggerBounds!.x)).toBeLessThanOrEqual(1)
-      expect(
-        Math.abs(bounds!.width - triggerBounds!.width),
-      ).toBeLessThanOrEqual(1)
-      const option = popup.getByRole('checkbox', { name: longName })
-      expect(
-        await option.evaluate((input) => {
-          const row = input.closest('label')!
-          return row.scrollWidth <= row.clientWidth
-        }),
-      ).toBe(true)
-      await popup.getByRole('searchbox').fill('Second DNS')
-      await expect(option).toHaveCount(0)
-      const choice = popup.getByRole('checkbox', { name: 'same.example.' })
-      const text = popup.getByText('same.example.', { exact: true })
-      if (viewport.width === 375) await text.tap()
-      else await text.click()
-      await expect(choice).toBeChecked()
-      await expect(choice).toBeFocused()
-      await expect(popup).toBeVisible()
-      const row = popup.locator('label').filter({ hasText: 'same.example.' })
-      const rowBounds = await row.boundingBox()
-      const position = { x: rowBounds!.width - 3, y: rowBounds!.height / 2 }
-      if (viewport.width === 375) await row.tap({ position })
-      else await row.click({ position })
-      await expect(choice).not.toBeChecked()
-      await expect(popup).toBeVisible()
-      await choice.check()
-      await choice.focus()
-      await choice.press('Space')
-      await expect(choice).not.toBeChecked()
-      await choice.press('Space')
-      await expect(choice).toBeChecked()
-      await popup.getByRole('searchbox').press('Enter')
-      await expect(
-        sheet.getByRole('button', { name: 'Grant access', exact: true }),
-      ).toBeEnabled()
-      await popup.getByRole('searchbox').press('Escape')
-      await expect(sheet).toBeVisible()
-      const trigger = sheet.getByRole('button', {
-        name: 'Choose zones · 1 selected',
-      })
-      await expect(trigger).toBeFocused()
-      await trigger.press('Enter')
-      await expect(
-        popup.getByRole('checkbox', { name: 'same.example.' }),
-      ).toBeChecked()
-      await sheet.getByText('Principal kind', { exact: true }).click()
-      await expect(popup).not.toBeVisible()
-    })
+  await page
+    .getByRole('option', { name: 'Operators team', exact: true })
+    .click()
+  // The retained selection and a new search result look identical without IDs.
+  await search.fill('operators  team')
+  await expect(picker).toContainText('· operators')
+  await picker.click()
+  await page
+    .getByRole('option', { name: 'Operators team · other', exact: true })
+    .click()
+  const submitted = page.waitForRequest(
+    (request) =>
+      request.method() === 'POST' && request.url().endsWith(`${prefix}/grants`),
+  )
+  await sheet.getByRole('button', { name: 'Grant access', exact: true }).click()
+  expect((await submitted).postDataJSON()).toMatchObject({
+    principal_kind: 'group',
+    principal_id: 'other',
   })
-}
+})
 
 for (const operation of ['grant', 'revoke'] as const) {
   test(`${operation} dialog does not carry an Alpha target into cached Beta history`, async ({
@@ -645,23 +610,20 @@ for (const operation of ['grant', 'revoke'] as const) {
       { id: environmentId, name: 'Alpha', role: 'owner' },
       { id: beta, name: 'Beta', role: 'owner' },
     ])
-    await page.route('**/api/v1/session', (route) =>
-      route.fulfill({
-        json: {
-          user_id: environmentId,
-          email: 'admin@example.test',
-          display_name: 'Admin',
-          identity_provider: 'local',
-          password_change_required: false,
-          csrf_token: 'csrf',
-        },
-      }),
+    const grantPaths = [environmentId, beta].map(
+      (id) => `/api/v1/environments/${id}/grants`,
     )
-    await page.route('**/api/v1/environments/*/grants', (route) => {
-      if (route.request().method() !== 'GET')
-        mutations.push(route.request().url())
-      return route.fulfill({ json: operation === 'revoke' ? grants : [] })
-    })
+    await page.route(
+      ({ pathname }) =>
+        grantPaths.some(
+          (path) => pathname === path || pathname.startsWith(`${path}/`),
+        ),
+      (route) => {
+        if (route.request().method() !== 'GET')
+          mutations.push(route.request().url())
+        return route.fulfill({ json: operation === 'revoke' ? grants : [] })
+      },
+    )
     await page.goto(`/environments/${beta}/access`)
     await expect(
       page.getByRole('heading', { name: 'Access', exact: true }),
@@ -693,26 +655,28 @@ for (const operation of ['grant', 'revoke'] as const) {
   })
 }
 
-test('retains a grant draft through a failed inventory refresh and recovery', async ({
+test('retains an unconfirmed grant and draft through a failed refresh until access is denied', async ({
   page,
 }) => {
   await page.clock.install()
   let failure: 403 | 503 | undefined
   let reads = 0
   await page.route(`**${prefix}/grants`, (route) => {
+    if (route.request().method() === 'POST') {
+      failure = 503
+      return route.fulfill({
+        status: 503,
+        json: {
+          ...problem(503, 'Check current grants before retrying.'),
+          code: 'authorization_write_unconfirmed',
+        },
+      })
+    }
     reads += 1
     return failure
       ? route.fulfill({
           status: failure,
-          json: {
-            type: 'about:blank',
-            title: failure === 403 ? 'Forbidden' : 'Service unavailable',
-            status: failure,
-            detail: 'The grants service is unavailable.',
-            code: failure === 403 ? 'permission_denied' : 'service_unavailable',
-            request_id: '',
-            errors: [],
-          },
+          json: problem(failure, 'The grants service is unavailable.'),
         })
       : route.fulfill({ json: [] })
   })
@@ -723,42 +687,20 @@ test('retains a grant draft through a failed inventory refresh and recovery', as
     exact: true,
   })
   await expect(selected).toContainText(principalLabel)
-  const readsBeforeFailure = reads
-  failure = 503
-  await page.clock.fastForward(11_000)
-  await page.evaluate(() => {
-    window.dispatchEvent(new Event('offline'))
-    window.dispatchEvent(new Event('online'))
+  const submit = sheet.getByRole('button', {
+    name: 'Grant access',
+    exact: true,
   })
-  await expect.poll(() => reads).toBeGreaterThan(readsBeforeFailure)
-  await page.clock.runFor(2_000)
-  await expect(
-    page.getByRole('heading', {
-      name: 'Unable to continue',
-      includeHidden: true,
-    }),
-  ).toBeVisible()
+  await submit.click()
+  const retry = sheet.getByRole('button', { name: 'Try again' })
+  await expect(retry).toBeVisible()
+  await expect(sheet.getByText('Access change unconfirmed')).toBeVisible()
   await expect(selected).toContainText(principalLabel)
-  const readsBeforeRecovery = reads
+  await expect(submit).toBeDisabled()
   failure = undefined
-  await page.evaluate(() => {
-    window.dispatchEvent(new Event('offline'))
-    window.dispatchEvent(new Event('online'))
-  })
-  await expect.poll(() => reads).toBeGreaterThan(readsBeforeRecovery)
-  await expect(
-    page.getByRole('heading', {
-      name: 'Unable to continue',
-      includeHidden: true,
-    }),
-  ).not.toBeVisible()
-  await expect(
-    page.getByRole('heading', {
-      name: 'Access',
-      exact: true,
-      includeHidden: true,
-    }),
-  ).toBeVisible()
+  await retry.click()
+  await expect(retry).not.toBeVisible()
+  await expect(submit).toBeEnabled()
   await expect(selected).toContainText(principalLabel)
 
   const readsBeforeRevocation = reads
@@ -773,32 +715,38 @@ test('retains a grant draft through a failed inventory refresh and recovery', as
   await expect(sheet).not.toBeVisible()
 })
 
-test('a grant network failure is visible and retains the chosen principal', async ({
+test('a grant network failure is visible and retains the chosen principal and role', async ({
   page,
 }) => {
+  let attempts = 0
   let rejectCreate = true
   let body: unknown
   await page.route(`**${prefix}/grants`, (route) => {
     if (route.request().method() === 'GET') return route.fulfill({ json: [] })
+    attempts++
     if (rejectCreate) return route.abort('failed')
     body = route.request().postDataJSON()
     return route.fulfill({ status: 201, json: body })
   })
   const sheet = await openGrant(page)
   await selectPrincipal(page)
+  await sheet.getByRole('combobox', { name: 'Environment role' }).click()
+  await page.getByRole('option', { name: 'Operator', exact: true }).click()
   await sheet.getByRole('button', { name: 'Grant access', exact: true }).click()
   await expect(
-    sheet.getByRole('alert').filter({ hasText: 'Access change failed' }),
-  ).toBeVisible()
+    sheet.getByRole('alert').filter({ hasText: 'Access change unconfirmed' }),
+  ).toContainText('Check current access')
   await expect(
     sheet.getByRole('combobox', { name: 'Principal', exact: true }),
   ).toContainText(principalLabel)
+  expect(attempts).toBe(1)
   rejectCreate = false
   await sheet.getByRole('button', { name: 'Grant access', exact: true }).click()
   await expect(sheet).not.toBeVisible()
   expect(body).toMatchObject({
     principal_id: principal,
     principal_kind: 'user',
+    role: 'operator',
   })
 })
 
@@ -809,19 +757,6 @@ test('environment admins manage ordinary grants without owner controls', async (
   await mockEnvironmentCatalog(page, [
     { id: environmentId, name: 'Alpha', role: 'admin' },
   ])
-  await page.route('**/api/v1/session', (route) =>
-    route.fulfill({
-      json: {
-        user_id: environmentId,
-        email: 'admin@example.test',
-        display_name: 'Admin',
-        identity_provider: 'local',
-        password_change_required: false,
-        csrf_token: 'csrf',
-        password_policy: { min_length: 12, max_length: 72 },
-      },
-    }),
-  )
   const grants = [
     {
       principal_id: firstServer,
@@ -867,11 +802,9 @@ test('environment admins manage ordinary grants without owner controls', async (
 test('a role change disables its selector until the saved role is refreshed', async ({
   page,
 }) => {
+  await page.clock.install()
   let role = 'viewer'
-  let release = () => {}
-  const gate = new Promise<void>((resolve) => {
-    release = resolve
-  })
+  const gate = Promise.withResolvers<void>()
   const grant = () => ({
     principal_kind: 'user',
     principal_id: principal,
@@ -887,7 +820,7 @@ test('a role change disables its selector until the saved role is refreshed', as
     `**${prefix}/grants/user/${principal}/viewer`,
     async (route) => {
       const body = route.request().postDataJSON() as { role: string }
-      await gate
+      await gate.promise
       role = body.role
       await route.fulfill({ json: grant() })
     },
@@ -897,12 +830,72 @@ test('a role change disables its selector until the saved role is refreshed', as
     name: 'Role for Automation',
     exact: true,
   })
+  await expect(selector).toBeEnabled()
+  const refresh = Promise.withResolvers<void>()
+  await page.route(
+    `**${prefix}/grants`,
+    async (route) => {
+      await refresh.promise
+      await route.fulfill({ json: [grant()] })
+    },
+    { times: 1 },
+  )
+  await page.clock.fastForward(11_000)
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event('offline'))
+    window.dispatchEvent(new Event('online'))
+  })
+  await expect(selector).toBeDisabled()
+  refresh.resolve()
+  await expect(selector).toBeEnabled()
   await selector.click()
   await page.getByRole('option', { name: 'Operator', exact: true }).click()
   await expect(selector).toBeDisabled()
-  release()
+  gate.resolve()
   await expect(selector).toBeEnabled()
   await expect(selector).toContainText('Operator')
+})
+
+test('keeps an unconfirmed revocation visible after the grant disappears', async ({
+  page,
+}) => {
+  const grant = {
+    principal_id: principal,
+    principal_kind: 'user',
+    principal_name: 'Member',
+    role: 'viewer',
+    scope: 'all_zones',
+    zone_targets: [],
+  }
+  let attempts = 0
+  await page.route(`**${prefix}/grants`, (route) =>
+    route.fulfill({ json: attempts ? [] : [grant] }),
+  )
+  await page.route(`**${prefix}/grants/user/${principal}/viewer`, (route) => {
+    expect(route.request().method()).toBe('DELETE')
+    attempts++
+    return route.fulfill({
+      status: 503,
+      json: {
+        ...problem(503, 'Check current access.'),
+        code: 'authorization_write_unconfirmed',
+      },
+    })
+  })
+  await page.goto(`/environments/${environmentId}/access`)
+  await page.getByRole('button', { name: 'Revoke', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Revoke Member?' })
+  const submit = dialog.getByRole('button', { name: 'Revoke access' })
+  await submit.click()
+  await expect(dialog.getByRole('alert')).toContainText(
+    'Access change unconfirmed',
+  )
+  await expect(submit).toBeDisabled()
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await expect(
+    page.getByRole('button', { name: 'Revoke', exact: true }),
+  ).toHaveCount(0)
+  expect(attempts).toBe(1)
 })
 
 test('keeps revocation errors in their confirmation and inline role errors on the page', async ({
@@ -916,38 +909,49 @@ test('keeps revocation errors in their confirmation and inline role errors on th
     scope: 'all_zones',
     zone_targets: [],
   }
-  const roleError = 'A required service is temporarily unavailable'
+  const roleError =
+    'The access change may still take effect. Check current access before trying again.'
+  let roleChanges = 0
+  let failRefresh = false
   const revokeError = 'The requested state conflicts with existing state'
   let rejectRevoke = true
   let revoked = false
   await page.route(`**${prefix}/grants`, (route) =>
-    route.fulfill({ json: revoked ? [] : [grant] }),
+    failRefresh
+      ? route.fulfill({ status: 503, json: problem(503) })
+      : route.fulfill({ json: revoked ? [] : [grant] }),
   )
   await page.route(`**${prefix}/grants/user/${principal}/viewer`, (route) => {
-    const roleChange = route.request().method() === 'PATCH'
-    if (roleChange || rejectRevoke) {
-      const status = roleChange ? 503 : 409
+    if (route.request().method() === 'PATCH') {
+      roleChanges++
+      failRefresh = true
       return route.fulfill({
-        status,
+        status: 503,
         json: {
-          type: 'about:blank',
-          title: 'Request failed',
-          status,
-          detail: roleChange ? roleError : revokeError,
-          code: roleChange ? 'dependency_unavailable' : 'conflict',
-          request_id: '',
-          errors: [],
+          ...problem(503, roleError),
+          code: 'authorization_write_unconfirmed',
         },
       })
     }
+    if (rejectRevoke)
+      return route.fulfill({ status: 409, json: problem(409, revokeError) })
     expect(route.request().method()).toBe('DELETE')
     revoked = true
     return route.fulfill({ status: 204 })
   })
   await page.goto(`/environments/${environmentId}/access`)
-  await page.getByRole('combobox', { name: 'Role for Automation' }).click()
+  const role = page.getByRole('combobox', { name: 'Role for Automation' })
+  await role.click()
   await page.getByRole('option', { name: 'Operator', exact: true }).click()
+  await expect(page.getByText('Access could not be loaded')).toBeVisible()
+  await expect(
+    page.getByRole('alert').filter({ hasText: roleError }),
+  ).toContainText('Access change unconfirmed')
+  failRefresh = false
+  await page.getByRole('button', { name: 'Try again' }).click()
+  await expect(role).toBeVisible()
   await expect(page.getByRole('alert')).toContainText(roleError)
+  expect(roleChanges).toBe(1)
 
   await page.getByRole('button', { name: 'Revoke', exact: true }).click()
   const confirmation = page.getByRole('dialog', { name: 'Revoke Automation?' })

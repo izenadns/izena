@@ -1,6 +1,18 @@
+import { distinguishById } from '@/components/forms/disambiguate-option-labels'
 import type * as api from '@/lib/api/openapi.gen'
 
 export type EnvironmentSummary = Pick<api.Environment, 'id' | 'name' | 'role'>
+
+/** Disambiguate choices without altering the editable names in the catalog. */
+export function environmentChoices({ items }: { items: api.Environment[] }) {
+  const distinguish = distinguishById(items.map(({ name }) => name))
+  return {
+    items: items.map((item) => ({
+      ...item,
+      name: distinguish(item.name, item.id),
+    })),
+  }
+}
 
 const rememberedEnvironmentKey = 'izena.selected-environment'
 

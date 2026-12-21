@@ -10,7 +10,7 @@ import (
 )
 
 func TestColdLoginWaitsForBrowserInitializationBeforeCreatingState(t *testing.T) {
-	cfg := &config.Config{PublicURL: "https://izena.example.test"}
+	cfg := &config.Config{PublicURL: "https://app.example.test"}
 	issuer := http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if request.Method != http.MethodGet || request.URL.RequestURI() != "/" || request.Header.Get("Cookie") != "" {
 			t.Fatal("cold login did not render Dex's home page with a fresh request")
@@ -29,7 +29,7 @@ func TestColdLoginWaitsForBrowserInitializationBeforeCreatingState(t *testing.T)
 }
 
 func TestBrowserFlowPostRequiresSameOriginAndDoesNotRedirect(t *testing.T) {
-	cfg := &config.Config{PublicURL: "https://izena.example.test"}
+	cfg := &config.Config{PublicURL: "https://app.example.test"}
 	handler := loginHandler(cfg, nil, nil)
 	for _, origin := range []string{"", "https://attacker.example.test"} {
 		request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, cfg.PublicURL+"/auth/login", nil)
@@ -56,17 +56,4 @@ func TestBrowserFlowPostRequiresSameOriginAndDoesNotRedirect(t *testing.T) {
 	if response.Code != http.StatusNoContent || len(response.Result().Cookies()) != 0 {
 		t.Fatal("initialization replaced an existing browser-flow cookie")
 	}
-}
-
-func initializeSecurityBrowserFlow(t *testing.T, cfg *config.Config) *http.Cookie {
-	t.Helper()
-	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, cfg.PublicURL+"/auth/login", nil)
-	request.Header.Set("Origin", cfg.PublicURL)
-	response := httptest.NewRecorder()
-	loginHandler(cfg, nil, nil).ServeHTTP(response, request)
-	cookies := response.Result().Cookies()
-	if response.Code != http.StatusNoContent || len(cookies) != 1 {
-		t.Fatal("could not initialize test browser flow")
-	}
-	return cookies[0]
 }

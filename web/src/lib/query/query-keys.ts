@@ -13,6 +13,9 @@ export const queryKeys = {
       ['users', 'list', { search, status, limit, offset }] as const,
   },
   identities: {
+    all: ['identities'] as const,
+    groupMembers: (groupId: string) =>
+      ['identities', 'group-members', groupId] as const,
     globalAdministrators: ['identities', 'global-administrators'] as const,
     groups: (search: string, limit: number, offset: number) =>
       ['identities', 'groups', { search, limit, offset }] as const,
@@ -37,15 +40,8 @@ export const queryKeys = {
       ['environments', environmentId, 'grants'] as const,
   },
   servers: {
-    inventories: (environmentId: string) =>
-      ['environments', environmentId, 'servers', 'inventory'] as const,
     catalog: (environmentId: string) =>
-      [...queryKeys.servers.inventories(environmentId), 'catalog'] as const,
-    list: (environmentId: string, limit: number, offset: number) =>
-      [
-        ...queryKeys.servers.inventories(environmentId),
-        { limit, offset },
-      ] as const,
+      ['environments', environmentId, 'servers', 'inventory'] as const,
     detail: (environmentId: string, serverId: string) =>
       ['environments', environmentId, 'servers', serverId] as const,
     capabilities: (environmentId: string, serverId: string) =>

@@ -34,21 +34,20 @@ export function useAuditFilterChoices(
       enabled: Boolean(environmentId && requested[index]),
     })),
   })
-  const [actor, action, server, status] = results
-  const loadedResults = results.filter((_, index) => requested[index])
+  const [actor, action, server, status] = results.map((query, index) =>
+    requested[index] ? query : undefined,
+  )
+  const failed = results.filter(
+    (query, index) => requested[index] && query.isError,
+  )
   return {
     actor,
     action,
     server,
     status,
-    failed: loadedResults.some((query) => query.isError),
-    error: loadedResults.find((query) => query.isError)?.error,
-    retry: () =>
-      Promise.all(
-        loadedResults
-          .filter((query) => query.isError)
-          .map((query) => query.refetch()),
-      ),
+    failed: failed.length > 0,
+    error: failed[0]?.error,
+    retry: () => Promise.all(failed.map((query) => query.refetch())),
     load: (dimension: AuditChoiceDimension) =>
       setOpened((previous) => {
         const openedDimensions =

@@ -1,7 +1,8 @@
 import type { ReactNode } from 'react'
-import { useMatches, useRouter } from '@tanstack/react-router'
+import { Link, useMatches, useRouter } from '@tanstack/react-router'
 import { usesAppShell } from '@/app/route-layout'
-import { EmptyState } from '@/components/feedback/empty-state'
+import { AuthFrame, AuthPanel } from '@/features/auth/components/auth-frame'
+import { Button } from '@/components/ui/button'
 import { ErrorState } from '@/components/feedback/error-state'
 import { ForbiddenState } from '@/components/feedback/forbidden-state'
 import { LoadingState } from '@/components/feedback/loading-state'
@@ -10,6 +11,7 @@ import {
   type AuthErrorPageProps,
 } from '@/features/auth/components/auth-error-page'
 import { AuthLoadingState } from '@/features/auth/components/auth-loading-state'
+import { useDocumentTitle } from '@/hooks/use-document-title'
 import { isApiError } from '@/lib/api/errors'
 
 // Child route boundaries render inside the shell's main landmark.
@@ -109,18 +111,24 @@ function getApplicationErrorCopy(
     title: 'Izena could not start',
     noticeTitle: 'Application initialization failed',
     description,
-    retryLabel: 'Try Again',
+    retryLabel: 'Try again',
   }
 }
 
 export function ApplicationNotFound() {
-  return (
-    <RouteBoundary standalone={false}>
-      <EmptyState
-        eyebrow="Not found"
-        title="This view does not exist"
-        description="Use the available navigation to return to Izena."
-      />
-    </RouteBoundary>
+  useDocumentTitle('Page not found')
+  const panel = (
+    <AuthPanel title="Page not found">
+      <div className="p-6">
+        <Button asChild width="full">
+          <Link to="/">Return to Izena</Link>
+        </Button>
+      </div>
+    </AuthPanel>
+  )
+  return useShellMounted() ? (
+    <div className="mx-auto max-w-[420px] px-4 py-12">{panel}</div>
+  ) : (
+    <AuthFrame>{panel}</AuthFrame>
   )
 }

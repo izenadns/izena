@@ -317,7 +317,7 @@ it.each([false, true])(
           ...serverIds.map((serverId) =>
             queryKeys.servers.detail('environment', serverId),
           ),
-          queryKeys.servers.inventories('environment'),
+          queryKeys.servers.catalog('environment'),
           queryKeys.environments.census('environment'),
           queryKeys.audit.all('environment'),
         ]),
@@ -341,7 +341,6 @@ for (const operation of ['create', 'update', 'probe'] as const) {
       })
       const keys = {
         catalog: queryKeys.servers.catalog('environment'),
-        page: queryKeys.servers.list('environment', 20, 20),
         activity: queryKeys.audit.all('environment'),
         target: queryKeys.servers.detail('environment', 'target'),
         zones: queryKeys.zones.all('environment', 'target'),
@@ -397,7 +396,7 @@ for (const operation of ['create', 'update', 'probe'] as const) {
           if (status === 200) await mutation
           else await expect(mutation).rejects.toMatchObject({ status })
         })
-        for (const name of ['catalog', 'page', 'activity'] as const)
+        for (const name of ['catalog', 'activity'] as const)
           expect(client.getQueryState(keys[name])?.isInvalidated).toBe(true)
         for (const name of [
           'target',
@@ -444,7 +443,6 @@ it.each([204, 503])(
     ]
     const inventoryKeys = [
       queryKeys.servers.catalog('environment'),
-      queryKeys.servers.list('environment', 20, 0),
       queryKeys.audit.all('environment'),
     ]
     const sibling = queryKeys.zones.detail('environment', 'sibling', 'other.')

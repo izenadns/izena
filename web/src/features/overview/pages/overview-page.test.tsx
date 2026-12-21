@@ -117,7 +117,7 @@ function response(data: unknown) {
   return Response.json(data, { status: 200 })
 }
 
-function renderApp() {
+function renderApp(page = <OverviewPage environmentId={environment.id} />) {
   const queryClient = new QueryClient({
     defaultOptions: {
       queries: { retry: false },
@@ -127,9 +127,7 @@ function renderApp() {
   return {
     queryClient,
     ...render(
-      <QueryClientProvider client={queryClient}>
-        <OverviewPage />
-      </QueryClientProvider>,
+      <QueryClientProvider client={queryClient}>{page}</QueryClientProvider>,
     ),
   }
 }
@@ -576,6 +574,8 @@ describe('OverviewPage', () => {
         return Promise.resolve(
           response({ items: [], total: 0, limit: 100, offset: 0 }),
         ) as never
+      if (path === '/api/v1/system/capabilities')
+        return Promise.resolve(response({ is_system_admin: false })) as never
       if (path === '/api/v1/session')
         return Promise.resolve(
           response({ password_change_required: false }),
@@ -583,7 +583,7 @@ describe('OverviewPage', () => {
       throw new Error(`unexpected GET ${path}`)
     }) as never)
 
-    renderApp()
+    renderApp(<OverviewPage />)
 
     expect(await screen.findByText('No environment access')).toBeInTheDocument()
   })

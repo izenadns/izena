@@ -20,7 +20,7 @@ describe('audit filter requests', () => {
     )
 
     const [input, init] = fetch.mock.calls[0] ?? []
-    const url = new URL(input as string, 'https://izena.test')
+    const url = new URL(input as string, 'https://app.test')
     expect(url.pathname).toBe('/api/v1/environments/env/audit-filter-choices')
     expect(Object.fromEntries(url.searchParams)).toEqual({
       dimension: 'actor',

@@ -24,12 +24,13 @@ import {
 import { useEffect, useMemo, useState } from 'react'
 
 import { ConfirmDialog } from '@/components/feedback/confirm-dialog'
-import { ErrorState } from '@/components/feedback/error-state'
+import { ErrorState, RefreshError } from '@/components/feedback/error-state'
 import { LoadingState } from '@/components/feedback/loading-state'
+import { MutationErrorAlert } from '@/components/feedback/mutation-error-alert'
 import { DataPageShell } from '@/components/layout/data-page-shell'
 import { PageViewport } from '@/components/layout/page-viewport'
+import { distinguishById } from '@/components/forms/disambiguate-option-labels'
 import { PrincipalName } from '@/components/data-display/principal-name'
-import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -41,7 +42,7 @@ import {
 } from '@/components/ui/select'
 import { TableActions } from '@/components/ui/table'
 import { useSystemAdminCapability } from '@/features/auth/queries'
-import { isApiError } from '@/lib/api/errors'
+import { isReadDenied } from '@/lib/api/errors'
 import type {
   EnvironmentGrant,
   EnvironmentGrantCreateRequest,
@@ -54,8 +55,10 @@ import {
 } from '../queries'
 
 import { GrantFormSheet } from '../components/grant-form-sheet'
+import { zoneChoiceValue } from '@/features/zones/zone-choice-options'
 import { GrantRoleGuide } from '../components/grant-role-guide'
 import { grantRoleOptions, kindLabels } from '../grant-draft'
+import { accessError } from '../mutation-error'
 
 const grantTableFeatures = tableFeatures({
   rowPaginationFeature,
@@ -67,10 +70,24 @@ const grantTableFeatures = tableFeatures({
 })
 const grantColumn = createColumnHelper<
   typeof grantTableFeatures,
-  EnvironmentGrant
+  EnvironmentGrant & { ambiguous: boolean }
 >()
 
 type Role = EnvironmentGrantCreateRequest['role']
+
+function grantKey(grant: EnvironmentGrant) {
+  const targets =
+    grant.scope === 'selected_zones'
+      ? grant.zone_targets.map(zoneChoiceValue).sort()
+      : []
+  return JSON.stringify([
+    grant.principal_kind,
+    grant.principal_id,
+    grant.role,
+    grant.scope,
+    targets,
+  ])
+}
 
 export function EnvironmentAccessPage(props: {
   environmentId: string
@@ -97,16 +114,42 @@ function EnvironmentAccessView({
   const sorting = tableSorting(view.sort)
   const pagination = tablePagination(view)
   const { pageIndex, pageSize } = pagination
-  const [grantOpen, setGrantOpen] = useState(false)
-  const [editGrant, setEditGrant] = useState<EnvironmentGrant | null>(null)
-  const [deleteGrant, setDeleteGrant] = useState<EnvironmentGrant | null>(null)
+  const [dialog, setDialog] = useState<
+    'create' | { mode: 'revoke' | 'edit'; grant: EnvironmentGrant } | null
+  >(null)
   const grants = useEnvironmentGrants(environmentId)
   const update = useUpdateEnvironmentGrant()
   const remove = useDeleteEnvironmentGrant()
   const { mutateAsync: updateGrant } = update
   const { reset: resetRemove } = remove
 
-  const items = grants.data ?? []
+  const items = useMemo(() => {
+    const rows = grants.data ?? []
+    const nameFor = (row: EnvironmentGrant) =>
+      row.principal_name ?? kindLabels[row.principal_kind]
+    const label = distinguishById(rows.map(nameFor))
+    return rows.map((row) => {
+      const name = nameFor(row)
+      const display = label(name, row.principal_id)
+      return { ...row, principal_name: display, ambiguous: name !== display }
+    })
+  }, [grants.data])
+  const selection = dialog && dialog !== 'create' ? dialog : undefined
+  const target =
+    selection &&
+    items.find((grant) => grantKey(grant) === grantKey(selection.grant))
+  const targetMissing = grants.isSuccess && !target
+  const deleteGrant =
+    selection?.mode === 'revoke' ? (target ?? selection.grant) : undefined
+  const editGrant =
+    selection?.mode === 'edit' ? (target ?? selection.grant) : undefined
+  const readOnly = !grants.isSuccess || grants.isFetching
+  const refreshError = grants.isError ? (
+    <RefreshError
+      pending={grants.isFetching}
+      retry={() => void grants.refetch()}
+    />
+  ) : null
   const filteredItems =
     principalFilter === 'all'
       ? items
@@ -114,26 +157,23 @@ function EnvironmentAccessView({
   const grantColumns = useMemo(
     () =>
       grantColumn.columns([
-        grantColumn.accessor(
-          (grant) => grant.principal_name ?? kindLabels[grant.principal_kind],
-          {
-            id: 'principal',
-            sortFn: 'text',
-            header: 'Principal',
-            cell: ({ row }) => {
-              const grant = row.original
+        grantColumn.accessor((grant) => grant.principal_name, {
+          id: 'principal',
+          sortFn: 'text',
+          header: 'Principal',
+          cell: ({ row }) => {
+            const grant = row.original
 
-              return (
-                <PrincipalName
-                  kind={grant.principal_kind}
-                  detail={grant.principal_email}
-                >
-                  {grant.principal_name ?? kindLabels[grant.principal_kind]}
-                </PrincipalName>
-              )
-            },
+            return (
+              <PrincipalName
+                kind={grant.principal_kind}
+                detail={grant.principal_email}
+              >
+                {grant.principal_name}
+              </PrincipalName>
+            )
           },
-        ),
+        }),
         grantColumn.accessor('principal_kind', {
           sortFn: 'text',
           header: 'Kind',
@@ -159,8 +199,9 @@ function EnvironmentAccessView({
               (grant.role !== 'owner' || canManageOwners) ? (
               <Select
                 value={grant.role}
-                disabled={update.isPending}
+                disabled={readOnly || update.isPending}
                 onValueChange={(next) => {
+                  if (readOnly || update.isPending) return
                   const nextRole = next as Role
                   const nextScope =
                     nextRole === 'owner' ? 'all_zones' : grant.scope
@@ -181,7 +222,7 @@ function EnvironmentAccessView({
               >
                 <SelectTrigger
                   width="medium"
-                  aria-label={`Role for ${grant.principal_name ?? kindLabels[grant.principal_kind]}`}
+                  aria-label={`Role for ${grant.principal_name}`}
                 >
                   <SelectValue />
                 </SelectTrigger>
@@ -217,7 +258,7 @@ function EnvironmentAccessView({
                     variant="outline"
                     disabled={update.isPending}
                     onClick={() => {
-                      setEditGrant(grant)
+                      setDialog({ mode: 'edit', grant })
                     }}
                   >
                     {grant.scope === 'selected_zones'
@@ -242,10 +283,15 @@ function EnvironmentAccessView({
                       <Button
                         size="compact"
                         variant="destructive"
+                        aria-label={
+                          grant.ambiguous
+                            ? `Revoke · ${grant.principal_name}`
+                            : undefined
+                        }
                         disabled={remove.isPending}
                         onClick={() => {
                           resetRemove()
-                          setDeleteGrant(grant)
+                          setDialog({ mode: 'revoke', grant })
                         }}
                       >
                         Revoke
@@ -265,6 +311,7 @@ function EnvironmentAccessView({
       canManageAccess,
       canManageOwners,
       environmentId,
+      readOnly,
       updateGrant,
       update.isPending,
       remove.isPending,
@@ -275,8 +322,7 @@ function EnvironmentAccessView({
     features: grantTableFeatures,
     columns: grantColumns,
     data: filteredItems,
-    getRowId: (grant) =>
-      `${grant.principal_kind}:${grant.principal_id}:${grant.role}:${grant.scope}`,
+    getRowId: grantKey,
     state: { pagination, sorting },
     onSortingChange: (updater) => {
       onSearchChange({
@@ -302,6 +348,15 @@ function EnvironmentAccessView({
       onSearchChange({ page: currentPageIndex + 1 })
   }, [grants.isSuccess, currentPageIndex, pageIndex, onSearchChange])
 
+  const revokeError = accessError(remove.error, 'Request failed')
+  const roleNotice = update.isError ? (
+    <div className="px-page-gutter pt-4">
+      <MutationErrorAlert
+        failed={update.isError}
+        {...accessError(update.error, 'Access change failed')}
+      />
+    </div>
+  ) : null
   const content = grants.isPending ? (
     <LoadingState title="Loading access…" />
   ) : grants.isError ? (
@@ -316,23 +371,10 @@ function EnvironmentAccessView({
         title="Access"
         actions={
           canManageAccess ? (
-            <Button onClick={() => setGrantOpen(true)}>Grant access</Button>
+            <Button onClick={() => setDialog('create')}>Grant access</Button>
           ) : undefined
         }
-        notices={
-          update.error ? (
-            <div className="px-page-gutter pt-4">
-              <Alert variant="error">
-                <AlertTitle>Access change failed</AlertTitle>
-                <AlertDescription>
-                  {update.error instanceof Error
-                    ? update.error.message
-                    : 'The access change could not be completed.'}
-                </AlertDescription>
-              </Alert>
-            </div>
-          ) : null
-        }
+        notices={roleNotice}
         filters={[
           {
             id: 'access-principal-type',
@@ -385,46 +427,68 @@ function EnvironmentAccessView({
     </PageViewport>
   )
 
-  if (isApiError(grants.error) && grants.error.status === 403) return content
+  if (
+    dialog &&
+    (isReadDenied(grants.error) ||
+      !canManageAccess ||
+      (selection?.grant.role === 'owner' && !canManageOwners) ||
+      (deleteGrant && targetMissing && remove.isIdle))
+  ) {
+    setDialog(null)
+  }
+  if (isReadDenied(grants.error)) return content
 
   return (
     <>
+      {grants.isError ? roleNotice : null}
       {content}
-      {grantOpen && canManageAccess ? (
+      {dialog === 'create' && canManageAccess ? (
         <GrantFormSheet
           environmentId={environmentId}
           canManageOwners={canManageOwners}
-          onClose={() => setGrantOpen(false)}
+          readOnly={readOnly}
+          refreshError={refreshError}
+          onClose={() => setDialog(null)}
         />
       ) : null}
       {editGrant && canManageAccess ? (
         <GrantFormSheet
-          key={`${editGrant.principal_kind}:${editGrant.principal_id}:${editGrant.role}`}
+          key={grantKey(editGrant)}
           environmentId={environmentId}
           canManageOwners={canManageOwners}
+          readOnly={readOnly || !target}
+          refreshError={refreshError}
+          targetMissing={targetMissing}
           grant={editGrant}
-          onClose={() => setEditGrant(null)}
+          onClose={() => setDialog(null)}
         />
       ) : null}
       <ConfirmDialog
-        open={Boolean(
-          deleteGrant &&
-          canManageAccess &&
-          (deleteGrant.role !== 'owner' || canManageOwners),
-        )}
+        open={Boolean(deleteGrant)}
+        confirmDisabled={readOnly || !target}
         onOpenChange={(open) => {
           if (!open && !remove.isPending) {
             remove.reset()
-            setDeleteGrant(null)
+            setDialog(null)
           }
         }}
         title={`Revoke ${deleteGrant?.principal_name ?? 'identity'}?`}
         content={`This removes ${deleteGrant?.principal_name ?? 'this identity'}’s ${deleteGrant?.role ?? ''} role from the environment. It does not delete the identity.`}
         confirmLabel="Revoke access"
         pending={remove.isPending}
-        error={remove.error?.message}
+        errorTitle={revokeError.title}
+        error={
+          remove.isError ? (
+            <>
+              {revokeError.error?.message ?? revokeError.fallback}
+              {refreshError}
+            </>
+          ) : (
+            refreshError
+          )
+        }
         onConfirm={async () => {
-          if (!deleteGrant) return
+          if (!deleteGrant || !target) return
           await remove.mutateAsync({
             environmentId: environmentId,
             principalKind: deleteGrant.principal_kind,
@@ -432,7 +496,7 @@ function EnvironmentAccessView({
             role: deleteGrant.role,
           })
           remove.reset()
-          setDeleteGrant(null)
+          setDialog((current) => (current === selection ? null : current))
         }}
       />
     </>

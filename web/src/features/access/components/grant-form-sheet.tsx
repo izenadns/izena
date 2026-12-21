@@ -1,4 +1,5 @@
-import { useRef, useState } from 'react'
+import { directorySearchError } from '@/lib/routing/table-search'
+import { type ReactNode, useEffect, useRef, useState } from 'react'
 import { useStore } from '@tanstack/react-form'
 
 import {
@@ -21,7 +22,7 @@ import {
   zoneChoiceTarget,
   zoneChoiceValue,
 } from '@/features/zones/zone-choice-options'
-import type { EnvironmentGrant, PrincipalKind } from '../api'
+import type { EnvironmentGrant, GrantableIdentity, PrincipalKind } from '../api'
 import {
   grantDraft,
   grantPayload,
@@ -29,6 +30,7 @@ import {
   kindLabels,
   validateGrantDraft,
 } from '../grant-draft'
+import { accessError } from '../mutation-error'
 import {
   useCreateEnvironmentGrant,
   useGrantableIdentities,
@@ -39,24 +41,34 @@ import { principalOptions as identityOptions } from '../principal-options'
 export function GrantFormSheet({
   environmentId,
   canManageOwners,
+  readOnly,
+  refreshError,
   grant,
+  targetMissing,
   onClose,
 }: {
   environmentId: string
   canManageOwners: boolean
+  readOnly: boolean
+  refreshError: ReactNode
   grant?: EnvironmentGrant
+  targetMissing?: boolean
   onClose: () => void
 }) {
   const create = useCreateEnvironmentGrant()
   const update = useUpdateEnvironmentGrant()
   const [search, setSearch] = useState('')
-  const [selectedPrincipal, setSelectedPrincipal] = useState<{
-    value: string
-    label: string
-  }>()
+  const [selectedPrincipal, setSelectedPrincipal] =
+    useState<GrantableIdentity>()
   const term = search.trim()
+  const searchError = directorySearchError(term)
   const debouncedSearch = useDebouncedValue(term)
   const mutation = grant ? update : create
+  // Once submitted, keep the result visible even if the new zone set
+  // replaced the grant the editor was opened for.
+  useEffect(() => {
+    if (targetMissing && update.isIdle) onClose()
+  }, [targetMissing, update.isIdle, onClose])
   const summary = useRef<HTMLDivElement>(null)
   const [defaults] = useState(() => grantDraft(grant))
   const form = useAppForm({
@@ -69,27 +81,33 @@ export function GrantFormSheet({
     },
     onSubmitInvalid: () => summary.current?.focus(),
     onSubmit: async ({ value }) => {
+      if (readOnly) return
       try {
         const body = grantPayload(value)
         if (grant) {
-          await update.mutateAsync({
-            environmentId: environmentId,
-            principalKind: grant.principal_kind,
-            principalId: grant.principal_id,
-            role: grant.role,
-            data: body,
-          })
-        } else {
-          await create.mutateAsync({
-            environmentId: environmentId,
-            data: {
-              principal_kind: value.principal_kind,
-              principal_id: value.principal_id,
-              ...body,
+          await update.mutateAsync(
+            {
+              environmentId: environmentId,
+              principalKind: grant.principal_kind,
+              principalId: grant.principal_id,
+              role: grant.role,
+              data: body,
             },
-          })
+            { onSuccess: onClose },
+          )
+        } else {
+          await create.mutateAsync(
+            {
+              environmentId: environmentId,
+              data: {
+                principal_kind: value.principal_kind,
+                principal_id: value.principal_id,
+                ...body,
+              },
+            },
+            { onSuccess: onClose },
+          )
         }
-        onClose()
       } catch {
         // Query owns the error; retain the editable draft for recovery.
       }
@@ -101,24 +119,25 @@ export function GrantFormSheet({
     environmentId,
     values.principal_kind,
     debouncedSearch,
-    !grant && term === debouncedSearch,
+    !grant && !searchError && term === debouncedSearch,
   )
-  const isSearching = term !== debouncedSearch || identities.isPending
+  const isSearching =
+    term !== debouncedSearch || (identities.isPending && !searchError)
   const zones = useAuthorizedZoneCatalog(
     environmentId,
     values.scope === 'selected_zones',
   )
-  const principalOptions = identityOptions(
-    isSearching
-      ? []
-      : (identities.data?.pages.flatMap((page) => page.items) ?? []),
-  )
+  const choices = isSearching
+    ? []
+    : (identities.data?.pages.flatMap((page) => page.items) ?? [])
   if (
     selectedPrincipal &&
-    !principalOptions.some(({ value }) => value === selectedPrincipal.value)
-  ) {
-    principalOptions.unshift(selectedPrincipal)
-  }
+    !choices.some(
+      ({ principal_id }) => principal_id === selectedPrincipal.principal_id,
+    )
+  )
+    choices.unshift(selectedPrincipal)
+  const principalOptions = identityOptions(choices)
   const selectedZoneTargets = values.zone_targets.map(zoneChoiceValue)
   const zoneOptions = zoneChoiceOptions(
     zones.items,
@@ -137,14 +156,15 @@ export function GrantFormSheet({
       title={grant ? 'Edit selected zones' : 'Grant access'}
       closeDisabled={pending}
       error={
-        mutation.isError ? (
-          <MutationErrorAlert
-            failed={mutation.isError}
-            error={mutation.error}
-            title="Access change failed"
-            fallback="The result could not be confirmed. Check current grants before retrying."
-          />
-        ) : null
+        (mutation.isError || refreshError) && (
+          <>
+            <MutationErrorAlert
+              failed={mutation.isError}
+              {...accessError(mutation.error, 'Access change failed')}
+            />
+            {refreshError}
+          </>
+        )
       }
     >
       <FormSheetForm onSubmit={() => form.handleSubmit()}>
@@ -198,7 +218,7 @@ export function GrantFormSheet({
                       <Input
                         id="principal-search"
                         type="search"
-                        maxLength={128}
+                        aria-invalid={Boolean(searchError) || undefined}
                         value={search}
                         onChange={(event) => setSearch(event.target.value)}
                         onKeyDown={(event) => {
@@ -207,7 +227,11 @@ export function GrantFormSheet({
                         disabled={pending}
                       />
                     </FieldShell>
-                    {identities.isError && !isSearching ? (
+                    {searchError ? (
+                      <p className="field-error" role="alert">
+                        {searchError}
+                      </p>
+                    ) : identities.isError && !isSearching ? (
                       <p className="field-error" role="alert">
                         Principals could not be loaded.
                       </p>
@@ -217,9 +241,7 @@ export function GrantFormSheet({
                       listeners={{
                         onChange: ({ value }) =>
                           setSelectedPrincipal(
-                            principalOptions.find(
-                              (option) => option.value === value,
-                            ),
+                            choices.find((item) => item.principal_id === value),
                           ),
                       }}
                     >
@@ -316,7 +338,11 @@ export function GrantFormSheet({
               >
                 Cancel
               </Button>
-              <Button type="submit" disabled={pending}>
+              <Button
+                type="submit"
+                aria-busy={pending || undefined}
+                disabled={pending || readOnly}
+              >
                 {pending ? 'Saving…' : grant ? 'Save zones' : 'Grant access'}
               </Button>
             </SheetFooter>

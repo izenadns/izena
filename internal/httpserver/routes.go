@@ -28,6 +28,8 @@ func ownsPublicPath(path string) bool {
 		hasPathPrefix(path, "/auth") ||
 		hasPathPrefix(path, "/health") ||
 		hasPathPrefix(path, "/healthz") ||
+		hasPathPrefix(path, "/readyz") ||
+		hasPathPrefix(path, "/debug") ||
 		hasPathPrefix(path, "/metrics") ||
 		hasPathPrefix(path, "/token") ||
 		hasPathPrefix(path, "/logout") ||

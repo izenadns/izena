@@ -15,12 +15,14 @@ type Role = EnvironmentGrantCreateRequest['role']
 const grantRoles: Array<{ role: Role; grants: string; scope: string }> = [
   {
     role: 'owner',
-    grants: 'Create zones and manage every DNS and access setting.',
+    grants:
+      'Manage the environment, including ownership and deletion. Create and delete zones.',
     scope: 'Environment-wide',
   },
   {
     role: 'admin',
-    grants: 'Manage servers, access, DNSSEC, and SOA settings.',
+    grants:
+      'Manage DNSSEC and SOA for granted zones. Environment-wide admins can also rename the environment and manage server connections and non-owner grants.',
     scope: 'All zones or selected zones',
   },
   {

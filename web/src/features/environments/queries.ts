@@ -1,9 +1,9 @@
 import * as generated from '@/lib/api/openapi.gen'
 import {
+  partialMatchKey,
   queryOptions,
   useQuery,
   useQueryClient,
-  type QueryClient,
 } from '@tanstack/react-query'
 
 import { collectPaginatedItems } from '@/lib/api/pagination'
@@ -27,26 +27,39 @@ export function useEnvironmentCatalog() {
   return useQuery(environmentCatalogQueryOptions())
 }
 
-export const environmentsQueryOptions = ({
-  search = '',
-  limit = 100,
-  offset = 0,
-}: EnvironmentListOptions = {}) =>
-  generated.getListEnvironmentsQueryOptions(
+export function useEnvironmentDirectory(
+  { search = '', limit = 100, offset = 0 }: EnvironmentListOptions,
+  enabled: boolean,
+) {
+  const catalog = useEnvironmentCatalog()
+  const key = queryKeys.environments.list(search, limit, offset)
+  // The page can see a temporary grant between two identical catalog polls.
+  // Refresh it on each successful poll, isolating earlier in-flight responses.
+  const page = generated.useListEnvironments(
     { search, limit, offset },
     {
       query: {
-        queryKey: queryKeys.environments.list(search, limit, offset),
+        queryKey: [...key, catalog.dataUpdatedAt],
+        enabled,
+        placeholderData: (data, previous) =>
+          previous && partialMatchKey(previous.queryKey, key)
+            ? data
+            : undefined,
         staleTime: 30_000,
       },
     },
   )
+  return { page, catalog: catalog.isSuccess ? catalog.data : undefined }
+}
 
 export function useCreateEnvironment() {
   const queryClient = useQueryClient()
   return generated.useCreateEnvironment({
     mutation: {
-      onSettled: () => invalidateEnvironmentInventories(queryClient),
+      onSettled: () =>
+        queryClient.invalidateQueries({
+          queryKey: queryKeys.environments.inventories,
+        }),
     },
   })
 }
@@ -55,17 +68,18 @@ export function useUpdateEnvironment() {
   const queryClient = useQueryClient()
   return generated.useUpdateEnvironment({
     mutation: {
-      onSettled: (_environment, _error, { environmentId }) => {
-        return Promise.all([
-          invalidateEnvironmentInventories(queryClient),
+      onSettled: (_environment, _error, { environmentId }) =>
+        Promise.all([
+          queryClient.invalidateQueries({
+            queryKey: queryKeys.environments.inventories,
+          }),
           queryClient.invalidateQueries({
             queryKey: queryKeys.environments.census(environmentId),
           }),
           queryClient.invalidateQueries({
             queryKey: queryKeys.audit.all(environmentId),
           }),
-        ]).then(() => undefined)
-      },
+        ]),
     },
   })
 }
@@ -79,26 +93,16 @@ export function useDeleteEnvironment() {
           queryKey: queryKeys.environments.detail(environmentId),
         })
       },
-      onSettled: (_result, error, { environmentId }) => {
-        return Promise.all([
-          invalidateEnvironmentInventories(queryClient),
-          ...(error
-            ? [
-                queryClient.invalidateQueries({
-                  queryKey: queryKeys.environments.detail(environmentId),
-                }),
-              ]
-            : []),
-        ]).then(() => undefined)
-      },
+      onSettled: (_result, error, { environmentId }) =>
+        Promise.all([
+          queryClient.invalidateQueries({
+            queryKey: queryKeys.environments.inventories,
+          }),
+          error &&
+            queryClient.invalidateQueries({
+              queryKey: queryKeys.environments.detail(environmentId),
+            }),
+        ]),
     },
-  })
-}
-
-function invalidateEnvironmentInventories(
-  queryClient: QueryClient,
-): Promise<void> {
-  return queryClient.invalidateQueries({
-    queryKey: queryKeys.environments.inventories,
   })
 }

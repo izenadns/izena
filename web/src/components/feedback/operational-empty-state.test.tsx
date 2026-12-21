@@ -12,25 +12,26 @@ describe('OperationalEmptyState', () => {
   it('keeps the operational guide structure shared across resources', () => {
     render(
       <OperationalEmptyState
-        title="No connections configured"
-        description="Connect PowerDNS to continue."
-        blocked="Only administrators can configure connections."
+        title="No groups configured"
+        description="Create a group to continue."
+        blocked="Only administrators can create groups."
         steps={[
-          { label: 'Configure server', detail: 'Enter the API URL.' },
-          { label: 'Create a zone', detail: 'Set the zone nameservers.' },
+          { label: 'Create group', detail: 'Enter a name.' },
+          {
+            label: 'Add members',
+            detail: 'Choose members from the directory.',
+          },
         ]}
-        actions={<button type="button">Configure server</button>}
+        actions={<button type="button">Create group</button>}
       />,
     )
 
     expect(
-      screen.getByRole('heading', { name: 'No connections configured' }),
+      screen.getByRole('heading', { name: 'No groups configured' }),
     ).toBeVisible()
     expect(screen.getByText('blocked')).toBeVisible()
     expect(screen.getByRole('list')).toBeVisible()
     expect(screen.getAllByRole('listitem')).toHaveLength(2)
-    expect(
-      screen.getByRole('button', { name: 'Configure server' }),
-    ).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Create group' })).toBeVisible()
   })
 })

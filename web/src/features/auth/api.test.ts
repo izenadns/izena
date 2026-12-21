@@ -76,7 +76,7 @@ describe('session mutations', () => {
 })
 
 describe('session adapter', () => {
-  it('returns the authenticated identity and binds its csrf token', async () => {
+  it('reads the session without installing another account’s csrf token', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       Response.json({
         user_id: '11111111-1111-4111-8111-111111111111',
@@ -84,17 +84,19 @@ describe('session adapter', () => {
         display_name: 'Operator',
         identity_provider: 'local',
         password_change_required: false,
-        password_policy: { min_length: 12, max_length: 128 },
+        enabled_identity_providers: ['local', 'oidc'],
+        password_policy: { min_length: 12, max_length: 72 },
         csrf_token: 'csrf-token',
         idle_expires_at: '2099-01-01T00:00:00Z',
         absolute_expires_at: '2099-01-02T00:00:00Z',
       }),
     )
 
+    setCsrfToken('current-token')
     const session = await getSession()
 
     expect(session.user_id).toBe('11111111-1111-4111-8111-111111111111')
-    expect(session.idle_expires_at).toBe('2099-01-01T00:00:00Z')
-    expect(getCsrfToken()).toBe('csrf-token')
+    expect(session.csrf_token).toBe('csrf-token')
+    expect(getCsrfToken()).toBe('current-token')
   })
 })

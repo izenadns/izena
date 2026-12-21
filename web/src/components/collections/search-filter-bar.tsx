@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { startTransition, useOptimistic, type ReactNode } from 'react'
 
 import { Input } from '@/components/ui/input'
 import {
@@ -13,7 +13,6 @@ type SearchFilterBase = {
   id: string
   label?: string
   value: string
-  onValueChange: (value: string) => void
   placeholder?: string
   disabled?: boolean
   span?: 'default' | 'two'
@@ -22,9 +21,12 @@ type SearchFilterBase = {
 export type SearchFilter =
   | (SearchFilterBase & {
       type: 'text'
+      invalid?: boolean
+      onValueChange: (value: string) => Promise<void>
     })
   | (SearchFilterBase & {
       type: 'select'
+      onValueChange: (value: string) => void
       options: readonly { value: string; label: string }[]
       onOpenChange?: (open: boolean) => void
     })
@@ -37,6 +39,7 @@ type SearchFilterBarProps = {
 }
 
 function FilterControl({ filter }: { filter: SearchFilter }) {
+  const [text, setText] = useOptimistic(filter.value)
   if (filter.type === 'select') {
     return (
       <Select
@@ -68,10 +71,17 @@ function FilterControl({ filter }: { filter: SearchFilter }) {
       id={filter.id}
       aria-label={filter.label ?? filter.placeholder ?? filter.id}
       type="search"
+      aria-invalid={filter.invalid || undefined}
       variant="compact"
-      value={filter.value}
+      value={text}
       disabled={filter.disabled ?? false}
-      onChange={(event) => filter.onValueChange(event.target.value)}
+      onChange={(event) => {
+        const value = event.target.value
+        startTransition(async () => {
+          setText(value)
+          await filter.onValueChange(value)
+        })
+      }}
       placeholder={filter.placeholder}
     />
   )

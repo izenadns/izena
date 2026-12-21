@@ -62,7 +62,7 @@ export function ResourceIndexItem({
       ) : null}
       <span className="flex min-w-0 items-center justify-between gap-2">
         <span
-          className={`font-display truncate text-[12px] font-medium ${selected ? 'text-primary-deep' : 'text-foreground'}`}
+          className={`font-display truncate text-[12px] font-medium ${selected ? 'text-emphasis' : 'text-foreground'}`}
         >
           {title}
         </span>

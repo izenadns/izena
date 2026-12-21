@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/api"
@@ -14,9 +13,9 @@ import (
 
 func (h apiHandler) ListSystemAuditEvents(ctx context.Context, request api.ListSystemAuditEventsRequestObject) (api.ListSystemAuditEventsResponseObject, error) {
 	principal, _ := requestPrincipal(ctx)
-	filter, err := systemAuditFilter(request.Params)
+	filter, err := auditFilter(api.ListAuditEventsParams(request.Params))
 	if err != nil {
-		return nil, problemError(400, "invalid_audit_filter", "The audit filter is invalid")
+		return nil, listSystemAuditEventsError(err)
 	}
 	page, err := h.audits.ListSystem(ctx, principal, filter)
 	if err != nil {
@@ -29,7 +28,7 @@ func (h apiHandler) ListAuditEvents(ctx context.Context, request api.ListAuditEv
 	principal, _ := requestPrincipal(ctx)
 	filter, err := auditFilter(request.Params)
 	if err != nil {
-		return nil, problemError(400, "invalid_audit_filter", "The audit filter is invalid")
+		return nil, environmentAuditError(err)
 	}
 	page, err := h.audits.List(ctx, principal, uuid.UUID(request.EnvironmentId), filter)
 	if err != nil {
@@ -41,9 +40,15 @@ func (h apiHandler) ListAuditEvents(ctx context.Context, request api.ListAuditEv
 func (h apiHandler) ListServerAuditEvents(ctx context.Context, request api.ListServerAuditEventsRequestObject) (api.ListServerAuditEventsResponseObject, error) {
 	principal, _ := requestPrincipal(ctx)
 	serverID := uuid.UUID(request.ServerId)
-	filter, err := serverAuditFilter(request.Params, serverID)
+	params := request.Params
+	filter, err := auditFilter(api.ListAuditEventsParams{
+		Actor: params.Actor, ActorKind: params.ActorKind, Action: params.Action,
+		ServerId: &serverID, ZoneId: params.ZoneId, ResourceType: params.ResourceType,
+		Status: params.Status, Q: params.Q, From: params.From, To: params.To,
+		Limit: params.Limit, Cursor: params.Cursor,
+	})
 	if err != nil {
-		return nil, problemError(400, "invalid_audit_filter", "The audit filter is invalid")
+		return nil, environmentAuditError(err)
 	}
 	page, err := h.audits.ListServer(ctx, principal, uuid.UUID(request.EnvironmentId), serverID, filter)
 	if err != nil {
@@ -53,81 +58,20 @@ func (h apiHandler) ListServerAuditEvents(ctx context.Context, request api.ListS
 }
 
 func auditFilter(params api.ListAuditEventsParams) (audit.Filter, error) {
-	var serverID *uuid.UUID
-	if params.ServerId != nil {
-		value := uuid.UUID(*params.ServerId)
-		if value == uuid.Nil {
-			return audit.Filter{}, audit.ErrInvalidEvent
-		}
-		serverID = &value
-	}
-	return auditFilterValues(params.Limit, params.Cursor, params.Actor, params.ActorKind, params.Action, params.ResourceType, params.ZoneId, params.Status, params.From, params.To, params.Q, serverID)
-}
-
-func serverAuditFilter(params api.ListServerAuditEventsParams, serverID uuid.UUID) (audit.Filter, error) {
-	if serverID == uuid.Nil {
+	if params.Actor != nil && *params.Actor == uuid.Nil || params.ServerId != nil && *params.ServerId == uuid.Nil {
 		return audit.Filter{}, audit.ErrInvalidEvent
 	}
-	return auditFilterValues(params.Limit, params.Cursor, params.Actor, params.ActorKind, params.Action, params.ResourceType, params.ZoneId, params.Status, params.From, params.To, params.Q, &serverID)
-}
-
-func systemAuditFilter(params api.ListSystemAuditEventsParams) (audit.Filter, error) {
-	var serverID *uuid.UUID
-	if params.ServerId != nil {
-		value := uuid.UUID(*params.ServerId)
-		if value == uuid.Nil {
-			return audit.Filter{}, audit.ErrInvalidEvent
-		}
-		serverID = &value
-	}
-	return auditFilterValues(params.Limit, params.Cursor, params.Actor, params.ActorKind, params.Action, params.ResourceType, params.ZoneId, params.Status, params.From, params.To, params.Q, serverID)
-}
-
-func auditFilterValues(limit *api.AuditLimit, cursor *api.AuditCursor, actor *api.AuditActor, actorKind *api.AuditActorKind, action *api.AuditAction, resourceType *api.AuditResourceType, zoneID *api.AuditZoneID, status *api.AuditStatus, from *api.AuditFrom, to *api.AuditTo, query *api.AuditSearch, serverID *uuid.UUID) (audit.Filter, error) {
-	filter := audit.Filter{ServerID: serverID}
-	if limit != nil {
-		filter.Limit = int(*limit)
-	}
-	if cursor != nil {
-		filter.Cursor = string(*cursor)
-	}
-	if actor != nil {
-		value := uuid.UUID(*actor)
-		if value == uuid.Nil {
-			return audit.Filter{}, audit.ErrInvalidEvent
-		}
-		filter.ActorID = &value
-	}
-	if actorKind != nil {
-		filter.ActorKind = string(*actorKind)
-	}
-	if action != nil {
-		filter.Action = string(*action)
-	}
-	if resourceType != nil {
-		filter.ResourceType = string(*resourceType)
-	}
-	if zoneID != nil {
-		filter.ZoneID = string(*zoneID)
-	}
-	if status != nil {
-		filter.Status = string(*status)
-	}
-	if query != nil {
-		filter.Query = string(*query)
-	}
-	if from != nil {
-		value := time.Time(*from)
-		filter.CreatedAfter = &value
-	}
-	if to != nil {
-		value := time.Time(*to)
-		filter.CreatedBefore = &value
-	}
-	if filter.CreatedAfter != nil && filter.CreatedBefore != nil && !filter.CreatedAfter.Before(*filter.CreatedBefore) {
+	if params.From != nil && params.To != nil && !params.From.Before(*params.To) {
 		return audit.Filter{}, audit.ErrInvalidEvent
 	}
-	return filter, nil
+	return audit.Filter{
+		ActorID: params.Actor, ActorKind: stringValue(params.ActorKind),
+		ServerID: params.ServerId, ZoneID: stringValue(params.ZoneId),
+		Action: stringValue(params.Action), ResourceType: stringValue(params.ResourceType),
+		Status: stringValue(params.Status), Query: stringValue(params.Q),
+		CreatedAfter: params.From, CreatedBefore: params.To,
+		Limit: intValue(params.Limit), Cursor: stringValue(params.Cursor),
+	}, nil
 }
 
 func auditPage(page audit.Page) api.AuditPage {
@@ -135,8 +79,9 @@ func auditPage(page audit.Page) api.AuditPage {
 	for _, event := range page.Items {
 		details := map[string]string(event.Details)
 		items = append(items, api.AuditEvent{
-			Id: openapi_types.UUID(event.ID), EnvironmentId: event.EnvironmentID, ActorKind: api.AuditEventActorKind(event.ActorKind), ActorId: event.ActorID,
-			Action: api.AuditAction(event.Action), ResourceType: event.ResourceType, ResourceId: optionalStringPointer(event.ResourceID), ServerId: event.ServerID,
+			Id: event.ID, ActorKind: api.AuditEventActorKind(event.ActorKind), ActorId: event.ActorID,
+			Action: string(event.Action), ResourceType: event.ResourceType, ResourceId: optionalStringPointer(event.ResourceID),
+			EnvironmentId: event.EnvironmentID, ServerId: event.ServerID,
 			EnvironmentName: optionalStringPointer(event.Details["environment_name"]),
 			ActorName:       optionalStringPointer(event.Details["actor_name"]), ActorEmail: optionalStringPointer(event.Details["actor_email"]),
 			ServerName:       optionalStringPointer(event.Details["server_name"]),
@@ -156,8 +101,7 @@ func auditDetailUUID(details audit.Details, key string) *openapi_types.UUID {
 	if err != nil || value == uuid.Nil {
 		return nil
 	}
-	converted := openapi_types.UUID(value)
-	return &converted
+	return &value
 }
 
 func environmentAuditError(err error) error {

@@ -52,8 +52,6 @@ type apiHandler struct {
 	passwordPolicy passwordPolicyConfig
 }
 
-var _ api.StrictServerInterface = apiHandler{}
-
 type requestPrincipalKey struct{}
 
 func requestPrincipal(ctx context.Context) (authz.Principal, bool) {
@@ -65,7 +63,28 @@ func withRequestPrincipal(ctx context.Context, principal authz.Principal) contex
 	return context.WithValue(ctx, requestPrincipalKey{}, principal)
 }
 
+func principalFromGrant(kind api.PrincipalKind, id api.PrincipalId) (authz.Principal, error) {
+	if id == uuid.Nil || !kind.Valid() {
+		return authz.Principal{}, access.ErrInvalid
+	}
+	return authz.Principal{Kind: authz.PrincipalKind(kind), ID: id}, nil
+}
+
 func isForbidden(err error) bool { return errors.Is(err, authz.ErrForbidden) }
+
+func stringValue[T ~string](value *T) string {
+	if value == nil {
+		return ""
+	}
+	return string(*value)
+}
+
+func intValue(value *int32) int {
+	if value == nil {
+		return 0
+	}
+	return int(*value)
+}
 
 func optionalStringPointer[T ~string](value T) *T {
 	if value == "" {
@@ -78,19 +97,8 @@ func problemError(status int, code, detail string) *httpserver.ProblemError {
 	return &httpserver.ProblemError{Status: status, Code: code, Detail: detail}
 }
 
-func retentionRemovalError(err, fallback error) error {
-	switch {
-	case errors.Is(err, authz.ErrLastOwner):
-		return problemError(409, "last_owner", "The last environment owner cannot be removed")
-	case errors.Is(err, authz.ErrLastGlobalAdmin):
-		return problemError(409, "last_global_admin", "The last global administrator cannot be removed")
-	default:
-		return fallback
-	}
-}
-
-// A mutation may fail browser authentication while it waits for its lock.
-// Preserve that failure instead of reporting an operation-specific outage.
+// Keep session errors when an operation would
+// otherwise report a generic service outage.
 func preserveSessionError(err, fallback error) error {
 	var sessionErr mutationSessionError
 	if errors.As(err, &sessionErr) {

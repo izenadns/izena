@@ -1,49 +1,47 @@
 import { Outlet, useMatches } from '@tanstack/react-router'
 import { ApplicationPending, ApplicationError } from '@/app/route-boundaries'
 import { usesAppShell } from '@/app/route-layout'
+import { LogoutContext } from '@/contexts/logout'
+import { SelectedEnvironmentContext } from '@/contexts/selected-environment'
 import { ToastProvider } from '@/components/feedback/toast'
-import { OneTimeSecretGuardProvider } from '@/contexts/one-time-secret-guard/provider'
+import { useState } from 'react'
+import {
+  OneTimeSecretGuardContext,
+  type OneTimeSecretPhase,
+} from '@/contexts/one-time-secret-guard/context'
 import { useSessionLifecycle } from '@/features/auth/hooks/use-session-lifecycle'
 import { SessionVerificationDialog } from '@/features/auth/components/session-verification-dialog'
-import { useSystemAdminCapability } from '@/features/auth/queries'
+import { useIdentityNavigation } from '@/features/identities/queries'
 import { useEnvironmentContext } from '@/features/environments/hooks/use-environment-context'
+import { isUnauthorized } from '@/lib/api/errors'
 import { TopBar } from './top-bar'
-import { useOneTimeSecretGuard } from '@/contexts/one-time-secret-guard/use-one-time-secret-guard'
 
 export function ApplicationLayout() {
   const appRoute = useMatches({ select: usesAppShell })
   return (
     <ToastProvider key={appRoute ? 'authenticated' : 'standalone'}>
-      {appRoute ? (
-        <OneTimeSecretGuardProvider>
-          <AppShell />
-        </OneTimeSecretGuardProvider>
-      ) : (
-        <Outlet />
-      )}
+      {appRoute ? <AppShell /> : <Outlet />}
     </ToastProvider>
   )
 }
 
 function AppShell() {
-  const { visible: oneTimeSecretVisible, pending: oneTimeSecretPending } =
-    useOneTimeSecretGuard()
-  const holdSecretRedirect = oneTimeSecretVisible || oneTimeSecretPending
+  const [phase, setPhase] = useState<OneTimeSecretPhase>('idle')
+  const holdSecretRedirect = phase !== 'idle'
   const sessionQuery = useSessionLifecycle(
     'protected',
     undefined,
     holdSecretRedirect,
   )
   const { logoutMutation } = sessionQuery
-  const catalogEnabled =
+  const accessEnabled =
     sessionQuery.isSuccess &&
     !sessionQuery.sessionChanged &&
     !sessionQuery.data.password_change_required
-  const environmentContext = useEnvironmentContext(catalogEnabled)
-  const isSystemAdmin = useSystemAdminCapability({
-    enabled: catalogEnabled && !logoutMutation.isPending,
-    poll: true,
-  })
+  const environmentContext = useEnvironmentContext(accessEnabled)
+  const isSystemAdmin = useIdentityNavigation(
+    accessEnabled && !logoutMutation.isPending,
+  )
   if (
     (sessionQuery.sessionChanged && !holdSecretRedirect) ||
     sessionQuery.isPending
@@ -64,45 +62,38 @@ function AppShell() {
     )
   const session = sessionQuery.data
   if (!session) return <ApplicationPending standalone />
-  const authTransitionDeferred =
-    holdSecretRedirect &&
-    (sessionQuery.isError ||
-      session.password_change_required ||
-      sessionQuery.sessionChanged)
+  let notice: string | undefined
+  if (holdSecretRedirect) {
+    if (sessionQuery.sessionChanged) notice = 'Your session changed.'
+    else if (sessionQuery.isError)
+      notice = isUnauthorized(sessionQuery.error)
+        ? 'Your session ended.'
+        : 'Izena could not verify your session.'
+    else if (session.password_change_required)
+      notice = 'You need to change your password.'
+  }
   if (session.password_change_required && !holdSecretRedirect)
     return <ApplicationPending standalone />
   const verificationBlocked =
     sessionQuery.revalidationUnavailable && !holdSecretRedirect
   return (
-    <>
+    <LogoutContext value={logoutMutation}>
       <div
         inert={
           sessionQuery.sessionChanged ||
           verificationBlocked ||
           logoutMutation.isPending
         }
-        className="bg-background text-foreground flex min-h-dvh flex-col"
+        aria-hidden={verificationBlocked || undefined}
+        className="bg-background text-foreground flex min-h-dvh flex-col aria-hidden:invisible"
       >
-        {authTransitionDeferred ? (
-          <p
-            role="alert"
-            className="border-warning bg-warning/10 text-warning border-b px-5 py-2 font-sans text-[11px]"
-          >
-            {sessionQuery.sessionChanged
-              ? oneTimeSecretVisible
-                ? 'Your session changed. Save the displayed one-time token before continuing.'
-                : 'Your session changed while a token operation was in progress. Wait for it to finish before continuing.'
-              : oneTimeSecretVisible
-                ? 'Your session ended. Save the displayed one-time token before continuing to sign in.'
-                : 'Your session ended while a token operation was in progress. Wait for it to finish before continuing to sign in.'}
-          </p>
-        ) : null}
-        <TopBar
-          session={session}
-          isSystemAdmin={isSystemAdmin}
-          environmentContext={environmentContext}
-          logoutMutation={logoutMutation}
-        />
+        {!notice && (
+          <TopBar
+            session={session}
+            isSystemAdmin={isSystemAdmin}
+            environmentContext={environmentContext}
+          />
+        )}
         <div className="flex min-h-[calc(100dvh-2.75rem)] flex-1 items-stretch">
           <main className="min-w-0 flex-1">
             {logoutMutation.isError && !verificationBlocked ? (
@@ -113,17 +104,24 @@ function AppShell() {
                 Sign out could not be completed. Try again.
               </p>
             ) : null}
-            <Outlet />
+            <OneTimeSecretGuardContext.Provider
+              value={{ phase, notice, setPhase }}
+            >
+              <SelectedEnvironmentContext
+                value={environmentContext.selectedEnvironmentId}
+              >
+                <Outlet />
+              </SelectedEnvironmentContext>
+            </OneTimeSecretGuardContext.Provider>
           </main>
         </div>
       </div>
       {verificationBlocked ? (
         <SessionVerificationDialog
           pending={sessionQuery.isFetching}
-          logoutMutation={logoutMutation}
           onRetry={() => void sessionQuery.refetch()}
         />
       ) : null}
-    </>
+    </LogoutContext>
   )
 }

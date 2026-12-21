@@ -82,7 +82,7 @@ func newIdentityHTTPFixture(t *testing.T) *identityHTTPFixture {
 		}
 		t.Cleanup(func() { _ = pool.DeleteUser(ctx, user.ID) })
 	}
-	nativeSessions := make(map[string]string)
+	nativeSessions := make(map[string]session.AuthoritySession)
 	createSession := func(userID uuid.UUID, csrfByte byte) string {
 		t.Helper()
 		id, proof := uuid.NewString(), uuid.NewString()
@@ -93,12 +93,13 @@ func newIdentityHTTPFixture(t *testing.T) *identityHTTPFixture {
 		}); err != nil {
 			t.Fatalf("CreateSession(%s) error = %v", userID, err)
 		}
-		nativeSessions[proof] = id
+		nativeSessions[proof] = session.AuthoritySession{ID: id, AccountID: userID.String(), Provider: "local",
+			IdleExpiresAt: time.Now().Add(time.Hour), AbsoluteExpiresAt: time.Now().Add(2 * time.Hour)}
 		return proof
 	}
 	adminSessionProof := createSession(adminID, 'c')
 	memberSessionProof := createSession(memberID, 'd')
-	sessions, err := session.NewService(pool, directory, securityTestOIDC{sessions: nativeSessions}, session.Config{AdmissionLocker: pool,
+	sessions, err := session.NewService(pool, directory, &securityTestBrowser{native: nativeSessions}, session.Config{AdmissionLocker: pool,
 		LoginStateTimeout: 5 * time.Minute, CookieName: session.BrowserCookieName(identityHTTPOrigin),
 	})
 	if err != nil {

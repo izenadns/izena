@@ -102,17 +102,17 @@ export function TableHead({
   ...props
 }: Omit<ComponentProps<'th'>, 'className' | 'style'> & {
   align?: 'left' | 'right'
-  column?: 'default' | 'owner' | 'type' | 'ttl' | 'content' | 'actions'
+  column?: 'default' | 'name' | 'short' | 'numeric' | 'value' | 'actions'
 }) {
   return (
     <th
       className={cn(
         'text-text-muted first:pl-page-gutter last:pr-page-gutter h-9 px-3 text-left align-middle font-sans text-[10px] font-semibold tracking-[0.12em] uppercase [&:has([role=checkbox])]:pr-0',
         align === 'right' && 'text-right',
-        column === 'owner' && 'w-[26%] min-w-[128px]',
-        column === 'type' && 'w-[92px]',
-        column === 'ttl' && 'w-[70px]',
-        column === 'content' && 'min-w-[160px]',
+        column === 'name' && 'w-[26%] min-w-[128px]',
+        column === 'short' && 'w-[92px]',
+        column === 'numeric' && 'w-[70px]',
+        column === 'value' && 'min-w-[160px]',
         column === 'actions' && 'w-px whitespace-nowrap',
       )}
       {...props}

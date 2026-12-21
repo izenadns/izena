@@ -10,7 +10,7 @@ import { queryKeys } from '@/lib/query/query-keys'
 import {
   QueryClient,
   QueryClientProvider,
-  useQuery,
+  useQueries,
 } from '@tanstack/react-query'
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
 import type { ReactNode } from 'react'
@@ -57,8 +57,14 @@ describe('writes refresh audit choices', () => {
   })
 })
 
-it('grant changes refresh mounted server and zone permissions before settling', async () => {
+it('grant changes refresh mounted permissions before settling', async () => {
   const { client, wrapper } = setup()
+  const keys = [
+    queryKeys.environments.detail('alpha'),
+    queryKeys.environments.grants('alpha'),
+    queryKeys.servers.detail('alpha', 'server'),
+    queryKeys.zones.detail('alpha', 'server', 'example.'),
+  ]
   let role = 'owner'
   const change = async () => {
     role = 'viewer'
@@ -67,24 +73,20 @@ it('grant changes refresh mounted server and zone permissions before settling', 
   vi.spyOn(transport, 'apiFetch').mockImplementation(change)
   const { result } = renderHook(
     () => ({
-      server: useQuery({
-        queryKey: queryKeys.servers.detail('alpha', 'server'),
-        queryFn: async () => ({ role }),
-        initialData: { role: 'owner' },
-        staleTime: Infinity,
-      }),
-      zone: useQuery({
-        queryKey: queryKeys.zones.detail('alpha', 'server', 'example.'),
-        queryFn: async () => ({ role }),
-        initialData: { role: 'owner' },
-        staleTime: Infinity,
+      permissions: useQueries({
+        queries: keys.map((queryKey) => ({
+          queryKey,
+          queryFn: async () => ({ role }),
+          initialData: { role: 'owner' },
+          staleTime: Infinity,
+        })),
       }),
       grant: useCreateEnvironmentGrant(),
     }),
     { wrapper },
   )
-  expect(result.current.server.data.role).toBe('owner')
-  expect(result.current.zone.data.role).toBe('owner')
+  for (const query of result.current.permissions)
+    expect(query.data).toEqual({ role: 'owner' })
   await act(async () => {
     await result.current.grant.mutateAsync({
       environmentId: 'alpha',
@@ -96,39 +98,27 @@ it('grant changes refresh mounted server and zone permissions before settling', 
       },
     })
   })
-  expect(
-    client.getQueryData(queryKeys.servers.detail('alpha', 'server')),
-  ).toEqual({
-    role: 'viewer',
-  })
-  expect(
-    client.getQueryData(queryKeys.zones.detail('alpha', 'server', 'example.')),
-  ).toEqual({
-    role: 'viewer',
-  })
+  for (const key of keys)
+    expect(client.getQueryData(key)).toEqual({ role: 'viewer' })
   await waitFor(() => {
-    expect(result.current.server.data.role).toBe('viewer')
-    expect(result.current.zone.data.role).toBe('viewer')
+    for (const query of result.current.permissions)
+      expect(query.data).toEqual({ role: 'viewer' })
   })
   client.clear()
 })
 
-function catalogs() {
-  const client = new QueryClient()
-  const keys = {
-    alpha: [...queryKeys.audit.all('alpha'), 'filter-choices', 'actor'],
-    server: [...queryKeys.audit.serverAll('alpha', 'server'), { limit: 5 }],
-    beta: [...queryKeys.audit.all('beta'), 'trail', {}],
-    directory: queryKeys.servers.catalog('alpha'),
-  }
-  for (const key of Object.values(keys)) client.setQueryData(key, [])
-  return { client, keys }
-}
-
 it('global user changes invalidate inactive historical choices in every audit scope', async () => {
-  const { client, keys } = catalogs()
+  const client = new QueryClient()
+  const keys = [
+    [...queryKeys.audit.all('alpha'), 'filter-choices', 'actor'],
+    queryKeys.audit.environment('alpha', { limit: 5 }),
+    [...queryKeys.audit.all('beta'), 'trail', {}],
+    queryKeys.environments.catalog,
+    [...queryKeys.audit.serverAll('alpha', 'server'), { limit: 5 }],
+    queryKeys.servers.catalog('alpha'),
+  ]
+  for (const key of keys) client.setQueryData(key, [])
   await invalidateAuthorizationQueries(client)
-  for (const name of ['alpha', 'server', 'beta'] as const)
-    expect(client.getQueryState(keys[name])?.isInvalidated).toBe(true)
-  expect(client.getQueryState(keys.directory)?.isInvalidated).toBe(true)
+  for (const key of keys)
+    expect(client.getQueryState(key)?.isInvalidated).toBe(true)
 })

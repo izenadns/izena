@@ -36,7 +36,7 @@ export function ZoneIndex({
   kinds: ReturnType<typeof availableZoneKinds>
   servers: Server[]
   zoneSearch: string
-  setZoneSearch: (value: string) => void
+  setZoneSearch: (value: string) => Promise<void>
   serverFilter: string
   setServerFilter: (value: string) => void
   kindFilter: string

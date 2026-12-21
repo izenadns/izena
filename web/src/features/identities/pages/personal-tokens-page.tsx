@@ -1,3 +1,4 @@
+import { formatDateTime } from '@/lib/format/date'
 import { MutationErrorAlert } from '@/components/feedback/mutation-error-alert'
 import { ConfirmDialog } from '@/components/feedback/confirm-dialog'
 import { DataPageShell } from '@/components/layout/data-page-shell'
@@ -5,6 +6,7 @@ import { PageViewport } from '@/components/layout/page-viewport'
 import {
   canChangeToken,
   TokenStatusMark,
+  tokenStatusMarks,
 } from '@/features/identities/components/token-status-mark'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -13,7 +15,10 @@ import {
   type DataTableColumnMeta,
 } from '@/components/collections/data-table'
 import { TableActions } from '@/components/ui/table'
+import { useOneTimeSecretGuard } from '@/contexts/one-time-secret-guard/use-one-time-secret-guard'
 import { useAuthSession } from '@/features/auth/queries'
+import { useReadDenied } from '@/hooks/use-read-denied'
+import { environmentChoices } from '@/features/environments/context'
 import { environmentCatalogQueryOptions } from '@/features/environments/queries'
 import { type PersonalToken } from '@/features/identities/api'
 import { TokenGrantsSheet } from '@/features/identities/components/token-grants-sheet'
@@ -24,10 +29,9 @@ import {
   useSetPersonalTokenStatus,
 } from '@/features/identities/queries'
 import type { TokenSearch } from '@/features/identities/token-search'
-import { serverQueryOptions } from '@/features/servers/queries'
-import { zoneMetadataQueryOptions } from '@/features/zones/queries'
 import { tablePagination } from '@/lib/routing/table-search'
-import { useQueries, useQuery } from '@tanstack/react-query'
+import { useTokenDNSNames } from '../hooks/use-token-dns-names'
+import { useQuery } from '@tanstack/react-query'
 import {
   createColumnHelper,
   createPaginatedRowModel,
@@ -44,6 +48,14 @@ const tokenTableFeatures = tableFeatures({
   columnMeta: metaHelper<DataTableColumnMeta>(),
   paginatedRowModel: createPaginatedRowModel(),
 })
+
+const tokenStateOptions = [
+  { value: 'all', label: 'Any state' },
+  ...Object.entries(tokenStatusMarks).map(([value, { label }]) => ({
+    value,
+    label,
+  })),
+]
 
 const tokenColumn = createColumnHelper<
   typeof tokenTableFeatures,
@@ -93,11 +105,16 @@ export function PersonalTokensPage({
   onSearchChange,
 }: {
   search: TokenSearch
-  onSearchChange: (patch: Partial<TokenSearch>) => void
+  onSearchChange: (patch: Partial<TokenSearch>) => Promise<void>
 }) {
   const session = useAuthSession()
-  const userId = session.data?.user_id ?? ''
-  const environments = useQuery(environmentCatalogQueryOptions())
+  const { notice } = useOneTimeSecretGuard()
+  const userId = notice ? '' : (session.data?.user_id ?? '')
+  const environments = useQuery({
+    ...environmentCatalogQueryOptions(),
+    select: environmentChoices,
+    enabled: Boolean(userId),
+  })
   const tokens = usePersonalTokens(userId)
   const search = view.q
   const searchTerm = search.trim().toLowerCase()
@@ -127,97 +144,47 @@ export function PersonalTokensPage({
         ),
       )
   }, [environments.data, pageIndex, pageSize, searchTerm, tokensByState])
-  const tokenZoneRefs = useMemo(
-    () => [
-      ...new Map(
-        grantsForNameReads
-          .filter((grant) => grant.server_id && grant.zone_id)
-          .map((grant) => [
-            `${grant.environment_id}:${grant.server_id}:${grant.zone_id}`,
-            {
-              environmentId: grant.environment_id,
-              serverId: grant.server_id!,
-              zoneId: grant.zone_id!,
-            },
-          ]),
-      ).values(),
-    ],
-    [grantsForNameReads],
-  )
-  const tokenZoneQueries = useQueries({
-    queries: tokenZoneRefs.map(({ environmentId, serverId, zoneId }) =>
-      zoneMetadataQueryOptions(environmentId, serverId, zoneId),
-    ),
-    combine: (results) => ({
-      data: results.map((query) => query.data),
-      isPending: results.some((query) => query.isPending),
-    }),
-  })
-  const tokenServerRefs = useMemo(
-    () => [
-      ...new Map(
-        grantsForNameReads
-          .filter((grant) => grant.server_id)
-          .map((grant) => [
-            `${grant.environment_id}:${grant.server_id}`,
-            { environmentId: grant.environment_id, serverId: grant.server_id! },
-          ]),
-      ).values(),
-    ],
-    [grantsForNameReads],
-  )
-  const tokenServerQueries = useQueries({
-    queries: tokenServerRefs.map(({ environmentId, serverId }) =>
-      serverQueryOptions(environmentId, serverId),
-    ),
-    combine: (results) => ({
-      data: results.map((query) => query.data),
-      isPending: results.some((query) => query.isPending),
-    }),
-  })
-  const serverNames = useMemo(
-    () =>
-      new Map(
-        tokenServerRefs.flatMap(({ environmentId, serverId }, index) => {
-          const server = tokenServerQueries.data[index]
-          return server
-            ? [[`${environmentId}:${serverId}`, server.name] as const]
-            : []
-        }),
-      ),
-    [tokenServerRefs, tokenServerQueries.data],
-  )
-  const zoneNames = useMemo(
-    () =>
-      new Map(
-        tokenZoneRefs.flatMap(({ environmentId, serverId, zoneId }, index) => {
-          const zone = tokenZoneQueries.data[index]
-          return zone
-            ? [[`${environmentId}:${serverId}:${zoneId}`, zone.name] as const]
-            : []
-        }),
-      ),
-    [tokenZoneRefs, tokenZoneQueries.data],
-  )
+  const {
+    serverNames,
+    zoneNames,
+    isPending: namesPending,
+  } = useTokenDNSNames(grantsForNameReads)
   const searchPending =
     Boolean(searchTerm) &&
     ((environments.isPending &&
       tokensByState.some((token) => token.grants.length > 0)) ||
-      tokenServerQueries.isPending ||
-      tokenZoneQueries.isPending)
+      namesPending)
   const resultsPending = tokens.isPending || (tokens.isSuccess && searchPending)
-  const filteredTokens = tokensByState.filter((token) => {
-    if (!searchTerm) return true
-    return `${token.name} ${personalTokenGrantSummary(token, environments.data?.items ?? [], serverNames, zoneNames)} ${token.status}`
-      .toLowerCase()
-      .includes(searchTerm)
-  })
+  const filteredTokens = tokensByState.filter(
+    (token) =>
+      !searchTerm ||
+      token.name.toLowerCase().includes(searchTerm) ||
+      token.status.includes(searchTerm) ||
+      tokenStatusMarks[token.status].label.toLowerCase().includes(searchTerm) ||
+      personalTokenGrantSummary(
+        token,
+        environments.data?.items ?? [],
+        serverNames,
+        zoneNames,
+      )
+        .toLowerCase()
+        .includes(searchTerm),
+  )
   const setStatus = useSetPersonalTokenStatus(userId)
   const { mutate: changeTokenStatus } = setStatus
   const deleteToken = useDeletePersonalToken(userId)
   const pending = setStatus.isPending || deleteToken.isPending
+  const changesDisabled =
+    pending || !tokens.isSuccess || tokens.fetchStatus !== 'idle'
   const [issueOpen, setIssueOpen] = useState(false)
-  const [editToken, setEditToken] = useState<PersonalToken | null>(null)
+  const [editTokenId, setEditTokenId] = useState<string | null>(null)
+  const denied = useReadDenied(tokens)
+  const editToken =
+    editTokenId && !denied
+      ? tokens.data?.find(
+          (token) => token.id === editTokenId && canChangeToken(token.status),
+        )
+      : undefined
   const [deleteTarget, setDeleteTarget] = useState<{
     id: string
     name: string
@@ -230,7 +197,11 @@ export function PersonalTokensPage({
           cell: ({ row }) => {
             const token = row.original
 
-            return <span className="font-semibold">{token.name}</span>
+            return (
+              <span className="block min-w-28 font-semibold [overflow-wrap:anywhere]">
+                {token.name}
+              </span>
+            )
           },
         }),
         tokenColumn.display({
@@ -281,6 +252,15 @@ export function PersonalTokensPage({
           },
           meta: { cell: { variant: 'muted' } },
         }),
+        tokenColumn.accessor('created_at', {
+          header: 'Created',
+          cell: ({ row }) => (
+            <time dateTime={row.original.created_at}>
+              {formatDateTime(row.original.created_at)}
+            </time>
+          ),
+          meta: { cell: { variant: 'muted' } },
+        }),
         tokenColumn.accessor('status', {
           header: 'State',
           cell: ({ row }) => <TokenStatusMark status={row.original.status} />,
@@ -298,15 +278,15 @@ export function PersonalTokensPage({
                     <Button
                       size="compact"
                       variant="outline"
-                      disabled={pending}
-                      onClick={() => setEditToken(token)}
+                      disabled={changesDisabled}
+                      onClick={() => setEditTokenId(token.id)}
                     >
                       Edit
                     </Button>
                     <Button
                       size="compact"
                       variant="outline"
-                      disabled={pending}
+                      disabled={changesDisabled}
                       onClick={() =>
                         changeTokenStatus({
                           tokenId: token.id,
@@ -321,7 +301,7 @@ export function PersonalTokensPage({
                 <Button
                   size="compact"
                   variant="destructive"
-                  disabled={pending}
+                  disabled={changesDisabled}
                   onClick={() =>
                     setDeleteTarget({ id: token.id, name: token.name })
                   }
@@ -341,7 +321,7 @@ export function PersonalTokensPage({
       environments.data?.items,
       serverNames,
       zoneNames,
-      pending,
+      changesDisabled,
       changeTokenStatus,
     ],
   )
@@ -353,7 +333,7 @@ export function PersonalTokensPage({
     state: { pagination },
     onPaginationChange: (updater) => {
       const next = functionalUpdate(updater, pagination)
-      onSearchChange({ page: next.pageIndex + 1, pageSize: next.pageSize })
+      void onSearchChange({ page: next.pageIndex + 1, pageSize: next.pageSize })
     },
     autoResetPageIndex: false,
   })
@@ -363,7 +343,7 @@ export function PersonalTokensPage({
   )
   useEffect(() => {
     if (tokens.isSuccess && !searchPending && currentPageIndex !== pageIndex)
-      onSearchChange({ page: currentPageIndex + 1 })
+      void onSearchChange({ page: currentPageIndex + 1 })
   }, [
     tokens.isSuccess,
     searchPending,
@@ -372,20 +352,26 @@ export function PersonalTokensPage({
     onSearchChange,
   ])
 
+  // Keep the issuing sheet mounted until the original document releases it.
+  const issuer = (
+    <PersonalTokenIssueSheet
+      userId={userId}
+      tokens={tokens}
+      environments={environments}
+      open={issueOpen}
+      onClose={() => setIssueOpen(false)}
+      mutationPending={pending}
+    />
+  )
+  if (notice) return <PageViewport>{issuer}</PageViewport>
+
   return (
     <PageViewport>
-      {/* Keep mounted to retain canceled drafts and pending-operation blocking. */}
-      <PersonalTokenIssueSheet
-        userId={userId}
-        open={issueOpen}
-        onClose={() => setIssueOpen(false)}
-        mutationPending={pending}
-      />
-
+      {issuer}
       <DataPageShell
         title="Personal tokens"
         actions={
-          <Button onClick={() => setIssueOpen(true)} disabled={pending}>
+          <Button onClick={() => setIssueOpen(true)} disabled={changesDisabled}>
             Issue personal token
           </Button>
         }
@@ -395,7 +381,7 @@ export function PersonalTokensPage({
               failed={setStatus.isError}
               error={setStatus.error}
               title="Token update failed"
-              fallback="The token could not be updated. Refresh the list and try again."
+              fallback="The token could not be updated. Check its status before retrying."
             />
           ) : null
         }
@@ -405,10 +391,8 @@ export function PersonalTokensPage({
             label: 'Search tokens',
             type: 'text',
             value: search,
-            placeholder: 'Token name or permission…',
-            onValueChange: (value) => {
-              onSearchChange({ q: value, page: 1 })
-            },
+            placeholder: 'Token name, state or permission…',
+            onValueChange: (value) => onSearchChange({ q: value, page: 1 }),
             span: 'two',
           },
           {
@@ -416,15 +400,12 @@ export function PersonalTokensPage({
             label: 'State',
             type: 'select',
             value: stateFilter,
-            options: [
-              { value: 'all', label: 'Any state' },
-              { value: 'active', label: 'Active' },
-              { value: 'disabled', label: 'Disabled' },
-              { value: 'provisioning', label: 'Pending setup' },
-              { value: 'revoking', label: 'Revoking' },
-            ],
+            options: tokenStateOptions,
             onValueChange: (value) => {
-              onSearchChange({ state: value as typeof stateFilter, page: 1 })
+              void onSearchChange({
+                state: value as typeof stateFilter,
+                page: 1,
+              })
             },
           },
         ]}
@@ -432,18 +413,20 @@ export function PersonalTokensPage({
           pageSize,
           pageSizeId: 'personal-tokens-page-size',
           onPageSizeChange: (value) => {
-            onSearchChange({ pageSize: value, page: 1 })
+            void onSearchChange({ pageSize: value, page: 1 })
           },
           clearFiltersDisabled:
             !search && stateFilter === 'all' && currentPageIndex === 0,
           onClearFilters: () => {
-            onSearchChange({ q: '', state: 'all', page: 1 })
+            void onSearchChange({ q: '', state: 'all', page: 1 })
           },
-          summary: resultsPending
-            ? 'Loading tokens…'
-            : filteredTokens.length === 0
-              ? 'No tokens'
-              : `Showing ${currentPageIndex * pageSize + 1}–${Math.min((currentPageIndex + 1) * pageSize, filteredTokens.length)} of ${filteredTokens.length}`,
+          summary: tokens.isError
+            ? null
+            : resultsPending
+              ? 'Loading tokens…'
+              : filteredTokens.length === 0
+                ? 'No tokens'
+                : `Showing ${currentPageIndex * pageSize + 1}–${Math.min((currentPageIndex + 1) * pageSize, filteredTokens.length)} of ${filteredTokens.length}`,
           pending: resultsPending,
           canPrevious: table.getCanPreviousPage(),
           canNext: table.getCanNextPage(),
@@ -466,7 +449,7 @@ export function PersonalTokensPage({
           <div className="page-message">
             {tokens.data?.length
               ? 'No tokens match the current filters.'
-              : 'No personal token issued.'}
+              : 'No personal tokens issued.'}
           </div>
         ) : (
           <DataTable table={table} scrollParent sticky />
@@ -476,20 +459,22 @@ export function PersonalTokensPage({
         <TokenGrantsSheet
           key={editToken.id}
           token={editToken}
+          tokens={tokens}
           userId={userId}
           environments={environments.data?.items ?? []}
-          onClose={() => setEditToken(null)}
+          onClose={() => setEditTokenId(null)}
         />
       ) : null}
       <ConfirmDialog
-        open={deleteTarget !== null}
+        open={tokens.isSuccess && deleteTarget !== null}
+        confirmDisabled={changesDisabled}
         title={`Delete ${deleteTarget?.name ?? 'personal token'}?`}
         content="This permanently removes the token and its client credentials."
         confirmLabel="Delete token"
         pending={deleteToken.isPending}
         error={
           deleteToken.isError
-            ? 'Deletion could not be confirmed. Try again; the token remains visible.'
+            ? 'Deletion could not be confirmed. Check the token status before retrying.'
             : undefined
         }
         onOpenChange={(open) => {
@@ -499,7 +484,7 @@ export function PersonalTokensPage({
           }
         }}
         onConfirm={async () => {
-          if (!deleteTarget) return
+          if (changesDisabled || !deleteTarget) return
           await deleteToken.mutateAsync({ tokenId: deleteTarget.id })
           setDeleteTarget(null)
           deleteToken.reset()

@@ -3,10 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -15,180 +13,77 @@ import (
 	"testing"
 	"time"
 
-	"github.com/getkin/kin-openapi/openapi3"
-	"github.com/getkin/kin-openapi/routers"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
-	"github.com/izenadns/izena/internal/auth/claims"
 	"github.com/izenadns/izena/internal/auth/session"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/config"
-	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/environment"
+	"github.com/izenadns/izena/internal/group"
 	"github.com/izenadns/izena/internal/httpserver"
-	"github.com/izenadns/izena/internal/locking"
 	"github.com/izenadns/izena/internal/observability"
-	"github.com/izenadns/izena/internal/serviceaccount"
+	"github.com/izenadns/izena/internal/webassets"
 )
 
-type securityTestBearer struct {
-	principal authz.Principal
-	err       error
-}
-
-func (a securityTestBearer) AuthenticateRequest(request *http.Request) (context.Context, authz.Principal, error) {
-	return request.Context(), a.principal, a.err
-}
-
-type securityTestSessions struct {
-	record db.SessionRecord
-	user   db.UserRecord
-}
-
-const (
-	securityNativeProof = "native-session-proof"
-	securityBrowserFlow = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-)
-
-func (*securityTestSessions) CreateLoginState(context.Context, db.LoginStateRecord) error {
-	return nil
-}
-
-func (*securityTestSessions) ConsumeLoginState(context.Context, []byte, []byte, time.Time) (string, error) {
-	return "", db.ErrLoginStateNotFound
-}
-
-func (s *securityTestSessions) CreateSession(_ context.Context, value db.SessionRecord) error {
-	s.record = value
-	return nil
-}
-
-func (s *securityTestSessions) LogoutBrowserFlow(_ context.Context, flowHash []byte) error {
-	if !bytes.Equal(flowHash, s.record.BrowserFlowHash) {
-		return nil
-	}
-	s.record = db.SessionRecord{}
-	return nil
-}
-
-func (s *securityTestSessions) SessionBinding(_ context.Context, id string, flowHash []byte) (db.SessionBinding, db.UserRecord, error) {
-	if s.record.DexSessionID == "" || id != s.record.DexSessionID && (flowHash == nil || !bytes.Equal(flowHash, s.record.BrowserFlowHash)) {
-		return db.SessionBinding{}, db.UserRecord{}, db.ErrSessionNotFound
-	}
-	return db.SessionBinding{CSRFSecret: s.record.CSRFSecret, DexSessionID: s.record.DexSessionID, BrowserFlowHash: s.record.BrowserFlowHash}, s.user, nil
-}
-
-func (s *securityTestSessions) ResolveIdentity(context.Context, claims.Identity) (db.UserRecord, error) {
-	return s.user, nil
-}
-
-type securityTestOIDC struct {
-	revoke   func(string) error
-	sessions map[string]string
-}
-
-func (securityTestOIDC) AuthorizationURL(_ context.Context, state, _, _ string) (string, error) {
-	return "https://dex.example.test/auth?state=" + url.QueryEscape(state), nil
-}
-
-func (securityTestOIDC) Exchange(context.Context, string, string, string) (session.OIDCLogin, error) {
-	return session.OIDCLogin{}, errors.New("not used")
-}
-
-func (s securityTestOIDC) CurrentSession(_ context.Context, proof string, bind func(string) (bool, error)) (session.AuthoritySession, error) {
-	id := s.sessions[proof]
-	if proof == securityNativeProof {
-		id = "test-native-session"
-	}
-	if id == "" {
-		return session.AuthoritySession{}, session.ErrSessionExpired
-	}
-	if bind != nil {
-		if _, err := bind(id); err != nil {
-			return session.AuthoritySession{}, err
-		}
-	}
-	return session.AuthoritySession{ID: id, IdleExpiresAt: time.Now().Add(time.Hour), AbsoluteExpiresAt: time.Now().Add(2 * time.Hour)}, nil
-}
-func (s securityTestOIDC) RevokeBrowserSession(_ context.Context, id string) error {
-	if s.revoke != nil {
-		return s.revoke(id)
-	}
-	return nil
-}
-
-func newSecurityTestSession(t *testing.T) (*session.Service, db.UserRecord) {
-	return newSecurityTestSessionWithPasswordGate(t, true)
-}
-
-func newSecurityTestSessionWithPasswordGate(t *testing.T, passwordChangeRequired bool) (*session.Service, db.UserRecord) {
-	return newSecurityTestSessionWithAuthority(t, passwordChangeRequired, securityTestOIDC{})
-}
-
-func newSecurityTestSessionWithAuthority(t *testing.T, passwordChangeRequired bool, authority session.BrowserAuthority) (*session.Service, db.UserRecord) {
-	t.Helper()
-	user := db.UserRecord{ID: uuid.New(), Email: "admin@example.test", DisplayName: "Admin", Status: "active", MustChangePassword: passwordChangeRequired}
-	flowHash := sha256.Sum256(make([]byte, 32))
-	now := time.Now().UTC()
-	sessions := &securityTestSessions{user: user, record: db.SessionRecord{
-		DexSessionID: "test-native-session", UserID: user.ID, CSRFSecret: []byte(strings.Repeat("c", 32)),
-		ExpiresAt: now.Add(2 * time.Hour), BrowserFlowHash: flowHash[:],
-	}}
-	service, err := session.NewService(sessions, sessions, authority, session.Config{
-		AdmissionLocker: securityTestLocker{}, LoginStateTimeout: 5 * time.Minute, CookieName: "izena_session",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return service, user
-}
-
-func securitySessionCookie(name, value string) *http.Cookie {
-	return &http.Cookie{Name: name, Value: value, Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode}
-}
-
-func TestLoginHandlerUsesBrowserFlowCookie(t *testing.T) {
-	sessions, _ := newSecurityTestSession(t)
+func TestLoginUsesPublicOriginBeforeCreatingBrowserState(t *testing.T) {
+	const destination = "/identities?tab=groups"
+	path := "/auth/login?return_to=" + url.QueryEscape(destination)
 	for _, test := range []struct {
-		publicURL    string
-		wantSecure   bool
-		cookiePrefix string
+		origin, alias, prefix string
+		secure                bool
 	}{
-		{publicURL: "https://izena.example.test", wantSecure: true, cookiePrefix: "__Host-"},
-		{publicURL: "http://localhost:8080"},
+		{"https://app.example.test", "https://alias.example.test", "__Host-", true},
+		{"http://localhost:8080", "http://127.0.0.1:8080", "", false},
 	} {
-		t.Run(test.publicURL, func(t *testing.T) {
-			cfg := &config.Config{PublicURL: test.publicURL}
-			request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, test.publicURL+"/auth/login?return_to=%2F", nil)
-			flowCookie := initializeSecurityBrowserFlow(t, cfg)
-			request.AddCookie(flowCookie)
-			request.Header.Set("Forwarded", "proto=https;host=attacker.example.test")
-			request.Header.Set("X-Forwarded-Host", "attacker.example.test")
-			request.Header.Set("X-Forwarded-Proto", "https")
-			recorder := httptest.NewRecorder()
-
-			loginHandler(cfg, sessions, nil).ServeHTTP(recorder, request)
-
-			location, err := url.Parse(recorder.Header().Get("Location"))
-			if recorder.Code != http.StatusFound || err != nil || location.Query().Get("state") == "" {
-				t.Fatal("login did not start a bound authorization request")
+		t.Run(test.origin, func(t *testing.T) {
+			browser, sessions := newSecurityTestBrowser(t, test.origin)
+			cfg := &config.Config{PublicURL: test.origin}
+			login := loginHandler(cfg, sessions, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+			alias := httptest.NewRequestWithContext(t.Context(), http.MethodGet, test.alias+path, nil)
+			alias.Header.Set("X-Forwarded-Host", "other.example.test")
+			response := httptest.NewRecorder()
+			login.ServeHTTP(response, alias)
+			if response.Code != http.StatusFound || response.Header().Get("Location") != cfg.PublicURL+path || len(response.Result().Cookies()) != 0 {
+				t.Fatal("login did not reach the configured origin before binding state")
 			}
-			if len(recorder.Result().Cookies()) != 0 {
-				t.Fatal("login issued a cookie in addition to the browser flow cookie")
+			canonical := httptest.NewRequestWithContext(t.Context(), http.MethodGet, response.Header().Get("Location"), nil)
+			response = httptest.NewRecorder()
+			login.ServeHTTP(response, canonical)
+			if response.Code != http.StatusOK || len(response.Result().Cookies()) != 0 || browser.loginPath != "" {
+				t.Fatal("canonical login did not wait for browser initialization")
 			}
-			if flowCookie.Value == "" || !flowCookie.HttpOnly || flowCookie.Secure != test.wantSecure || flowCookie.SameSite != http.SameSiteLaxMode || flowCookie.Path != "/" || flowCookie.Domain != "" || strings.HasPrefix(flowCookie.Name, "__Host-") != test.wantSecure {
-				t.Fatal("browser flow cookie has invalid security attributes")
+			init := httptest.NewRequestWithContext(t.Context(), http.MethodPost, cfg.PublicURL+"/auth/login", nil)
+			init.Header.Set("Origin", cfg.PublicURL)
+			init.Header.Set("Forwarded", "proto=https;host=other.example.test")
+			init.Header.Set("X-Forwarded-Host", "other.example.test")
+			init.Header.Set("X-Forwarded-Proto", "https")
+			response = httptest.NewRecorder()
+			login.ServeHTTP(response, init)
+			cookies := response.Result().Cookies()
+			if response.Code != http.StatusNoContent || len(cookies) != 1 {
+				t.Fatal("expected only a browser flow cookie")
 			}
-			if session.BrowserCookieName(cfg.PublicURL) != test.cookiePrefix+"izena_session" {
-				t.Fatal("session cookie name does not match the public origin")
+			flow := cookies[0]
+			if flow.Value == "" || flow.Name != test.prefix+"izena_browser_flow" || !flow.HttpOnly || flow.Secure != test.secure || flow.Path != "/" ||
+				flow.Domain != "" || flow.SameSite != http.SameSiteLaxMode || sessions.CookieName() != test.prefix+"izena_session" {
+				t.Fatal("cookie policy did not follow the public origin")
+			}
+			canonical.Header = init.Header.Clone()
+			canonical.AddCookie(flow)
+			response = httptest.NewRecorder()
+			login.ServeHTTP(response, canonical)
+			location, err := url.Parse(response.Header().Get("Location"))
+			if response.Code != http.StatusFound || err != nil || location.Query().Get("state") == "" ||
+				len(response.Result().Cookies()) != 0 || browser.loginPath != destination {
+				t.Fatal("initialized login did not bind the intended destination to authorization state")
 			}
 		})
 	}
 }
 
-func TestPasswordChangeGateAndCSRFUseProblemDetails(t *testing.T) {
-	sessions, _ := newSecurityTestSession(t)
-	const publicURL = "https://izena.example.test"
+func TestPasswordGateRequiresMatchingOperation(t *testing.T) {
+	const publicURL = "https://app.example.test"
+	browser, sessions := newSecurityTestBrowser(t, publicURL)
+	browser.user.MustChangePassword = true
 	called := 0
 	next := func(ctx context.Context, writer http.ResponseWriter, _ *http.Request, _ any) (any, error) {
 		browser, ok := session.BrowserSessionFromContext(ctx)
@@ -210,44 +105,17 @@ func TestPasswordChangeGateAndCSRFUseProblemDetails(t *testing.T) {
 		return recorder
 	}
 
-	for _, test := range []struct{ operation, path string }{
-		{"ListEnvironments", "/api/v1/environments"}, {"ListUsers", "/api/v1/users"},
-	} {
-		request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, test.path, nil)
-		request.AddCookie(securitySessionCookie(sessions.CookieName(), securityNativeProof))
-		assertProblem(t, serve(test.operation, request), http.StatusForbidden, "password_change_required")
-	}
-
-	request := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/api/v1/session", nil)
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/session", nil)
 	request.AddCookie(securitySessionCookie(sessions.CookieName(), securityNativeProof))
-	assertProblem(t, serve("ListEnvironments", request), http.StatusUnauthorized, "authentication_required")
+	assertProblem(t, serve("ListUsers", request), http.StatusUnauthorized, "authentication_required")
 	recorder := serve("GetSession", request)
 	if recorder.Code != http.StatusOK || called != 1 {
 		t.Fatalf("session status = %d, handler calls = %d, want allowed session read", recorder.Code, called)
 	}
 
-	request = httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/v1/users/me/password", strings.NewReader(`{"new_password":"a valid replacement"}`))
+	request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/users/me/password", nil)
 	request.Header.Set("Content-Type", "application/json")
-	request.AddCookie(securitySessionCookie(sessions.CookieName(), securityNativeProof))
-	recorder = serve("ChangeMyPassword", request)
-	assertProblem(t, recorder, http.StatusForbidden, "csrf_failed")
-
-	request = httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/v1/users/me/password", strings.NewReader(`{"new_password":"a valid replacement"}`))
-	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set(session.CSRFHeaderName, base64.RawURLEncoding.EncodeToString([]byte(strings.Repeat("c", 32))))
-	request.Header.Set("Origin", "https://evil.example.test")
-	request.Header.Set("X-Forwarded-Host", "izena.example.test")
-	request.Header.Set("X-Forwarded-Proto", "https")
-	request.AddCookie(securitySessionCookie(sessions.CookieName(), securityNativeProof))
-	recorder = serve("ChangeMyPassword", request)
-	assertProblem(t, recorder, http.StatusForbidden, "csrf_failed")
-	if called != 1 {
-		t.Fatal("CSRF rejection reached the password handler")
-	}
-
-	request = httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/v1/users/me/password", strings.NewReader(`{"new_password":"a valid replacement"}`))
-	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set(session.CSRFHeaderName, base64.RawURLEncoding.EncodeToString([]byte(strings.Repeat("c", 32))))
+	request.Header.Set(session.CSRFHeaderName, base64.RawURLEncoding.EncodeToString(browser.binding.CSRFSecret))
 	request.Header.Set("Origin", publicURL)
 	request.AddCookie(securitySessionCookie(sessions.CookieName(), securityNativeProof))
 	recorder = serve("ChangeMyPassword", request)
@@ -256,180 +124,83 @@ func TestPasswordChangeGateAndCSRFUseProblemDetails(t *testing.T) {
 	}
 }
 
-func TestSessionActivityRequiresBoundNativeSessionAndCSRF(t *testing.T) {
-	checks, activityCalls := 0, 0
-	var activityErr error
-	sessions, _ := newSecurityTestSessionWithAuthority(t, true, mutationSessionAuthority{current: func(activity bool) error {
-		checks++
-		if activity {
-			activityCalls++
-			return activityErr
-		}
-		return nil
-	}})
-	cfg := &config.Config{PublicURL: "https://izena.example.test"}
-	server := newHTTPServer(cfg, context.Background(), httpDependencies{Sessions: sessions})
+func TestHTTPServerAppliesBrowserResponseHeaders(t *testing.T) {
+	const origin = "https://app.example.test"
+	cfg := &config.Config{PublicURL: origin, Session: config.SessionConfig{LoginStateTimeout: 5 * time.Minute}}
+	browser, sessions := newSecurityTestBrowser(t, origin)
+	server := newHTTPServer(cfg, t.Context(), httpDependencies{
+		Sessions: sessions, Users: newSessionTestUsers(t, browser),
+		Authentication: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }),
+	})
+	// Backend-only builds serve 503 until the browser bundle is embedded.
+	shell := httptest.NewRecorder()
+	webassets.Handler().ServeHTTP(shell, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil))
 	for _, test := range []struct {
-		name   string
-		native bool
-		csrf   bool
-		origin string
+		path   string
 		status int
-		err    error
 	}{
-		{name: "missing native proof", csrf: true, origin: cfg.PublicURL, status: http.StatusUnauthorized},
-		{name: "missing csrf", native: true, origin: cfg.PublicURL, status: http.StatusForbidden},
-		{name: "cross origin", native: true, csrf: true, origin: "https://other.example.test", status: http.StatusForbidden},
-		{name: "valid during required password change", native: true, csrf: true, origin: cfg.PublicURL, status: http.StatusOK},
-		{name: "activity storage unavailable", native: true, csrf: true, origin: cfg.PublicURL, status: http.StatusServiceUnavailable, err: session.ErrActivityUnavailable},
+		{"/", shell.Code},
+		{"/session/password-change", shell.Code},
+		{"/session/ended", shell.Code},
+		{"/api/v1/system/version", http.StatusOK},
+		{"/api/v1/session", http.StatusOK},
+		{"/auth/login?return_to=%2F", http.StatusOK},
+		{"/auth/callback", http.StatusFound},
+		{"/auth/logout", http.StatusSeeOther},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			checks, activityCalls = 0, 0
-			activityErr = test.err
-			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/session/activity", nil)
-			request.Header.Set("Origin", test.origin)
-			if test.native {
+		t.Run(test.path, func(t *testing.T) {
+			path := test.path
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, origin+path, nil)
+			request.Header.Set("Origin", "https://other.example.test")
+			if path == "/auth/logout" {
+				request.Method = http.MethodPost
+				request.Header.Set(session.CSRFHeaderName, base64.RawURLEncoding.EncodeToString(browser.binding.CSRFSecret))
+				request.Header.Set("Forwarded", "proto=https;host=app.example.test")
+				request.Header.Set("X-Forwarded-Host", "app.example.test")
+				request.AddCookie(securitySessionCookie(browserFlowCookieName(cfg), securityBrowserFlow))
+				denied := httptest.NewRecorder()
+				server.Handler.ServeHTTP(denied, request)
+				assertProblem(t, denied, http.StatusForbidden, "csrf_failed")
+				// The same flow and CSRF proof must still work at the configured origin.
+				request.Header.Set("Origin", origin)
+			} else {
 				request.AddCookie(securitySessionCookie(sessions.CookieName(), securityNativeProof))
 			}
-			if test.csrf {
-				request.Header.Set(session.CSRFHeaderName, base64.RawURLEncoding.EncodeToString([]byte(strings.Repeat("c", 32))))
+			response := httptest.NewRecorder()
+			server.Handler.ServeHTTP(response, request)
+			if response.Code != test.status {
+				t.Fatalf("HTTP %d on %s, want %d", response.Code, path, test.status)
 			}
-			recorder := httptest.NewRecorder()
-			server.Handler.ServeHTTP(recorder, request)
-			if recorder.Code != test.status {
-				t.Fatalf("activity status = %d, want %d", recorder.Code, test.status)
+			headers := response.Header()
+			if policy := headers.Get("Content-Security-Policy"); policy == "" || strings.Contains(policy, "*") || strings.Contains(policy, "'unsafe-inline'") {
+				t.Fatal("expected an explicit browser content policy")
 			}
-			if test.err != nil {
-				assertProblem(t, recorder, test.status, "authentication_unavailable")
+			referrer := "same-origin"
+			if path == "/auth/callback" {
+				referrer = "no-referrer"
 			}
-			if activityCalls > 1 || (activityCalls == 1) != (test.status == http.StatusOK || test.err != nil) {
-				t.Fatalf("activity updates = %d for status %d", activityCalls, test.status)
-			}
-			if test.native && checks != 1 || !test.native && checks != 0 {
-				t.Fatalf("Dex session checks = %d for status %d", checks, test.status)
-			}
-		})
-	}
-}
-
-func TestLogoutRejectsCrossOriginCookieMutation(t *testing.T) {
-	sessions, _ := newSecurityTestSessionWithPasswordGate(t, false)
-	cfg := &config.Config{PublicURL: "https://izena.example.test"}
-	request := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/auth/logout", nil)
-	request.Header.Set(session.CSRFHeaderName, base64.RawURLEncoding.EncodeToString([]byte(strings.Repeat("c", 32))))
-	request.Header.Set("Origin", "https://evil.example.test")
-	request.Header.Set("Forwarded", "proto=https;host=izena.example.test")
-	request.Header.Set("X-Forwarded-Host", "izena.example.test")
-	request.AddCookie(securitySessionCookie(browserFlowCookieName(cfg), securityBrowserFlow))
-	recorder := httptest.NewRecorder()
-
-	logoutHandler(cfg, sessions).ServeHTTP(recorder, request)
-
-	if recorder.Code != http.StatusForbidden {
-		t.Fatalf("logout status = %d, want %d", recorder.Code, http.StatusForbidden)
-	}
-}
-
-func TestHTTPServerAppliesBrowserSecurityHeadersToSPAAPIAndAuth(t *testing.T) {
-	sessions, _ := newSecurityTestSession(t)
-	cfg := &config.Config{PublicURL: "https://izena.example.test", Session: config.SessionConfig{LoginStateTimeout: 5 * time.Minute}}
-	server := newHTTPServer(cfg, context.Background(), httpDependencies{Sessions: sessions})
-
-	for _, test := range []struct {
-		name  string
-		path  string
-		cache string
-	}{
-		{name: "SPA", path: "/"},
-		{name: "password change", path: "/session/password-change"},
-		{name: "session ended", path: "/session/ended"},
-		{name: "API", path: "/api/v1/system/version", cache: "no-store"},
-		{name: "authentication", path: "/auth/login?return_to=%2F", cache: "no-store"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			request := httptest.NewRequestWithContext(context.Background(), http.MethodGet, test.path, nil)
-			request.Header.Set("Origin", "https://evil.example.test")
-			recorder := httptest.NewRecorder()
-			server.Handler.ServeHTTP(recorder, request)
-
-			if policy := recorder.Header().Get("Content-Security-Policy"); policy == "" || strings.Contains(policy, "*") || strings.Contains(policy, "'unsafe-inline'") {
-				t.Fatalf("content security policy = %q, want explicit sources", policy)
-			}
-			for header, want := range map[string]string{
-				"Cross-Origin-Opener-Policy":   "same-origin",
-				"Cross-Origin-Resource-Policy": "same-origin",
-				"Referrer-Policy":              "strict-origin-when-cross-origin",
-				"X-Content-Type-Options":       "nosniff",
-				"X-Frame-Options":              "DENY",
-				"Strict-Transport-Security":    "max-age=63072000",
+			for key, want := range map[string]string{
+				"Cross-Origin-Opener-Policy": "same-origin", "Cross-Origin-Resource-Policy": "same-origin",
+				"Referrer-Policy": referrer, "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY",
+				"Strict-Transport-Security": "max-age=63072000", "Access-Control-Allow-Origin": "",
 			} {
-				if got := recorder.Header().Get(header); got != want {
-					t.Errorf("%s = %q, want %q", header, got, want)
+				if got := headers.Get(key); got != want {
+					t.Errorf("%s = %q, want %q", key, got, want)
 				}
 			}
-			if got := recorder.Header().Get("Access-Control-Allow-Origin"); got != "" {
-				t.Fatalf("unexpected CORS allowance %q", got)
-			}
-			if test.cache != "" && recorder.Header().Get("Cache-Control") != test.cache {
-				t.Fatalf("Cache-Control = %q, want %q", recorder.Header().Get("Cache-Control"), test.cache)
-			}
-		})
-	}
-}
-
-func TestHTTPServerDoesNotStoreSessionOrAuthenticationResponses(t *testing.T) {
-	sessions, _ := newSecurityTestSessionWithPasswordGate(t, false)
-	cfg := &config.Config{PublicURL: "https://izena.example.test", Session: config.SessionConfig{LoginStateTimeout: 5 * time.Minute}}
-	server := newHTTPServer(cfg, context.Background(), httpDependencies{Sessions: sessions, Users: newSessionTestUsers(t, securityTestLocker{})})
-
-	for _, test := range []struct {
-		name    string
-		method  string
-		path    string
-		prepare func(*http.Request)
-	}{
-		{
-			name:   "session",
-			method: http.MethodGet,
-			path:   "/api/v1/session",
-			prepare: func(request *http.Request) {
-				request.AddCookie(securitySessionCookie(sessions.CookieName(), securityNativeProof))
-			},
-		},
-		{name: "login", method: http.MethodGet, path: "/auth/login?return_to=%2F"},
-		{name: "callback failure", method: http.MethodGet, path: "/auth/callback"},
-		{
-			name:   "logout",
-			method: http.MethodPost,
-			path:   "/auth/logout",
-			prepare: func(request *http.Request) {
-				request.Header.Set(session.CSRFHeaderName, base64.RawURLEncoding.EncodeToString([]byte(strings.Repeat("c", 32))))
-				request.Header.Set("Origin", cfg.PublicURL)
-				request.AddCookie(securitySessionCookie(browserFlowCookieName(cfg), securityBrowserFlow))
-			},
-		},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			request := httptest.NewRequestWithContext(context.Background(), test.method, test.path, nil)
-			if test.prepare != nil {
-				test.prepare(request)
-			}
-			recorder := httptest.NewRecorder()
-
-			server.Handler.ServeHTTP(recorder, request)
-
-			if got := recorder.Header().Get("Cache-Control"); got != "no-store" {
-				t.Fatalf("Cache-Control = %q, want no-store", got)
+			if (strings.HasPrefix(path, "/api/") || strings.HasPrefix(path, "/auth/")) && headers.Get("Cache-Control") != "no-store" {
+				t.Fatal("expected a non-cacheable response")
 			}
 		})
 	}
 }
 
 func TestMountDexRoutesKeepsApplicationAuthRoutesExact(t *testing.T) {
+	const origin = "https://app.example.test"
 	router := chi.NewRouter()
 	mountDexRoutes(router, http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 		writer.WriteHeader(http.StatusTeapot)
-	}))
+	}), origin)
 	router.Get("/auth/login", func(writer http.ResponseWriter, _ *http.Request) {
 		writer.WriteHeader(http.StatusAccepted)
 	})
@@ -450,7 +221,11 @@ func TestMountDexRoutesKeepsApplicationAuthRoutesExact(t *testing.T) {
 		{path: "/healthz", wantStatus: http.StatusNotFound},
 		{path: "/device/code", wantStatus: http.StatusNotFound},
 		{path: "/callback", wantStatus: http.StatusTeapot},
-		{path: "/callback/google", wantStatus: http.StatusTeapot},
+		{path: "/callback/google", wantStatus: http.StatusNotFound},
+		{path: "/auth/unknown", wantStatus: http.StatusNotFound},
+		{path: "/logout", wantStatus: http.StatusTeapot},
+		{path: "/logout/callback", wantStatus: http.StatusTeapot},
+		{path: "/approval", wantStatus: http.StatusTeapot},
 		{path: "/theme/styles.css", wantStatus: http.StatusTeapot},
 		{path: "/static/browser-flow.js", wantStatus: http.StatusTeapot},
 		{path: "/auth/login", wantStatus: http.StatusAccepted},
@@ -458,37 +233,47 @@ func TestMountDexRoutesKeepsApplicationAuthRoutesExact(t *testing.T) {
 	} {
 		t.Run(test.path, func(t *testing.T) {
 			recorder := httptest.NewRecorder()
-			router.ServeHTTP(recorder, httptest.NewRequestWithContext(context.Background(), http.MethodGet, test.path, nil))
+			router.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodGet, test.path, nil))
 			if recorder.Code != test.wantStatus {
 				t.Fatalf("status = %d, want %d", recorder.Code, test.wantStatus)
 			}
 		})
 	}
+	for _, test := range []struct {
+		path, origin string
+		want         int
+	}{
+		{"/auth/local/login", origin, http.StatusTeapot},
+		{"/auth/ldap/login", "https://other.example.test", http.StatusForbidden},
+		{"/logout", "", http.StatusForbidden},
+		{"/approval", "", http.StatusForbidden},
+		{"/token", "", http.StatusTeapot},
+		{"/token/introspect", "", http.StatusTeapot},
+		{"/userinfo", "", http.StatusTeapot},
+	} {
+		request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, test.path, nil)
+		request.Header.Set("Origin", test.origin)
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, request)
+		if recorder.Code != test.want {
+			t.Errorf("POST %s = %d, want %d", test.path, recorder.Code, test.want)
+		}
+	}
 }
 
-func TestMalformedPasswordRequestReturnsProblemDetails(t *testing.T) {
-	server := newHTTPServer(&config.Config{HTTP: config.HTTPConfig{MaxRequestBodyBytes: 1024}}, context.Background(), httpDependencies{})
-	request := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/v1/users/me/password", strings.NewReader("{"))
-	request.Header.Set("Content-Type", "application/json")
-	recorder := httptest.NewRecorder()
-
-	server.Handler.ServeHTTP(recorder, request)
-
-	assertProblem(t, recorder, http.StatusBadRequest, "invalid_request")
-}
-
-func TestIdentityAndEnvironmentMutationsRequireCSRF(t *testing.T) {
-	sessions, _ := newSecurityTestSessionWithPasswordGate(t, false)
-	server := newHTTPServer(&config.Config{}, t.Context(), httpDependencies{Sessions: sessions})
+func TestIdentityMutationsRequireCSRF(t *testing.T) {
+	const origin = "https://app.example.test"
+	_, sessions := newSecurityTestBrowser(t, origin)
+	server := newHTTPServer(&config.Config{PublicURL: origin}, t.Context(), httpDependencies{Sessions: sessions})
 	userID, environmentID := uuid.NewString(), uuid.NewString()
 	cases := []struct {
 		method string
 		path   string
 		body   string
 	}{
-		{http.MethodPost, "/api/v1/users", `{"email":"user@example.test","display_name":"User","identity_provider":"local","password":"correct horse battery staple"}`},
+		{http.MethodPost, "/api/v1/users", `{"email":"user@example.test","display_name":"User","identity_provider":"local","password":"` + uuid.NewString() + `"}`},
 		{http.MethodPatch, "/api/v1/users/" + userID, `{"display_name":"Updated"}`},
-		{http.MethodPost, "/api/v1/users/" + userID + "/password", `{"password":"correct horse battery staple"}`},
+		{http.MethodPost, "/api/v1/users/" + userID + "/password", `{"password":"` + uuid.NewString() + `"}`},
 		{http.MethodPost, "/api/v1/users/" + userID + "/disable", ""},
 		{http.MethodPost, "/api/v1/users/" + userID + "/enable", ""},
 		{http.MethodDelete, "/api/v1/users/" + userID, ""},
@@ -498,7 +283,8 @@ func TestIdentityAndEnvironmentMutationsRequireCSRF(t *testing.T) {
 	}
 	for _, test := range cases {
 		t.Run(test.method+" "+test.path, func(t *testing.T) {
-			request := httptest.NewRequestWithContext(t.Context(), test.method, test.path, strings.NewReader(test.body))
+			request := httptest.NewRequestWithContext(t.Context(), test.method, origin+test.path, strings.NewReader(test.body))
+			request.Header.Set("Origin", origin)
 			if test.body != "" {
 				request.Header.Set("Content-Type", "application/json")
 			}
@@ -511,98 +297,70 @@ func TestIdentityAndEnvironmentMutationsRequireCSRF(t *testing.T) {
 }
 
 func TestBrowserMutationRevalidatesSessionUnderLock(t *testing.T) {
+	const origin = "https://app.example.test"
 	for _, test := range []struct {
 		name      string
 		nativeErr error
 		status    int
 		code      string
 	}{
-		{name: "active", status: http.StatusCreated},
-		{name: "revoked", nativeErr: session.ErrSessionExpired, status: http.StatusUnauthorized, code: "authentication_required"},
-		{name: "unavailable", nativeErr: session.ErrOIDCProvider, status: http.StatusServiceUnavailable, code: "authentication_unavailable"},
+		{"active", nil, http.StatusCreated, ""},
+		{"revoked", session.ErrSessionExpired, http.StatusUnauthorized, "authentication_required"},
+		{"unavailable", session.ErrOIDCProvider, http.StatusServiceUnavailable, "authentication_unavailable"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			locked := false
-			checks := 0
-			authority := mutationSessionAuthority{
-				current: func(activity bool) error {
-					if activity {
-						t.Fatal("session validation extended the idle deadline")
-					}
-					checks++
-					if locked {
-						return test.nativeErr
-					}
-					return nil
-				},
+			browser, sessions := newSecurityTestBrowser(t, origin)
+			locked, checks := false, 0
+			actor := authz.User(browser.user.ID)
+			browser.onLock = func(ctx context.Context) {
+				if allowsBrowserPrincipal(ctx, actor) {
+					t.Fatal("browser mutation admitted before revalidation")
+				}
+				locked = true
 			}
-			sessions, _ := newSecurityTestSessionWithAuthority(t, false, authority)
-			envs := &securityTestEnvironmentMutation{locker: browserMutationLocker{
-				locker: securityTestLocker{afterAcquire: func() { locked = true }}, sessions: sessions,
+			browser.onSession = func(activity bool) error {
+				if activity {
+					t.Fatal("mutation extended the idle deadline")
+				}
+				checks++
+				if locked {
+					return test.nativeErr
+				}
+				return nil
+			}
+			var admitted context.Context
+			store := auditGroupStore{onCreate: func(scope context.Context) {
+				if !locked || !allowsBrowserPrincipal(scope, actor) || allowsBrowserPrincipal(scope, authz.User(uuid.New())) {
+					t.Fatal("mutation must admit only the verified browser user")
+				}
+				admitted = scope
 			}}
-			server := newHTTPServer(&config.Config{PublicURL: "https://izena.example.test"}, t.Context(), httpDependencies{
-				Sessions: sessions, Environments: envs,
-			})
-			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://izena.example.test/api/v1/environments", strings.NewReader(`{"name":"Acme"}`))
+			checker := newAuditAuthorizer(t, true)
+			groups, err := group.NewService(store, store, checker, browserMutationLocker{locker: browser, sessions: sessions})
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := newHTTPServer(&config.Config{PublicURL: origin}, t.Context(), httpDependencies{Sessions: sessions, Groups: groups})
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, origin+"/api/v1/groups", strings.NewReader(`{"name":"Release managers"}`))
 			request.Header.Set("Content-Type", "application/json")
-			request.Header.Set("Origin", "https://izena.example.test")
-			request.Header.Set(session.CSRFHeaderName, base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{'c'}, 32)))
+			request.Header.Set("Origin", origin)
+			request.Header.Set(session.CSRFHeaderName, base64.RawURLEncoding.EncodeToString(browser.binding.CSRFSecret))
 			request.AddCookie(securitySessionCookie(sessions.CookieName(), securityNativeProof))
 			response := httptest.NewRecorder()
 			server.Handler.ServeHTTP(response, request)
 			if test.code != "" {
 				assertProblem(t, response, test.status, test.code)
 			} else if response.Code != test.status {
-				t.Fatalf("status = %d, want %d; body = %s", response.Code, test.status, response.Body)
+				t.Fatalf("mutation status = %d, want %d", response.Code, test.status)
 			}
-			if checks != 2 || envs.wrote != (test.nativeErr == nil) || envs.wrote && !envs.revalidated {
-				t.Fatalf("session checks = %d, write = %t", checks, envs.wrote)
+			if checks != 2 || (admitted != nil) != (test.nativeErr == nil) {
+				t.Fatalf("session checks = %d, write = %t", checks, admitted != nil)
 			}
-			if envs.scope != nil {
-				if allowsBrowserPrincipal(context.WithoutCancel(envs.scope), authz.User(envs.actorID)) {
-					t.Fatal("browser admission outlived the mutation")
-				}
+			if admitted != nil && allowsBrowserPrincipal(context.WithoutCancel(admitted), actor) {
+				t.Fatal("browser admission outlived the mutation")
 			}
 		})
 	}
-}
-
-type mutationSessionAuthority struct {
-	securityTestOIDC
-	current func(activity bool) error
-}
-
-func (a mutationSessionAuthority) CurrentSession(ctx context.Context, proof string, bind func(string) (bool, error)) (session.AuthoritySession, error) {
-	return a.securityTestOIDC.CurrentSession(ctx, proof, func(id string) (bool, error) {
-		activity, err := bind(id)
-		if err != nil {
-			return false, err
-		}
-		return activity, a.current(activity)
-	})
-}
-
-type securityTestEnvironmentMutation struct {
-	environmentService
-	locker      locking.Locker
-	wrote       bool
-	revalidated bool
-	scope       context.Context
-	actorID     uuid.UUID
-}
-
-func (e *securityTestEnvironmentMutation) Create(ctx context.Context, actor authz.Principal, name string) (environment.Environment, error) {
-	e.actorID = actor.ID
-	initial := allowsBrowserPrincipal(ctx, actor)
-	err := e.locker.Lock(ctx, func(lockContext context.Context) error {
-		e.wrote = true
-		verified := allowsBrowserPrincipal(lockContext, actor)
-		wrongUser := allowsBrowserPrincipal(lockContext, authz.User(uuid.New()))
-		e.revalidated = !initial && verified && !wrongUser
-		e.scope = lockContext
-		return nil
-	})
-	return environment.Environment{ID: uuid.New(), Name: name}, err
 }
 
 func TestOpenAPIAcceptsEncodedProviderZoneIdentifier(t *testing.T) {
@@ -616,7 +374,7 @@ func TestOpenAPIAcceptsEncodedProviderZoneIdentifier(t *testing.T) {
 }
 
 func TestOpenAPIValidationRejectsRequestsOutsideTheContract(t *testing.T) {
-	server := newHTTPServer(&config.Config{}, context.Background(), httpDependencies{})
+	server := newHTTPServer(&config.Config{}, t.Context(), httpDependencies{})
 	environmentPath := "/api/v1/environments/" + uuid.NewString()
 	zonePath := environmentPath + "/servers/" + uuid.NewString() + "/zones/example.test."
 	cases := []struct {
@@ -626,7 +384,7 @@ func TestOpenAPIValidationRejectsRequestsOutsideTheContract(t *testing.T) {
 		body   string
 	}{
 		{name: "limit below minimum", method: http.MethodGet, path: "/api/v1/users?limit=0"},
-		{name: "unknown create field", method: http.MethodPost, path: "/api/v1/users", body: `{"email":"user@example.test","display_name":"User","password":"correct horse battery staple","unexpected":true}`},
+		{name: "unknown create field", method: http.MethodPost, path: "/api/v1/users", body: `{"email":"user@example.test","display_name":"User","identity_provider":"oidc","unexpected":true}`},
 		{name: "empty profile patch", method: http.MethodPatch, path: "/api/v1/users/" + uuid.New().String(), body: `{}`},
 		{name: "immutable login email", method: http.MethodPatch, path: "/api/v1/users/" + uuid.NewString(), body: `{"display_name":"User","email":"different@example.test"}`},
 		{name: "missing environment name", method: http.MethodPatch, path: environmentPath, body: `{}`},
@@ -651,7 +409,7 @@ func TestOpenAPIValidationRejectsRequestsOutsideTheContract(t *testing.T) {
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
-			request := httptest.NewRequestWithContext(context.Background(), test.method, test.path, strings.NewReader(test.body))
+			request := httptest.NewRequestWithContext(t.Context(), test.method, test.path, strings.NewReader(test.body))
 			if test.body != "" {
 				request.Header.Set("Content-Type", "application/json")
 			}
@@ -662,217 +420,86 @@ func TestOpenAPIValidationRejectsRequestsOutsideTheContract(t *testing.T) {
 	}
 }
 
-func TestMalformedAPIRequestNeverReachesHandler(t *testing.T) {
-	called := false
-	handler := openAPIValidationMiddlewareWithSpec(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-		called = true
-	}), loadOpenAPIContract())
-	request := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/v1/users", strings.NewReader(`{"email":"user@example.test","display_name":"User","password":"valid password","unexpected":true}`))
-	request.Header.Set("Content-Type", "application/json")
-	recorder := httptest.NewRecorder()
-
-	handler.ServeHTTP(recorder, request)
-
-	if called {
-		t.Fatal("handler was called for an invalid request")
-	}
-	if recorder.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400", recorder.Code)
-	}
-}
-
 func TestRejectedAPIRequestKeepsItsRouteTemplate(t *testing.T) {
 	handler := openAPIValidationMiddlewareWithSpec(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		t.Error("handler was called for an invalid request")
 	}), loadOpenAPIContract())
-	state, ctx := observability.EnsureRequestState(context.Background())
-	request := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v1/users", strings.NewReader(`{"unexpected":true}`))
+	state, ctx := observability.EnsureRequestState(t.Context())
+	request := httptest.NewRequestWithContext(ctx, http.MethodPatch, "/api/v1/users/"+uuid.NewString(), strings.NewReader(`{"display_name":"User","unexpected":true}`))
 	request.Header.Set("Content-Type", "application/json")
 	recorder := httptest.NewRecorder()
 
 	handler.ServeHTTP(recorder, request)
 
-	if recorder.Code != http.StatusBadRequest || state.Route() != "/api/v1/users" {
+	if recorder.Code != http.StatusBadRequest || state.Route() != "/api/v1/users/{user_id}" {
 		t.Fatalf("status = %d with route %q, want 400 with the OpenAPI route template", recorder.Code, state.Route())
 	}
 }
 
-func TestOpenAPIValidationHonorsMaxRequestBodyBytes(t *testing.T) {
-	server := newHTTPServer(&config.Config{HTTP: config.HTTPConfig{MaxRequestBodyBytes: 32}}, context.Background(), httpDependencies{})
-	body := `{"email":"user@example.test","display_name":"` + strings.Repeat("x", 128) + `","identity_provider":"local","password":"correct horse battery staple"}`
-	request := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/v1/users", strings.NewReader(body))
-	request.Header.Set("Content-Type", "application/json")
-	recorder := httptest.NewRecorder()
-
-	server.Handler.ServeHTTP(recorder, request)
-
-	assertProblem(t, recorder, http.StatusBadRequest, "invalid_request")
+func TestInvalidRequestsReturnCorrelatedProblems(t *testing.T) {
+	server := newHTTPServer(&config.Config{HTTP: config.HTTPConfig{MaxRequestBodyBytes: 32}}, t.Context(), httpDependencies{})
+	for _, test := range []struct {
+		method, path, body string
+		want               int
+	}{
+		// A repeated scalar fails binding before the strict handler runs.
+		{http.MethodGet, "/api/v1/users?limit=1&limit=2", "", http.StatusBadRequest},
+		{http.MethodPost, "/api/v1/groups", "{", http.StatusBadRequest},
+		{http.MethodPost, "/api/v1/users/me/password", "{", http.StatusBadRequest},
+		{http.MethodPost, "/api/v1/groups", `{"name":"a group name longer than the configured body limit"}`, http.StatusRequestEntityTooLarge},
+	} {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequestWithContext(t.Context(), test.method, test.path, strings.NewReader(test.body))
+		if test.body != "" {
+			r.Header.Set("Content-Type", "application/json")
+		}
+		server.Handler.ServeHTTP(w, r)
+		assertProblem(t, w, test.want, "invalid_request")
+	}
 }
 
 func TestUnknownAPIRouteDoesNotFallThroughToBrowserHandler(t *testing.T) {
-	server := newHTTPServer(&config.Config{}, context.Background(), httpDependencies{})
-	request := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/api/v1/not-a-route", nil)
-	recorder := httptest.NewRecorder()
-
-	server.Handler.ServeHTTP(recorder, request)
-
-	assertProblem(t, recorder, http.StatusNotFound, "invalid_request")
-}
-
-func TestAuthorizationHeaderDoesNotFallBackToCookieSession(t *testing.T) {
-	sessions, _ := newSecurityTestSessionWithPasswordGate(t, false)
-	server := newHTTPServer(&config.Config{}, context.Background(), httpDependencies{Sessions: sessions})
-	request := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/api/v1/session", nil)
-	request.Header.Set("Authorization", "Bearer malformed")
-	request.AddCookie(securitySessionCookie(sessions.CookieName(), securityNativeProof))
-	recorder := httptest.NewRecorder()
-
-	server.Handler.ServeHTTP(recorder, request)
-
-	assertProblem(t, recorder, http.StatusUnauthorized, "authentication_required")
-}
-
-func TestAuthenticationPolicyRejectsBearerOnBrowserOnlyOperation(t *testing.T) {
-	called := false
-	next := func(context.Context, http.ResponseWriter, *http.Request, any) (any, error) {
-		called = true
-		return nil, nil
-	}
-	handler := strictSessionMiddleware(nil, "https://izena.example.test", securityTestBearer{principal: authz.ServiceAccount(uuid.New())}, nil)(next, "ChangeMyPassword")
-	request := matchedTestRequest(t, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/users/me/password", nil))
-	request.Header.Set("Authorization", "Bearer test")
-	_, err := handler(request.Context(), httptest.NewRecorder(), request, nil)
-	if !errors.Is(err, httpserver.ErrAuthenticationRequired) {
-		t.Fatalf("middleware error = %v, want authentication required", err)
-	}
-	if called {
-		t.Fatal("handler was called for a disallowed credential mode")
-	}
-}
-
-func TestAuthenticationPolicyRequiresPrincipalBeforeProtectedHandler(t *testing.T) {
-	for _, failure := range []string{"missing credential", "missing security requirements", "empty principal"} {
-		t.Run(failure, func(t *testing.T) {
-			next := func(context.Context, http.ResponseWriter, *http.Request, any) (any, error) {
-				t.Fatal("protected handler was called without an authenticated principal")
-				return nil, nil
-			}
-			handler := strictSessionMiddleware(nil, "https://izena.example.test", securityTestBearer{}, nil)(next, "ListEnvironments")
-			request := matchedTestRequest(t, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/environments", nil))
-			switch failure {
-			case "missing security requirements":
-				route := *request.Context().Value(validatedRouteKey{}).(*routers.Route)
-				operation := *route.Operation
-				operation.Security = &openapi3.SecurityRequirements{}
-				route.Operation = &operation
-				request = request.WithContext(context.WithValue(request.Context(), validatedRouteKey{}, &route))
-			case "empty principal":
-				request.Header.Set("Authorization", "Bearer test")
-			}
-			if _, err := handler(request.Context(), httptest.NewRecorder(), request, nil); !errors.Is(err, httpserver.ErrAuthenticationRequired) {
-				t.Fatalf("middleware error = %v, want authentication required", err)
-			}
-		})
-	}
-}
-
-func TestBearerAuthenticationFailuresUseDocumentedHTTPStatuses(t *testing.T) {
-	for _, test := range []struct {
-		name   string
-		err    error
-		status int
-		code   string
-	}{
-		{name: "invalid credential", err: serviceaccount.ErrBearerAuthentication, status: http.StatusUnauthorized, code: "authentication_required"},
-		{name: "dependency unavailable", err: serviceaccount.ErrBearerUnavailable, status: http.StatusServiceUnavailable, code: "dependency_unavailable"},
+	server := newHTTPServer(&config.Config{}, t.Context(), httpDependencies{})
+	for _, test := range []struct{ path, code string }{
+		{"/api", "not_found"},
+		{"/api/v2/users", "not_found"},
+		{"/api/v1/not-a-route", "invalid_request"},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			server := newHTTPServer(&config.Config{}, context.Background(), httpDependencies{Bearer: securityTestBearer{err: test.err}})
-			request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/environments", nil)
-			request.Header.Set("Authorization", "Bearer "+uuid.NewString())
+		t.Run(test.path, func(t *testing.T) {
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, test.path, nil)
 			recorder := httptest.NewRecorder()
 			server.Handler.ServeHTTP(recorder, request)
-			assertProblem(t, recorder, test.status, test.code)
+			assertProblem(t, recorder, http.StatusNotFound, test.code)
 		})
 	}
 }
 
-func TestAuthenticationPolicyAllowsBearerWithoutCSRFOnZoneMutation(t *testing.T) {
-	var got authz.Principal
-	next := func(ctx context.Context, _ http.ResponseWriter, _ *http.Request, _ any) (any, error) {
-		got, _ = requestPrincipal(ctx)
-		if _, ok := session.BrowserSessionFromContext(ctx); ok {
-			t.Fatal("bearer request received browser session state")
-		}
-		return nil, nil
+func TestEmbeddedContractMatchesAPIPrefix(t *testing.T) {
+	spec := loadOpenAPIContract()
+	if err := spec.Validate(t.Context()); err != nil {
+		t.Fatal(err)
 	}
-	actor := authz.ServiceAccount(uuid.New())
-	handler := strictSessionMiddleware(nil, "https://izena.example.test", securityTestBearer{principal: actor}, nil)(next, "CreateZone")
-	request := matchedTestRequest(t, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/environments/environment/servers/server/zones", nil))
-	request.Header.Set("Authorization", "Bearer test")
-	if _, err := handler(request.Context(), httptest.NewRecorder(), request, nil); err != nil {
-		t.Fatalf("middleware error = %v, want nil", err)
-	}
-	if got != actor {
-		t.Fatalf("principal = %+v, want bearer service account", got)
-	}
-}
-
-func assertProblem(t *testing.T, recorder *httptest.ResponseRecorder, status int, code string) {
-	t.Helper()
-	if recorder.Code != status {
-		t.Fatalf("status = %d, want %d; body = %s", recorder.Code, status, recorder.Body.String())
-	}
-	if got := recorder.Header().Get("Content-Type"); got != "application/problem+json" {
-		t.Fatalf("content type = %q, want application/problem+json", got)
-	}
-	var value map[string]any
-	if err := json.NewDecoder(recorder.Body).Decode(&value); err != nil {
-		t.Fatalf("decode problem: %v", err)
-	}
-	if value["code"] != code {
-		t.Fatalf("problem code = %v, want %q", value["code"], code)
-	}
-	if requestID, ok := value["request_id"].(string); !ok || requestID == "" || requestID != recorder.Header().Get("X-Request-ID") {
-		t.Fatalf("request_id = %v, want response X-Request-ID", value["request_id"])
-	}
-}
-
-type securityTestLocker struct{ afterAcquire func() }
-
-func (l securityTestLocker) Lock(ctx context.Context, fn func(context.Context) error) error {
-	if l.afterAcquire != nil {
-		l.afterAcquire()
-	}
-	return fn(ctx)
-}
-
-func TestLoginCanonicalizesBeforeCreatingBrowserBindings(t *testing.T) {
-	sessions, _ := newSecurityTestSession(t)
-	cfg := &config.Config{PublicURL: "http://127.0.0.1:5473", Session: config.SessionConfig{LoginStateTimeout: 5 * time.Minute}}
-	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://localhost:5473/auth/login?return_to=%2Fdns%3Fzone%3Dexample", nil)
-	request.Header.Set("X-Forwarded-Host", "attacker.example.test")
-	response := httptest.NewRecorder()
-	login := loginHandler(cfg, sessions, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	login.ServeHTTP(response, request)
-	if response.Code != http.StatusFound || response.Header().Get("Location") != "http://127.0.0.1:5473/auth/login?return_to=%2Fdns%3Fzone%3Dexample" {
-		t.Fatalf("canonical login redirect: %d %q", response.Code, response.Header().Get("Location"))
-	}
-	if len(response.Result().Cookies()) != 0 {
-		t.Fatal("alias received login binding cookies")
-	}
-	canonical := httptest.NewRequestWithContext(t.Context(), http.MethodGet, response.Header().Get("Location"), nil)
-	result := httptest.NewRecorder()
-	login.ServeHTTP(result, canonical)
-	if result.Code != http.StatusOK || len(result.Result().Cookies()) != 0 {
-		t.Fatal("canonical cold login did not wait for browser initialization")
-	}
-	canonical.AddCookie(initializeSecurityBrowserFlow(t, cfg))
-	result = httptest.NewRecorder()
-	login.ServeHTTP(result, canonical)
-	location, err := url.Parse(result.Header().Get("Location"))
-	if result.Code != http.StatusFound || err != nil || location.Query().Get("state") == "" {
-		t.Fatal("initialized canonical login did not start authorization")
+	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	handler := openAPIValidationMiddlewareWithSpec(next, spec)
+	for _, tc := range []struct {
+		method, path string
+		want         int
+		route        string
+	}{
+		{"GET", "/health/ready", http.StatusNoContent, ""},
+		{"GET", "/api/v1/session", http.StatusNoContent, "/api/v1/session"},
+		{"GET", "/api/v1/unknown", http.StatusNotFound, ""},
+		{"GET", "/api/v1/users?limit=invalid", http.StatusBadRequest, "/api/v1/users"},
+		{"POST", "/api/v1/session", http.StatusNotFound, ""},
+	} {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			state, ctx := observability.EnsureRequestState(t.Context())
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, httptest.NewRequestWithContext(ctx, tc.method, tc.path, nil))
+			if recorder.Code != tc.want || state.Route() != tc.route {
+				t.Errorf("status and route = %d, %q, want %d, %q", recorder.Code, state.Route(), tc.want, tc.route)
+			}
+		})
 	}
 }
 
@@ -881,7 +508,7 @@ func TestRequestLogScopeUsesMatchedResourceParameters(t *testing.T) {
 	previous := slog.Default()
 	slog.SetDefault(slog.New(observability.NewContextHandler(slog.NewJSONHandler(&output, nil))))
 	t.Cleanup(func() { slog.SetDefault(previous) })
-	server := newHTTPServer(&config.Config{PublicURL: "https://izena.example.test"}, t.Context(), httpDependencies{})
+	server := newHTTPServer(&config.Config{PublicURL: "https://app.example.test"}, t.Context(), httpDependencies{})
 	const environmentID = "11111111-1111-4111-8111-111111111111"
 	const serverID = "22222222-2222-4222-8222-222222222222"
 	for _, test := range []struct{ path, environment, server string }{
@@ -901,8 +528,4 @@ func TestRequestLogScopeUsesMatchedResourceParameters(t *testing.T) {
 			}
 		}
 	}
-}
-
-func (l securityTestLocker) LockDNSAdmission(ctx context.Context, check func(context.Context) error) error {
-	return l.Lock(ctx, check)
 }

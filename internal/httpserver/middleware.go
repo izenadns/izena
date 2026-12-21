@@ -1,6 +1,5 @@
 // Package httpserver contains transport middleware shared by the API and
-// browser-facing routes. It deliberately knows nothing about application
-// services; authentication and authorization remain composed by the caller.
+// browser-facing routes. The caller composes authentication and authorization.
 package httpserver
 
 import (
@@ -41,7 +40,7 @@ var ErrAuthenticationRequired = errors.New("authentication required")
 func RequestID(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		providedRequestID := request.Header.Get(RequestIDHeader)
-		invalidRequestID := providedRequestID != "" && !validRequestID(providedRequestID)
+		invalidRequestID := len(request.Header.Values(RequestIDHeader)) > 1 || providedRequestID != "" && !validRequestID(providedRequestID)
 		requestID := providedRequestID
 		if requestID == "" || invalidRequestID {
 			requestID = uuid.NewString()
@@ -84,10 +83,7 @@ type ProblemError struct {
 
 func (e *ProblemError) Error() string { return e.Detail }
 
-// WriteProblem writes the public RFC 9457-compatible error shape without
-// exposing dependency error text. requestID is normally the value assigned by
-// RequestID; accepting it explicitly also keeps early middleware failures safe.
-func WriteProblem(writer http.ResponseWriter, status int, code, title, requestID string, fields ...api.ProblemError) {
+func (p ProblemError) write(writer http.ResponseWriter, requestID string) {
 	if requestID == "" {
 		requestID = writer.Header().Get(RequestIDHeader)
 	}
@@ -95,25 +91,25 @@ func WriteProblem(writer http.ResponseWriter, status int, code, title, requestID
 		requestID = uuid.NewString()
 		writer.Header().Set(RequestIDHeader, requestID)
 	}
+	body := api.Problem{
+		Type: "about:blank", Title: p.Detail, Status: p.Status, Detail: p.Detail,
+		Code: p.Code, RequestId: requestID, Errors: append([]api.ProblemError{}, p.Errors...),
+	}
 	writer.Header().Set("Content-Type", "application/problem+json")
-	writer.WriteHeader(status)
-	_ = json.NewEncoder(writer).Encode(api.Problem{
-		Type: "about:blank", Title: title, Status: status, Detail: title,
-		Code: code, RequestId: requestID, Errors: append([]api.ProblemError{}, fields...),
-	})
+	writer.WriteHeader(p.Status)
+	_ = json.NewEncoder(writer).Encode(body)
 }
 
 // WriteError serializes a classified failure with its correlation and field details.
 func WriteError(writer http.ResponseWriter, request *http.Request, err error) {
-	status, code, detail := ClassifyError(err)
-	observability.SetErrorCode(request.Context(), code)
-	audit.SetRequestErrorDetail(request.Context(), detail)
-	var fields []api.ProblemError
 	var problem *ProblemError
-	if errors.As(err, &problem) {
-		fields = problem.Errors
+	if !errors.As(err, &problem) {
+		status, code, detail := ClassifyError(err)
+		problem = &ProblemError{Status: status, Code: code, Detail: detail}
 	}
-	WriteProblem(writer, status, code, detail, observability.RequestIDFromContext(request.Context()), fields...)
+	observability.SetErrorCode(request.Context(), problem.Code)
+	audit.SetRequestErrorDetail(request.Context(), problem.Detail)
+	problem.write(writer, observability.RequestIDFromContext(request.Context()))
 }
 
 // ClassifyError maps known domain/dependency errors to stable public classes.
@@ -130,7 +126,7 @@ func ClassifyError(err error) (status int, code, title string) {
 	case errors.Is(err, session.ErrOIDCProvider), errors.Is(err, session.ErrActivityUnavailable):
 		return http.StatusServiceUnavailable, "authentication_unavailable", "Authentication is temporarily unavailable"
 	case errors.Is(err, identity.ErrPasswordChangeRequired):
-		return http.StatusForbidden, "password_change_required", "Password change required"
+		return http.StatusForbidden, "password_change_required", "Change your password to continue"
 	case errors.Is(err, session.ErrCSRF):
 		return http.StatusForbidden, "csrf_failed", "CSRF validation failed"
 	case errors.Is(err, authz.ErrForbidden):
@@ -138,7 +134,7 @@ func ClassifyError(err error) (status int, code, title string) {
 	case errors.Is(err, identity.ErrInvalidUserInput),
 		errors.Is(err, environment.ErrInvalidEnvironment), errors.Is(err, environment.ErrEnvironmentInput),
 		errors.Is(err, serviceaccount.ErrInvalidAPIToken), errors.Is(err, group.ErrInvalid):
-		return http.StatusBadRequest, "invalid_request", "The request is invalid"
+		return http.StatusBadRequest, "invalid_request", "Invalid request"
 	case errors.Is(err, identity.ErrUserExists),
 		errors.Is(err, authz.ErrLastOwner),
 		errors.Is(err, environment.ErrEnvironmentDependencies),

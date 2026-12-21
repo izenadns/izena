@@ -1,11 +1,31 @@
-import { QueryClient } from '@tanstack/react-query'
+import { QueryCache, QueryClient } from '@tanstack/react-query'
+import { isApiError, isReadDenied } from '@/lib/api/errors'
+import { queryKeys } from './query-keys'
+
+export function retryQuery(failures: number, error: unknown) {
+  return failures < 1 && !isReadDenied(error)
+}
 
 export function createAppQueryClient() {
-  return new QueryClient({
+  const queryCache = new QueryCache({
+    onError(error, query) {
+      const directory = query.meta?.identityDirectory
+      if ((!directory && !query.meta?.discardOnDenied) || !isReadDenied(error))
+        return
+      // Withdraw the snapshot itself. A later failure replaces the error.
+      query.setState({ data: undefined, dataUpdatedAt: 0 })
+      if (directory && isApiError(error) && error.status !== 404) {
+        void client.invalidateQueries({ queryKey: queryKeys.auth.all })
+      }
+    },
+  })
+  const client = new QueryClient({
+    queryCache,
     defaultOptions: {
       queries: {
-        retry: 1,
+        retry: retryQuery,
       },
     },
   })
+  return client
 }

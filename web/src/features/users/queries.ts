@@ -1,28 +1,22 @@
 import * as generated from '@/lib/api/openapi.gen'
-import { invalidateAuthorizationQueries } from '@/features/access/queries'
+import { useAuthorizationMutationOptions } from '@/features/access/queries'
 import { collectPaginatedItems } from '@/lib/api/pagination'
 import { queryKeys } from '@/lib/query/query-keys'
-import {
-  keepPreviousData,
-  queryOptions,
-  useMutation,
-  useQueryClient,
-} from '@tanstack/react-query'
+import { queryOptions, useMutation } from '@tanstack/react-query'
 import { disableUser, enableUser, type ListUsersOptions } from './api'
 
-export function useUsers({
-  search = '',
-  status,
-  limit = 50,
-  offset = 0,
-}: ListUsersOptions = {}) {
+export function useUsers(
+  { search = '', status, limit = 50, offset = 0 }: ListUsersOptions,
+  enabled: boolean,
+) {
   return generated.useListUsers(
     { search, ...(status ? { status } : {}), limit, offset },
     {
       query: {
+        enabled,
         queryKey: queryKeys.users.list(search, status ?? '', limit, offset),
+        meta: { identityDirectory: true },
         staleTime: 15_000,
-        placeholderData: keepPreviousData,
       },
     },
   )
@@ -31,6 +25,7 @@ export function useUsers({
 export const userCatalogQueryOptions = () =>
   queryOptions({
     queryKey: [...queryKeys.users.all, 'catalog'],
+    meta: { identityDirectory: true },
     queryFn: async ({ signal }) => ({
       items: await collectPaginatedItems(
         (page) => generated.listUsers({ search: '', ...page }, { signal }),
@@ -41,38 +36,28 @@ export const userCatalogQueryOptions = () =>
   })
 
 export function useCreateUser() {
-  const queryClient = useQueryClient()
   return generated.useCreateUser({
-    mutation: {
-      gcTime: 0,
-      onSettled: () => invalidateAuthorizationQueries(queryClient),
-    },
+    mutation: { ...useAuthorizationMutationOptions(), gcTime: 0 },
   })
 }
 
 export function useUpdateUser() {
-  const queryClient = useQueryClient()
   return generated.useUpdateUser({
-    mutation: { onSettled: () => invalidateAuthorizationQueries(queryClient) },
+    mutation: useAuthorizationMutationOptions(),
   })
 }
 
 export function useResetUserPassword() {
-  const queryClient = useQueryClient()
   return generated.useResetUserPassword({
-    mutation: {
-      gcTime: 0,
-      onSettled: () => invalidateAuthorizationQueries(queryClient),
-    },
+    mutation: { ...useAuthorizationMutationOptions(), gcTime: 0 },
   })
 }
 
 function useUserStatusMutation(action: 'disable' | 'enable') {
-  const queryClient = useQueryClient()
   return useMutation({
     mutationFn: (userId: string) =>
       (action === 'disable' ? disableUser : enableUser)(userId),
-    onSettled: () => invalidateAuthorizationQueries(queryClient),
+    ...useAuthorizationMutationOptions(),
   })
 }
 
@@ -85,8 +70,7 @@ export function useEnableUser() {
 }
 
 export function useDeleteUser() {
-  const queryClient = useQueryClient()
   return generated.useDeleteUser({
-    mutation: { onSettled: () => invalidateAuthorizationQueries(queryClient) },
+    mutation: useAuthorizationMutationOptions(),
   })
 }

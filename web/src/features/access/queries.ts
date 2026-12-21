@@ -44,42 +44,38 @@ export function useGrantableIdentities(
   })
 }
 
-export function invalidateAuthorizationQueries(
-  client: QueryClient,
-): Promise<void> {
-  return Promise.all([
+export async function invalidateAuthorizationQueries(client: QueryClient) {
+  await Promise.all([
     client.invalidateQueries({ queryKey: queryKeys.auth.all }),
     client.invalidateQueries({ queryKey: queryKeys.users.all }),
     client.invalidateQueries({
       queryKey: queryKeys.environments.all,
       predicate: (query) => query.meta?.zoneContinuation !== true,
     }),
-    client.invalidateQueries({
-      queryKey: ['identities'],
-    }),
-  ]).then(() => undefined)
+    client.invalidateQueries({ queryKey: queryKeys.identities.all }),
+  ])
 }
+
+// A failed response can follow a committed change. Recheck access either way.
+export function useAuthorizationMutationOptions() {
+  const client = useQueryClient()
+  return { onSettled: () => invalidateAuthorizationQueries(client) }
+}
+
 export function useCreateEnvironmentGrant() {
-  const client = useQueryClient()
   return generated.useCreateEnvironmentGrant({
-    mutation: {
-      onSettled: () => invalidateAuthorizationQueries(client),
-    },
+    mutation: useAuthorizationMutationOptions(),
   })
 }
+
 export function useUpdateEnvironmentGrant() {
-  const client = useQueryClient()
   return generated.useUpdateEnvironmentGrant({
-    mutation: {
-      onSettled: () => invalidateAuthorizationQueries(client),
-    },
+    mutation: useAuthorizationMutationOptions(),
   })
 }
+
 export function useDeleteEnvironmentGrant() {
-  const client = useQueryClient()
   return generated.useDeleteEnvironmentGrant({
-    mutation: {
-      onSettled: () => invalidateAuthorizationQueries(client),
-    },
+    mutation: useAuthorizationMutationOptions(),
   })
 }

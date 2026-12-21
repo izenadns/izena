@@ -5,13 +5,13 @@ import { forwardRef } from 'react'
 import { cn } from '@/lib/utils'
 
 const alertVariants = cva(
-  'w-full border-y border-y-border border-l-[3px] bg-surface-muted px-5 py-3.5 text-[13px] leading-[1.5]',
+  'w-full min-w-0 [overflow-wrap:anywhere] border-y border-y-border border-l-[3px] bg-surface-muted px-5 py-3.5 text-[13px] leading-[1.5]',
   {
     variants: {
       variant: {
-        ok: 'border-l-primary text-primary',
-        warn: 'border-l-warning text-warning',
-        error: 'border-l-error text-error',
+        ok: 'border-l-primary text-foreground',
+        warn: 'border-l-warning text-foreground',
+        error: 'border-l-error text-foreground',
       },
     },
     defaultVariants: {

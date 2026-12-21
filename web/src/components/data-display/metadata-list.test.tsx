@@ -6,18 +6,18 @@ import { MetadataList } from './metadata-list'
 
 afterEach(cleanup)
 it('retains complete technical values in the title', () => {
-  const nameserver = 'a.long.nameserver.example.'
+  const identifier = 'a-long-resource-identifier.example.test'
   render(
     <MetadataList
       items={[
         {
-          label: 'Nameserver',
-          value: nameserver,
+          label: 'Identifier',
+          value: identifier,
           technical: true,
           truncate: true,
         },
       ]}
     />,
   )
-  expect(screen.getByText(nameserver)).toHaveAttribute('title', nameserver)
+  expect(screen.getByText(identifier)).toHaveAttribute('title', identifier)
 })

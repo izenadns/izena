@@ -11,7 +11,7 @@ const toneClasses: Record<StatusTone, { text: string; marker: string }> = {
   success: { text: 'text-success', marker: 'bg-success' },
   warning: { text: 'text-warning', marker: 'bg-warning' },
   error: { text: 'text-error', marker: 'bg-error' },
-  primary: { text: 'text-primary-deep', marker: 'bg-primary-deep' },
+  primary: { text: 'text-emphasis', marker: 'bg-primary-deep' },
   violet: { text: 'text-categorical-violet', marker: 'bg-categorical-violet' },
 }
 

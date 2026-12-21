@@ -1,14 +1,28 @@
 import type { ReactNode } from 'react'
+import type { useSystemAccess } from '@/features/auth/queries'
+import { ErrorState } from '@/components/feedback/error-state'
+import { LoadingState } from '@/components/feedback/loading-state'
 
 import { OperationalEmptyState } from '@/components/feedback/operational-empty-state'
 
 export function NoEnvironmentsState({
-  canCreate,
+  access,
   actions,
 }: {
-  canCreate: boolean
+  access: ReturnType<typeof useSystemAccess>
   actions?: ReactNode
 }) {
+  const { available, capability, denied, isSystemAdmin: canCreate } = access
+  if (!available || capability.isPending)
+    return <LoadingState title="Checking administrator access…" />
+  if (capability.isError && !denied)
+    return (
+      <ErrorState
+        title="Administrator access could not be verified"
+        description="Try again to check whether you can create environments."
+        retry={() => void capability.refetch()}
+      />
+    )
   return (
     <OperationalEmptyState
       surface="canvas"

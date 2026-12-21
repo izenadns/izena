@@ -4,6 +4,15 @@ import { useEffect, useState } from 'react'
 import { useOneTimeSecretGuard } from '@/contexts/one-time-secret-guard/use-one-time-secret-guard'
 import type { OneTimeCredential } from '../api'
 
+export function validateTokenName({ value }: { value: string }) {
+  const name = value.trim()
+  if (!name) return 'Enter a token name.'
+  if (name.includes('\0'))
+    return 'Remove the null character from the token name.'
+  if (Array.from(name).length > 128) return 'Use 128 characters or fewer.'
+  return undefined
+}
+
 export function useOneTimeCredential<Body>(
   issue: {
     mutateAsync: (body: Body) => Promise<OneTimeCredential>
@@ -11,9 +20,9 @@ export function useOneTimeCredential<Body>(
   },
   mutationPending: boolean,
 ) {
-  const { pending: issuing, setPhase } = useOneTimeSecretGuard()
+  const { phase, notice, setPhase } = useOneTimeSecretGuard()
   const [secret, setSecret] = useState<OneTimeCredential | null>(null)
-  const pending = issuing || mutationPending
+  const pending = phase === 'pending' || mutationPending
   const protectedWork = pending || secret !== null
 
   useBlocker({
@@ -24,7 +33,7 @@ export function useOneTimeCredential<Body>(
   useEffect(() => () => setPhase('idle'), [setPhase])
 
   async function issueCredential(body: Body) {
-    if (protectedWork) return
+    if (protectedWork || notice) return
     setPhase('pending')
     let issued: OneTimeCredential
     try {
@@ -51,6 +60,7 @@ export function useOneTimeCredential<Body>(
 
   return {
     pending,
+    notice,
     protectedWork,
     secret,
     issueCredential,

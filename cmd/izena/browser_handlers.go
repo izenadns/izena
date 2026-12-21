@@ -25,28 +25,24 @@ func secureCookie(cfg *config.Config) bool {
 
 // Publish only the embedded issuer endpoints used by the supported grants and UI.
 var dexRoutes = [...]string{
-	"/.well-known/openid-configuration",
-	"/token",
-	"/keys",
-	"/userinfo",
-	"/token/introspect",
-	"/logout",
-	"/logout/callback",
-	"/auth",
-	"/auth/*",
-	"/callback",
-	"/callback/*",
-	"/approval",
-	"/static",
-	"/static/*",
-	"/theme",
-	"/theme/*",
-	"/robots.txt",
+	"/.well-known/openid-configuration", "/keys", "/token", "/token/introspect",
+	"/auth", "/auth/local", "/auth/local/login", "/auth/oidc", "/auth/ldap", "/auth/ldap/login", "/callback",
+	"/userinfo", "/approval", "/logout", "/logout/callback",
+	"/static/browser-flow.js", "/static/main.css", "/theme/styles.css", "/robots.txt",
 }
 
-func mountDexRoutes(router chi.Router, handler http.Handler) {
+func mountDexRoutes(router chi.Router, handler http.Handler, publicURL string) {
+	issuer := http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		// Token and UserInfo requests use client credentials or a bearer token.
+		client := request.URL.Path == "/token" || request.URL.Path == "/token/introspect" || request.URL.Path == "/userinfo"
+		if request.Method == http.MethodPost && !client && !httpserver.IsSameOrigin(request, publicURL) {
+			httpserver.WriteError(writer, request, session.ErrCSRF)
+			return
+		}
+		handler.ServeHTTP(writer, request)
+	})
 	for _, pattern := range dexRoutes {
-		router.Handle(pattern, handler)
+		router.Handle(pattern, issuer)
 	}
 }
 
@@ -94,6 +90,7 @@ func loginHandler(cfg *config.Config, sessions *session.Service, issuer http.Han
 
 func callbackHandler(cfg *config.Config, sessions *session.Service) http.HandlerFunc {
 	return func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Referrer-Policy", "no-referrer")
 		query := request.URL.Query()
 		result, err := sessions.CompleteLogin(request.Context(), query.Get("state"), query.Get("code"),
 			requestCookieValue(request, browserFlowCookieName(cfg)), requestCookieValue(request, sessions.CookieName()))
@@ -148,7 +145,7 @@ func logoutHandler(cfg *config.Config, sessions *session.Service) http.HandlerFu
 			return
 		}
 		user, logoutErr := sessions.Logout(request.Context(), requestCookieValue(request, sessions.CookieName()),
-			requestCookieValue(request, browserFlowCookieName(cfg)), request.Header.Get(session.CSRFHeaderName))
+			requestCookieValue(request, browserFlowCookieName(cfg)), csrfToken(request))
 		if user.ID != uuid.Nil {
 			principal := authz.User(user.ID)
 			observability.SetPrincipal(request.Context(), string(principal.Kind), principal.ID.String())

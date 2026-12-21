@@ -91,7 +91,7 @@ const emptyZones: Zone[] = []
 
 type ServerLandingPageProps = {
   search: ServerSearch
-  onSearchChange: (patch: Partial<ServerSearch>) => void
+  onSearchChange: (patch: Partial<ServerSearch>) => Promise<void>
   onSelectedServerChange: (serverId: string | undefined) => void
 }
 
@@ -374,12 +374,12 @@ function ServerLandingContent({
     getRowId: (zone) => zone.id,
     onPaginationChange: (updater) => {
       const next = functionalUpdate(updater, zonePagination)
-      onSearchChange({ page: next.pageIndex + 1, pageSize: next.pageSize })
+      void onSearchChange({ page: next.pageIndex + 1, pageSize: next.pageSize })
     },
     autoResetPageIndex: false,
     state: { pagination: zonePagination, sorting: zoneSorting },
     onSortingChange: (updater) => {
-      onSearchChange({
+      void onSearchChange({
         sort: sortingSearch(functionalUpdate(updater, zoneSorting)),
         page: 1,
       })
@@ -391,7 +391,7 @@ function ServerLandingContent({
   const lastZonePageIndex = Math.max(0, zonesTable.getPageCount() - 1)
   useEffect(() => {
     if (zonesQuery.isSuccess && zonePagination.pageIndex > lastZonePageIndex)
-      onSearchChange({ page: lastZonePageIndex + 1 })
+      void onSearchChange({ page: lastZonePageIndex + 1 })
   }, [
     zonesQuery.isSuccess,
     zonePagination.pageIndex,
@@ -539,9 +539,7 @@ function ServerLandingContent({
               type: 'text',
               value: serverSearch,
               placeholder: 'name, endpoint, ID…',
-              onValueChange: (value) => {
-                onSearchChange({ serverQ: value })
-              },
+              onValueChange: (value) => onSearchChange({ serverQ: value }),
             },
           ]}
           summary={`${filteredServers.length} / ${servers.length} servers`}
@@ -675,9 +673,7 @@ function ServerLandingContent({
                 type: 'text',
                 value: zoneSearch,
                 placeholder: 'zone name…',
-                onValueChange: (value) => {
-                  onSearchChange({ q: value, page: 1 })
-                },
+                onValueChange: (value) => onSearchChange({ q: value, page: 1 }),
                 span: 'two',
               },
               {
@@ -690,7 +686,7 @@ function ServerLandingContent({
                   ...availableZoneKinds(activeZones, zoneKind),
                 ],
                 onValueChange: (value) => {
-                  onSearchChange({
+                  void onSearchChange({
                     kind: value as ServerSearch['kind'],
                     page: 1,
                   })
@@ -714,13 +710,13 @@ function ServerLandingContent({
               pageSize: zonePagination.pageSize,
               pageSizeId: 'server-zone-page-size',
               onPageSizeChange: (pageSize) =>
-                onSearchChange({ page: 1, pageSize }),
+                void onSearchChange({ page: 1, pageSize }),
               clearFiltersDisabled:
                 !zoneSearch &&
                 zoneKind === 'all' &&
                 zonePagination.pageIndex === 0,
               onClearFilters: () => {
-                onSearchChange({ q: '', kind: 'all', page: 1 })
+                void onSearchChange({ q: '', kind: 'all', page: 1 })
               },
               canPrevious: zonesTable.getCanPreviousPage(),
               canNext: zonesTable.getCanNextPage(),

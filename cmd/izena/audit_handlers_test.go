@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -22,7 +23,8 @@ import (
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/dns"
-	"github.com/izenadns/izena/internal/environment"
+	"github.com/izenadns/izena/internal/group"
+	"github.com/izenadns/izena/internal/httpserver"
 	"github.com/izenadns/izena/internal/serviceaccount"
 	openapi_types "github.com/oapi-codegen/runtime/types"
 )
@@ -52,14 +54,11 @@ func unavailableTestCredential(context.Context, uuid.UUID, bool) (db.APITokenRec
 }
 
 type auditHTTPStore struct {
-	events          []db.AuditEventRecord
-	finalizeErr     error
-	finalizedStatus string
-	finalizedCode   *string
-	finalizedDetail json.RawMessage
-	lastFilter      *db.AuditEventFilter
-	choiceFilter    *db.AuditFilterChoiceFilter
-	choices         []db.AuditFilterChoiceRecord
+	events       []db.AuditEventRecord
+	finalizeErr  error
+	lastFilter   *db.AuditEventFilter
+	choiceFilter *db.AuditFilterChoiceFilter
+	choices      []db.AuditFilterChoiceRecord
 }
 
 func (s *auditHTTPStore) BeginLocked(context.Context) (*db.Transaction, error) {
@@ -95,60 +94,27 @@ func (s *auditHTTPStore) CreateAuditEvent(_ context.Context, event db.AuditEvent
 }
 
 func (s *auditHTTPStore) FinalizeAuditEvent(_ context.Context, id uuid.UUID, finalization db.AuditEventFinalization) (db.AuditEventRecord, error) {
-	status, details, errorCode, completedAt := finalization.Status, finalization.Details, finalization.ErrorCode, finalization.CompletedAt
 	if s.finalizeErr != nil {
 		return db.AuditEventRecord{}, s.finalizeErr
 	}
-	for index := range s.events {
-		if s.events[index].ID != id || s.events[index].Status != string(audit.StatusStarted) {
-			continue
+	for i := range s.events {
+		event := &s.events[i]
+		if event.ID == id && event.Status == "started" {
+			err := event.ApplyFinalization(finalization)
+			return *event, err
 		}
-		var merged map[string]string
-		if err := json.Unmarshal(s.events[index].Details, &merged); err != nil {
-			return db.AuditEventRecord{}, err
-		}
-		if err := json.Unmarshal(details, &merged); err != nil {
-			return db.AuditEventRecord{}, err
-		}
-		value, err := json.Marshal(merged)
-		if err != nil {
-			return db.AuditEventRecord{}, err
-		}
-		s.events[index].Status, s.events[index].Details, s.events[index].ErrorCode, s.events[index].CompletedAt = status, value, errorCode, &completedAt
-		s.finalizedStatus, s.finalizedCode, s.finalizedDetail = status, errorCode, value
-		if s.events[index].EnvironmentID == nil {
-			s.events[index].EnvironmentID = finalization.EnvironmentID
-		}
-		if s.events[index].ServerID == nil {
-			s.events[index].ServerID = finalization.ServerID
-		}
-		if s.events[index].ZoneID == nil {
-			s.events[index].ZoneID = finalization.ZoneID
-		}
-		return s.events[index], nil
 	}
 	return db.AuditEventRecord{}, db.ErrAuditEventNotFound
 }
 func (s *auditHTTPStore) ListAuditEvents(_ context.Context, filter db.AuditEventFilter) ([]db.AuditEventRecord, error) {
-	s.copyFilter(filter)
-	return s.events, nil
-}
-
-func (s *auditHTTPStore) copyFilter(filter db.AuditEventFilter) {
 	s.lastFilter = &filter
+	return s.events, nil
 }
 
 func TestListAuditEventsHandlerAppliesCursorAndFilters(t *testing.T) {
 	environmentID, eventID, serverID := uuid.New(), uuid.New(), uuid.New()
 	store := &auditHTTPStore{events: []db.AuditEventRecord{{ID: eventID, EnvironmentID: &environmentID, ServerID: &serverID, ActorKind: "user", Action: string(audit.ActionEnvironmentCreate), ResourceType: "environment", Status: string(audit.StatusSucceeded), RequestID: uuid.NewString(), Details: json.RawMessage(`{"environment_name":"Example"}`), CreatedAt: time.Now().UTC()}}}
-	checker, err := authz.NewRequestAuthorizer(auditHTTPChecker{allowed: true}.ResourceRole, auditHTTPChecker{}.AllowsBrowserPrincipal, unavailableTestCredential, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	service, err := audit.NewService(store, checker, auditHTTPChecker{}.ListEnvironmentPaths)
-	if err != nil {
-		t.Fatal(err)
-	}
+	service, _ := testHTTPAudits(t, store, true)
 	principalID := uuid.New()
 	ctx := withRequestPrincipal(context.Background(), authz.User(principalID))
 	action := api.AuditAction(audit.ActionEnvironmentCreate)
@@ -173,44 +139,33 @@ func TestListAuditEventsHandlerAppliesCursorAndFilters(t *testing.T) {
 
 func TestListAuditEventsHandlerDeniesCrossEnvironmentWithoutStoreRead(t *testing.T) {
 	store := &auditHTTPStore{}
-	checker, err := authz.NewRequestAuthorizer(auditHTTPChecker{allowed: false}.ResourceRole, auditHTTPChecker{}.AllowsBrowserPrincipal, unavailableTestCredential, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	service, err := audit.NewService(store, checker, auditHTTPChecker{}.ListEnvironmentPaths)
-	if err != nil {
-		t.Fatal(err)
-	}
+	service, _ := testHTTPAudits(t, store, false)
 	ctx := withRequestPrincipal(context.Background(), authz.User(uuid.New()))
-	_, err = (apiHandler{audits: service}).ListAuditEvents(ctx, api.ListAuditEventsRequestObject{EnvironmentId: api.EnvironmentId(uuid.New())})
+	_, err := (apiHandler{audits: service}).ListAuditEvents(ctx, api.ListAuditEventsRequestObject{EnvironmentId: api.EnvironmentId(uuid.New())})
 	body := handlerProblem(t, err)
-	if body.Status != 403 || len(store.events) != 0 {
-		t.Fatalf("problem = %+v, store events = %d", body, len(store.events))
+	if body.Status != 403 || store.lastFilter != nil {
+		t.Fatalf("problem = %+v, unexpected filter = %v", body, store.lastFilter)
 	}
 }
 
-func TestListSystemAuditEventsHandlerAllowsOnlySystemScope(t *testing.T) {
-	store := &auditHTTPStore{events: []db.AuditEventRecord{{ID: uuid.New(), ActorKind: "user", Action: string(audit.ActionEnvironmentCreate), ResourceType: "environment", Status: string(audit.StatusSucceeded), RequestID: uuid.NewString(), Details: json.RawMessage(`{"environment_id":"` + uuid.NewString() + `"}`), CreatedAt: time.Now().UTC()}}}
-	checker, err := authz.NewRequestAuthorizer(auditHTTPChecker{allowed: true}.ResourceRole, auditHTTPChecker{}.AllowsBrowserPrincipal, unavailableTestCredential, nil)
+func newAuditAuthorizer(t *testing.T, allowed bool) *authz.RequestAuthorizer {
+	t.Helper()
+	checker := auditHTTPChecker{allowed: allowed}
+	authorizer, err := authz.NewRequestAuthorizer(checker.ResourceRole, checker.AllowsBrowserPrincipal, unavailableTestCredential, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	service, err := audit.NewService(store, checker, auditHTTPChecker{}.ListEnvironmentPaths)
+	return authorizer
+}
+
+func testHTTPAudits(t *testing.T, store audit.QueryStore, allowed bool) (*audit.Service, *authz.RequestAuthorizer) {
+	t.Helper()
+	authorizer := newAuditAuthorizer(t, allowed)
+	service, err := audit.NewService(store, authorizer, auditHTTPChecker{}.ListEnvironmentPaths)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx := withRequestPrincipal(context.Background(), authz.User(uuid.New()))
-	response, err := (apiHandler{audits: service}).ListSystemAuditEvents(ctx, api.ListSystemAuditEventsRequestObject{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	page, ok := response.(api.ListSystemAuditEvents200JSONResponse)
-	if !ok || len(page.Items) != 1 {
-		t.Fatalf("response = %#v (%T), want one audit event", response, response)
-	}
-	if store.lastFilter == nil || store.lastFilter.EnvironmentID != nil {
-		t.Fatalf("system audit filter = %#v, want no environment restriction", store.lastFilter)
-	}
+	return service, authorizer
 }
 
 func TestAuditInputKeepsParentAndTargetIdentitiesDistinct(t *testing.T) {
@@ -278,7 +233,7 @@ func TestAuditRecordsRejectedDNSWritesWithPathContext(t *testing.T) {
 				t.Fatal(err)
 			}
 			actorID := uuid.New()
-			server := newHTTPServer(&config.Config{}, t.Context(), httpDependencies{Audits: audits, Bearer: securityTestBearer{principal: authz.User(actorID)}})
+			server := newHTTPServer(&config.Config{}, t.Context(), httpDependencies{Audits: audits, Bearer: &testBearer{principal: authz.User(actorID)}})
 			path := "/api/v1/environments/" + environmentID.String() + "/servers/" + serverID.String() + "/zones/" + url.PathEscape(test.zoneID) + test.suffix
 			request := httptest.NewRequestWithContext(t.Context(), test.method, path, strings.NewReader(test.body))
 			request.Header.Set("Content-Type", "application/json")
@@ -363,7 +318,7 @@ func TestAuditKeepsPublicRRsetRejectionDetail(t *testing.T) {
 				t.Fatal(err)
 			}
 			handler := newHTTPServer(&config.Config{}, t.Context(), httpDependencies{
-				Zones: zones, Audits: audits, Bearer: securityTestBearer{principal: authz.User(uuid.New())},
+				Zones: zones, Audits: audits, Bearer: &testBearer{principal: authz.User(uuid.New())},
 			}).Handler
 			path := "/api/v1/environments/" + environmentID.String() + "/servers/" + serverID.String() + "/zones/example.test./rrsets"
 			body := `{"name":"www.example.test.","type":"A","ttl":300,"records":[{"content":"` + test.content + `"}],"comments":[]}`
@@ -486,34 +441,43 @@ func TestAuditFinalizationDetailsCarriesCreatedResourceID(t *testing.T) {
 	}
 }
 
-func TestAuditFinalizationDetailsCarriesGlobalTokenID(t *testing.T) {
-	tokenID, accountID := uuid.New(), uuid.New()
-	response := api.CreateGlobalServiceAccountToken201JSONResponse{Id: openapi_types.UUID(tokenID), ServiceAccountId: openapi_types.UUID(accountID)}
-	createDetails := auditCompletion(audit.ActionTokenCreate, response, authz.Principal{}).Details
-	if createDetails["token_id"] != tokenID.String() {
-		t.Fatalf("create details = %#v; want token id", createDetails)
-	}
-	disableResponse := api.DisableGlobalServiceAccountToken200JSONResponse{Id: openapi_types.UUID(tokenID), ServiceAccountId: openapi_types.UUID(accountID)}
-	disableDetails := auditCompletion(audit.ActionTokenDisable, disableResponse, authz.Principal{}).Details
-	if disableDetails["token_id"] != tokenID.String() {
-		t.Fatalf("disable details = %#v; want token id", disableDetails)
+func TestAuditCompletionRetainsResolvedTarget(t *testing.T) {
+	actor := authz.User(uuid.New())
+	target := uuid.New()
+	for _, test := range []struct {
+		action   audit.Action
+		response any
+		id       string
+		details  map[string]string
+	}{
+		{audit.ActionUserCreate, api.CreateUser201JSONResponse{Id: target, DisplayName: "Operator", Email: "operator@example.test"},
+			target.String(), map[string]string{"user_id": target.String(), "user_name": "Operator", "user_email": "operator@example.test"}},
+		{audit.ActionGlobalServiceAccountCreate, api.CreateGlobalServiceAccount201JSONResponse{Id: target, Name: "automation"},
+			target.String(), map[string]string{"service_account_id": target.String(), "service_account_name": "automation"}},
+		{audit.ActionGroupCreate, api.CreateGroup201JSONResponse{Id: target, Name: "Operators"},
+			target.String(), map[string]string{"group_id": target.String(), "group_name": "Operators"}},
+		{audit.ActionTokenCreate, api.CreateGlobalServiceAccountToken201JSONResponse{Id: target, ServiceAccountId: uuid.New()},
+			"", map[string]string{"token_id": target.String()}},
+		{audit.ActionTokenDisable, api.DisableGlobalServiceAccountToken200JSONResponse{Id: target, ServiceAccountId: uuid.New()},
+			"", map[string]string{"token_id": target.String()}},
+		{audit.ActionPersonalTokenCreate, api.CreatePersonalToken201JSONResponse{Id: target},
+			target.String(), map[string]string{"token_id": target.String()}},
+		{audit.ActionPasswordChange, nil, actor.ID.String(), map[string]string{"user_id": actor.ID.String()}},
+	} {
+		got := auditCompletion(test.action, test.response, actor)
+		if got.ResourceID != test.id {
+			t.Errorf("%s target = %q, want %s", test.action, got.ResourceID, test.id)
+		}
+		for key, want := range test.details {
+			if got.Details[key] != want {
+				t.Errorf("%s details[%q] = %q, want %q", test.action, key, got.Details[key], want)
+			}
+		}
 	}
 }
 
-func TestAuditFinalizationDetailsCarriesCreatedHumanIdentity(t *testing.T) {
-	userID, environmentID, accountID := uuid.New(), uuid.New(), uuid.New()
-	user := api.CreateUser201JSONResponse{Id: openapi_types.UUID(userID), DisplayName: "Operator", Email: openapi_types.Email("operator@example.test")}
-	if details := auditCompletion(audit.ActionUserCreate, user, authz.Principal{}).Details; details["user_name"] != "Operator" || details["user_email"] != "operator@example.test" {
-		t.Fatalf("user details = %#v; want immutable user identity", details)
-	}
-	environment := api.CreateEnvironment201JSONResponse{Id: openapi_types.UUID(environmentID), Name: "Production"}
-	if details := auditCompletion(audit.ActionEnvironmentCreate, environment, authz.Principal{}).Details; details["environment_name"] != "Production" {
-		t.Fatalf("environment details = %#v; want immutable environment identity", details)
-	}
-	account := api.CreateGlobalServiceAccount201JSONResponse{Id: openapi_types.UUID(accountID), Name: "automation"}
-	if details := auditCompletion(audit.ActionGlobalServiceAccountCreate, account, authz.Principal{}).Details; details["service_account_name"] != "automation" {
-		t.Fatalf("global service account details = %#v; want immutable account identity", details)
-	}
+func TestAuditCompletionIdentifiesEnvironmentGrantPrincipal(t *testing.T) {
+	userID := uuid.New()
 	name := "Secret token operators"
 	grant := api.EnvironmentGrant{
 		PrincipalId: openapi_types.UUID(userID), PrincipalKind: "user", PrincipalName: &name,
@@ -607,113 +571,93 @@ func TestAuditPageExposesFirstClassHumanIdentitySnapshots(t *testing.T) {
 	}
 }
 
-func TestStrictAuditOutcomeMarksFailedServerProbe(t *testing.T) {
-	code := "dns_provider_unavailable"
-	result := api.TestServer200JSONResponse{
-		Status: api.ServerTestResultStatusFailed,
-		Code:   &code,
-	}
-	status, errorCode, _ := strictAuditOutcome(result, nil)
-	if status != audit.StatusFailed || errorCode != code {
-		t.Fatalf("strictAuditOutcome() = %q, %q; want failed, %q", status, errorCode, code)
-	}
-}
-
-func TestStrictAuditOutcomeUsesFallbackForFailedServerProbeWithoutCode(t *testing.T) {
-	result := api.TestServer200JSONResponse{Status: api.ServerTestResultStatusFailed}
-	status, errorCode, _ := strictAuditOutcome(result, nil)
-	if status != audit.StatusFailed || errorCode != "server_test_failed" {
-		t.Fatalf("strictAuditOutcome() = %q, %q; want failed, server_test_failed", status, errorCode)
-	}
-}
-
-func TestStrictAuditStandaloneFinalizesFailedServerProbe(t *testing.T) {
-	store := &auditHTTPStore{}
-	writer, err := audit.NewWriter(store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	code := "dns_provider_unavailable"
-	result := api.TestServer200JSONResponse{
-		Status: api.ServerTestResultStatusFailed,
-		Code:   &code,
-	}
-	next := func(context.Context, http.ResponseWriter, *http.Request, any) (any, error) {
-		return result, nil
-	}
-	serverID := uuid.New()
-	_, err = strictAuditStandalone(writer, next, context.Background(), httptest.NewRecorder(), httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/v1/environments/"+uuid.NewString()+"/servers/"+serverID.String()+"/test", nil), nil, audit.Input{Actor: authz.User(uuid.New()), ServerID: &serverID, Action: audit.ActionServerTest, ResourceType: "server", RequestID: uuid.NewString()})
-	if err != nil {
-		t.Fatalf("strictAuditStandalone() error = %v", err)
-	}
-	if store.finalizedStatus != string(audit.StatusFailed) || store.finalizedCode == nil || *store.finalizedCode != code {
-		t.Fatalf("finalization = status %q, code %v; want failed, %q", store.finalizedStatus, store.finalizedCode, code)
-	}
-	if !strings.Contains(string(store.finalizedDetail), `"status":"failed"`) {
-		t.Fatalf("finalization details = %s; want server test status", store.finalizedDetail)
+func TestAuditCapturesFailedProbeDespiteSuccessfulHTTPStatus(t *testing.T) {
+	for _, code := range []*string{nil, new("dns_provider_unavailable")} {
+		store := &auditHTTPStore{}
+		writer, err := audit.NewWriter(store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		next := func(context.Context, http.ResponseWriter, *http.Request, any) (any, error) {
+			return api.TestServer200JSONResponse{Status: api.ServerTestResultStatusFailed, Code: code}, nil
+		}
+		input := audit.Input{Actor: authz.User(uuid.New()), ServerID: new(uuid.New()), Action: audit.ActionServerTest, ResourceType: "server", RequestID: uuid.NewString()}
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", nil)
+		if _, err := strictAuditStandalone(writer, next, t.Context(), httptest.NewRecorder(), req, nil, input); err != nil {
+			t.Fatal(err)
+		}
+		want := "server_test_failed"
+		if code != nil {
+			want = *code
+		}
+		if len(store.events) != 1 || store.events[0].Status != string(audit.StatusFailed) || store.events[0].ErrorCode == nil || *store.events[0].ErrorCode != want {
+			t.Fatalf("want one failed server test with code %q", want)
+		}
+		var details audit.Details
+		if err := json.Unmarshal(store.events[0].Details, &details); err != nil || details["status"] != "failed" || (code != nil && details["test_code"] != *code) {
+			t.Fatalf("missing probe status or diagnostic for %q: %v", want, err)
+		}
 	}
 }
 
-func TestAuditFinalizationDetailsCarriesServerTestDiagnostic(t *testing.T) {
-	code := "dns_provider_unavailable"
-	result := api.TestServer200JSONResponse{
-		Status: api.ServerTestResultStatusFailed,
-		Code:   &code,
+type auditGroupStore struct {
+	group.Repository
+	group.Relationships
+	onCreate func(context.Context)
+}
+
+func (s auditGroupStore) CreateGroup(ctx context.Context, record db.GroupRecord) (db.GroupRecord, error) {
+	if s.onCreate != nil {
+		s.onCreate(ctx)
 	}
-	details := auditCompletion(audit.ActionServerTest, result, authz.Principal{}).Details
-	if details["status"] != "failed" || details["test_code"] != code {
-		t.Fatalf("details = %#v; want failed server test diagnostic", details)
-	}
+	return record, nil
 }
 
-type auditCountingBearer struct {
-	principal authz.Principal
-	err       error
-	calls     int
+func (auditGroupStore) ListGroupMembers(context.Context, uuid.UUID) ([]authz.Principal, error) {
+	return nil, nil
 }
 
-func (a *auditCountingBearer) AuthenticateRequest(request *http.Request) (context.Context, authz.Principal, error) {
-	a.calls++
-	return request.Context(), a.principal, a.err
-}
-
-type auditEnvironmentCreator struct{ environmentService }
-
-func (auditEnvironmentCreator) Create(_ context.Context, _ authz.Principal, name string) (environment.Environment, error) {
-	return environment.Environment{ID: uuid.New(), Name: name}, nil
+func (auditGroupStore) Lock(ctx context.Context, run func(context.Context) error) error {
+	return run(ctx)
 }
 
 func TestAuditAuthenticatesMutationOnce(t *testing.T) {
 	for _, test := range []struct {
-		name, body, outcome, errorCode string
-		httpStatus                     int
-		authErr                        error
+		name, body, outcome, problem, auditCode string
+		httpStatus                              int
+		authErr                                 error
+		deny                                    bool
 	}{
-		{"successful write", `{"name":"example"}`, "succeeded", "", http.StatusCreated, nil},
-		{"early validation error", `{"name":42}`, "failed", "invalid_request", http.StatusBadRequest, nil},
-		{"authentication rejected", `{"name":"example"}`, "", "", http.StatusUnauthorized, serviceaccount.ErrBearerAuthentication},
+		{"successful write", `{"name":"example"}`, "succeeded", "", "", http.StatusCreated, nil, false},
+		{"authorization denied", `{"name":"example"}`, "failed", "forbidden", "forbidden", http.StatusForbidden, nil, true},
+		{"unconfigured directory source", `{"name":"example","directory_source":{"provider":"oidc","group":"ops"}}`, "failed", "invalid_group", "invalid_request", http.StatusBadRequest, nil, false},
+		{"early validation error", `{"name":42}`, "failed", "invalid_request", "invalid_request", http.StatusBadRequest, nil, false},
+		{"authentication unavailable", `{"name":"example"}`, "", "dependency_unavailable", "", http.StatusServiceUnavailable, serviceaccount.ErrBearerUnavailable, false},
+		{"authentication rejected", `{"name":"example"}`, "", "authentication_required", "", http.StatusUnauthorized, serviceaccount.ErrBearerAuthentication, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			store := &auditHTTPStore{}
-			checker, err := authz.NewRequestAuthorizer(auditHTTPChecker{allowed: true}.ResourceRole, auditHTTPChecker{}.AllowsBrowserPrincipal, unavailableTestCredential, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			service, err := audit.NewService(store, checker, auditHTTPChecker{}.ListEnvironmentPaths)
+			service, checker := testHTTPAudits(t, store, !test.deny)
+			groups, err := group.NewService(auditGroupStore{}, auditGroupStore{}, checker, auditGroupStore{})
 			if err != nil {
 				t.Fatal(err)
 			}
 			actorID := uuid.New()
-			bearer := &auditCountingBearer{principal: authz.ServiceAccount(actorID), err: test.authErr}
-			cfg := &config.Config{PublicURL: "https://izena.example.test"}
-			server := newHTTPServer(cfg, t.Context(), httpDependencies{Audits: service, Bearer: bearer, Environments: auditEnvironmentCreator{}})
-			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, cfg.PublicURL+"/api/v1/environments", strings.NewReader(test.body))
+			bearer := &testBearer{principal: authz.ServiceAccount(actorID), err: test.authErr}
+			cfg := &config.Config{PublicURL: "https://app.example.test"}
+			server := newHTTPServer(cfg, t.Context(), httpDependencies{Audits: service, Bearer: bearer, Groups: groups})
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, cfg.PublicURL+"/api/v1/groups", strings.NewReader(test.body))
 			request.Header.Set("Content-Type", "application/json")
-			request.Header.Set("Authorization", "Bearer fixture")
+			request.Header.Set("Authorization", "Bearer "+uuid.NewString())
 			response := httptest.NewRecorder()
 			server.Handler.ServeHTTP(response, request)
-			if response.Code != test.httpStatus || bearer.calls != 1 {
-				t.Fatalf("HTTP %d with %d authentication calls, want HTTP %d with one call", response.Code, bearer.calls, test.httpStatus)
+			if bearer.calls != 1 {
+				t.Fatalf("authentication calls = %d, want one", bearer.calls)
+			}
+			if test.problem != "" {
+				assertProblem(t, response, test.httpStatus, test.problem)
+			} else if response.Code != test.httpStatus {
+				t.Fatalf("HTTP %d, want HTTP %d", response.Code, test.httpStatus)
 			}
 			if test.outcome == "" {
 				if len(store.events) != 0 {
@@ -725,147 +669,151 @@ func TestAuditAuthenticatesMutationOnce(t *testing.T) {
 				t.Fatalf("recorded %d audit events, want one", len(store.events))
 			}
 			event := store.events[0]
-			if event.ActorID == nil || *event.ActorID != actorID || event.Action != string(audit.ActionEnvironmentCreate) || event.Status != test.outcome {
-				t.Fatalf("event = %#v, want environment create by %s with status %s", event, actorID, test.outcome)
+			if event.RequestID == "" || response.Header().Get(httpserver.RequestIDHeader) != event.RequestID {
+				t.Fatal("audit event does not match the request ID returned to the caller")
 			}
-			if test.errorCode != "" && (event.ErrorCode == nil || *event.ErrorCode != test.errorCode) {
-				t.Fatalf("error code = %v, want %q", event.ErrorCode, test.errorCode)
+			if event.ActorID == nil || *event.ActorID != actorID || event.Action != string(audit.ActionGroupCreate) || event.Status != test.outcome {
+				t.Fatalf("event = %#v, want group create by %s with status %s", event, actorID, test.outcome)
+			}
+			if test.outcome == "succeeded" {
+				var created api.Group
+				if err := json.Unmarshal(response.Body.Bytes(), &created); err != nil {
+					t.Fatal(err)
+				}
+				if event.ResourceID == nil || *event.ResourceID != created.Id.String() || !strings.Contains(string(event.Details), `"group_name":"example"`) {
+					t.Fatal("group creation did not preserve the resulting ID and display name")
+				}
+			} else if event.ResourceID != nil {
+				t.Fatal("failed creation recorded a resource that does not exist")
+			}
+			if test.auditCode != "" && (event.ErrorCode == nil || *event.ErrorCode != test.auditCode) {
+				t.Fatalf("error code = %v, want %q", event.ErrorCode, test.auditCode)
 			}
 		})
 	}
 }
 
-func TestAuditRespectsBrowserOnlyAuthentication(t *testing.T) {
+func TestBrowserOnlyRoutesRejectBearerWithoutRecordingAnActor(t *testing.T) {
+	store := &auditHTTPStore{}
+	service, _ := testHTTPAudits(t, store, true)
+	bearer := &testBearer{principal: authz.ServiceAccount(uuid.New())}
+	cfg := &config.Config{PublicURL: "https://app.example.test"}
+	_, sessions := newSecurityTestBrowser(t, cfg.PublicURL)
+	server := newHTTPServer(cfg, t.Context(), httpDependencies{Audits: service, Bearer: bearer, Sessions: sessions})
 	for _, tt := range []struct {
-		body   string
-		status int
+		method, path, body string
+		status             int
 	}{
-		{body: `{"new_password":"test-value"}`, status: http.StatusUnauthorized},
-		{body: `{"new_password":42}`, status: http.StatusBadRequest},
+		{"GET", "/session", "", http.StatusUnauthorized},
+		{"POST", "/session/activity", "", http.StatusUnauthorized},
+		{"GET", "/system/capabilities", "", http.StatusUnauthorized},
+		{"GET", "/users/me/tokens", "", http.StatusUnauthorized},
+		{"POST", "/users/me/tokens", `{"name":"CLI","grants":[{}]}`, http.StatusBadRequest},
+		{"POST", "/users/me/tokens", `{"name":"CLI","grants":null}`, http.StatusBadRequest},
+		{"POST", "/users/me/tokens", `{"name":"CLI","grants":[]}`, http.StatusUnauthorized},
+		{"POST", "/users/me/password", `{"new_password":"` + uuid.NewString() + `"}`, http.StatusUnauthorized},
+		{"POST", "/users/me/password", `{"new_password":42}`, http.StatusBadRequest},
 	} {
-		store := &auditHTTPStore{}
-		checker, err := authz.NewRequestAuthorizer(auditHTTPChecker{allowed: true}.ResourceRole, auditHTTPChecker{}.AllowsBrowserPrincipal, unavailableTestCredential, nil)
-		if err != nil {
-			t.Fatal(err)
+		request := httptest.NewRequestWithContext(t.Context(), tt.method, cfg.PublicURL+"/api/v1"+tt.path, strings.NewReader(tt.body))
+		if tt.body != "" {
+			request.Header.Set("Content-Type", "application/json")
 		}
-		service, err := audit.NewService(store, checker, auditHTTPChecker{}.ListEnvironmentPaths)
-		if err != nil {
-			t.Fatal(err)
+		request.Header.Set("Authorization", "Bearer "+uuid.NewString())
+		if tt.path == "/session" {
+			// A browser-only operation must not fall back to a valid cookie.
+			request.AddCookie(securitySessionCookie(sessions.CookieName(), securityNativeProof))
 		}
-		bearer := &auditCountingBearer{principal: authz.ServiceAccount(uuid.New())}
-		cfg := &config.Config{PublicURL: "https://izena.example.test"}
-		server := newHTTPServer(cfg, t.Context(), httpDependencies{Audits: service, Bearer: bearer})
-		request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, cfg.PublicURL+"/api/v1/users/me/password", strings.NewReader(tt.body))
-		request.Header.Set("Content-Type", "application/json")
-		request.Header.Set("Authorization", "Bearer fixture")
 		response := httptest.NewRecorder()
 		server.Handler.ServeHTTP(response, request)
-		if response.Code != tt.status || bearer.calls != 0 || len(store.events) != 0 {
-			t.Fatalf("HTTP %d, %d bearer checks, %d audit events; want HTTP %d with no bearer attribution", response.Code, bearer.calls, len(store.events), tt.status)
+		if tt.status == http.StatusUnauthorized {
+			assertProblem(t, response, tt.status, "authentication_required")
+		} else if response.Code != tt.status {
+			t.Fatalf("%s %s returned HTTP %d, want %d", tt.method, tt.path, response.Code, tt.status)
+		}
+		if bearer.calls != 0 || len(store.events) != 0 {
+			t.Fatalf("%s %s triggered %d bearer checks and %d audit events", tt.method, tt.path, bearer.calls, len(store.events))
 		}
 	}
 }
 
-func TestAuditRecordsAuthenticatedCSRFDenial(t *testing.T) {
-	store := &auditHTTPStore{}
-	checker, err := authz.NewRequestAuthorizer(auditHTTPChecker{allowed: true}.ResourceRole, auditHTTPChecker{}.AllowsBrowserPrincipal, unavailableTestCredential, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	service, err := audit.NewService(store, checker, auditHTTPChecker{}.ListEnvironmentPaths)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sessions, user := newSecurityTestSessionWithPasswordGate(t, false)
-	cfg := &config.Config{PublicURL: "https://izena.example.test"}
-	server := newHTTPServer(cfg, t.Context(), httpDependencies{Audits: service, Sessions: sessions})
-	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, cfg.PublicURL+"/api/v1/environments", strings.NewReader(`{"name":"example"}`))
-	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("Origin", cfg.PublicURL)
-	request.AddCookie(securitySessionCookie(sessions.CookieName(), securityNativeProof))
-	response := httptest.NewRecorder()
-	server.Handler.ServeHTTP(response, request)
-	if response.Code != http.StatusForbidden || len(store.events) != 1 {
-		t.Fatalf("missing CSRF returned HTTP %d with %d audit events, want HTTP 403 with one event", response.Code, len(store.events))
-	}
-	event := store.events[0]
-	if event.Action != string(audit.ActionEnvironmentCreate) || event.Status != string(audit.StatusFailed) || event.ActorID == nil || *event.ActorID != user.ID || event.ErrorCode == nil || *event.ErrorCode != "csrf_failed" {
-		t.Fatalf("audit event = %#v, want an authenticated CSRF failure", event)
-	}
-}
-
-func TestAuditMutationMiddlewareRecordsLogout(t *testing.T) {
-	store := &auditHTTPStore{}
-	writer, err := audit.NewWriter(store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sessions, user := newSecurityTestSessionWithPasswordGate(t, false)
-	cfg := &config.Config{PublicURL: "https://izena.example.test"}
-	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, cfg.PublicURL+"/auth/logout", nil)
-	request.Header.Set("Origin", cfg.PublicURL)
-	request.Header.Set(session.CSRFHeaderName, base64.RawURLEncoding.EncodeToString([]byte(strings.Repeat("c", 32))))
-	request.AddCookie(securitySessionCookie(browserFlowCookieName(cfg), securityBrowserFlow))
-	response := httptest.NewRecorder()
-	auditMutationMiddleware(logoutHandler(cfg, sessions), writer, sessions, nil).ServeHTTP(response, request)
-	if response.Code != http.StatusSeeOther || len(store.events) != 1 {
-		t.Fatalf("logout returned HTTP %d with %d audit events, want HTTP 303 with one event", response.Code, len(store.events))
-	}
-	if response.Header().Get("Location") != "/session/ended?reason=signed_out" {
-		t.Fatal("logout did not redirect to its signed-out confirmation")
-	}
-	event := store.events[0]
-	if event.Action != string(audit.ActionSessionLogout) || event.Status != string(audit.StatusSucceeded) || event.ActorID == nil || *event.ActorID != user.ID {
-		t.Fatalf("logout event = %#v; want successful authenticated logout", event)
-	}
-}
-
-func TestLogoutReportsDexRevocationFailureAfterInvalidatingLocalAccess(t *testing.T) {
-	store := &auditHTTPStore{}
-	writer, err := audit.NewWriter(store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var revoked string
-	sessions, user := newSecurityTestSessionWithAuthority(t, false, securityTestOIDC{revoke: func(id string) error {
-		revoked = id
-		return errors.New("private authority failure")
-	}})
-	cfg := &config.Config{PublicURL: "https://izena.example.test"}
-	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, cfg.PublicURL+"/auth/logout", nil)
-	request.Header.Set("Origin", cfg.PublicURL)
-	request.AddCookie(securitySessionCookie(browserFlowCookieName(cfg), securityBrowserFlow))
-	handler := logoutHandler(cfg, sessions)
-	response := httptest.NewRecorder()
-	handler.ServeHTTP(response, request)
-	assertProblem(t, response, http.StatusForbidden, "csrf_failed")
-	if revoked != "" {
-		t.Fatal("logout reached Dex without a verified CSRF token")
-	}
-	request.Header.Set(session.CSRFHeaderName, base64.RawURLEncoding.EncodeToString([]byte(strings.Repeat("c", 32))))
-	response = httptest.NewRecorder()
-	auditMutationMiddleware(handler, writer, sessions, nil).ServeHTTP(response, request)
-	if revoked != "test-native-session" {
-		t.Fatal("logout did not revoke the native session recorded in the binding")
-	}
-	if response.Code != http.StatusServiceUnavailable || !strings.Contains(response.Body.String(), `"dex_revocation_failed"`) || strings.Contains(response.Body.String(), "private authority failure") {
-		t.Fatalf("logout response = %d %s; want sanitized Dex revocation failure", response.Code, response.Body.String())
-	}
-	result := response.Result()
-	defer func() { _ = result.Body.Close() }()
-	cookies := result.Cookies()
-	if len(cookies) != 1 || cookies[0].Name != sessions.CookieName() || cookies[0].MaxAge >= 0 {
-		t.Fatal("logout failed to clear the native session cookie")
-	}
-	if _, err := sessions.Current(request.Context(), securityNativeProof, ""); !errors.Is(err, session.ErrSessionExpired) {
-		t.Fatalf("old binding is still valid after logout: %v", err)
-	}
-	if len(store.events) != 1 {
-		t.Fatalf("logout recorded %d audit events, want one", len(store.events))
-	}
-	event := store.events[0]
-	if event.Action != string(audit.ActionSessionLogout) || event.Status != string(audit.StatusFailed) || event.ActorID == nil || *event.ActorID != user.ID || event.ErrorCode == nil || *event.ErrorCode != "dex_revocation_failed" {
-		t.Fatalf("audit event = %#v; want authenticated Dex revocation failure", event)
+func TestAuditBrowserMutationOutcomes(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, body string
+		flowOnly         bool
+		revokeErr        error
+		status           int
+		action           audit.Action
+		outcome          audit.Status
+		code             string
+	}{
+		{"authenticated CSRF denial", "/api/v1/groups", `{"name":"example"}`, false, nil, http.StatusForbidden, audit.ActionGroupCreate, audit.StatusFailed, "csrf_failed"},
+		{"native cookie logout", "/auth/logout", "", false, nil, http.StatusSeeOther, audit.ActionSessionLogout, audit.StatusSucceeded, ""},
+		{"flow-only logout with failed Dex revocation", "/auth/logout", "", true, errors.New("private authority failure"), http.StatusServiceUnavailable, audit.ActionSessionLogout, audit.StatusFailed, "dex_revocation_failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{PublicURL: "https://app.example.test"}
+			browser, sessions := newSecurityTestBrowser(t, cfg.PublicURL)
+			browser.revokeErr = tc.revokeErr
+			store := &auditHTTPStore{}
+			service, _ := testHTTPAudits(t, store, true)
+			server := newHTTPServer(cfg, t.Context(), httpDependencies{Sessions: sessions, Audits: service})
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, cfg.PublicURL+tc.path, strings.NewReader(tc.body))
+			request.Header.Set("Origin", cfg.PublicURL)
+			if tc.flowOnly {
+				request.AddCookie(securitySessionCookie(browserFlowCookieName(cfg), securityBrowserFlow))
+				denied := httptest.NewRecorder()
+				server.Handler.ServeHTTP(denied, request)
+				assertProblem(t, denied, http.StatusForbidden, "csrf_failed")
+				if browser.revoked != "" {
+					t.Fatal("logout invalidated local access or reached Dex without a verified CSRF token")
+				}
+			} else {
+				request.AddCookie(securitySessionCookie(sessions.CookieName(), securityNativeProof))
+			}
+			if tc.body != "" {
+				request.Header.Set("Content-Type", "application/json")
+			}
+			if tc.action == audit.ActionSessionLogout {
+				request.Header.Set(session.CSRFHeaderName, base64.RawURLEncoding.EncodeToString(browser.binding.CSRFSecret))
+			}
+			response := httptest.NewRecorder()
+			server.Handler.ServeHTTP(response, request)
+			if tc.code != "" {
+				assertProblem(t, response, tc.status, tc.code)
+			} else if response.Code != tc.status || response.Header().Get("Location") != "/session/ended?reason=signed_out" {
+				t.Fatalf("logout returned HTTP %d to %q, want a redirect to the signed-out confirmation", response.Code, response.Header().Get("Location"))
+			}
+			if len(store.events) != 1 {
+				t.Fatalf("recorded %d audit events, want one", len(store.events))
+			}
+			event := store.events[0]
+			if event.ActorID == nil || *event.ActorID != browser.user.ID || event.Action != string(tc.action) || event.Status != string(tc.outcome) {
+				t.Fatalf("event = %#v, want %s %s by the authenticated user", event, tc.outcome, tc.action)
+			}
+			if tc.code != "" && (event.ErrorCode == nil || *event.ErrorCode != tc.code) {
+				t.Fatalf("audit error = %v, want %s", event.ErrorCode, tc.code)
+			}
+			if tc.action == audit.ActionSessionLogout {
+				if browser.revoked != browser.binding.DexSessionID {
+					t.Fatal("logout must clear local access and revoke the bound session")
+				}
+				result := response.Result()
+				defer func() { _ = result.Body.Close() }()
+				cookies := result.Cookies()
+				if len(cookies) != 1 || cookies[0].Name != sessions.CookieName() || cookies[0].MaxAge >= 0 {
+					t.Fatal("logout failed to clear the native session cookie")
+				}
+				if _, err := sessions.Current(t.Context(), securityNativeProof, ""); !errors.Is(err, session.ErrSessionExpired) {
+					t.Fatalf("old binding is still valid after logout: %v", err)
+				}
+			}
+			if tc.revokeErr != nil {
+				private := []byte(tc.revokeErr.Error())
+				if bytes.Contains(response.Body.Bytes(), private) || bytes.Contains(event.Details, private) {
+					t.Fatal("private authority error leaked to the caller or audit record")
+				}
+			}
+		})
 	}
 }
 
@@ -880,9 +828,11 @@ func TestStrictAuditStandalonePreservesOperationResultOnFinalizationFailure(t *t
 	next := func(context.Context, http.ResponseWriter, *http.Request, any) (any, error) {
 		return nil, want
 	}
-	principal := authz.User(uuid.New())
-	got, err := strictAuditStandalone(writer, next, ctx, httptest.NewRecorder(), httptest.NewRequestWithContext(context.Background(), http.MethodPatch, "/api/v1/environments/"+uuid.NewString(), nil), nil, audit.Input{Actor: principal, Action: audit.ActionEnvironmentDelete, ResourceType: "environment", RequestID: uuid.NewString()})
-	if !errors.Is(err, want) || got != nil || len(store.events) != 1 || store.events[0].Status != string(audit.StatusStarted) {
+	request := httptest.NewRequestWithContext(ctx, http.MethodDelete, "/api/v1/groups/"+uuid.NewString(), nil)
+	got, err := strictAuditStandalone(writer, next, ctx, httptest.NewRecorder(), request, nil, audit.Input{
+		Actor: authz.User(uuid.New()), Action: audit.ActionGroupDelete, ResourceType: "group", RequestID: uuid.NewString(),
+	})
+	if writer.FinalizationFailureCount() != 1 || !errors.Is(err, want) || got != nil || len(store.events) != 1 || store.events[0].Status != string(audit.StatusStarted) {
 		t.Fatalf("expected the original response and one started event, got %#v / %#v", got, store.events)
 	}
 }

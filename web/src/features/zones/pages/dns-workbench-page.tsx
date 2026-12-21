@@ -128,7 +128,7 @@ function normalizeRRsetSorting(sorting: SortingState): SortingState {
 
 type DnsWorkbenchProps = {
   search: DnsSearch
-  onSearchChange: (patch: Partial<DnsSearch>) => void
+  onSearchChange: (patch: Partial<DnsSearch>) => Promise<void>
   environmentId: string
   onSelectionChange: (serverId: string, zoneId: string) => void
 }
@@ -148,7 +148,7 @@ export function DnsWorkbenchPage(props: DnsWorkbenchProps) {
     const id = props.search.server
     const prior = id && previous.current.get(id)
     if (prior && change(prior) === 'scope')
-      props.onSearchChange({ server: '', zone: '', page: 1 })
+      void props.onSearchChange({ server: '', zone: '', page: 1 })
     previous.current = servers
   })
   const operations = useDnsWorkbenchOperations({ ...props, servers }, change)
@@ -336,7 +336,7 @@ function DnsWorkbenchContent({
     )
   })
   const clearRRsetFilters = () =>
-    onSearchChange({
+    void onSearchChange({
       q: '',
       type: 'all',
       category: 'all',
@@ -393,7 +393,7 @@ function DnsWorkbenchContent({
             },
             meta: {
               head: {
-                column: 'owner',
+                column: 'name',
               },
               cell: { verticalAlign: 'top' },
             },
@@ -419,7 +419,7 @@ function DnsWorkbenchContent({
           },
           meta: {
             head: {
-              column: 'type',
+              column: 'short',
             },
             cell: { verticalAlign: 'top' },
           },
@@ -437,7 +437,7 @@ function DnsWorkbenchContent({
           },
           meta: {
             head: {
-              column: 'ttl',
+              column: 'numeric',
             },
             cell: { variant: 'muted-mono', verticalAlign: 'top' },
           },
@@ -468,7 +468,7 @@ function DnsWorkbenchContent({
             ))
           },
           meta: {
-            head: { column: 'content' },
+            head: { column: 'value' },
             cell: { variant: 'muted', verticalAlign: 'top' },
           },
         }),
@@ -555,14 +555,14 @@ function DnsWorkbenchContent({
     },
     onPaginationChange: (updater) => {
       const next = functionalUpdate(updater, rrsetPagination)
-      onSearchChange({ page: next.pageIndex + 1, pageSize: next.pageSize })
+      void onSearchChange({ page: next.pageIndex + 1, pageSize: next.pageSize })
     },
     autoResetPageIndex: false,
     sortDescFirst: false,
     enableSortingRemoval: false,
     enableMultiSort: false,
     onSortingChange: (updater) =>
-      onSearchChange({
+      void onSearchChange({
         sort: sortingSearch(
           normalizeRRsetSorting(functionalUpdate(updater, rrsetSorting)),
         ),
@@ -579,7 +579,7 @@ function DnsWorkbenchContent({
       projectionReady &&
       currentRRsetPageIndex !== rrsetPageIndex
     )
-      onSearchChange({ page: currentRRsetPageIndex + 1 })
+      void onSearchChange({ page: currentRRsetPageIndex + 1 })
   }, [
     zoneQuery.isSuccess,
     projectionReady,
@@ -619,10 +619,10 @@ function DnsWorkbenchContent({
       setServerFilter={(value) => onSearchChange({ serverFilter: value })}
       kindFilter={kindFilter}
       setKindFilter={(value) =>
-        onSearchChange({ kind: value as DnsSearch['kind'] })
+        void onSearchChange({ kind: value as DnsSearch['kind'] })
       }
       onClearFilters={() =>
-        onSearchChange({ zoneQ: '', serverFilter: 'all', kind: 'all' })
+        void onSearchChange({ zoneQ: '', serverFilter: 'all', kind: 'all' })
       }
       selectedKey={selected?.key ?? ''}
       onSelect={selectZone}
@@ -933,9 +933,7 @@ function DnsWorkbenchContent({
                 type: 'text',
                 value: rrSearch,
                 placeholder: 'name, type, content…',
-                onValueChange: (value) => {
-                  onSearchChange({ q: value, page: 1 })
-                },
+                onValueChange: (value) => onSearchChange({ q: value, page: 1 }),
               },
               {
                 id: 'dns-rr-type',
@@ -947,7 +945,7 @@ function DnsWorkbenchContent({
                   ...presentTypes.map((type) => ({ value: type, label: type })),
                 ],
                 onValueChange: (value) => {
-                  onSearchChange({ type: value, page: 1 })
+                  void onSearchChange({ type: value, page: 1 })
                 },
               },
               {
@@ -963,7 +961,7 @@ function DnsWorkbenchContent({
                   })),
                 ],
                 onValueChange: (value) => {
-                  onSearchChange({ category: value, page: 1 })
+                  void onSearchChange({ category: value, page: 1 })
                 },
               },
               ...(hasServingState
@@ -980,7 +978,7 @@ function DnsWorkbenchContent({
                         { value: 'mixed', label: 'Mixed' },
                       ],
                       onValueChange: (value: string) => {
-                        onSearchChange({
+                        void onSearchChange({
                           state: value as DnsSearch['state'],
                           page: 1,
                         })
@@ -998,7 +996,7 @@ function DnsWorkbenchContent({
               pageSize: rrsetPageSize,
               pageSizeId: 'dns-rrset-page-size',
               onPageSizeChange: (value) => {
-                onSearchChange({ pageSize: value, page: 1 })
+                void onSearchChange({ pageSize: value, page: 1 })
               },
               clearFiltersDisabled:
                 !rrSearch &&

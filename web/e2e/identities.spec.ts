@@ -1,25 +1,198 @@
 import { expect, test } from '@playwright/test'
-import { mockApplicationReads, problem, session } from './helpers/application'
+import {
+  applicationName,
+  emptyOverviewHeading,
+  mockApplicationReads,
+  mockEmptyDirectory,
+  problem,
+  session,
+} from './helpers/application'
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off' })
-test.beforeEach(async ({ page }) => mockApplicationReads(page, true))
+test.beforeEach(async ({ page }) => {
+  await mockApplicationReads(page, true)
+  await mockEmptyDirectory(page)
+})
+
+test('pauses a group draft during an access outage and withdraws it after revocation', async ({
+  page,
+}) => {
+  await page.clock.install()
+  let allowed: boolean | undefined = true
+  await page.route('**/api/v1/system/capabilities', (route) =>
+    allowed === undefined
+      ? route.fulfill({ status: 503, json: problem(503) })
+      : route.fulfill({ json: { is_system_admin: allowed } }),
+  )
+  await page.goto('/identities?tab=groups')
+  await page.getByRole('button', { name: 'Create group' }).click()
+  const name = page.getByRole('textbox', { name: 'Name', exact: true })
+  await name.fill('Operators')
+  allowed = undefined
+  const failed = page.waitForResponse('**/api/v1/system/capabilities')
+  await page.clock.fastForward(31_000)
+  await failed
+  await page.clock.fastForward(2_000)
+  const retry = page.getByRole('button', { name: 'Retry access check' })
+  await expect(retry).toBeVisible()
+  await page.route('**/auth/logout', (route) => route.abort('failed'))
+  const dialog = page.getByRole('dialog', {
+    name: 'Administrator access could not be verified',
+  })
+  const rechecked = page.waitForResponse('**/api/v1/session')
+  await dialog.getByRole('button', { name: 'Sign out' }).click()
+  expect((await rechecked).status()).toBe(200)
+  await expect(dialog.getByRole('alert')).toBeVisible()
+  await expect(retry).toBeEnabled()
+  allowed = true
+  await retry.click()
+  await expect(name).toHaveValue('Operators')
+
+  // Only the administrator list is stale. Its denial should prompt a
+  // capability recheck before the next scheduled poll.
+  allowed = false
+  await page.route('**/api/v1/system/administrators', (route) =>
+    route.fulfill({ status: 403, json: problem(403) }),
+  )
+  await page.clock.fastForward(16_000)
+  await page.evaluate(() => window.dispatchEvent(new Event('visibilitychange')))
+  await expect(
+    page.getByText('Identity administration is restricted'),
+  ).toBeVisible()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+
+  // The session survived the lost sign-out response. A later 401 is ordinary expiry.
+  await page.route('**/api/v1/session', (route) =>
+    route.fulfill({ status: 401, json: problem(401) }),
+  )
+  await page.clock.fastForward(31_000)
+  await expect(page).toHaveURL(/\/session\/ended\?reason=expired&/)
+})
+
+test('losing access away from the directory clears its cached groups', async ({
+  page,
+}) => {
+  await page.clock.install()
+  let access: boolean | 403 | 503 = true
+  await page.route('**/api/v1/system/capabilities', (route) =>
+    typeof access === 'boolean'
+      ? route.fulfill({ json: { is_system_admin: access } })
+      : route.fulfill({ status: access, json: problem(access) }),
+  )
+  const groups = '**/api/v1/groups?*'
+  const group = {
+    id: 'cf4fa8d4-ac5d-4c79-ab2a-b5759b83253e',
+    name: 'Former team',
+    member_ids: [],
+  }
+  await page.route(groups, (route) =>
+    route.fulfill({ json: { items: [group], total: 1, limit: 20, offset: 0 } }),
+  )
+  await page.goto('/identities?tab=groups')
+  const former = page.getByText(group.name, { exact: true })
+  await expect(former).toBeVisible()
+  await page.getByRole('link', { name: `${applicationName} overview` }).click()
+  await expect(page).not.toHaveURL(/identities/)
+  const identities = page.getByRole('link', { name: 'Identities', exact: true })
+  await expect(identities).toBeVisible()
+  access = 403
+  await page.clock.fastForward(31_000)
+  await expect(identities).toHaveCount(0)
+
+  // A later outage must not reveal the snapshot withdrawn by the denial.
+  access = 503
+  const failed = page.waitForResponse('**/api/v1/system/capabilities')
+  await page.clock.fastForward(31_000)
+  await failed
+  await page.clock.fastForward(2_000)
+  await page.goBack()
+  const retry = page.getByRole('button', { name: 'Retry access check' })
+  await expect(retry).toBeVisible()
+  await expect(
+    page.getByRole('button', { name: 'Create group', includeHidden: true }),
+  ).toHaveCount(0)
+
+  access = true
+  const pending = page.waitForRequest(groups)
+  const { promise, resolve } = Promise.withResolvers<void>()
+  await page.route(groups, async (route) => {
+    await promise
+    await route.fallback()
+  })
+  await retry.click()
+  await pending
+  await expect(page.getByText('Loading identities…')).toBeVisible()
+  await expect(former).toHaveCount(0)
+  access = false
+  await page.clock.fastForward(31_000)
+  await expect(
+    page.getByText('Identity administration is restricted'),
+  ).toBeVisible()
+  resolve()
+  await expect(former).toHaveCount(0)
+})
+
+test('retries a denied directory read when administrator access is still granted', async ({
+  page,
+}) => {
+  await page.route(
+    '**/api/v1/users?*',
+    (route) => route.fulfill({ status: 403, json: problem(403) }),
+    { times: 1 },
+  )
+  await page.goto('/identities')
+  await expect(
+    page.getByText('Identity administration is restricted'),
+  ).toBeVisible()
+  await page.getByRole('button', { name: 'Try again' }).click()
+  await expect(page.getByRole('searchbox')).toBeVisible()
+})
+
+test('identity titles recover on retry and navigation after an error', async ({
+  page,
+}) => {
+  let unavailable = true
+  await page.route('**/api/v1/groups?*', (route) =>
+    unavailable
+      ? route.fulfill({ status: 503, json: problem(503) })
+      : route.fallback(),
+  )
+  await page.goto('/identities?tab=groups')
+  await expect(
+    page.getByRole('heading', { name: 'Unable to continue' }),
+  ).toBeVisible()
+  await expect(page).toHaveTitle(`Error – ${applicationName}`)
+  unavailable = false
+  await page.getByRole('button', { name: 'Try again', exact: true }).click()
+  await expect(page.getByRole('searchbox')).toBeVisible()
+  await expect(page).toHaveTitle(`Identities – ${applicationName}`)
+  unavailable = true
+  await page.getByRole('searchbox').fill('Operators')
+  await expect(
+    page.getByRole('heading', { name: 'Unable to continue' }),
+  ).toBeVisible()
+  await expect(page).toHaveTitle(`Error – ${applicationName}`)
+  // The default tab shares the same route title as the failed group search.
+  await page.getByRole('link', { name: 'Identities', exact: true }).click()
+  await expect(page).toHaveURL(/\/identities$/)
+  await expect(page.getByRole('searchbox')).toBeVisible()
+  await expect(page).toHaveTitle(`Identities – ${applicationName}`)
+  await page.goBack()
+  await expect(
+    page.getByRole('heading', { name: 'Unable to continue' }),
+  ).toBeVisible()
+  await expect(page).toHaveTitle(`Error – ${applicationName}`)
+  await page.getByRole('link', { name: `${applicationName} overview` }).click()
+  await expect(
+    page.getByRole('heading', { name: emptyOverviewHeading, exact: true }),
+  ).toBeVisible()
+  await expect(page).toHaveTitle(`Overview – ${applicationName}`)
+  await expect(page.locator('head title')).toHaveCount(1)
+})
 
 test('explains required names and restores submission after correction', async ({
   page,
 }) => {
-  await page.route('**/api/v1/session', (route) =>
-    route.fulfill({ json: session }),
-  )
-  for (const resource of ['users', 'groups', 'service-accounts']) {
-    await page.route(`**/api/v1/${resource}?*`, (route) =>
-      route.fulfill({
-        json: { items: [], total: 0, limit: 100, offset: 0 },
-      }),
-    )
-  }
-  await page.route('**/api/v1/system/administrators', (route) =>
-    route.fulfill({ json: [] }),
-  )
   await page.goto('/identities')
 
   for (const { tab, action, error } of [
@@ -40,14 +213,14 @@ test('explains required names and restores submission after correction', async (
     }
     const name = sheet.getByRole('textbox', { name: 'Name', exact: true })
     const submit = sheet.getByRole('button', { name: action, exact: true })
-    await name.fill('DNS operators')
+    await name.fill('Operators')
     await expect(submit).toBeEnabled()
     await name.clear()
     await expect(sheet.getByRole('alert')).toHaveText(error)
     await expect(name).toHaveAttribute('aria-invalid', 'true')
     await expect(name).toHaveAccessibleDescription(error)
     await expect(submit).toBeDisabled()
-    await name.fill('DNS operators')
+    await name.fill('Operators')
     await expect(sheet.getByRole('alert')).toHaveCount(0)
     await expect(name).not.toHaveAttribute('aria-invalid', 'true')
     await expect(submit).toBeEnabled()
@@ -68,13 +241,7 @@ test('links a directory group and shows its read-only membership', async ({
   const providers = ['oidc', 'ldap']
   let created: object | undefined
   let submitted: unknown
-  let membershipWrites = 0
-  await page.route('**/api/v1/session', (route) =>
-    route.fulfill({ json: session }),
-  )
-  await page.route('**/api/v1/users?*', (route) =>
-    route.fulfill({ json: { items: [], total: 0, limit: 50, offset: 0 } }),
-  )
+  const membershipRequests: string[] = []
   await page.route('**/api/v1/groups?*', (route) =>
     route.fulfill({
       json: {
@@ -93,7 +260,7 @@ test('links a directory group and shows its read-only membership', async ({
     return route.fulfill({ status: 201, json: created })
   })
   await page.route(`**/api/v1/groups/${groupId}/members`, (route) => {
-    if (route.request().method() !== 'GET') membershipWrites++
+    membershipRequests.push(route.request().method())
     return route.fulfill({ json: [member] })
   })
 
@@ -106,7 +273,7 @@ test('links a directory group and shows its read-only membership', async ({
   ).toBeVisible()
   await form
     .getByRole('textbox', { name: 'Name', exact: true })
-    .fill('DNS operators')
+    .fill('Release managers')
   await form.getByRole('combobox', { name: 'Group source' }).click()
   await expect(page.getByRole('option', { name: 'OIDC' })).toBeVisible()
   await page.getByRole('option', { name: 'LDAP' }).click()
@@ -115,17 +282,17 @@ test('links a directory group and shows its read-only membership', async ({
   ).toHaveCount(0)
   await form
     .getByRole('textbox', { name: 'Directory group' })
-    .fill('dns-operators')
+    .fill('release-managers')
   await form.getByRole('button', { name: 'Create group', exact: true }).click()
   await expect(form).not.toBeVisible()
   expect(submitted).toEqual({
-    name: 'DNS operators',
+    name: 'Release managers',
     description: '',
-    directory_source: { provider: 'ldap', group: 'dns-operators' },
+    directory_source: { provider: 'ldap', group: 'release-managers' },
   })
 
   await expect(page.getByRole('columnheader', { name: 'Source' })).toBeVisible()
-  const row = page.getByRole('row', { name: /DNS operators/ })
+  const row = page.getByRole('row', { name: /Release managers/ })
   await expect(
     row.getByRole('cell', { name: 'LDAP', exact: true }),
   ).toBeVisible()
@@ -135,7 +302,7 @@ test('links a directory group and shows its read-only membership', async ({
   await expect(source).toContainText('LDAP')
   await expect(source).toBeDisabled()
   const directoryGroup = edit.getByRole('textbox', { name: 'Directory group' })
-  await expect(directoryGroup).toHaveValue('dns-operators')
+  await expect(directoryGroup).toHaveValue('release-managers')
   await expect(directoryGroup).toBeDisabled()
   await expect(
     edit.getByRole('list', { name: 'Directory group members' }),
@@ -143,7 +310,14 @@ test('links a directory group and shows its read-only membership', async ({
   await expect(
     edit.getByRole('button', { name: /^Choose members/ }),
   ).toHaveCount(0)
-  expect(membershipWrites).toBe(0)
+  await page.keyboard.press('Escape')
+  await expect(edit).not.toBeVisible()
+  providers.pop()
+  await page.reload()
+  await row.getByRole('button', { name: 'Edit', exact: true }).click()
+  await expect(edit.getByText('Directory source is unavailable.')).toBeVisible()
+  await expect(edit.getByText(member.display_name)).toHaveCount(0)
+  expect(membershipRequests).toEqual(['GET'])
 })
 
 for (const change of ['deleted', 'disabled'] as const) {
@@ -177,9 +351,6 @@ for (const change of ['deleted', 'disabled'] as const) {
       member_ids: [retainedID],
     }
     let body: unknown
-    await page.route('**/api/v1/session', (route) =>
-      route.fulfill({ json: session }),
-    )
     await page.route('**/api/v1/users?*', (route) =>
       route.fulfill({
         json: { items: users, total: users.length, limit: 100, offset: 0 },
@@ -245,9 +416,6 @@ test('distinguishes provider identities when assigning group membership', async 
   const corporateID = '55555555-5555-4555-8555-555555555555'
   const otherCorporateID = '77777777-7777-4777-8777-777777777777'
   const groupID = '66666666-6666-4666-8666-666666666666'
-  await page.route('**/api/v1/session', (route) =>
-    route.fulfill({ json: session }),
-  )
   await page.route('**/api/v1/users**', (route) =>
     route.fulfill({
       json: {
@@ -329,18 +497,12 @@ test('renames a group without restoring a concurrently removed member', async ({
   let group = {
     id: groupID,
     name: 'Operators',
-    description: 'Production DNS',
+    description: 'Production operators',
     member_ids: [memberID],
     created_at: '2026-01-01T00:00:00Z',
     updated_at: '2026-01-01T00:00:00Z',
   }
   const writes: { method: string; body: unknown }[] = []
-  await page.route('**/api/v1/session', (route) =>
-    route.fulfill({ json: session }),
-  )
-  await page.route('**/api/v1/users**', (route) =>
-    route.fulfill({ json: { items: [], total: 0, limit: 100, offset: 0 } }),
-  )
   await page.route('**/api/v1/groups**', (route) => {
     const method = route.request().method()
     if (method === 'GET')
@@ -370,10 +532,12 @@ test('renames a group without restoring a concurrently removed member', async ({
     sheet.getByRole('textbox', { name: 'Directory group' }),
   ).toHaveCount(0)
   group = { ...group, member_ids: [] }
-  await sheet.getByRole('textbox', { name: 'Name', exact: true }).fill('DNS')
+  await sheet
+    .getByRole('textbox', { name: 'Name', exact: true })
+    .fill('Support')
   await sheet.getByRole('button', { name: 'Save changes' }).click()
   await expect(sheet).not.toBeVisible()
-  expect(writes).toEqual([{ method: 'PATCH', body: { name: 'DNS' } }])
+  expect(writes).toEqual([{ method: 'PATCH', body: { name: 'Support' } }])
   expect(group.member_ids).toEqual([])
 })
 
@@ -460,10 +624,16 @@ test('keeps global administrator confirmations bound to their action and identit
       email: session.email,
     },
     { id: userId, display_name: 'Avery Blythe', email: 'avery@example.test' },
+    {
+      id: '55555555-5555-4555-8555-555555555555',
+      display_name: 'Inactive operator',
+      email: 'inactive@example.test',
+    },
   ].map((user) => ({
     ...user,
     identity_provider: 'local',
-    status: 'active',
+    status:
+      user.id === userId || user.id === session.user_id ? 'active' : 'disabled',
     must_change_password: false,
     created_at: '2026-01-01T00:00:00Z',
     updated_at: '2026-01-01T00:00:00Z',
@@ -477,43 +647,36 @@ test('keeps global administrator confirmations bound to their action and identit
     {
       principal_kind: 'group',
       principal_id: groupId,
-      principal_name: 'DNS operators',
+      principal_name: 'Release operators',
     },
   ]
   const writes: string[] = []
-  let releaseGrant = () => {}
-  const grantGate = new Promise<void>((resolve) => {
-    releaseGrant = resolve
-  })
-  let rejectGrant = true
-  let rejectRevoke = true
-  await page.route('**/api/v1/session', (route) =>
-    route.fulfill({ json: session }),
-  )
+  const grantGate = Promise.withResolvers<void>()
   await page.route('**/api/v1/users?*', (route) =>
-    route.fulfill({ json: { items: users, total: 2, limit: 20, offset: 0 } }),
+    route.fulfill({
+      json: { items: users, total: users.length, limit: 20, offset: 0 },
+    }),
   )
   await page.route('**/api/v1/groups?*', (route) =>
     route.fulfill({
       json: {
-        items: [{ id: groupId, name: 'DNS operators', member_ids: [] }],
+        items: [{ id: groupId, name: 'Release operators', member_ids: [] }],
         total: 1,
         limit: 20,
         offset: 0,
       },
     }),
   )
-  await page.route('**/api/v1/service-accounts?*', (route) =>
-    route.fulfill({ json: { items: [], total: 0, limit: 20, offset: 0 } }),
-  )
   await page.route('**/api/v1/system/administrators', (route) =>
     route.fulfill({ json: administrators }),
   )
+  let rejectGrant = true
+  let rejectRevoke = true
   await page.route(
     `**/api/v1/system/administrators/user/${userId}`,
     async (route) => {
       writes.push(`${route.request().method()} user/${userId}`)
-      await grantGate
+      await grantGate.promise
       if (rejectGrant) {
         rejectGrant = false
         return route.fulfill({
@@ -533,6 +696,14 @@ test('keeps global administrator confirmations bound to their action and identit
     `**/api/v1/system/administrators/group/${groupId}`,
     (route) => {
       writes.push(`${route.request().method()} group/${groupId}`)
+      if (route.request().method() === 'PUT') {
+        administrators.push({
+          principal_kind: 'group',
+          principal_id: groupId,
+          principal_name: 'Release operators',
+        })
+        return route.abort('failed')
+      }
       if (rejectRevoke) {
         rejectRevoke = false
         return route.fulfill({
@@ -549,8 +720,13 @@ test('keeps global administrator confirmations bound to their action and identit
 
   await page.goto('/identities')
   const current = page.getByRole('row').filter({ hasText: 'Current operator' })
-  await expect(current.getByText('Global admin', { exact: true })).toBeVisible()
+  await expect(current.getByText('Direct grant', { exact: true })).toBeVisible()
   await expect(current.getByRole('button', { name: 'Revoke' })).toHaveCount(0)
+  const disabled = page
+    .getByRole('row')
+    .filter({ hasText: 'Inactive operator' })
+  await expect(disabled.getByText('No direct grant')).toBeVisible()
+  await expect(disabled.getByRole('button', { name: 'Grant' })).toHaveCount(0)
   const avery = page.getByRole('row').filter({ hasText: 'Avery Blythe' })
   await avery.getByRole('button', { name: 'Grant', exact: true }).click()
   const grant = page.getByRole('dialog', {
@@ -566,17 +742,17 @@ test('keeps global administrator confirmations bound to their action and identit
   await expect(grant.getByRole('button', { name: 'Cancel' })).toBeDisabled()
   await page.keyboard.press('Escape')
   await expect(grant).toBeVisible()
-  releaseGrant()
+  grantGate.resolve()
   await expect(grant.getByRole('alert')).toContainText('Grant unavailable')
   await grant.getByRole('button', { name: 'Grant administrator' }).click()
   await expect(grant).not.toBeVisible()
-  await expect(avery.getByText('Global admin', { exact: true })).toBeVisible()
+  await expect(avery.getByText('Direct grant', { exact: true })).toBeVisible()
 
   await page.getByRole('tab', { name: /^Groups/ }).click()
-  const group = page.getByRole('row').filter({ hasText: 'DNS operators' })
+  const group = page.getByRole('row').filter({ hasText: 'Release operators' })
   await group.getByRole('button', { name: 'Revoke', exact: true }).click()
   const revoke = page.getByRole('dialog', {
-    name: 'Revoke global administration from DNS operators?',
+    name: 'Revoke global administration from Release operators?',
   })
   await expect(revoke.getByRole('alert')).toHaveCount(0)
   await revoke.getByRole('button', { name: 'Revoke administrator' }).click()
@@ -586,11 +762,28 @@ test('keeps global administrator confirmations bound to their action and identit
   await revoke.getByRole('button', { name: 'Revoke administrator' }).click()
   await expect(revoke).not.toBeVisible()
   await expect(group.getByRole('button', { name: 'Grant' })).toBeEnabled()
+
+  // A list refresh can show the change before the lost reply is reported.
+  await group.getByRole('button', { name: 'Grant' }).click()
+  const replacement = page.getByRole('dialog', {
+    name: 'Grant global administration to Release operators?',
+  })
+  const submit = replacement.getByRole('button', {
+    name: 'Grant administrator',
+  })
+  await submit.click()
+  await expect(replacement.getByRole('alert')).toContainText(
+    'Access change unconfirmed',
+  )
+  await expect(submit).toBeDisabled()
+  await replacement.getByRole('button', { name: 'Cancel' }).click()
+  await expect(group.getByRole('button', { name: 'Revoke' })).toBeEnabled()
   expect(writes).toEqual([
     `PUT user/${userId}`,
     `PUT user/${userId}`,
     `DELETE group/${groupId}`,
     `DELETE group/${groupId}`,
+    `PUT group/${groupId}`,
   ])
 })
 
@@ -613,9 +806,6 @@ test('lets a system administrator manage a local user without redisplaying passw
   let updateBody: unknown
   let deleted = false
   let rejectDelete = true
-  await page.route('**/api/v1/session', (route) =>
-    route.fulfill({ json: session }),
-  )
   await page.route('**/api/v1/users**', async (route) => {
     const request = route.request()
     const url = new URL(request.url())
@@ -644,7 +834,7 @@ test('lets a system administrator manage a local user without redisplaying passw
       currentUser = { ...currentUser, status: 'active' }
       return route.fulfill({ json: currentUser })
     }
-    if (request.method() === 'POST' && url.pathname.endsWith('/password'))
+    if (url.pathname === `/api/v1/users/${managedUser.id}/password`)
       return route.fulfill({ status: 204 })
     if (request.method() === 'POST') {
       createBody = request.postDataJSON()
@@ -713,7 +903,13 @@ test('lets a system administrator manage a local user without redisplaying passw
   await page
     .getByRole('textbox', { name: 'Confirm password' })
     .fill('replacement password')
+  const reset = page.waitForRequest(
+    `**/api/v1/users/${managedUser.id}/password`,
+  )
   await page.getByRole('button', { name: 'Reset password' }).last().click()
+  const request = await reset
+  expect(request.method()).toBe('POST')
+  expect(request.postDataJSON()).toEqual({ password: 'replacement password' })
   await expect(
     page.getByRole('heading', { name: 'Reset password' }),
   ).toHaveCount(0)
@@ -747,53 +943,66 @@ test('lets a system administrator manage a local user without redisplaying passw
   )
 })
 
-test('filters users on the server before applying pagination', async ({
+test('withdraws the previous user page while filtering by status on the server', async ({
   page,
 }) => {
-  const users = [
-    {
-      id: '11111111-1111-4111-8111-111111111111',
-      email: 'active@example.test',
-      display_name: 'Active user',
-      identity_provider: 'local',
-      status: 'active',
-      must_change_password: false,
-      created_at: '2026-01-01T00:00:00Z',
-      updated_at: '2026-01-01T00:00:00Z',
-      disabled_at: null,
-    },
-    {
-      id: '22222222-2222-4222-8222-222222222222',
-      email: 'disabled@example.test',
-      display_name: 'Disabled user',
-      identity_provider: 'local',
-      status: 'disabled',
-      must_change_password: false,
-      created_at: '2026-01-01T00:00:00Z',
-      updated_at: '2026-01-01T00:00:00Z',
-      disabled_at: '2026-01-02T00:00:00Z',
-    },
-  ]
-  await page.route('**/api/v1/session', (route) =>
-    route.fulfill({ json: session }),
-  )
-  await page.route('**/api/v1/users**', (route) => {
-    const url = new URL(route.request().url())
-    const status = url.searchParams.get('status')
-    const items = status
-      ? users.filter((user) => user.status === status)
-      : users
-    return route.fulfill({
-      json: { items, total: items.length, limit: 50, offset: 0 },
+  const active = {
+    id: '11111111-1111-4111-8111-111111111111',
+    display_name: 'Active user',
+    email: 'active@example.test',
+    identity_provider: 'local',
+    status: 'active',
+  }
+  const disabled = {
+    ...active,
+    id: '22222222-2222-4222-8222-222222222222',
+    display_name: 'Disabled user',
+    email: 'disabled@example.test',
+    status: 'disabled',
+  }
+  const next = Promise.withResolvers<void>()
+  const searched = Promise.withResolvers<void>()
+  let lastQuery = new URLSearchParams()
+  await page.route('**/api/v1/users?*', async (route) => {
+    const params = new URL(route.request().url()).searchParams
+    lastQuery = params
+    const filtered = params.get('status') === 'disabled'
+    if (filtered) await next.promise
+    if (params.get('search')) await searched.promise
+    const items = filtered ? [disabled] : [active, disabled]
+    await route.fulfill({
+      json: { items, total: items.length, limit: 20, offset: 0 },
     })
   })
-
   await page.goto('/identities')
-  await expect(page.getByText('Active user')).toBeVisible()
+  const original = page.getByText('Active user', { exact: true })
+  await expect(original).toBeVisible()
   await expect(page.getByText('Disabled user')).toBeVisible()
   await page.getByRole('combobox', { name: 'Status' }).click()
   await page.getByRole('option', { name: 'Disabled', exact: true }).click()
-  await expect(page.getByText('Disabled user')).toBeVisible()
-  await expect(page.getByText('Active user')).toHaveCount(0)
+  try {
+    await expect(page.getByText('Loading identities…')).toBeVisible()
+    await expect(original).toHaveCount(0)
+  } finally {
+    next.resolve()
+  }
+  await expect(page.getByText('Disabled user', { exact: true })).toBeVisible()
+  await expect(original).toHaveCount(0)
   await expect(page.getByText('Showing 1–1 of 1')).toBeVisible()
+  const search = page.getByPlaceholder('Name, email, description…')
+  await search.fill('dis')
+  try {
+    await expect(page.getByText('Loading identities…')).toBeVisible()
+    await expect(search).toBeFocused()
+    await page.keyboard.type('abled')
+    await expect(search).toHaveValue('disabled')
+  } finally {
+    searched.resolve()
+  }
+  await expect
+    .poll(() => Object.fromEntries(lastQuery))
+    .toMatchObject({ search: 'disabled', status: 'disabled' })
+  await expect(page.getByText('Disabled user', { exact: true })).toBeVisible()
+  await expect(search).toBeFocused()
+  await expect(search).toHaveValue('disabled')
 })

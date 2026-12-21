@@ -22,14 +22,14 @@ describe('SessionEndedPage', () => {
     )
   })
   it('renders the signed-out confirmation and returns to the Dex entry', () => {
-    render(<SessionEndedPage reason="signed_out" returnTo="/environments" />)
+    render(<SessionEndedPage reason="signed_out" returnTo="/tokens" />)
 
     expect(
       screen.getByRole('heading', { name: 'Signed out' }),
     ).toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'Sign in again' })).toHaveAttribute(
       'href',
-      '/auth/login?return_to=%2Fenvironments',
+      '/auth/login?return_to=%2Ftokens',
     )
   })
 

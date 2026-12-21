@@ -17,6 +17,7 @@ export function SubmitButton({
         <Button
           {...props}
           type="submit"
+          aria-busy={isSubmitting || undefined}
           disabled={props.disabled || isSubmitting || !canSubmit}
         >
           {isSubmitting ? 'Saving…' : children}

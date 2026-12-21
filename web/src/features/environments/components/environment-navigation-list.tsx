@@ -40,7 +40,9 @@ export function EnvironmentNavigationList({
               onNavigate?.()
             }}
           >
-            {environment.name}
+            <span className="wrap-anywhere whitespace-normal">
+              {environment.name}
+            </span>
           </NavigationControl>
         ))}
       </div>

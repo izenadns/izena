@@ -32,6 +32,7 @@ export function NavigationLink({
     <NavigationControl asChild active={active} layout={layout}>
       <Link
         {...destination}
+        activeOptions={{ exact: true, includeSearch: false }}
         aria-current={active ? 'page' : undefined}
         onClick={onNavigate}
       >

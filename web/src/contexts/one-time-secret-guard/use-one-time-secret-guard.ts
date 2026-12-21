@@ -5,7 +5,7 @@ export function useOneTimeSecretGuard() {
   const guard = useContext(OneTimeSecretGuardContext)
   if (!guard) {
     throw new Error(
-      'useOneTimeSecretGuard must be used within OneTimeSecretGuardProvider',
+      'useOneTimeSecretGuard must be used within the application shell',
     )
   }
   return guard

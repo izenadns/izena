@@ -101,7 +101,7 @@ export function ChartLegend({
                 }
               }}
               className={cn(
-                'focus-visible:outline-primary-deep flex w-full items-center justify-between py-1.5 text-left transition-colors focus-visible:z-10 focus-visible:outline-2 focus-visible:-outline-offset-2',
+                'legend-control flex w-full items-center justify-between py-1.5 text-left transition-colors focus-visible:z-10 focus-visible:outline-2 ',
                 compactSingleCol
                   ? 'gap-1 px-1.5 text-[11px] @[200px]:gap-2 @[200px]:px-2.5 @[200px]:text-[12px]'
                   : 'gap-2 px-2.5 text-[12px]',

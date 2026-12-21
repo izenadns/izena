@@ -1,4 +1,4 @@
-/** Keep redirect targets inside the current Izena origin. */
+/** Keep redirect targets inside the current origin. */
 export function sanitizeLocalRedirect(value: unknown): string {
   if (
     typeof value !== 'string' ||
@@ -16,14 +16,35 @@ export function sanitizePostAuthRedirect(value: unknown): string {
   const local = sanitizeLocalRedirect(value)
   try {
     const pathname = decodeURIComponent(
-      new URL(local, 'https://izena.invalid').pathname,
+      new URL(local, 'https://app.invalid').pathname,
     )
-    return pathname === '/auth' ||
-      pathname.startsWith('/auth/') ||
-      pathname === '/session' ||
-      pathname.startsWith('/session/')
-      ? '/'
-      : local
+    if (pathname.startsWith('//') || hasUnsafePathCharacters(pathname))
+      return '/'
+    const normalized = new URL(pathname, 'https://app.invalid').pathname
+    for (const prefix of [
+      '/auth',
+      '/session',
+      '/token',
+      '/callback',
+      '/logout',
+      '/approval',
+      '/device',
+      '/keys',
+      '/userinfo',
+      '/.well-known',
+      '/api',
+      '/health',
+      '/healthz',
+      '/readyz',
+      '/debug',
+      '/metrics',
+      '/static',
+      '/theme',
+    ]) {
+      if (normalized === prefix || normalized.startsWith(prefix + '/'))
+        return '/'
+    }
+    return local
   } catch {
     return '/'
   }
