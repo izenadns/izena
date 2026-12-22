@@ -1,7 +1,7 @@
 import type * as api from '@/lib/api/openapi.gen'
 
 type ProblemError = Pick<api.ProblemError, 'field' | 'message'>
-type Problem = Pick<api.Problem, 'detail'> & {
+type Problem = Pick<api.Problem, 'detail' | 'zone_grants_removed'> & {
   code?: string
   errors: ProblemError[]
 }
@@ -17,6 +17,7 @@ type ApiErrorKind =
 export class ApiError extends Error {
   readonly status: number
   readonly code: string | undefined
+  readonly zoneGrantsRemoved: boolean
   readonly kind: ApiErrorKind
   readonly fieldErrors: Readonly<Record<string, string>>
 
@@ -25,6 +26,7 @@ export class ApiError extends Error {
     this.name = 'ApiError'
     this.status = status
     this.code = problem?.code
+    this.zoneGrantsRemoved = problem?.zone_grants_removed === true
     this.kind = classifyStatus(status)
     this.fieldErrors = Object.fromEntries(
       (problem?.errors ?? [])
@@ -66,6 +68,7 @@ function sanitizeProblem(value: unknown): Problem | null {
   ) {
     return {
       detail: candidate.detail,
+      zone_grants_removed: candidate.zone_grants_removed === true,
       ...(typeof candidate.code === 'string' ? { code: candidate.code } : {}),
       errors: candidate.errors
         .filter((item) => Boolean(item && typeof item === 'object'))

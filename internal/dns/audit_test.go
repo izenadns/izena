@@ -329,6 +329,17 @@ func TestCreateZoneUnreadableResponseIsOutcomeUnknown(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = provider.Close(context.WithoutCancel(t.Context())) })
+	t.Run("cancelled before dispatch", func(t *testing.T) {
+		client, err := provider.Connect(connector.ConnectionConfig{Settings: map[string]string{"endpoint": "https://example.test"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := mapMutationError(client.DeleteRRset(ctx, "zone", "example.test.", "A")); !errors.Is(err, ErrNotDispatched) {
+			t.Fatalf("unsent write: %v", err)
+		}
+	})
 	for _, test := range []struct {
 		name string
 		body string
@@ -428,7 +439,7 @@ func TestRRsetAuditResourceIDFallsBackToBoundedFields(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := service.ReplaceRRset(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", RRsetReplaceInput{
+			if _, err := service.ReplaceRRset(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", setVersion(t, mutator.zone.RRsets[0]), RRsetReplaceInput{
 				Name: longName, Type: "A", TTL: 300, Records: []Record{{Content: "192.0.2.1"}},
 			}); err != nil {
 				t.Fatalf("ReplaceRRset() error = %v", err)

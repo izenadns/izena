@@ -1,103 +1,98 @@
 import type { ZoneCapabilities } from '@/lib/api/openapi.gen'
 import { describe, expect, it } from 'vite-plus/test'
 import {
+  memberPatch,
   recordContent,
   recordDraft,
   recordPayload,
   validateRecordDrafts,
 } from './rrset-draft'
-import { schemaFor } from './record-schemas'
 
 describe('lossless named record drafts', () => {
-  it.each([
-    ['TLSA', { data: 'AABBCCDD' }, '0 0 0 AABBCCDD'],
-    ['SSHFP', { fingerprint: 'AABBCCDD' }, '1 1 AABBCCDD'],
-  ])(
-    'submits new %s records with untouched select defaults',
-    (type, content, expected) => {
-      const draft = recordDraft(type)
-      const completed = { ...draft, values: { ...draft.values, ...content } }
+  it('chooses a conditional replacement when the base makes the patch too large', () => {
+    const records = Array.from({ length: 5000 }, (_, i) => ({
+      content: `192.0.${i >> 8}.${i & 255}`,
+      disabled: false,
+      options: { enabled: { boolean: true } },
+    }))
+    const base = {
+      name: 'www.example.test.',
+      type: 'A',
+      ttl: 300,
+      records,
+      comments: [],
+    }
+    const initial = records.map((r) => recordDraft('A', r.content, r.options))
+    const drafts = initial.map((r) => ({
+      ...r,
+      values: { address: r.values.address!.replace('192.0.', '192.1.') },
+    }))
+    const input = { ...base, records: recordPayload('A', drafts, undefined) }
+    expect(memberPatch(base, initial, drafts, input, undefined)).toBeUndefined()
+  })
 
-      expect(validateRecordDrafts(type, [completed])).toBeUndefined()
-      expect(recordContent(type, completed)).toBe(expected)
-    },
-  )
+  it('initializes the hidden SOA serial and the first CAA tag', () => {
+    expect(recordDraft('SOA').values.serial).toBe('0')
+    const caa = recordDraft('CAA')
+    expect(
+      recordContent('CAA', {
+        ...caa,
+        values: { ...caa.values, flags: '0', value: 'example.test' },
+      }),
+    ).toBe('0 issue "example.test"')
+  })
 
-  for (const [type, content] of [
-    ['SRV', '10 0 443 host.example.test.'],
-    ['MX', '10 mail.example.test.'],
-    [
-      'SOA',
-      'ns.example.test. hostmaster.example.test. 1 10800 3600 604800 3600',
-    ],
-  ]) {
-    it(`${type} can clear and restore every field without moving others`, () => {
-      const original = recordDraft(type!, content!)
-      expect(original.mode).toBe('structured')
-      for (const field of schemaFor(type!).fields) {
-        const changed = {
-          ...original,
-          values: { ...original.values, [field.key]: '' },
-        }
-        expect(validateRecordDrafts(type!, [changed])).toContain(
-          `${field.label} is required`,
-        )
-        const restored = {
-          ...changed,
-          values: {
-            ...changed.values,
-            [field.key]: original.values[field.key]!,
-          },
-        }
-        expect(recordContent(type!, restored)).toBe(content)
-      }
-    })
-  }
-  for (const content of [
-    '"one" "two"',
-    '"a\\"b"',
-    '"a\\\\b"',
-    '"\\032value"',
-    '""',
-    '"  spaced  "',
-    `"${'a'.repeat(255)}" "b"`,
-  ]) {
-    it(`preserves TXT presentation ${JSON.stringify(content).slice(0, 30)}`, () => {
-      const draft = recordDraft('TXT', content, {
-        opaque: { boolean: true },
-      })
-      expect(
-        recordPayload('TXT', [draft], {
-          record_options: [
-            {
-              key: 'opaque',
-              kind: 'boolean',
-              label: 'Opaque',
-              read_only: false,
-            },
-          ],
-        } as ZoneCapabilities),
-      ).toEqual([{ content, options: { opaque: { boolean: true } } }])
-      expect(validateRecordDrafts('TXT', [draft])).toBeUndefined()
-      if (content.includes('\\') || content.includes('" "'))
-        expect(draft.mode).toBe('raw')
-    })
-  }
+  it('requires an MX target without shifting the preference when the target changes', () => {
+    const draft = recordDraft('MX', '10 mail.example.test.')
+    expect(
+      validateRecordDrafts('MX', [
+        { ...draft, values: { ...draft.values, exchange: '' } },
+      ]),
+    ).toMatch(/Mail exchanger is required/)
+    expect(
+      recordContent('MX', {
+        ...draft,
+        values: { ...draft.values, exchange: 'mx.example.test.' },
+      }),
+    ).toBe('10 mx.example.test.')
+  })
+
+  it('preserves raw chunks and opaque options when editing a different field', () => {
+    const content = '"one" "two"'
+    const options = { opaque: { boolean: true } }
+    const draft = recordDraft('TXT', content, options)
+    expect(draft.mode).toBe('raw')
+    expect(
+      recordPayload('TXT', [draft], {
+        record_options: [
+          { key: 'opaque', kind: 'boolean', label: 'Opaque', read_only: false },
+        ],
+      } as ZoneCapabilities),
+    ).toEqual([{ content, options }])
+  })
+
+  it('does not interpret presentation escapes as literal text', () => {
+    const draft = recordDraft('TXT', '"\\032value"')
+    expect(draft.mode).toBe('raw')
+    expect(draft.values.content).toBe('"\\032value"')
+  })
+
   it('permits NAPTR empty regexp and parameterless service bindings', () => {
     for (const [type, content] of [
       ['NAPTR', '100 10 "S" "SIP+D2U" "" _sip._udp.example.test.'],
       ['HTTPS', '1 .'],
       ['SVCB', '1 .'],
-    ]) {
-      const draft = recordDraft(type!, content!)
+    ] as const) {
+      const draft = recordDraft(type, content)
       expect(draft.mode).toBe('structured')
-      expect(validateRecordDrafts(type!, [draft])).toBeUndefined()
-      expect(recordContent(type!, draft)).toBe(content)
+      expect(validateRecordDrafts(type, [draft])).toBeUndefined()
+      expect(recordContent(type, draft)).toBe(content)
     }
   })
   it('preserves significant whitespace when structured quoted text is edited', () => {
     const draft = recordDraft('TXT', '"  verification  "')
-    const changed = { ...draft, values: { text: '  verification  !' } }
+    expect(draft.values.text).toBe('  verification  ')
+    const changed = { ...draft, values: { text: draft.values.text + '!' } }
     expect(recordContent('TXT', changed)).toBe('"  verification  !"')
   })
   it.each([

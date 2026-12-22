@@ -102,6 +102,9 @@ func TestServerWorkRejectsLateAndDuplicateCompletions(t *testing.T) {
 	reserve()
 	claim(1, false)
 	second := claim(2, true)
+	if err := pool.DeferServerWork(ctx, first, time.Minute); err != nil {
+		t.Fatal(err)
+	}
 	if second.Failures != 0 {
 		t.Fatal("expired worker recorded a failure")
 	}
@@ -122,6 +125,29 @@ func TestServerWorkRejectsLateAndDuplicateCompletions(t *testing.T) {
 	if len(publications) != 1 || publications[0] != 2 || jobs != 2 {
 		t.Fatalf("jobs=%d, publications=%v", jobs, publications)
 	}
+
+	if _, err := pool.Exec(ctx, "UPDATE server_work SET due_at = 1, dirty_since = ? WHERE server_id = ? AND kind = 'inventory'", second.StartedAt, record.ID); err != nil {
+		t.Fatal(err)
+	}
+	reserve()
+	third := claim(3, true)
+	if err := pool.DeferServerWork(ctx, third, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	var retry, dirty int64
+	err = pool.QueryRow(ctx, "SELECT retry_at, dirty_since FROM server_work WHERE server_id = ? AND kind = 'inventory' AND NOT running AND job_id = 0 AND lease_until = 0", record.ID).Scan(&retry, &dirty)
+	if err != nil || retry < third.StartedAt+time.Minute.Microseconds() || dirty != second.StartedAt {
+		t.Fatalf("deferred claim: retry=%d dirty=%d err=%v", retry, dirty, err)
+	}
+	reports, err := pool.ReadServerReports(ctx, record.EnvironmentID, []uuid.UUID{record.ID})
+	if err != nil || len(reports) != 1 || reports[0].JobID != second.JobID {
+		t.Fatalf("lost prior observation during cooldown: %v", err)
+	}
+	if _, err := pool.Exec(ctx, "UPDATE server_work SET retry_at = 1 WHERE server_id = ? AND kind = 'inventory'", record.ID); err != nil {
+		t.Fatal(err)
+	}
+	reserve()
+	claim(4, true)
 }
 
 func TestServerWorkMutationSupersedesOnlyMatchingAliases(t *testing.T) {

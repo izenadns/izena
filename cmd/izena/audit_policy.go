@@ -59,6 +59,7 @@ var mutationPolicies = map[string]auditMutationPolicy{
 	"createRecord":                     {Action: audit.ActionRecordCreate, ResourceType: "record", DomainOwned: true},
 	"updateRecord":                     {Action: audit.ActionRecordUpdate, ResourceType: "record", ResourceIDParameter: "record_id", DomainOwned: true},
 	"deleteRecord":                     {Action: audit.ActionRecordDelete, ResourceType: "record", ResourceIDParameter: "record_id", DomainOwned: true},
+	"patchRRsetMembers":                {Action: audit.ActionRRsetReplace, ResourceType: "rrset", DomainOwned: true},
 	"replaceRRset":                     {Action: audit.ActionRRsetReplace, ResourceType: "rrset", DomainOwned: true},
 	"deleteRRset":                      {Action: audit.ActionRRsetDelete, ResourceType: "rrset", DomainOwned: true},
 	"updateDNSSEC":                     {Action: audit.ActionDNSSECUpdate, ResourceType: "dnssec", ResourceIDParameter: "zone_id", DomainOwned: true},

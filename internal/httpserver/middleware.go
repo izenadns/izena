@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
@@ -75,10 +76,12 @@ func validRequestID(value string) bool {
 // ProblemError carries an explicitly classified transport failure. Dependency
 // error text is never used as a public response.
 type ProblemError struct {
-	Status int
-	Code   string
-	Detail string
-	Errors []api.ProblemError
+	ZoneGrantsRemoved bool
+	RetryAfter        int
+	Status            int
+	Code              string
+	Detail            string
+	Errors            []api.ProblemError
 }
 
 func (e *ProblemError) Error() string { return e.Detail }
@@ -94,6 +97,12 @@ func (p ProblemError) write(writer http.ResponseWriter, requestID string) {
 	body := api.Problem{
 		Type: "about:blank", Title: p.Detail, Status: p.Status, Detail: p.Detail,
 		Code: p.Code, RequestId: requestID, Errors: append([]api.ProblemError{}, p.Errors...),
+	}
+	if p.ZoneGrantsRemoved {
+		body.ZoneGrantsRemoved = &p.ZoneGrantsRemoved
+	}
+	if p.RetryAfter > 0 {
+		writer.Header().Set("Retry-After", strconv.Itoa(p.RetryAfter))
 	}
 	writer.Header().Set("Content-Type", "application/problem+json")
 	writer.WriteHeader(p.Status)

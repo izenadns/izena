@@ -216,6 +216,7 @@ type fakeRRsetMutator struct {
 	*fakeZoneMutator
 	replaceErr   error
 	replaceInput connector.RRsetReplaceInput
+	readbackErr  error
 	deleteErr    error
 	deleteName   string
 	deleteType   string
@@ -223,6 +224,7 @@ type fakeRRsetMutator struct {
 
 func (f *fakeRRsetMutator) ReplaceRRset(_ context.Context, _ string, input connector.RRsetReplaceInput) error {
 	f.replaceInput = input
+	f.err = f.readbackErr
 	return f.replaceErr
 }
 
@@ -606,7 +608,7 @@ func TestZoneMutationsPreserveAuthorizationAndServerFailures(t *testing.T) {
 				if administration {
 					_, err = service.UpdateDNSSEC(t.Context(), actor, environmentID, serverID, "example.org.", true)
 				} else {
-					err = service.DeleteRRset(t.Context(), actor, environmentID, serverID, "example.org.", "www.example.org.", "A")
+					err = service.DeleteRRset(t.Context(), actor, environmentID, serverID, "example.org.", "www.example.org.", "A", setVersion(t, testSet()))
 				}
 				if !errors.Is(err, test.want) {
 					t.Fatalf("%s error = %v, want %v", operation, err, test.want)
@@ -719,8 +721,25 @@ func TestRejectedZoneDeleteLeavesOnlyUnrelatedGrants(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = service.DeleteZone(context.Background(), authz.User(uuid.New()), environmentID, serverID, selected.Resource.ZoneID)
-	if !errors.Is(err, ErrZoneAuthentication) || len(cleaner.grants) != 1 || cleaner.grants[0] != other || mutator.deletes != 1 {
+	if !errors.Is(err, ErrZoneAuthentication) || !errors.Is(err, ErrZoneGrantsRemoved) || len(cleaner.grants) != 1 || cleaner.grants[0] != other || mutator.deletes != 1 {
 		t.Fatalf("failed deletion restored grants: err=%v grants=%+v deletes=%d", err, cleaner.grants, mutator.deletes)
+	}
+}
+
+func TestStoppedDeletionReportsOnlyActualGrantRemovals(t *testing.T) {
+	env, server := uuid.New(), uuid.New()
+	resource := authz.Zone(env, authz.ZoneTarget{ServerID: server, ZoneID: "example.org."})
+	cleaner := &fakeZoneGrantCleaner{grants: []authz.Relationship{{Resource: resource}}}
+	mutator := &fakeZoneMutator{}
+	s, err := newTestService(fakeServerReader{mutator: mutator}, Options{ZoneGrantCleaner: cleaner, Dispatches: &dnsCensusRecorder{sendErr: context.DeadlineExceeded}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, removed := range []bool{true, false} {
+		err = s.DeleteZone(t.Context(), authz.User(uuid.New()), env, server, "example.org.")
+		if !errors.Is(err, ErrNotDispatched) || errors.Is(err, ErrZoneGrantsRemoved) != removed || mutator.deletes != 0 {
+			t.Fatalf("removed=%t, result=%v, sends=%d", removed, err, mutator.deletes)
+		}
 	}
 }
 
@@ -811,7 +830,7 @@ func TestReplaceRRsetValidatesBeforeServerMutation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewService() error = %v", err)
 	}
-	_, err = service.ReplaceRRset(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", RRsetReplaceInput{
+	_, err = service.ReplaceRRset(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", setVersion(t, testSet()), RRsetReplaceInput{
 		Name: "www.example.org.", Type: "A", TTL: 300, Records: []Record{{Content: "not-an-ip"}},
 	})
 	if !errors.Is(err, ErrZoneInput) {
@@ -830,7 +849,7 @@ func TestReplaceRRsetUsesCompleteInputAndReadsBackCurrentState(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewService() error = %v", err)
 	}
-	value, err := service.ReplaceRRset(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", RRsetReplaceInput{
+	value, err := service.ReplaceRRset(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", setVersion(t, mutator.zone.RRsets[0]), RRsetReplaceInput{
 		Name: "www.example.org", Type: "a", TTL: 300, Records: []Record{{Content: "192.0.2.1"}},
 	})
 	if err != nil {
@@ -845,12 +864,12 @@ func TestReplaceRRsetUsesCompleteInputAndReadsBackCurrentState(t *testing.T) {
 }
 
 func TestReplaceRRsetReportsUncertainOutcomeWhenReadbackFails(t *testing.T) {
-	mutator := &fakeRRsetMutator{fakeZoneMutator: &fakeZoneMutator{fakeZoneReader: fakeZoneReader{err: &connector.Error{Kind: connector.ErrTimeout}}}}
+	mutator := &fakeRRsetMutator{fakeZoneMutator: testZoneMutator(), readbackErr: connector.ErrTimeout}
 	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{})
 	if err != nil {
 		t.Fatalf("NewService() error = %v", err)
 	}
-	_, err = service.ReplaceRRset(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", RRsetReplaceInput{
+	_, err = service.ReplaceRRset(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", setVersion(t, testSet()), RRsetReplaceInput{
 		Name: "www.example.org.", Type: "A", TTL: 300, Records: []Record{{Content: "192.0.2.1"}},
 	})
 	if !errors.Is(err, ErrZoneMutationUncertain) || !errors.Is(err, ErrZoneTimeout) {
@@ -864,7 +883,7 @@ func TestDeleteRRsetValidatesBeforeServerMutation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewService() error = %v", err)
 	}
-	err = service.DeleteRRset(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", "", "A")
+	err = service.DeleteRRset(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", "", "A", setVersion(t, testSet()))
 	if !errors.Is(err, ErrZoneInput) {
 		t.Fatalf("DeleteRRset() error = %v, want ErrZoneInput", err)
 	}
@@ -874,12 +893,12 @@ func TestDeleteRRsetValidatesBeforeServerMutation(t *testing.T) {
 }
 
 func TestDeleteRRsetUsesCanonicalIdentity(t *testing.T) {
-	mutator := &fakeRRsetMutator{fakeZoneMutator: &fakeZoneMutator{}}
+	mutator := &fakeRRsetMutator{fakeZoneMutator: testZoneMutator()}
 	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{})
 	if err != nil {
 		t.Fatalf("NewService() error = %v", err)
 	}
-	if err := service.DeleteRRset(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", "www.example.org", "a"); err != nil {
+	if err := service.DeleteRRset(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", "www.example.org", "a", setVersion(t, testSet())); err != nil {
 		t.Fatalf("DeleteRRset() error = %v", err)
 	}
 	if mutator.deleteName != "www.example.org." || mutator.deleteType != "A" {
@@ -888,12 +907,12 @@ func TestDeleteRRsetUsesCanonicalIdentity(t *testing.T) {
 }
 
 func TestDeleteRRsetReportsUncertainOutcomeOnTimeout(t *testing.T) {
-	mutator := &fakeRRsetMutator{fakeZoneMutator: &fakeZoneMutator{}, deleteErr: &connector.Error{Kind: connector.ErrTimeout}}
+	mutator := &fakeRRsetMutator{fakeZoneMutator: testZoneMutator(), deleteErr: &connector.Error{Kind: connector.ErrTimeout}}
 	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{})
 	if err != nil {
 		t.Fatalf("NewService() error = %v", err)
 	}
-	err = service.DeleteRRset(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", "www.example.org.", "A")
+	err = service.DeleteRRset(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", "www.example.org.", "A", setVersion(t, testSet()))
 	if !errors.Is(err, ErrZoneMutationUncertain) || !errors.Is(err, ErrZoneTimeout) {
 		t.Fatalf("DeleteRRset() error = %v, want uncertain timeout", err)
 	}
@@ -951,8 +970,36 @@ func newTestService(servers serverClientProvider, opts Options) (*Service, error
 	return NewService(servers, opts)
 }
 
+const testZoneContext = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
+func testSet() RRset {
+	return RRset{Name: "www.example.org.", Type: "A", TTL: 300, Records: []Record{{Content: "192.0.2.1"}}}
+}
+
+func testZoneMutator() *fakeZoneMutator {
+	return &fakeZoneMutator{fakeZoneReader: fakeZoneReader{zone: connector.Zone{RRsets: []RRset{testSet()}}}}
+}
+
+func setVersion(t *testing.T, set RRset) string {
+	t.Helper()
+	v, err := (&Service{}).rrsetVersion(testZoneContext, set)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+func recordVersion(t *testing.T, id string) string {
+	t.Helper()
+	v, err := (&Service{}).recordVersion(testZoneContext, connector.IndividualRecord{ID: id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
 func (fakeServerReader) WithZoneWrite(ctx context.Context, _ authz.Principal, _, _ uuid.UUID, _ string, _ authz.Relation, run func(context.Context, server.WriteTarget) error) error {
-	return run(locking.WithMutationLock(ctx), server.WriteTarget{})
+	return run(locking.WithMutationLock(ctx), server.WriteTarget{Binding: testZoneContext})
 }
 
 func (f fakeZoneReader) GetDNSSEC(context.Context, string) (connector.DNSSEC, error) {
@@ -968,6 +1015,7 @@ func (*fakeZoneMutator) NotifyZone(context.Context, string) error               
 func (*fakeZoneMutator) AxfrZone(context.Context, string) error                    { return nil }
 
 type dnsCensusRecorder struct {
+	sendErr       error
 	metadataCalls int
 	dnsCalls      []uuid.UUID
 	lastServer    uuid.UUID
@@ -981,7 +1029,7 @@ func (r *dnsCensusRecorder) BeginDNSDispatch(_ context.Context, _, serverID uuid
 	return nil
 }
 
-func (*dnsCensusRecorder) SendDNSDeletion(context.Context, uuid.UUID) error { return nil }
+func (r *dnsCensusRecorder) SendDNSDeletion(context.Context, uuid.UUID) error { return r.sendErr }
 
 func (r *dnsCensusRecorder) FinishDNSDispatch(ctx context.Context, _ uuid.UUID, outcome db.DispatchOutcome, finalize func(context.Context) error) error {
 	if outcome == db.DispatchRejected {
@@ -1061,25 +1109,25 @@ func TestDNSMutationsInvalidateCensusOnWriteAndUncertainOutcome(t *testing.T) {
 	if _, err := service.PatchZoneSettings(t.Context(), actor, envID, serverID, "example.test.", connector.ZoneSettingsPatch{Reset: []string{"soa_edit_api"}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.ReplaceRRset(t.Context(), actor, envID, serverID, "example.test.", RRsetReplaceInput{
+	if _, err := service.ReplaceRRset(t.Context(), actor, envID, serverID, "example.test.", setVersion(t, baseZone.RRsets[0]), RRsetReplaceInput{
 		Name: "www.example.test.", Type: "A", TTL: 300, Records: []Record{{Content: "192.0.2.10"}},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := service.DeleteRRset(t.Context(), actor, envID, serverID, "example.test.", "www.example.test.", "A"); err != nil {
+	if err := service.DeleteRRset(t.Context(), actor, envID, serverID, "example.test.", "www.example.test.", "A", setVersion(t, baseZone.RRsets[0])); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.CreateRecord(t.Context(), actor, envID, serverID, "example.test.", connector.IndividualRecordInput{
+	if _, err := service.CreateRecord(t.Context(), actor, envID, serverID, "example.test.", "create."+testZoneContext, connector.IndividualRecordInput{
 		Name: "www.example.test.", Type: "A", TTL: 300, Content: "192.0.2.10",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.UpdateRecord(t.Context(), actor, envID, serverID, "example.test.", "rec-1", connector.IndividualRecordInput{
+	if _, err := service.UpdateRecord(t.Context(), actor, envID, serverID, "example.test.", "rec-1", recordVersion(t, "rec-1"), connector.IndividualRecordInput{
 		Name: "www.example.test.", Type: "A", TTL: 300, Content: "192.0.2.11",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := service.DeleteRecord(t.Context(), actor, envID, serverID, "example.test.", "rec-1"); err != nil {
+	if err := service.DeleteRecord(t.Context(), actor, envID, serverID, "example.test.", "rec-1", recordVersion(t, "rec-1")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := service.AxfrZone(t.Context(), actor, envID, serverID, "example.test."); err != nil {

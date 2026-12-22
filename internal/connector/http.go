@@ -12,7 +12,7 @@ import (
 
 func exchangeHTTP(ctx context.Context, module api.Module, offset, size uint32) uint32 {
 	call, _ := ctx.Value(callKey{}).(*invocation)
-	if call == nil || call.transport == nil || call.response != nil ||
+	if call == nil || call.deferred != nil || call.transport == nil || call.response != nil ||
 		call.httpCalls >= maxHTTPCalls || size == 0 || size > abi.MaxMessageBytes {
 		return 0
 	}
@@ -29,8 +29,8 @@ func exchangeHTTP(ctx context.Context, module api.Module, offset, size uint32) u
 		response.Error = abi.EncodeFailure(&connector.Error{Kind: connector.ErrValidation, Code: "connector_http_scope"})
 	} else {
 		call.httpCalls++
-		call.wrote = call.wrote || !readMethod(request.Method)
 		result, err := call.transport.exchange(ctx, call.request.Operation, request)
+		call.deferRequest(err, !readMethod(request.Method))
 		response = result
 		response.Error = abi.EncodeFailure(err)
 	}

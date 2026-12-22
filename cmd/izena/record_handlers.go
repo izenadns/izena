@@ -16,11 +16,13 @@ func (h apiHandler) CreateRecord(ctx context.Context, request api.CreateRecordRe
 	if request.Body == nil {
 		return nil, recordMutationError(dns.ErrZoneInput)
 	}
-	record, err := h.zones.CreateRecord(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, mapRecordInput(*request.Body))
+	record, err := h.zones.CreateRecord(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, request.Params.IzenaExpectedVersion, mapRecordInput(*request.Body))
 	if err != nil {
 		return nil, recordMutationError(err)
 	}
-	return api.CreateRecord201JSONResponse(dnsRecordResponse(record)), nil
+	response := dnsRecordResponse(record.IndividualRecord)
+	response.ResourceVersion = &record.ResourceVersion
+	return api.CreateRecord201JSONResponse(response), nil
 }
 
 func (h apiHandler) UpdateRecord(ctx context.Context, request api.UpdateRecordRequestObject) (api.UpdateRecordResponseObject, error) {
@@ -28,16 +30,18 @@ func (h apiHandler) UpdateRecord(ctx context.Context, request api.UpdateRecordRe
 	if request.Body == nil {
 		return nil, recordMutationError(dns.ErrZoneInput)
 	}
-	record, err := h.zones.UpdateRecord(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, request.RecordId, mapRecordInput(*request.Body))
+	record, err := h.zones.UpdateRecord(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, request.RecordId, request.Params.IzenaExpectedVersion, mapRecordInput(*request.Body))
 	if err != nil {
 		return nil, recordMutationError(err)
 	}
-	return api.UpdateRecord200JSONResponse(dnsRecordResponse(record)), nil
+	response := dnsRecordResponse(record.IndividualRecord)
+	response.ResourceVersion = &record.ResourceVersion
+	return api.UpdateRecord200JSONResponse(response), nil
 }
 
 func (h apiHandler) DeleteRecord(ctx context.Context, request api.DeleteRecordRequestObject) (api.DeleteRecordResponseObject, error) {
 	principal, _ := requestPrincipal(ctx)
-	if err := h.zones.DeleteRecord(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, request.RecordId); err != nil {
+	if err := h.zones.DeleteRecord(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, request.RecordId, request.Params.IzenaExpectedVersion); err != nil {
 		return nil, recordMutationError(err)
 	}
 	return api.DeleteRecord204Response{}, nil

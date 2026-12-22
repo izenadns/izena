@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/authz"
@@ -21,13 +22,13 @@ func (testDispatches) FinishDNSDispatch(ctx context.Context, _ uuid.UUID, _ db.D
 }
 
 func (actionHandlerServerProvider) WithZoneWrite(ctx context.Context, _ authz.Principal, _, _ uuid.UUID, _ string, _ authz.Relation, run func(context.Context, server.WriteTarget) error) error {
-	return run(locking.WithMutationLock(ctx), server.WriteTarget{})
+	return run(locking.WithMutationLock(ctx), server.WriteTarget{Binding: strings.Repeat("A", 43)})
 }
 
 func (budgetServerProvider) WithZoneWrite(ctx context.Context, _ authz.Principal, _, _ uuid.UUID, _ string, _ authz.Relation, run func(context.Context, server.WriteTarget) error) error {
-	return run(locking.WithMutationLock(ctx), server.WriteTarget{})
+	return run(locking.WithMutationLock(ctx), server.WriteTarget{Binding: strings.Repeat("A", 43)})
 }
 
 func (auditRRsetProvider) WithZoneWrite(ctx context.Context, _ authz.Principal, _, _ uuid.UUID, _ string, _ authz.Relation, run func(context.Context, server.WriteTarget) error) error {
-	return run(locking.WithMutationLock(ctx), server.WriteTarget{})
+	return run(locking.WithMutationLock(ctx), server.WriteTarget{Binding: strings.Repeat("A", 43)})
 }

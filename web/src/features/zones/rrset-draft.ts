@@ -2,6 +2,9 @@ import type {
   DNSRecordInputOptions,
   ZoneCapabilities,
   RRsetRecordInput,
+  RRset,
+  RRsetMemberPatch,
+  RRsetReplaceRequest,
   RecordOptionValue,
 } from '@/lib/api/openapi.gen'
 import { rrTypeIdentity } from './record-types'
@@ -122,13 +125,6 @@ export function recordContent(type: string, draft: RecordDraft): string {
     : serializeRecord(type, draft.values)
 }
 
-export function validateRecordDraft(
-  type: string,
-  draft: RecordDraft,
-): string | undefined {
-  return recordDraftError(type, draft)?.message
-}
-
 export function recordDraftError(type: string, draft: RecordDraft) {
   return recordFieldError(draft.mode === 'raw' ? '' : type, draft.values)
 }
@@ -141,7 +137,7 @@ export function validateRecordDrafts(
   if (schemaFor(type).single && drafts.length !== 1)
     return `${type} requires exactly one value.`
   for (let index = 0; index < drafts.length; index += 1) {
-    const error = validateRecordDraft(type, drafts[index]!)
+    const error = recordDraftError(type, drafts[index]!)?.message
     if (error) return `Record ${index + 1}: ${error}`
   }
   return undefined
@@ -173,4 +169,55 @@ export function recordPayload(
       ...(Object.keys(options).length ? { options } : {}),
     }
   })
+}
+
+export function rrsetRequestBytes(
+  body: RRsetMemberPatch | RRsetReplaceRequest,
+) {
+  return new Blob([JSON.stringify(body)]).size
+}
+
+/** Track edits by the stable form key. Removing a row must never retarget the next one. */
+export function memberPatch(
+  base: RRset,
+  initial: RecordDraft[],
+  drafts: RecordDraft[],
+  input: RRsetReplaceRequest,
+  capabilities: ZoneCapabilities | undefined,
+): RRsetMemberPatch | undefined {
+  if (
+    !['A', 'AAAA'].includes(base.type) ||
+    Boolean(base.automatic_ttl) !== Boolean(input.automatic_ttl) ||
+    (!input.automatic_ttl && input.ttl !== base.ttl) ||
+    JSON.stringify(input.comments) !== JSON.stringify(base.comments)
+  )
+    return
+
+  const originalInputs = recordPayload(base.type, initial, capabilities)
+  const remaining = new Map(initial.map(({ key }, index) => [key, index]))
+  const changes: RRsetMemberPatch['changes'] = []
+  drafts.forEach(({ key }, i) => {
+    const index = remaining.get(key)
+    const replacement = input.records[i]!
+    if (index === undefined) {
+      changes.push({ replacement })
+    } else {
+      remaining.delete(key)
+      if (JSON.stringify(originalInputs[index]) !== JSON.stringify(replacement))
+        changes.push({ original: base.records[index]!, replacement })
+    }
+  })
+  for (const index of remaining.values())
+    changes.push({ original: base.records[index]! })
+  if (!changes.length || changes.length > 10_000) return
+  // The patch includes the original set. Prefer one conditional PUT if
+  // only the replacement fits Izena's default request body limit.
+  const patch = { base, changes }
+  const defaultMaxBytes = 1 << 20
+  if (
+    rrsetRequestBytes(patch) > defaultMaxBytes &&
+    rrsetRequestBytes(input) <= defaultMaxBytes
+  )
+    return
+  return patch
 }

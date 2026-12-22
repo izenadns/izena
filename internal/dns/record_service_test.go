@@ -31,7 +31,7 @@ func TestUpdateRecordUsesAuthorizedZoneAndAuditsOpaqueID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := blocked.UpdateRecord(t.Context(), actor, environmentID, serverID, zoneID, recordID, input); !errors.Is(err, authz.ErrForbidden) || mutator.calls != 0 {
+	if _, err := blocked.UpdateRecord(t.Context(), actor, environmentID, serverID, zoneID, recordID, recordVersion(t, recordID), input); !errors.Is(err, authz.ErrForbidden) || mutator.calls != 0 {
 		t.Fatalf("denied UpdateRecord() = %v, upstream calls = %d", err, mutator.calls)
 	}
 
@@ -39,7 +39,7 @@ func TestUpdateRecordUsesAuthorizedZoneAndAuditsOpaqueID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := service.UpdateRecord(t.Context(), actor, environmentID, serverID, zoneID, recordID, input)
+	result, err := service.UpdateRecord(t.Context(), actor, environmentID, serverID, zoneID, recordID, recordVersion(t, recordID), input)
 	if err != nil || result.ID != recordID || mutator.calls != 1 || len(store.events) != 2 {
 		t.Fatalf("UpdateRecord() = %+v, %v, upstream calls = %d, audit events = %d", result, err, mutator.calls, len(store.events))
 	}
@@ -60,6 +60,9 @@ type recordUpdateFixture struct {
 	calls  int
 }
 
+func (f *recordUpdateFixture) GetRecord(_ context.Context, _, id string) (connector.IndividualRecord, error) {
+	return connector.IndividualRecord{ID: id}, nil
+}
 func (f *recordUpdateFixture) UpdateRecord(_ context.Context, zoneID, recordID string, input connector.IndividualRecordInput) (connector.IndividualRecord, error) {
 	f.calls++
 	return f.update(zoneID, recordID, input), nil

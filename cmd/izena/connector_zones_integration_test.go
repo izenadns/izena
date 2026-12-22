@@ -3,6 +3,7 @@
 package main
 
 import (
+	"encoding/json"
 	"maps"
 	"net/http"
 	"slices"
@@ -19,7 +20,8 @@ import (
 )
 
 func TestConnectorZoneDeletionAcrossRegistrations(t *testing.T) {
-	f, upstream, env, provider := routedConnector(t)
+	budget := &fixtureBudget{}
+	f, upstream, env, provider := routedConnectorWithBudget(t, budget)
 	base := "/api/v1/environments/" + env.Id.String() + "/servers"
 	register := func(name, endpoint string) db.ServerRecord {
 		t.Helper()
@@ -66,9 +68,40 @@ func TestConnectorZoneDeletionAcrossRegistrations(t *testing.T) {
 		path := base + "/" + primary.ID.String() + "/zones/" + id
 		other := base + "/" + alias.ID.String() + "/zones/" + id
 		connectorResponse(t, f.doAs(member, http.MethodGet, other, ""), 200)
-		if id == "zone-2" {
+		if id == "zone-1" {
+			for _, afterCleanup := range []bool{false, true} {
+				if afterCleanup {
+					budget.refuseDebit.Store(2)
+				} else {
+					budget.refuseCheck.Store(2)
+				}
+				before := upstream.calls.Load()
+				res := f.do(http.MethodDelete, path, "")
+				problem := decodeResponse[api.Problem](t, connectorResponse(t, res, 503))
+				if upstream.calls.Load() != before+1 || problem.Code != "provider_busy" || res.Header().Get("Retry-After") == "" ||
+					(problem.ZoneGrantsRemoved != nil && *problem.ZoneGrantsRemoved) != afterCleanup {
+					t.Fatalf("incorrect deferred deletion after cleanup=%t: %s", afterCleanup, problem.Code)
+				}
+				revisions, err := f.pool.InventoryRevisions(f.ctx, []uuid.UUID{primary.ID, alias.ID})
+				if err != nil || len(revisions) != 2 || revisions[primary.ID].Suppressed || revisions[alias.ID].Suppressed {
+					t.Fatalf("deferred deletion left inventory suppressed: %v, %v", revisions, err)
+				}
+				var code string
+				if err := f.auditDB.QueryRowContext(f.ctx, "SELECT error_code FROM audit_events WHERE request_id = $1 AND status = 'failed'", res.Header().Get(httpserver.RequestIDHeader)).Scan(&code); err != nil || code != problem.Code {
+					t.Fatalf("deletion audit: %s, %v", code, err)
+				}
+				status := 200
+				if afterCleanup {
+					status = 403
+				}
+				connectorResponse(t, f.doAs(member, http.MethodGet, other, ""), status)
+			}
+		} else {
 			upstream.failDelete.Store(true)
-			connectorResponse(t, f.do(http.MethodDelete, path, ""), 502)
+			failure := decodeResponse[api.Problem](t, connectorResponse(t, f.do(http.MethodDelete, path, ""), 502))
+			if failure.ZoneGrantsRemoved == nil || !*failure.ZoneGrantsRemoved || failure.Code != "dns_provider_outcome_unknown" {
+				t.Fatal("uncertain deletion lost its grant cleanup warning or outcome")
+			}
 			connectorResponse(t, f.doAs(member, http.MethodGet, path, ""), 403)
 			connectorResponse(t, f.doAs(member, http.MethodGet, other, ""), 403)
 			connectorResponse(t, f.do(http.MethodGet, other, ""), 200)
@@ -133,15 +166,59 @@ func TestConnectorZoneMutations(t *testing.T) {
 	const first = `{"name":"www.new.test.","type":"A","ttl":300,"records":[{"content":"192.0.2.1"},{"content":"192.0.2.2"}],"comments":[]}`
 	const neighbor = `{"name":"txt.new.test.","type":"TXT","ttl":300,"records":[{"content":"neighbor"}],"comments":[]}`
 	const replace = `{"name":"www.new.test.","type":"A","ttl":120,"records":[{"content":"192.0.2.2"}],"comments":[]}`
-	for _, input := range []string{first, neighbor, replace} {
-		res := f.do("PUT", path+"/rrsets", input)
-		connectorResponse(t, res, 200)
-		f.assertAuditEvent(res, audit.ActionRRsetReplace)
-	}
 	read := func() api.Zone {
 		t.Helper()
 		return decodeResponse[api.Zone](t, connectorResponse(t, f.do("GET", path, ""), 200))
 	}
+	detail := read()
+	if detail.ZoneContext == nil {
+		t.Fatal("missing zone context")
+	}
+	create := "create." + *detail.ZoneContext
+	sets := path + "/rrsets"
+	connectorResponse(t, f.do("PUT", sets, first), 428)
+	connectorResponse(t, f.do("PUT", sets, first, "invalid"), 400)
+	save := func(input, condition string) string {
+		t.Helper()
+		res := f.do("PUT", sets, input, condition)
+		set := decodeResponse[api.RRset](t, connectorResponse(t, res, 200))
+		f.assertAuditEvent(res, audit.ActionRRsetReplace)
+		if set.ResourceVersion == nil {
+			t.Fatal("missing set version")
+		}
+		return *set.ResourceVersion
+	}
+	original := save(first, create)
+	save(neighbor, create)
+	connectorResponse(t, f.do("PUT", sets, replace, create), 412)
+	base := read().Rrsets
+	index := slices.IndexFunc(base, func(s api.RRset) bool { return s.Type == "A" })
+	if index < 0 || base[index].ResourceVersion == nil || *base[index].ResourceVersion != original {
+		t.Fatal("detail and write returned different versions")
+	}
+	raw, err := json.Marshal(base[index])
+	if err != nil {
+		t.Fatal(err)
+	}
+	patch := func(from, to string) string {
+		return `{"base":` + string(raw) + `,"changes":[{"original":{"content":"192.0.2.` + from + `"},"replacement":{"content":"192.0.2.` + to + `"}}]}`
+	}
+	calls := upstream.calls.Load()
+	connectorResponse(t, f.do("PATCH", sets, `{"base":`+string(raw)+`,"changes":[{}]}`, original), 400)
+	altered := strings.Replace(patch("1", "3"), "192.0.2.1", "192.0.2.9", 1)
+	connectorResponse(t, f.do("PATCH", sets, altered, original), 412)
+	if upstream.calls.Load() != calls {
+		t.Fatal("invalid changes or a modified base reached the provider")
+	}
+	connectorResponse(t, f.do("PATCH", sets, patch("1", "3"), original), 200)
+	connectorResponse(t, f.do("PATCH", sets, patch("1", "4"), original), 409)
+	connectorResponse(t, f.do("PUT", sets, replace, original), 412)
+	merged := decodeResponse[api.RRset](t, connectorResponse(t, f.do("PATCH", sets, patch("2", "4"), original), 200))
+	if len(merged.Records) != 2 || !slices.ContainsFunc(merged.Records, func(r api.RRsetRecord) bool { return r.Content == "192.0.2.3" }) ||
+		!slices.ContainsFunc(merged.Records, func(r api.RRsetRecord) bool { return r.Content == "192.0.2.4" }) {
+		t.Fatalf("independent member edits lost: %v", merged)
+	}
+	version := save(replace, *merged.ResourceVersion)
 	current := read()
 	if len(current.Rrsets) != 2 || !slices.ContainsFunc(current.Rrsets, func(s api.RRset) bool {
 		return s.Name == "www.new.test." && s.Type == "A" && s.Ttl == 120 && len(s.Records) == 1 && s.Records[0].Content == "192.0.2.2"
@@ -159,20 +236,20 @@ func TestConnectorZoneMutations(t *testing.T) {
 	before := upstream.calls.Load()
 	for _, operation := range []struct{ method, suffix, input string }{{"PUT", "/rrsets", replace}, {"DELETE", rrDelete, ""}, {"DELETE", "", ""}, {"PATCH", "", `{"kind":"hosted"}`}} {
 		for _, p := range []string{path, unknown} {
-			connectorResponse(t, f.doAs(member, operation.method, p+operation.suffix, operation.input), 403)
+			connectorResponse(t, f.doAs(member, operation.method, p+operation.suffix, operation.input, version), 403)
 		}
 		for _, p := range []string{unknown, cross} {
-			connectorResponse(t, f.do(operation.method, p+operation.suffix, operation.input), 404)
+			connectorResponse(t, f.do(operation.method, p+operation.suffix, operation.input, version), 404)
 		}
 	}
 	if upstream.calls.Load() != before {
 		t.Fatal("denied or misparented mutation reached the connector")
 	}
-	for range 2 {
-		deleted := f.do("DELETE", path+rrDelete, "")
-		connectorResponse(t, deleted, 204)
-		f.assertAuditEvent(deleted, audit.ActionRRsetDelete)
-	}
+	connectorResponse(t, f.do("DELETE", path+rrDelete, "", original), 412)
+	removed := f.do("DELETE", path+rrDelete, "", version)
+	connectorResponse(t, removed, 204)
+	f.assertAuditEvent(removed, audit.ActionRRsetDelete)
+	connectorResponse(t, f.do("DELETE", path+rrDelete, "", version), 412)
 	if remaining := read().Rrsets; len(remaining) != 1 || remaining[0].Name != "txt.new.test." || remaining[0].Type != "TXT" {
 		t.Fatal("RRset delete changed a neighbor")
 	}
@@ -184,4 +261,42 @@ func TestConnectorZoneMutations(t *testing.T) {
 		t.Fatalf("zone deletion audit name = %q, %v", audited, err)
 	}
 	connectorResponse(t, f.do("GET", path, ""), 404)
+}
+
+func TestConnectorThrottledReadback(t *testing.T) {
+	f, upstream, env, _ := routedConnectorWithBudget(t, &fixtureBudget{})
+	servers := "/api/v1/environments/" + env.Id.String() + "/servers"
+	primary := registerConnector(t, f, servers, "First", upstream.url)
+	alias := registerConnector(t, f, servers, "Alias", upstream.url+"/")
+	other := registerConnector(t, f, servers, "Other", newConnectorFixture(t).url)
+	path := func(s api.Server) string { return servers + "/" + s.Id.String() + "/zones/zone-1" }
+	detail := decodeResponse[api.Zone](t, connectorResponse(t, f.do("GET", path(primary), ""), 200))
+	revision := func() db.InventoryRevision {
+		t.Helper()
+		revisions, err := f.pool.InventoryRevisions(f.ctx, []uuid.UUID{alias.Id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return revisions[alias.Id]
+	}
+	before := revision()
+	upstream.throttleReadback.Store(true)
+	const input = `{"name":"www.example.test.","type":"A","ttl":300,"records":[{"content":"192.0.2.1"}],"comments":[]}`
+	res := f.do("PUT", path(primary)+"/rrsets", input, "create."+*detail.ZoneContext)
+	problem := decodeResponse[api.Problem](t, connectorResponse(t, res, 502))
+	after := revision()
+	// An uncertain dispatch suppresses inventory until its deadline.
+	if upstream.replacements.Load() != 1 || problem.Code != "dns_provider_outcome_unknown" || !after.Suppressed || after.Generation <= before.Generation {
+		t.Fatalf("throttled readback: writes=%d code=%s inventory=%+v -> %+v", upstream.replacements.Load(), problem.Code, before, after)
+	}
+	var code string
+	if err := f.auditDB.QueryRowContext(f.ctx, "SELECT error_code FROM audit_events WHERE request_id = $1 AND status = 'failed'", res.Header().Get(httpserver.RequestIDHeader)).Scan(&code); err != nil || code != problem.Code {
+		t.Fatalf("readback audit: %s, %v", code, err)
+	}
+	calls := upstream.calls.Load()
+	busy := f.do("GET", path(alias), "")
+	if decodeResponse[api.Problem](t, connectorResponse(t, busy, 503)).Code != "provider_busy" || busy.Header().Get("Retry-After") == "" || upstream.calls.Load() != calls {
+		t.Fatal("alias did not share the cooldown")
+	}
+	connectorResponse(t, f.do("GET", path(other), ""), 200)
 }

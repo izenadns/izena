@@ -42,7 +42,7 @@ class CloudflareFixtureAPI:
             raise AssertionError(path)
         return [self.server] if self.server else []
 
-    def api(self, path, method="GET", body=None):
+    def api(self, path, method="GET", body=None, *, expected=None):
         self.calls.append((method, path))
         match method, path:
             case "POST", "/environments":
@@ -74,8 +74,9 @@ class CloudflareFixtureAPI:
                     raise APIError(method, path, 409)
                 return self.zone
             case "GET", path if path == ZONE:
-                return {"records": self.records, "capabilities": {"write_records": True}}
+                return {"zone_context": "context", "records": self.records, "capabilities": {"write_records": True}}
             case "POST", path if path == ZONE + "/records":
+                assert expected == "create.context"
                 assert set(body) == {"name", "type", "ttl", "content", "comments", "options"}
                 self.records.append(body)
                 if self.concurrent_record_create:
@@ -166,13 +167,13 @@ class PowerDNSSeedTests(unittest.TestCase):
         self.api = Mock()
         self.demo = Demo(self.api, {})
         self.demo.servers["primary"] = {"environment_id": "prod", "id": "server"}
-        self.zone = {"id": DOMAIN + ".", "name": DOMAIN + ".", "rrsets": []}
+        self.zone = {"zone_context": "context", "id": DOMAIN + ".", "name": DOMAIN + ".", "rrsets": []}
         self.demo.zones["primary"] = {self.zone["name"]: self.zone}
         self.target = "/environments/prod/servers/server/zones/example.test./rrsets"
 
     def test_replaces_default_soa_using_writable_record_fields(self):
         self.zone["rrsets"].append({
-            "type": "SOA", "ttl": 3600,
+            "type": "SOA", "ttl": 3600, "resource_version": "soa-version",
             "records": [{
                 "content": "a.misconfigured.dns.server.invalid. hostmaster.invalid. 1 2 3 4 5",
                 "disabled": False,
@@ -185,15 +186,16 @@ class PowerDNSSeedTests(unittest.TestCase):
             "name": self.zone["name"], "type": "SOA", "ttl": 3600,
             "records": [{"content": "ns1.example.test. hostmaster.northstar.example. 1 2 3 4 5"}],
             "comments": [],
-        })
+        }, expected="soa-version")
 
     def test_seeds_automation_records_using_the_service_account(self):
+        self.api.api.return_value = {"resource_version": "version"}
         self.demo.automation("fixture-token", "primary", self.zone["name"], "deployment", ['"ready"'])
 
         self.api.api.assert_called_once_with(self.target, "PUT", {
             "name": "deployment.example.test.", "type": "TXT", "ttl": 60,
             "records": [{"content": '"ready"'}], "comments": [],
-        }, token="fixture-token")
+        }, token="fixture-token", expected="create.context")
 
 
 class DevSeedSelectionTests(unittest.TestCase):

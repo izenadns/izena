@@ -3,12 +3,14 @@ package main
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/dns"
+	"github.com/izenadns/izena/internal/httpserver"
 )
 
 func (h apiHandler) ListZones(ctx context.Context, request api.ListZonesRequestObject) (api.ListZonesResponseObject, error) {
@@ -68,7 +70,15 @@ func (h apiHandler) GetZone(ctx context.Context, request api.GetZoneRequestObjec
 	if err != nil {
 		return nil, getZoneError(err)
 	}
-	return api.GetZone200JSONResponse(zoneResponse(value)), nil
+	response := zoneResponse(value.Zone)
+	response.ZoneContext = &value.ZoneContext
+	for i, v := range value.RRsetVersions {
+		response.Rrsets[i].ResourceVersion = &v
+	}
+	for i, v := range value.RecordVersions {
+		(*response.Records)[i].ResourceVersion = &v
+	}
+	return api.GetZone200JSONResponse(response), nil
 }
 
 func (h apiHandler) GetZoneMetadata(ctx context.Context, request api.GetZoneMetadataRequestObject) (api.GetZoneMetadataResponseObject, error) {
@@ -104,7 +114,13 @@ func (h apiHandler) UpdateZone(ctx context.Context, request api.UpdateZoneReques
 func (h apiHandler) DeleteZone(ctx context.Context, request api.DeleteZoneRequestObject) (api.DeleteZoneResponseObject, error) {
 	principal, _ := requestPrincipal(ctx)
 	if err := h.zones.DeleteZone(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId); err != nil {
-		return nil, deleteZoneError(err)
+		failure := deleteZoneError(err)
+		var problem *httpserver.ProblemError
+		if errors.Is(err, dns.ErrZoneGrantsRemoved) && errors.As(failure, &problem) {
+			problem.ZoneGrantsRemoved = true
+			problem.Detail = strings.TrimSuffix(problem.Detail, ".") + ". Selected zone grants were removed."
+		}
+		return nil, failure
 	}
 	return api.DeleteZone204Response{}, nil
 }
@@ -201,6 +217,12 @@ func getZoneError(err error) error {
 
 func dispatchProblem(err error, operation string) error {
 	switch {
+	case errors.Is(err, dns.ErrVersionRequired):
+		return problemError(428, "dns_version_required", "Supply the original DNS record version or creation condition")
+	case errors.Is(err, dns.ErrVersionMismatch):
+		return problemError(412, "dns_version_mismatch", "The record or connection changed. Review the current data before saving again.")
+	case errors.Is(err, dns.ErrMemberConflict):
+		return problemError(409, "dns_member_conflict", "The changes overlap another edit. Review the current RRset before saving again.")
 	case errors.Is(err, dns.ErrNotDispatched):
 		return problemError(503, "dns_not_dispatched", "The operation stopped before submission to the DNS provider")
 	case errors.Is(err, dns.ErrZoneMutationUncertain):

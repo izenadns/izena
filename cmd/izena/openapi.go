@@ -58,9 +58,16 @@ func openAPIValidationMiddlewareWithSpec(next http.Handler, spec *openapi3.T) ht
 			var requestErr *openapi3filter.RequestError
 			var securityErr *openapi3filter.SecurityRequirementsError
 			switch {
+			case route.Operation.OperationID == "patchRRsetMembers" && errors.As(err, &tooLarge):
+				httpserver.WriteError(writer, request, problemError(413, "rrset_patch_too_large", "The original RRset and changes exceed the request size limit."))
+				return
 			case errors.As(err, &tooLarge):
 				status = http.StatusRequestEntityTooLarge
 			case errors.As(err, &requestErr):
+				if requestErr.Parameter != nil && requestErr.Parameter.Name == "Izena-Expected-Version" && request.Header.Get("Izena-Expected-Version") == "" {
+					httpserver.WriteError(writer, request, problemError(428, "dns_version_required", "Supply the original DNS record version or creation condition"))
+					return
+				}
 				status = http.StatusBadRequest
 			case errors.As(err, &securityErr):
 				status = http.StatusUnauthorized

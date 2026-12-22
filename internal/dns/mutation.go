@@ -38,6 +38,7 @@ func (s *execution) guard(ctx context.Context) error {
 }
 
 type execution struct {
+	expected, binding string
 	*Service
 	handle          audit.Handle
 	intent          audit.Input
@@ -83,6 +84,7 @@ func (s *execution) execute(ctx context.Context, run func(context.Context) error
 			return ErrNotDispatched
 		}
 		s.handle = handle
+		s.binding = target.Binding
 		err = run(ctx)
 
 		cleanup, stop := requestcontext.Cleanup(ctx, 2*time.Second)

@@ -1,8 +1,10 @@
 import * as generated from '@/lib/api/openapi.gen'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
+import { retryQuery } from '@/lib/query/query-client'
 import { queryKeys } from '@/lib/query/query-keys'
 import { isApiError } from '@/lib/api/errors'
+import { dnsNotDispatched, dnsEditConflict } from './mutation-error'
 import type { Server } from '@/features/servers/api'
 
 export function zoneReadUnavailable(error: unknown): boolean {
@@ -40,7 +42,7 @@ export const zonesQueryOptions = (
         retry: config.cursor
           ? false
           : (failureCount, error) =>
-              !zoneReadUnavailable(error) && failureCount < 1,
+              !zoneReadUnavailable(error) && retryQuery(failureCount, error),
         refetchOnWindowFocus: false,
         refetchOnReconnect: false,
         ...(config.cursor ? { meta: { zoneContinuation: true } } : {}),
@@ -108,20 +110,20 @@ export function useZone(
   return useQuery(zoneQueryOptions(environmentId, serverId, zoneId, revision))
 }
 
+function mayHaveChangedZoneOrGrants(error: unknown) {
+  return (
+    !dnsNotDispatched(error) || (isApiError(error) && error.zoneGrantsRemoved)
+  )
+}
+
 export function invalidateZones(
   queryClient: ReturnType<typeof useQueryClient>,
   environmentId: string,
   serverId: string,
   zoneId?: string,
+  error?: unknown,
 ): Promise<void> {
   const invalidations = [
-    queryClient.invalidateQueries({
-      queryKey: queryKeys.zones.all(environmentId, serverId),
-      exact: true,
-    }),
-    queryClient.invalidateQueries({
-      queryKey: queryKeys.environments.census(environmentId),
-    }),
     queryClient.invalidateQueries({
       queryKey: queryKeys.audit.all(environmentId),
     }),
@@ -129,23 +131,42 @@ export function invalidateZones(
       queryKey: queryKeys.audit.serverAll(environmentId, serverId),
     }),
   ]
-  if (zoneId) {
+  if (!dnsNotDispatched(error) && !dnsEditConflict(error)) {
     invalidations.push(
       queryClient.invalidateQueries({
-        queryKey: queryKeys.zones.detail(environmentId, serverId, zoneId),
+        queryKey: queryKeys.zones.all(environmentId, serverId),
+        exact: true,
+      }),
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.environments.census(environmentId),
       }),
     )
+  }
+  if (zoneId && mayHaveChangedZoneOrGrants(error)) {
+    const queryKey = queryKeys.zones.detail(environmentId, serverId, zoneId)
+    // Invalidation alone can reuse a first read started before the write.
+    void queryClient.cancelQueries({ queryKey })
+    invalidations.push(queryClient.invalidateQueries({ queryKey }))
   }
   return Promise.all(invalidations).then(() => undefined)
 }
 
+export function useZoneSettlement() {
+  const client = useQueryClient()
+  return (
+    _result: unknown,
+    error: unknown,
+    {
+      environmentId,
+      serverId,
+      zoneId,
+    }: { environmentId: string; serverId: string; zoneId?: string },
+  ) => invalidateZones(client, environmentId, serverId, zoneId, error)
+}
+
 export function useCreateZone() {
-  const queryClient = useQueryClient()
   return generated.useCreateZone({
-    mutation: {
-      onSettled: (_zone, _error, { environmentId, serverId }) =>
-        invalidateZones(queryClient, environmentId, serverId),
-    },
+    mutation: { onSettled: useZoneSettlement() },
   })
 }
 
@@ -153,10 +174,22 @@ export function useDeleteZone() {
   const queryClient = useQueryClient()
   return generated.useDeleteZone({
     mutation: {
-      onSettled: (_result, error, { environmentId, serverId, zoneId }) => {
+      onSettled: async (
+        _result,
+        error,
+        { environmentId, serverId, zoneId },
+      ) => {
         if (!error) {
           queryClient.removeQueries({
             queryKey: queryKeys.zones.detail(environmentId, serverId, zoneId),
+          })
+        }
+        if (mayHaveChangedZoneOrGrants(error)) {
+          // A single deletion can remove grants across several environments.
+          await queryClient.resetQueries({
+            queryKey: queryKeys.environments.all,
+            predicate: ({ queryKey }) =>
+              queryKey.length === 3 && queryKey[2] === 'grants',
           })
         }
         return invalidateZones(
@@ -164,6 +197,7 @@ export function useDeleteZone() {
           environmentId,
           serverId,
           error ? zoneId : undefined,
+          error,
         )
       },
     },
@@ -171,14 +205,8 @@ export function useDeleteZone() {
 }
 
 export function usePatchZoneSettings() {
-  const queryClient = useQueryClient()
   return generated.usePatchZoneSettings({
-    mutation: {
-      // Detail invalidation covers settings too, including a newer revision
-      // opened while this write was in flight.
-      onSettled: (_current, _error, { environmentId, serverId, zoneId }) =>
-        invalidateZones(queryClient, environmentId, serverId, zoneId),
-    },
+    mutation: { onSettled: useZoneSettlement() },
   })
 }
 
@@ -193,53 +221,58 @@ export function useZoneSettings(
   })
 }
 
-export function useReplaceRRset() {
-  const queryClient = useQueryClient()
-  return generated.useReplaceRRset({
-    mutation: {
-      onSettled: (_rrset, _error, { environmentId, serverId, zoneId }) =>
-        invalidateZones(queryClient, environmentId, serverId, zoneId),
-    },
+export function useSaveRRset() {
+  const onSettled = useZoneSettlement()
+  return useMutation({
+    mutationFn: ({
+      environmentId,
+      serverId,
+      zoneId,
+      data,
+      headers,
+    }:
+      | generated.ReplaceRRsetMutationVariables
+      | generated.PatchRRsetMembersMutationVariables) =>
+      'changes' in data
+        ? generated.patchRRsetMembers(
+            environmentId,
+            serverId,
+            zoneId,
+            data,
+            headers,
+          )
+        : generated.replaceRRset(
+            environmentId,
+            serverId,
+            zoneId,
+            data,
+            headers,
+          ),
+    onSettled,
   })
 }
 
 export function useDeleteRRset() {
-  const queryClient = useQueryClient()
   return generated.useDeleteRRset({
-    mutation: {
-      onSettled: (_result, _error, { environmentId, serverId, zoneId }) =>
-        invalidateZones(queryClient, environmentId, serverId, zoneId),
-    },
+    mutation: { onSettled: useZoneSettlement() },
   })
 }
 
 export function useDeleteRecord() {
-  const queryClient = useQueryClient()
   return generated.useDeleteRecord({
-    mutation: {
-      onSettled: (_result, _error, { environmentId, serverId, zoneId }) =>
-        invalidateZones(queryClient, environmentId, serverId, zoneId),
-    },
+    mutation: { onSettled: useZoneSettlement() },
   })
 }
 
 export function useUpdateRecord() {
-  const queryClient = useQueryClient()
   return generated.useUpdateRecord({
-    mutation: {
-      onSettled: (_result, _error, { environmentId, serverId, zoneId }) =>
-        invalidateZones(queryClient, environmentId, serverId, zoneId),
-    },
+    mutation: { onSettled: useZoneSettlement() },
   })
 }
 
 export function useCreateRecord() {
-  const queryClient = useQueryClient()
   return generated.useCreateRecord({
-    mutation: {
-      onSettled: (_result, _error, { environmentId, serverId, zoneId }) =>
-        invalidateZones(queryClient, environmentId, serverId, zoneId),
-    },
+    mutation: { onSettled: useZoneSettlement() },
   })
 }
 
@@ -250,7 +283,7 @@ const zoneActionRequests = {
 } satisfies Record<generated.DNSAction, typeof generated.notifyZone>
 
 export function useZoneAction() {
-  const queryClient = useQueryClient()
+  const onSettled = useZoneSettlement()
   return useMutation({
     mutationFn: ({
       environmentId,
@@ -263,7 +296,6 @@ export function useZoneAction() {
       zoneId: string
       action: generated.DNSAction
     }) => zoneActionRequests[action](environmentId, serverId, zoneId),
-    onSettled: (_result, _error, { environmentId, serverId, zoneId }) =>
-      invalidateZones(queryClient, environmentId, serverId, zoneId),
+    onSettled,
   })
 }

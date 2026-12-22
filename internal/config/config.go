@@ -18,7 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/izenadns/izena/internal/db/connection"
-
+	"github.com/izenadns/izena/internal/providerlimit"
 	"github.com/izenadns/izena/internal/secrets"
 )
 
@@ -130,8 +130,9 @@ type BootstrapConfig struct {
 }
 
 type DNSConfig struct {
-	HealthTimeout   time.Duration `json:"health_timeout"`
-	MutationTimeout time.Duration `json:"mutation_timeout"`
+	ProviderLimits  providerlimit.Limits `json:"provider_limits,omitempty"`
+	HealthTimeout   time.Duration        `json:"health_timeout"`
+	MutationTimeout time.Duration        `json:"mutation_timeout"`
 }
 
 type UpstreamHTTPConfig struct {
@@ -425,7 +426,27 @@ func loadDNS(get lookupEnv) (DNSConfig, error) {
 	if err != nil {
 		return DNSConfig{}, err
 	}
-	return DNSConfig{HealthTimeout: health, MutationTimeout: mutation}, nil
+	var limits providerlimit.Limits
+	if raw, present := get(EnvDNSProviderLimits); present {
+		decoder := json.NewDecoder(strings.NewReader(raw))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&limits) != nil || limits == nil || decoder.Decode(new(any)) != io.EOF {
+			return DNSConfig{}, configError(EnvDNSProviderLimits, ErrInvalid)
+		}
+		for key, limit := range limits {
+			if !limit.Valid() {
+				return DNSConfig{}, configError(EnvDNSProviderLimits, ErrInvalid)
+			}
+			if key == "*" {
+				continue
+			}
+			u, e := url.Parse(key)
+			if e != nil || u.Scheme != "https" && u.Scheme != "http" || providerlimit.Origin(u) != key {
+				return DNSConfig{}, configError(EnvDNSProviderLimits, ErrInvalid)
+			}
+		}
+	}
+	return DNSConfig{HealthTimeout: health, MutationTimeout: mutation, ProviderLimits: limits}, nil
 }
 
 func loadUpstreamHTTP(get lookupEnv) (UpstreamHTTPConfig, error) {

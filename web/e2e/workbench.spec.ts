@@ -53,6 +53,7 @@ const server = {
   updated_at: '2026-01-01T00:00:00Z',
 }
 const zone = {
+  zone_context: 'A'.repeat(43),
   role: 'owner',
   id: zoneId,
   name: zoneId,
@@ -63,6 +64,7 @@ const zone = {
   dnssec_details: { enabled: false, active: false, keys: [] },
   rrsets: [
     {
+      resource_version: 'B'.repeat(43),
       name: 'www.example.test.',
       type: 'A',
       ttl: 300,
@@ -1597,6 +1599,34 @@ test('workbench keeps its index and offers retry when zone detail fails', async 
   ).toBeVisible()
 })
 
+test('a stopped zone deletion keeps the grants warning after access changes', async ({
+  page,
+}) => {
+  const { poll } = await watchCatalog(page)
+  await page.goto(`/environments/${environmentId}/zones`)
+  const dialog = page.getByRole('dialog')
+  await page.getByRole('button', { name: 'Delete zone' }).click()
+  const pending = await holdNext(page, `**${zonePath}`)
+  await dialog.getByRole('button', { name: 'Delete zone' }).click()
+  const request = await pending.promise
+  await poll('scope_revision')
+  await expect(dialog).toContainText('Access to the original target changed')
+  await request.fulfill({
+    status: 429,
+    json: {
+      ...unavailable,
+      status: 429,
+      code: 'provider_rate_limited',
+      zone_grants_removed: true,
+      detail: `Private detail for ${zoneId}`,
+    },
+  })
+  await expect(dialog).toContainText('Selected zone grants were removed.')
+  await expect(dialog).toContainText('provider declined the request')
+  await expect(dialog).not.toContainText('Private detail')
+  await expect(dialog).not.toContainText(zoneId)
+})
+
 test('restoring access never brings back a submitted delete’s private detail', async ({
   page,
 }) => {
@@ -1899,6 +1929,151 @@ for (const outcome of ['success', 'unknown']) {
   })
 }
 
+test('a refresh never attaches a newer version to a pending member edit', async ({
+  page,
+}) => {
+  const { poll } = await watchCatalog(page)
+  await page.goto(
+    `/environments/${environmentId}/zones?server=${serverId}&zone=${zoneId}`,
+  )
+  await page.getByRole('button', { name: 'Edit', exact: true }).click()
+  const draft = page.getByLabel('IPv4 address', { exact: true })
+  await draft.fill('192.0.2.27')
+  const latest = {
+    ...zone.rrsets[0]!,
+    resource_version: 'C'.repeat(43),
+    records: [{ content: '192.0.2.88', disabled: false }],
+  }
+  await page.route(`**${zonePath}`, (r) =>
+    r.fulfill({ json: { ...zone, rrsets: [latest] } }),
+  )
+  await poll()
+  await expect(page.getByText('DNS data changed')).toBeVisible()
+  await page.route(`**${zonePath}/rrsets`, (route) => {
+    expect(route.request().method()).toBe('PATCH')
+    expect(route.request().headers()['izena-expected-version']).toBe(
+      zone.rrsets[0]!.resource_version,
+    )
+    expect(route.request().postDataJSON()).toMatchObject({
+      base: zone.rrsets[0],
+      changes: [
+        {
+          original: zone.rrsets[0]!.records[0],
+          replacement: { content: '192.0.2.27' },
+        },
+      ],
+    })
+    return route.fulfill({
+      status: 409,
+      json: {
+        status: 409,
+        title: 'Conflict',
+        code: 'dns_member_conflict',
+        detail: 'The changes overlap another edit.',
+        errors: [],
+      },
+    })
+  })
+  await page.getByRole('button', { name: 'Replace RRset' }).click()
+  await expect(page.getByRole('dialog')).toContainText(
+    'The changes overlap another edit.',
+  )
+  await expect(
+    page.getByRole('region', { name: 'Current DNS data' }),
+  ).toContainText('192.0.2.88')
+  await expect(draft).toHaveValue('192.0.2.27')
+  await page.keyboard.press('Escape')
+  await page.getByRole('button', { name: 'Edit', exact: true }).click()
+  await expect(draft).toHaveValue('192.0.2.88')
+})
+
+for (const action of ['RRset deletion', 'NOTIFY']) {
+  test(`a throttled ${action} can be retried without a background provider read`, async ({
+    page,
+  }) => {
+    await watchCatalog(page)
+    await page.goto(`/environments/${environmentId}/zones`)
+    const notify = action === 'NOTIFY'
+    const actions = notify ? await openZoneActions(page) : page
+    await actions
+      .getByRole('button', {
+        name: notify ? 'Notify servers' : 'Del',
+        exact: true,
+      })
+      .click()
+    const confirm = page
+      .getByRole('dialog')
+      .getByRole('button', { name: notify ? 'Send NOTIFY' : 'Delete RRset' })
+    let reads = 0
+    let submissions = 0
+    await page.route(`**${prefix}/servers/${serverId}/zones`, (route) => {
+      reads++
+      return route.fallback()
+    })
+    await page.route(`**${zonePath}`, (route) => {
+      reads++
+      return route.fulfill({
+        status: 503,
+        json: { ...unavailable, code: 'provider_busy' },
+      })
+    })
+    await page.route(
+      `**${zonePath}/${notify ? 'actions/notify' : 'rrsets?*'}`,
+      (route) => {
+        submissions++
+        return submissions === 1
+          ? route.fulfill({
+              status: 429,
+              headers: { 'Retry-After': '45' },
+              json: {
+                ...unavailable,
+                status: 429,
+                code: 'provider_rate_limited',
+                detail: 'Provider throttled the request.',
+              },
+            })
+          : route.fulfill({ status: 204 })
+      },
+    )
+    await confirm.click()
+    await expect(page.getByRole('dialog')).toContainText('Provider throttled')
+    await page.clock.fastForward(48000)
+    await expect(confirm).toBeEnabled()
+    expect([reads, submissions]).toEqual([0, 1])
+    await confirm.click()
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    expect(submissions).toBe(2)
+  })
+}
+
+test('a denied save keeps a readable draft until loss of access is confirmed', async ({
+  page,
+}) => {
+  await watchCatalog(page)
+  await page.goto(`/environments/${environmentId}/zones`)
+  await page.getByRole('button', { name: 'Edit', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  const draft = dialog.getByLabel('IPv4 address', { exact: true })
+  await draft.fill('192.0.2.27')
+  const denied = {
+    status: 403,
+    json: {
+      ...unavailable,
+      status: 403,
+      code: 'forbidden',
+      detail: 'Access denied.',
+    },
+  }
+  await page.route(`**${zonePath}/rrsets`, (route) => route.fulfill(denied))
+  const save = dialog.getByRole('button', { name: 'Replace RRset' })
+  await save.click()
+  await expect(dialog).toContainText('Access denied.')
+  await expect(draft).toHaveValue('192.0.2.27')
+  await page.route(`**${zonePath}`, (route) => route.fulfill(denied))
+  await save.click()
+  await expect(dialog).toHaveCount(0)
+})
+
 test('keeps a DNS draft through timeout and inventory updates until scope changes', async ({
   page,
 }) => {
@@ -1941,6 +2116,7 @@ test('a dirty RRset editor preserves its original zone across browser Back', asy
     name: 'other.test.',
     rrsets: [
       {
+        resource_version: 'C'.repeat(43),
         name: 'other.test.',
         type: 'NS',
         ttl: 300,

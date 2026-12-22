@@ -971,8 +971,11 @@ type DNSRecord struct {
 	Id      string                        `json:"id"`
 	Name    string                        `json:"name"`
 	Options *map[string]RecordOptionValue `json:"options,omitempty"`
-	Ttl     int64                         `json:"ttl"`
-	Type    string                        `json:"type"`
+
+	// ResourceVersion Opaque edit condition issued for stored DNS data. Preserve the value from when the editor opened.
+	ResourceVersion *string `json:"resource_version,omitempty"`
+	Ttl             int64   `json:"ttl"`
+	Type            string  `json:"type"`
 }
 
 // DNSRecordInput defines model for DNSRecordInput.
@@ -1421,6 +1424,9 @@ type Problem struct {
 	Status    int            `json:"status"`
 	Title     string         `json:"title"`
 	Type      string         `json:"type"`
+
+	// ZoneGrantsRemoved True when a stopped zone deletion already removed selected zone grants.
+	ZoneGrantsRemoved *bool `json:"zone_grants_removed,omitempty"`
 }
 
 // ProblemError defines model for ProblemError.
@@ -1445,8 +1451,11 @@ type RRset struct {
 	Comments     []RRsetComment `json:"comments"`
 	Name         string         `json:"name"`
 	Records      []RRsetRecord  `json:"records"`
-	Ttl          int64          `json:"ttl"`
-	Type         string         `json:"type"`
+
+	// ResourceVersion Opaque edit condition issued for stored DNS data. Preserve the value from when the editor opened.
+	ResourceVersion *string `json:"resource_version,omitempty"`
+	Ttl             int64   `json:"ttl"`
+	Type            string  `json:"type"`
 }
 
 // RRsetComment defines model for RRsetComment.
@@ -1454,6 +1463,16 @@ type RRsetComment struct {
 	Account    string    `json:"account"`
 	Content    string    `json:"content"`
 	ModifiedAt time.Time `json:"modified_at"`
+}
+
+// RRsetMemberPatch defines model for RRsetMemberPatch.
+type RRsetMemberPatch struct {
+	// Base The original complete RRset. Send its resource_version in Izena-Expected-Version.
+	Base    RRset `json:"base"`
+	Changes []struct {
+		Original    *RRsetRecord      `json:"original,omitempty"`
+		Replacement *RRsetRecordInput `json:"replacement,omitempty"`
+	} `json:"changes"`
 }
 
 // RRsetRecord defines model for RRsetRecord.
@@ -1769,6 +1788,9 @@ type Zone struct {
 	RrsetCount *int64  `json:"rrset_count,omitempty"`
 	Rrsets     []RRset `json:"rrsets"`
 	Serial     *int64  `json:"serial,omitempty"`
+
+	// ZoneContext Opaque edit condition issued for stored DNS data. Preserve the value from when the editor opened.
+	ZoneContext *string `json:"zone_context,omitempty"`
 }
 
 // ZoneRole Effective role on read/list responses, combining current environment, server and selected-zone grants within credential scope.
@@ -1949,6 +1971,9 @@ type AuditZoneID = string
 // EnvironmentId defines model for EnvironmentId.
 type EnvironmentId = openapi_types.UUID
 
+// ExpectedVersion defines model for ExpectedVersion.
+type ExpectedVersion = string
+
 // GroupId defines model for GroupId.
 type GroupId = openapi_types.UUID
 
@@ -2006,6 +2031,9 @@ type GatewayTimeout = Problem
 // NotFound defines model for NotFound.
 type NotFound = Problem
 
+// ProviderRateLimited defines model for ProviderRateLimited.
+type ProviderRateLimited = Problem
+
 // ServiceUnavailable defines model for ServiceUnavailable.
 type ServiceUnavailable = Problem
 
@@ -2014,6 +2042,12 @@ type Unauthorized = Problem
 
 // UnprocessableEntity defines model for UnprocessableEntity.
 type UnprocessableEntity = Problem
+
+// VersionMismatch defines model for VersionMismatch.
+type VersionMismatch = Problem
+
+// VersionRequired defines model for VersionRequired.
+type VersionRequired = Problem
 
 // ListSystemAuditEventsParams defines parameters for ListSystemAuditEvents.
 type ListSystemAuditEventsParams struct {
@@ -2173,10 +2207,43 @@ type ListZonesParams struct {
 	Cursor *string `form:"cursor,omitempty" json:"cursor,omitempty"`
 }
 
+// CreateRecordParams defines parameters for CreateRecord.
+type CreateRecordParams struct {
+	// IzenaExpectedVersion Send the original resource_version to update or delete. For creation send create. followed by the original zone_context. Conditions apply only to the selected record or set.
+	IzenaExpectedVersion ExpectedVersion `json:"Izena-Expected-Version"`
+}
+
+// DeleteRecordParams defines parameters for DeleteRecord.
+type DeleteRecordParams struct {
+	// IzenaExpectedVersion Send the original resource_version to update or delete. For creation send create. followed by the original zone_context. Conditions apply only to the selected record or set.
+	IzenaExpectedVersion ExpectedVersion `json:"Izena-Expected-Version"`
+}
+
+// UpdateRecordParams defines parameters for UpdateRecord.
+type UpdateRecordParams struct {
+	// IzenaExpectedVersion Send the original resource_version to update or delete. For creation send create. followed by the original zone_context. Conditions apply only to the selected record or set.
+	IzenaExpectedVersion ExpectedVersion `json:"Izena-Expected-Version"`
+}
+
 // DeleteRRsetParams defines parameters for DeleteRRset.
 type DeleteRRsetParams struct {
 	Name RRsetName `form:"name" json:"name"`
 	Type RRsetType `form:"type" json:"type"`
+
+	// IzenaExpectedVersion Send the original resource_version to update or delete. For creation send create. followed by the original zone_context. Conditions apply only to the selected record or set.
+	IzenaExpectedVersion ExpectedVersion `json:"Izena-Expected-Version"`
+}
+
+// PatchRRsetMembersParams defines parameters for PatchRRsetMembers.
+type PatchRRsetMembersParams struct {
+	// IzenaExpectedVersion Send the original resource_version to update or delete. For creation send create. followed by the original zone_context. Conditions apply only to the selected record or set.
+	IzenaExpectedVersion ExpectedVersion `json:"Izena-Expected-Version"`
+}
+
+// ReplaceRRsetParams defines parameters for ReplaceRRset.
+type ReplaceRRsetParams struct {
+	// IzenaExpectedVersion Send the original resource_version to update or delete. For creation send create. followed by the original zone_context. Conditions apply only to the selected record or set.
+	IzenaExpectedVersion ExpectedVersion `json:"Izena-Expected-Version"`
 }
 
 // ListGroupsParams defines parameters for ListGroups.
@@ -2246,6 +2313,9 @@ type CreateRecordJSONRequestBody = DNSRecordInput
 
 // UpdateRecordJSONRequestBody defines body for UpdateRecord for application/json ContentType.
 type UpdateRecordJSONRequestBody = DNSRecordInput
+
+// PatchRRsetMembersJSONRequestBody defines body for PatchRRsetMembers for application/json ContentType.
+type PatchRRsetMembersJSONRequestBody = RRsetMemberPatch
 
 // ReplaceRRsetJSONRequestBody defines body for ReplaceRRset for application/json ContentType.
 type ReplaceRRsetJSONRequestBody = RRsetReplaceRequest
@@ -2395,19 +2465,22 @@ type ServerInterface interface {
 	GetZoneMetadata(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId)
 
 	// (POST /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/records)
-	CreateRecord(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId)
+	CreateRecord(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId, params CreateRecordParams)
 
 	// (DELETE /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/records/{record_id})
-	DeleteRecord(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId, recordId RecordId)
+	DeleteRecord(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId, recordId RecordId, params DeleteRecordParams)
 
 	// (PUT /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/records/{record_id})
-	UpdateRecord(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId, recordId RecordId)
+	UpdateRecord(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId, recordId RecordId, params UpdateRecordParams)
 
 	// (DELETE /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/rrsets)
 	DeleteRRset(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId, params DeleteRRsetParams)
 
+	// (PATCH /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/rrsets)
+	PatchRRsetMembers(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId, params PatchRRsetMembersParams)
+
 	// (PUT /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/rrsets)
-	ReplaceRRset(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId)
+	ReplaceRRset(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId, params ReplaceRRsetParams)
 	// GetZoneSettings Read connector-provided zone settings.
 	// (GET /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/settings)
 	GetZoneSettings(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId)
@@ -2720,17 +2793,17 @@ func (_ Unimplemented) GetZoneMetadata(w http.ResponseWriter, r *http.Request, e
 }
 
 // (POST /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/records)
-func (_ Unimplemented) CreateRecord(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId) {
+func (_ Unimplemented) CreateRecord(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId, params CreateRecordParams) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
 // (DELETE /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/records/{record_id})
-func (_ Unimplemented) DeleteRecord(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId, recordId RecordId) {
+func (_ Unimplemented) DeleteRecord(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId, recordId RecordId, params DeleteRecordParams) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
 // (PUT /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/records/{record_id})
-func (_ Unimplemented) UpdateRecord(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId, recordId RecordId) {
+func (_ Unimplemented) UpdateRecord(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId, recordId RecordId, params UpdateRecordParams) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -2739,8 +2812,13 @@ func (_ Unimplemented) DeleteRRset(w http.ResponseWriter, r *http.Request, envir
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
+// (PATCH /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/rrsets)
+func (_ Unimplemented) PatchRRsetMembers(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId, params PatchRRsetMembersParams) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
 // (PUT /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/rrsets)
-func (_ Unimplemented) ReplaceRRset(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId) {
+func (_ Unimplemented) ReplaceRRset(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId, params ReplaceRRsetParams) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -5104,8 +5182,36 @@ func (siw *ServerInterfaceWrapper) CreateRecord(w http.ResponseWriter, r *http.R
 		return
 	}
 
+	// Parameter object where we will unmarshal all parameters from the context
+	var params CreateRecordParams
+
+	headers := r.Header
+
+	// ------------- Required header parameter "Izena-Expected-Version" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("Izena-Expected-Version")]; found {
+		var IzenaExpectedVersion ExpectedVersion
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "Izena-Expected-Version", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "Izena-Expected-Version", valueList[0], &IzenaExpectedVersion, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: true, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "Izena-Expected-Version", Err: err})
+			return
+		}
+
+		params.IzenaExpectedVersion = IzenaExpectedVersion
+
+	} else {
+		err := fmt.Errorf("Header parameter Izena-Expected-Version is required, but not found")
+		siw.ErrorHandlerFunc(w, r, &RequiredHeaderError{ParamName: "Izena-Expected-Version", Err: err})
+		return
+	}
+
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		siw.Handler.CreateRecord(w, r, environmentId, serverId, zoneId)
+		siw.Handler.CreateRecord(w, r, environmentId, serverId, zoneId, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -5157,8 +5263,36 @@ func (siw *ServerInterfaceWrapper) DeleteRecord(w http.ResponseWriter, r *http.R
 		return
 	}
 
+	// Parameter object where we will unmarshal all parameters from the context
+	var params DeleteRecordParams
+
+	headers := r.Header
+
+	// ------------- Required header parameter "Izena-Expected-Version" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("Izena-Expected-Version")]; found {
+		var IzenaExpectedVersion ExpectedVersion
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "Izena-Expected-Version", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "Izena-Expected-Version", valueList[0], &IzenaExpectedVersion, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: true, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "Izena-Expected-Version", Err: err})
+			return
+		}
+
+		params.IzenaExpectedVersion = IzenaExpectedVersion
+
+	} else {
+		err := fmt.Errorf("Header parameter Izena-Expected-Version is required, but not found")
+		siw.ErrorHandlerFunc(w, r, &RequiredHeaderError{ParamName: "Izena-Expected-Version", Err: err})
+		return
+	}
+
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		siw.Handler.DeleteRecord(w, r, environmentId, serverId, zoneId, recordId)
+		siw.Handler.DeleteRecord(w, r, environmentId, serverId, zoneId, recordId, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -5210,8 +5344,36 @@ func (siw *ServerInterfaceWrapper) UpdateRecord(w http.ResponseWriter, r *http.R
 		return
 	}
 
+	// Parameter object where we will unmarshal all parameters from the context
+	var params UpdateRecordParams
+
+	headers := r.Header
+
+	// ------------- Required header parameter "Izena-Expected-Version" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("Izena-Expected-Version")]; found {
+		var IzenaExpectedVersion ExpectedVersion
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "Izena-Expected-Version", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "Izena-Expected-Version", valueList[0], &IzenaExpectedVersion, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: true, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "Izena-Expected-Version", Err: err})
+			return
+		}
+
+		params.IzenaExpectedVersion = IzenaExpectedVersion
+
+	} else {
+		err := fmt.Errorf("Header parameter Izena-Expected-Version is required, but not found")
+		siw.ErrorHandlerFunc(w, r, &RequiredHeaderError{ParamName: "Izena-Expected-Version", Err: err})
+		return
+	}
+
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		siw.Handler.UpdateRecord(w, r, environmentId, serverId, zoneId, recordId)
+		siw.Handler.UpdateRecord(w, r, environmentId, serverId, zoneId, recordId, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -5283,8 +5445,105 @@ func (siw *ServerInterfaceWrapper) DeleteRRset(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	headers := r.Header
+
+	// ------------- Required header parameter "Izena-Expected-Version" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("Izena-Expected-Version")]; found {
+		var IzenaExpectedVersion ExpectedVersion
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "Izena-Expected-Version", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "Izena-Expected-Version", valueList[0], &IzenaExpectedVersion, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: true, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "Izena-Expected-Version", Err: err})
+			return
+		}
+
+		params.IzenaExpectedVersion = IzenaExpectedVersion
+
+	} else {
+		err := fmt.Errorf("Header parameter Izena-Expected-Version is required, but not found")
+		siw.ErrorHandlerFunc(w, r, &RequiredHeaderError{ParamName: "Izena-Expected-Version", Err: err})
+		return
+	}
+
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.DeleteRRset(w, r, environmentId, serverId, zoneId, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PatchRRsetMembers operation middleware
+func (siw *ServerInterfaceWrapper) PatchRRsetMembers(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "environment_id" -------------
+	var environmentId EnvironmentId
+
+	err = runtime.BindStyledParameterWithOptions("simple", "environment_id", chi.URLParam(r, "environment_id"), &environmentId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "uuid", ValueIsUnescaped: r.URL.RawPath == ""})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "environment_id", Err: err})
+		return
+	}
+
+	// ------------- Path parameter "server_id" -------------
+	var serverId ServerId
+
+	err = runtime.BindStyledParameterWithOptions("simple", "server_id", chi.URLParam(r, "server_id"), &serverId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "uuid", ValueIsUnescaped: r.URL.RawPath == ""})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "server_id", Err: err})
+		return
+	}
+
+	// ------------- Path parameter "zone_id" -------------
+	var zoneId ZoneId
+
+	err = runtime.BindStyledParameterWithOptions("simple", "zone_id", chi.URLParam(r, "zone_id"), &zoneId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: r.URL.RawPath == ""})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "zone_id", Err: err})
+		return
+	}
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params PatchRRsetMembersParams
+
+	headers := r.Header
+
+	// ------------- Required header parameter "Izena-Expected-Version" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("Izena-Expected-Version")]; found {
+		var IzenaExpectedVersion ExpectedVersion
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "Izena-Expected-Version", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "Izena-Expected-Version", valueList[0], &IzenaExpectedVersion, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: true, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "Izena-Expected-Version", Err: err})
+			return
+		}
+
+		params.IzenaExpectedVersion = IzenaExpectedVersion
+
+	} else {
+		err := fmt.Errorf("Header parameter Izena-Expected-Version is required, but not found")
+		siw.ErrorHandlerFunc(w, r, &RequiredHeaderError{ParamName: "Izena-Expected-Version", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PatchRRsetMembers(w, r, environmentId, serverId, zoneId, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -5327,8 +5586,36 @@ func (siw *ServerInterfaceWrapper) ReplaceRRset(w http.ResponseWriter, r *http.R
 		return
 	}
 
+	// Parameter object where we will unmarshal all parameters from the context
+	var params ReplaceRRsetParams
+
+	headers := r.Header
+
+	// ------------- Required header parameter "Izena-Expected-Version" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("Izena-Expected-Version")]; found {
+		var IzenaExpectedVersion ExpectedVersion
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "Izena-Expected-Version", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "Izena-Expected-Version", valueList[0], &IzenaExpectedVersion, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: true, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "Izena-Expected-Version", Err: err})
+			return
+		}
+
+		params.IzenaExpectedVersion = IzenaExpectedVersion
+
+	} else {
+		err := fmt.Errorf("Header parameter Izena-Expected-Version is required, but not found")
+		siw.ErrorHandlerFunc(w, r, &RequiredHeaderError{ParamName: "Izena-Expected-Version", Err: err})
+		return
+	}
+
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		siw.Handler.ReplaceRRset(w, r, environmentId, serverId, zoneId)
+		siw.Handler.ReplaceRRset(w, r, environmentId, serverId, zoneId, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -6846,6 +7133,9 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 		r.Delete(options.BaseURL+"/environments/{environment_id}/servers/{server_id}/zones/{zone_id}/rrsets", wrapper.DeleteRRset)
 	})
 	r.Group(func(r chi.Router) {
+		r.Patch(options.BaseURL+"/environments/{environment_id}/servers/{server_id}/zones/{zone_id}/rrsets", wrapper.PatchRRsetMembers)
+	})
+	r.Group(func(r chi.Router) {
 		r.Put(options.BaseURL+"/environments/{environment_id}/servers/{server_id}/zones/{zone_id}/rrsets", wrapper.ReplaceRRset)
 	})
 	r.Group(func(r chi.Router) {
@@ -6909,11 +7199,31 @@ type GatewayTimeoutApplicationProblemPlusJSONResponse Problem
 
 type NotFoundApplicationProblemPlusJSONResponse Problem
 
-type ServiceUnavailableApplicationProblemPlusJSONResponse Problem
+type ProviderRateLimitedResponseHeaders struct {
+	RetryAfter *int
+}
+type ProviderRateLimitedApplicationProblemPlusJSONResponse struct {
+	Body Problem
+
+	Headers ProviderRateLimitedResponseHeaders
+}
+
+type ServiceUnavailableResponseHeaders struct {
+	RetryAfter *int
+}
+type ServiceUnavailableApplicationProblemPlusJSONResponse struct {
+	Body Problem
+
+	Headers ServiceUnavailableResponseHeaders
+}
 
 type UnauthorizedApplicationProblemPlusJSONResponse Problem
 
 type UnprocessableEntityApplicationProblemPlusJSONResponse Problem
+
+type VersionMismatchApplicationProblemPlusJSONResponse Problem
+
+type VersionRequiredApplicationProblemPlusJSONResponse Problem
 
 type ListSystemAuditEventsRequestObject struct {
 	Params ListSystemAuditEventsParams
@@ -6992,10 +7302,13 @@ type ListSystemAuditEvents503ApplicationProblemPlusJSONResponse struct {
 func (response ListSystemAuditEvents503ApplicationProblemPlusJSONResponse) VisitListSystemAuditEventsResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -7078,10 +7391,13 @@ type ListSystemAuditFilterChoices503ApplicationProblemPlusJSONResponse struct {
 func (response ListSystemAuditFilterChoices503ApplicationProblemPlusJSONResponse) VisitListSystemAuditFilterChoicesResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -7626,10 +7942,13 @@ type ListAuditEvents503ApplicationProblemPlusJSONResponse struct {
 func (response ListAuditEvents503ApplicationProblemPlusJSONResponse) VisitListAuditEventsResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -7729,10 +8048,13 @@ type ListEnvironmentAuditFilterChoices503ApplicationProblemPlusJSONResponse stru
 func (response ListEnvironmentAuditFilterChoices503ApplicationProblemPlusJSONResponse) VisitListEnvironmentAuditFilterChoicesResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -7831,10 +8153,13 @@ type GetEnvironmentCensus503ApplicationProblemPlusJSONResponse struct {
 func (response GetEnvironmentCensus503ApplicationProblemPlusJSONResponse) VisitGetEnvironmentCensusResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -7934,10 +8259,13 @@ type ListGrantableIdentities503ApplicationProblemPlusJSONResponse struct {
 func (response ListGrantableIdentities503ApplicationProblemPlusJSONResponse) VisitListGrantableIdentitiesResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -8036,10 +8364,13 @@ type ListEnvironmentGrants503ApplicationProblemPlusJSONResponse struct {
 func (response ListEnvironmentGrants503ApplicationProblemPlusJSONResponse) VisitListEnvironmentGrantsResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -8148,6 +8479,25 @@ func (response CreateEnvironmentGrant409ApplicationProblemPlusJSONResponse) Visi
 	return err
 }
 
+type CreateEnvironmentGrant429ApplicationProblemPlusJSONResponse struct {
+	ProviderRateLimitedApplicationProblemPlusJSONResponse
+}
+
+func (response CreateEnvironmentGrant429ApplicationProblemPlusJSONResponse) VisitCreateEnvironmentGrantResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
+	w.WriteHeader(429)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type CreateEnvironmentGrant503ApplicationProblemPlusJSONResponse struct {
 	ServiceUnavailableApplicationProblemPlusJSONResponse
 }
@@ -8155,10 +8505,13 @@ type CreateEnvironmentGrant503ApplicationProblemPlusJSONResponse struct {
 func (response CreateEnvironmentGrant503ApplicationProblemPlusJSONResponse) VisitCreateEnvironmentGrantResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -8270,10 +8623,13 @@ type DeleteEnvironmentGrant503ApplicationProblemPlusJSONResponse struct {
 func (response DeleteEnvironmentGrant503ApplicationProblemPlusJSONResponse) VisitDeleteEnvironmentGrantResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -8385,6 +8741,25 @@ func (response UpdateEnvironmentGrant409ApplicationProblemPlusJSONResponse) Visi
 	return err
 }
 
+type UpdateEnvironmentGrant429ApplicationProblemPlusJSONResponse struct {
+	ProviderRateLimitedApplicationProblemPlusJSONResponse
+}
+
+func (response UpdateEnvironmentGrant429ApplicationProblemPlusJSONResponse) VisitUpdateEnvironmentGrantResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
+	w.WriteHeader(429)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type UpdateEnvironmentGrant503ApplicationProblemPlusJSONResponse struct {
 	ServiceUnavailableApplicationProblemPlusJSONResponse
 }
@@ -8392,10 +8767,13 @@ type UpdateEnvironmentGrant503ApplicationProblemPlusJSONResponse struct {
 func (response UpdateEnvironmentGrant503ApplicationProblemPlusJSONResponse) VisitUpdateEnvironmentGrantResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -8495,10 +8873,13 @@ type ListServers503ApplicationProblemPlusJSONResponse struct {
 func (response ListServers503ApplicationProblemPlusJSONResponse) VisitListServersResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -8607,6 +8988,25 @@ func (response CreateServer409ApplicationProblemPlusJSONResponse) VisitCreateSer
 	return err
 }
 
+type CreateServer429ApplicationProblemPlusJSONResponse struct {
+	ProviderRateLimitedApplicationProblemPlusJSONResponse
+}
+
+func (response CreateServer429ApplicationProblemPlusJSONResponse) VisitCreateServerResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
+	w.WriteHeader(429)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type CreateServer503ApplicationProblemPlusJSONResponse struct {
 	ServiceUnavailableApplicationProblemPlusJSONResponse
 }
@@ -8614,10 +9014,13 @@ type CreateServer503ApplicationProblemPlusJSONResponse struct {
 func (response CreateServer503ApplicationProblemPlusJSONResponse) VisitCreateServerResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -8711,10 +9114,13 @@ type DeleteServer503ApplicationProblemPlusJSONResponse struct {
 func (response DeleteServer503ApplicationProblemPlusJSONResponse) VisitDeleteServerResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -8814,10 +9220,13 @@ type GetServer503ApplicationProblemPlusJSONResponse struct {
 func (response GetServer503ApplicationProblemPlusJSONResponse) VisitGetServerResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -8927,6 +9336,25 @@ func (response UpdateServer409ApplicationProblemPlusJSONResponse) VisitUpdateSer
 	return err
 }
 
+type UpdateServer429ApplicationProblemPlusJSONResponse struct {
+	ProviderRateLimitedApplicationProblemPlusJSONResponse
+}
+
+func (response UpdateServer429ApplicationProblemPlusJSONResponse) VisitUpdateServerResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
+	w.WriteHeader(429)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type UpdateServer503ApplicationProblemPlusJSONResponse struct {
 	ServiceUnavailableApplicationProblemPlusJSONResponse
 }
@@ -8934,10 +9362,13 @@ type UpdateServer503ApplicationProblemPlusJSONResponse struct {
 func (response UpdateServer503ApplicationProblemPlusJSONResponse) VisitUpdateServerResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -9038,10 +9469,13 @@ type ListServerAuditEvents503ApplicationProblemPlusJSONResponse struct {
 func (response ListServerAuditEvents503ApplicationProblemPlusJSONResponse) VisitListServerAuditEventsResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -9150,6 +9584,25 @@ func (response GetServerCapabilities422ApplicationProblemPlusJSONResponse) Visit
 	return err
 }
 
+type GetServerCapabilities429ApplicationProblemPlusJSONResponse struct {
+	ProviderRateLimitedApplicationProblemPlusJSONResponse
+}
+
+func (response GetServerCapabilities429ApplicationProblemPlusJSONResponse) VisitGetServerCapabilitiesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
+	w.WriteHeader(429)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type GetServerCapabilities502ApplicationProblemPlusJSONResponse struct {
 	BadGatewayApplicationProblemPlusJSONResponse
 }
@@ -9173,10 +9626,13 @@ type GetServerCapabilities503ApplicationProblemPlusJSONResponse struct {
 func (response GetServerCapabilities503ApplicationProblemPlusJSONResponse) VisitGetServerCapabilitiesResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -9285,6 +9741,25 @@ func (response TestServer404ApplicationProblemPlusJSONResponse) VisitTestServerR
 	return err
 }
 
+type TestServer429ApplicationProblemPlusJSONResponse struct {
+	ProviderRateLimitedApplicationProblemPlusJSONResponse
+}
+
+func (response TestServer429ApplicationProblemPlusJSONResponse) VisitTestServerResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
+	w.WriteHeader(429)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type TestServer503ApplicationProblemPlusJSONResponse struct {
 	ServiceUnavailableApplicationProblemPlusJSONResponse
 }
@@ -9292,10 +9767,13 @@ type TestServer503ApplicationProblemPlusJSONResponse struct {
 func (response TestServer503ApplicationProblemPlusJSONResponse) VisitTestServerResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -9405,6 +9883,25 @@ func (response ListZones422ApplicationProblemPlusJSONResponse) VisitListZonesRes
 	return err
 }
 
+type ListZones429ApplicationProblemPlusJSONResponse struct {
+	ProviderRateLimitedApplicationProblemPlusJSONResponse
+}
+
+func (response ListZones429ApplicationProblemPlusJSONResponse) VisitListZonesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
+	w.WriteHeader(429)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type ListZones502ApplicationProblemPlusJSONResponse struct {
 	BadGatewayApplicationProblemPlusJSONResponse
 }
@@ -9428,10 +9925,13 @@ type ListZones503ApplicationProblemPlusJSONResponse struct {
 func (response ListZones503ApplicationProblemPlusJSONResponse) VisitListZonesResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -9557,6 +10057,25 @@ func (response CreateZone422ApplicationProblemPlusJSONResponse) VisitCreateZoneR
 	return err
 }
 
+type CreateZone429ApplicationProblemPlusJSONResponse struct {
+	ProviderRateLimitedApplicationProblemPlusJSONResponse
+}
+
+func (response CreateZone429ApplicationProblemPlusJSONResponse) VisitCreateZoneResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
+	w.WriteHeader(429)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type CreateZone502ApplicationProblemPlusJSONResponse struct {
 	BadGatewayApplicationProblemPlusJSONResponse
 }
@@ -9580,10 +10099,13 @@ type CreateZone503ApplicationProblemPlusJSONResponse struct {
 func (response CreateZone503ApplicationProblemPlusJSONResponse) VisitCreateZoneResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -9703,6 +10225,25 @@ func (response DeleteZone422ApplicationProblemPlusJSONResponse) VisitDeleteZoneR
 	return err
 }
 
+type DeleteZone429ApplicationProblemPlusJSONResponse struct {
+	ProviderRateLimitedApplicationProblemPlusJSONResponse
+}
+
+func (response DeleteZone429ApplicationProblemPlusJSONResponse) VisitDeleteZoneResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
+	w.WriteHeader(429)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type DeleteZone502ApplicationProblemPlusJSONResponse struct {
 	BadGatewayApplicationProblemPlusJSONResponse
 }
@@ -9726,10 +10267,13 @@ type DeleteZone503ApplicationProblemPlusJSONResponse struct {
 func (response DeleteZone503ApplicationProblemPlusJSONResponse) VisitDeleteZoneResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -9855,6 +10399,25 @@ func (response GetZone422ApplicationProblemPlusJSONResponse) VisitGetZoneRespons
 	return err
 }
 
+type GetZone429ApplicationProblemPlusJSONResponse struct {
+	ProviderRateLimitedApplicationProblemPlusJSONResponse
+}
+
+func (response GetZone429ApplicationProblemPlusJSONResponse) VisitGetZoneResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
+	w.WriteHeader(429)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type GetZone502ApplicationProblemPlusJSONResponse struct {
 	BadGatewayApplicationProblemPlusJSONResponse
 }
@@ -9878,10 +10441,13 @@ type GetZone503ApplicationProblemPlusJSONResponse struct {
 func (response GetZone503ApplicationProblemPlusJSONResponse) VisitGetZoneResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -10024,6 +10590,25 @@ func (response UpdateZone422ApplicationProblemPlusJSONResponse) VisitUpdateZoneR
 	return err
 }
 
+type UpdateZone429ApplicationProblemPlusJSONResponse struct {
+	ProviderRateLimitedApplicationProblemPlusJSONResponse
+}
+
+func (response UpdateZone429ApplicationProblemPlusJSONResponse) VisitUpdateZoneResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
+	w.WriteHeader(429)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type UpdateZone502ApplicationProblemPlusJSONResponse struct {
 	BadGatewayApplicationProblemPlusJSONResponse
 }
@@ -10047,10 +10632,13 @@ type UpdateZone503ApplicationProblemPlusJSONResponse struct {
 func (response UpdateZone503ApplicationProblemPlusJSONResponse) VisitUpdateZoneResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -10192,6 +10780,25 @@ func (response AxfrZone422ApplicationProblemPlusJSONResponse) VisitAxfrZoneRespo
 	return err
 }
 
+type AxfrZone429ApplicationProblemPlusJSONResponse struct {
+	ProviderRateLimitedApplicationProblemPlusJSONResponse
+}
+
+func (response AxfrZone429ApplicationProblemPlusJSONResponse) VisitAxfrZoneResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
+	w.WriteHeader(429)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type AxfrZone502ApplicationProblemPlusJSONResponse struct {
 	BadGatewayApplicationProblemPlusJSONResponse
 }
@@ -10215,10 +10822,13 @@ type AxfrZone503ApplicationProblemPlusJSONResponse struct {
 func (response AxfrZone503ApplicationProblemPlusJSONResponse) VisitAxfrZoneResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -10360,6 +10970,25 @@ func (response NotifyZone422ApplicationProblemPlusJSONResponse) VisitNotifyZoneR
 	return err
 }
 
+type NotifyZone429ApplicationProblemPlusJSONResponse struct {
+	ProviderRateLimitedApplicationProblemPlusJSONResponse
+}
+
+func (response NotifyZone429ApplicationProblemPlusJSONResponse) VisitNotifyZoneResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
+	w.WriteHeader(429)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type NotifyZone502ApplicationProblemPlusJSONResponse struct {
 	BadGatewayApplicationProblemPlusJSONResponse
 }
@@ -10383,10 +11012,13 @@ type NotifyZone503ApplicationProblemPlusJSONResponse struct {
 func (response NotifyZone503ApplicationProblemPlusJSONResponse) VisitNotifyZoneResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -10528,6 +11160,25 @@ func (response RectifyZone422ApplicationProblemPlusJSONResponse) VisitRectifyZon
 	return err
 }
 
+type RectifyZone429ApplicationProblemPlusJSONResponse struct {
+	ProviderRateLimitedApplicationProblemPlusJSONResponse
+}
+
+func (response RectifyZone429ApplicationProblemPlusJSONResponse) VisitRectifyZoneResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
+	w.WriteHeader(429)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type RectifyZone502ApplicationProblemPlusJSONResponse struct {
 	BadGatewayApplicationProblemPlusJSONResponse
 }
@@ -10551,10 +11202,13 @@ type RectifyZone503ApplicationProblemPlusJSONResponse struct {
 func (response RectifyZone503ApplicationProblemPlusJSONResponse) VisitRectifyZoneResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -10680,6 +11334,25 @@ func (response GetDNSSEC422ApplicationProblemPlusJSONResponse) VisitGetDNSSECRes
 	return err
 }
 
+type GetDNSSEC429ApplicationProblemPlusJSONResponse struct {
+	ProviderRateLimitedApplicationProblemPlusJSONResponse
+}
+
+func (response GetDNSSEC429ApplicationProblemPlusJSONResponse) VisitGetDNSSECResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
+	w.WriteHeader(429)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type GetDNSSEC502ApplicationProblemPlusJSONResponse struct {
 	BadGatewayApplicationProblemPlusJSONResponse
 }
@@ -10703,10 +11376,13 @@ type GetDNSSEC503ApplicationProblemPlusJSONResponse struct {
 func (response GetDNSSEC503ApplicationProblemPlusJSONResponse) VisitGetDNSSECResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -10833,6 +11509,25 @@ func (response UpdateDNSSEC422ApplicationProblemPlusJSONResponse) VisitUpdateDNS
 	return err
 }
 
+type UpdateDNSSEC429ApplicationProblemPlusJSONResponse struct {
+	ProviderRateLimitedApplicationProblemPlusJSONResponse
+}
+
+func (response UpdateDNSSEC429ApplicationProblemPlusJSONResponse) VisitUpdateDNSSECResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
+	w.WriteHeader(429)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type UpdateDNSSEC502ApplicationProblemPlusJSONResponse struct {
 	BadGatewayApplicationProblemPlusJSONResponse
 }
@@ -10856,10 +11551,13 @@ type UpdateDNSSEC503ApplicationProblemPlusJSONResponse struct {
 func (response UpdateDNSSEC503ApplicationProblemPlusJSONResponse) VisitUpdateDNSSECResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -10985,6 +11683,25 @@ func (response GetZoneMetadata422ApplicationProblemPlusJSONResponse) VisitGetZon
 	return err
 }
 
+type GetZoneMetadata429ApplicationProblemPlusJSONResponse struct {
+	ProviderRateLimitedApplicationProblemPlusJSONResponse
+}
+
+func (response GetZoneMetadata429ApplicationProblemPlusJSONResponse) VisitGetZoneMetadataResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
+	w.WriteHeader(429)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type GetZoneMetadata502ApplicationProblemPlusJSONResponse struct {
 	BadGatewayApplicationProblemPlusJSONResponse
 }
@@ -11008,10 +11725,13 @@ type GetZoneMetadata503ApplicationProblemPlusJSONResponse struct {
 func (response GetZoneMetadata503ApplicationProblemPlusJSONResponse) VisitGetZoneMetadataResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -11037,6 +11757,7 @@ type CreateRecordRequestObject struct {
 	EnvironmentId EnvironmentId `json:"environment_id"`
 	ServerId      ServerId      `json:"server_id"`
 	ZoneId        ZoneId        `json:"zone_id"`
+	Params        CreateRecordParams
 	Body          *CreateRecordJSONRequestBody
 }
 
@@ -11138,6 +11859,22 @@ func (response CreateRecord409ApplicationProblemPlusJSONResponse) VisitCreateRec
 	return err
 }
 
+type CreateRecord412ApplicationProblemPlusJSONResponse struct {
+	VersionMismatchApplicationProblemPlusJSONResponse
+}
+
+func (response CreateRecord412ApplicationProblemPlusJSONResponse) VisitCreateRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(412)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type CreateRecord422ApplicationProblemPlusJSONResponse struct {
 	UnprocessableEntityApplicationProblemPlusJSONResponse
 }
@@ -11150,6 +11887,41 @@ func (response CreateRecord422ApplicationProblemPlusJSONResponse) VisitCreateRec
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
 	w.WriteHeader(422)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CreateRecord428ApplicationProblemPlusJSONResponse struct {
+	VersionRequiredApplicationProblemPlusJSONResponse
+}
+
+func (response CreateRecord428ApplicationProblemPlusJSONResponse) VisitCreateRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(428)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CreateRecord429ApplicationProblemPlusJSONResponse struct {
+	ProviderRateLimitedApplicationProblemPlusJSONResponse
+}
+
+func (response CreateRecord429ApplicationProblemPlusJSONResponse) VisitCreateRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
+	w.WriteHeader(429)
 	_, err := buf.WriteTo(w)
 	return err
 }
@@ -11177,10 +11949,13 @@ type CreateRecord503ApplicationProblemPlusJSONResponse struct {
 func (response CreateRecord503ApplicationProblemPlusJSONResponse) VisitCreateRecordResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -11207,6 +11982,7 @@ type DeleteRecordRequestObject struct {
 	ServerId      ServerId      `json:"server_id"`
 	ZoneId        ZoneId        `json:"zone_id"`
 	RecordId      RecordId      `json:"record_id"`
+	Params        DeleteRecordParams
 }
 
 type DeleteRecordResponseObject interface {
@@ -11301,6 +12077,22 @@ func (response DeleteRecord409ApplicationProblemPlusJSONResponse) VisitDeleteRec
 	return err
 }
 
+type DeleteRecord412ApplicationProblemPlusJSONResponse struct {
+	VersionMismatchApplicationProblemPlusJSONResponse
+}
+
+func (response DeleteRecord412ApplicationProblemPlusJSONResponse) VisitDeleteRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(412)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type DeleteRecord422ApplicationProblemPlusJSONResponse struct {
 	UnprocessableEntityApplicationProblemPlusJSONResponse
 }
@@ -11313,6 +12105,41 @@ func (response DeleteRecord422ApplicationProblemPlusJSONResponse) VisitDeleteRec
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
 	w.WriteHeader(422)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type DeleteRecord428ApplicationProblemPlusJSONResponse struct {
+	VersionRequiredApplicationProblemPlusJSONResponse
+}
+
+func (response DeleteRecord428ApplicationProblemPlusJSONResponse) VisitDeleteRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(428)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type DeleteRecord429ApplicationProblemPlusJSONResponse struct {
+	ProviderRateLimitedApplicationProblemPlusJSONResponse
+}
+
+func (response DeleteRecord429ApplicationProblemPlusJSONResponse) VisitDeleteRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
+	w.WriteHeader(429)
 	_, err := buf.WriteTo(w)
 	return err
 }
@@ -11340,10 +12167,13 @@ type DeleteRecord503ApplicationProblemPlusJSONResponse struct {
 func (response DeleteRecord503ApplicationProblemPlusJSONResponse) VisitDeleteRecordResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -11370,6 +12200,7 @@ type UpdateRecordRequestObject struct {
 	ServerId      ServerId      `json:"server_id"`
 	ZoneId        ZoneId        `json:"zone_id"`
 	RecordId      RecordId      `json:"record_id"`
+	Params        UpdateRecordParams
 	Body          *UpdateRecordJSONRequestBody
 }
 
@@ -11471,6 +12302,22 @@ func (response UpdateRecord409ApplicationProblemPlusJSONResponse) VisitUpdateRec
 	return err
 }
 
+type UpdateRecord412ApplicationProblemPlusJSONResponse struct {
+	VersionMismatchApplicationProblemPlusJSONResponse
+}
+
+func (response UpdateRecord412ApplicationProblemPlusJSONResponse) VisitUpdateRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(412)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type UpdateRecord422ApplicationProblemPlusJSONResponse struct {
 	UnprocessableEntityApplicationProblemPlusJSONResponse
 }
@@ -11483,6 +12330,41 @@ func (response UpdateRecord422ApplicationProblemPlusJSONResponse) VisitUpdateRec
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
 	w.WriteHeader(422)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type UpdateRecord428ApplicationProblemPlusJSONResponse struct {
+	VersionRequiredApplicationProblemPlusJSONResponse
+}
+
+func (response UpdateRecord428ApplicationProblemPlusJSONResponse) VisitUpdateRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(428)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type UpdateRecord429ApplicationProblemPlusJSONResponse struct {
+	ProviderRateLimitedApplicationProblemPlusJSONResponse
+}
+
+func (response UpdateRecord429ApplicationProblemPlusJSONResponse) VisitUpdateRecordResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
+	w.WriteHeader(429)
 	_, err := buf.WriteTo(w)
 	return err
 }
@@ -11510,10 +12392,13 @@ type UpdateRecord503ApplicationProblemPlusJSONResponse struct {
 func (response UpdateRecord503ApplicationProblemPlusJSONResponse) VisitUpdateRecordResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -11618,6 +12503,22 @@ func (response DeleteRRset404ApplicationProblemPlusJSONResponse) VisitDeleteRRse
 	return err
 }
 
+type DeleteRRset412ApplicationProblemPlusJSONResponse struct {
+	VersionMismatchApplicationProblemPlusJSONResponse
+}
+
+func (response DeleteRRset412ApplicationProblemPlusJSONResponse) VisitDeleteRRsetResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(412)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type DeleteRRset422ApplicationProblemPlusJSONResponse struct {
 	UnprocessableEntityApplicationProblemPlusJSONResponse
 }
@@ -11630,6 +12531,41 @@ func (response DeleteRRset422ApplicationProblemPlusJSONResponse) VisitDeleteRRse
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
 	w.WriteHeader(422)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type DeleteRRset428ApplicationProblemPlusJSONResponse struct {
+	VersionRequiredApplicationProblemPlusJSONResponse
+}
+
+func (response DeleteRRset428ApplicationProblemPlusJSONResponse) VisitDeleteRRsetResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(428)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type DeleteRRset429ApplicationProblemPlusJSONResponse struct {
+	ProviderRateLimitedApplicationProblemPlusJSONResponse
+}
+
+func (response DeleteRRset429ApplicationProblemPlusJSONResponse) VisitDeleteRRsetResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
+	w.WriteHeader(429)
 	_, err := buf.WriteTo(w)
 	return err
 }
@@ -11657,10 +12593,13 @@ type DeleteRRset503ApplicationProblemPlusJSONResponse struct {
 func (response DeleteRRset503ApplicationProblemPlusJSONResponse) VisitDeleteRRsetResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -11682,10 +12621,249 @@ func (response DeleteRRset504ApplicationProblemPlusJSONResponse) VisitDeleteRRse
 	return err
 }
 
+type PatchRRsetMembersRequestObject struct {
+	EnvironmentId EnvironmentId `json:"environment_id"`
+	ServerId      ServerId      `json:"server_id"`
+	ZoneId        ZoneId        `json:"zone_id"`
+	Params        PatchRRsetMembersParams
+	Body          *PatchRRsetMembersJSONRequestBody
+}
+
+type PatchRRsetMembersResponseObject interface {
+	VisitPatchRRsetMembersResponse(w http.ResponseWriter) error
+}
+
+type PatchRRsetMembers200JSONResponse RRset
+
+func (response PatchRRsetMembers200JSONResponse) VisitPatchRRsetMembersResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PatchRRsetMembers400ApplicationProblemPlusJSONResponse struct {
+	BadRequestApplicationProblemPlusJSONResponse
+}
+
+func (response PatchRRsetMembers400ApplicationProblemPlusJSONResponse) VisitPatchRRsetMembersResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PatchRRsetMembers401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response PatchRRsetMembers401ApplicationProblemPlusJSONResponse) VisitPatchRRsetMembersResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PatchRRsetMembers403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response PatchRRsetMembers403ApplicationProblemPlusJSONResponse) VisitPatchRRsetMembersResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PatchRRsetMembers404ApplicationProblemPlusJSONResponse struct {
+	NotFoundApplicationProblemPlusJSONResponse
+}
+
+func (response PatchRRsetMembers404ApplicationProblemPlusJSONResponse) VisitPatchRRsetMembersResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(404)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PatchRRsetMembers409ApplicationProblemPlusJSONResponse struct {
+	ConflictApplicationProblemPlusJSONResponse
+}
+
+func (response PatchRRsetMembers409ApplicationProblemPlusJSONResponse) VisitPatchRRsetMembersResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(409)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PatchRRsetMembers412ApplicationProblemPlusJSONResponse struct {
+	VersionMismatchApplicationProblemPlusJSONResponse
+}
+
+func (response PatchRRsetMembers412ApplicationProblemPlusJSONResponse) VisitPatchRRsetMembersResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(412)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PatchRRsetMembers413ApplicationProblemPlusJSONResponse Problem
+
+func (response PatchRRsetMembers413ApplicationProblemPlusJSONResponse) VisitPatchRRsetMembersResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(413)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PatchRRsetMembers422ApplicationProblemPlusJSONResponse struct {
+	UnprocessableEntityApplicationProblemPlusJSONResponse
+}
+
+func (response PatchRRsetMembers422ApplicationProblemPlusJSONResponse) VisitPatchRRsetMembersResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(422)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PatchRRsetMembers428ApplicationProblemPlusJSONResponse struct {
+	VersionRequiredApplicationProblemPlusJSONResponse
+}
+
+func (response PatchRRsetMembers428ApplicationProblemPlusJSONResponse) VisitPatchRRsetMembersResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(428)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PatchRRsetMembers429ApplicationProblemPlusJSONResponse struct {
+	ProviderRateLimitedApplicationProblemPlusJSONResponse
+}
+
+func (response PatchRRsetMembers429ApplicationProblemPlusJSONResponse) VisitPatchRRsetMembersResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
+	w.WriteHeader(429)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PatchRRsetMembers502ApplicationProblemPlusJSONResponse struct {
+	BadGatewayApplicationProblemPlusJSONResponse
+}
+
+func (response PatchRRsetMembers502ApplicationProblemPlusJSONResponse) VisitPatchRRsetMembersResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(502)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PatchRRsetMembers503ApplicationProblemPlusJSONResponse struct {
+	ServiceUnavailableApplicationProblemPlusJSONResponse
+}
+
+func (response PatchRRsetMembers503ApplicationProblemPlusJSONResponse) VisitPatchRRsetMembersResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PatchRRsetMembers504ApplicationProblemPlusJSONResponse struct {
+	GatewayTimeoutApplicationProblemPlusJSONResponse
+}
+
+func (response PatchRRsetMembers504ApplicationProblemPlusJSONResponse) VisitPatchRRsetMembersResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(504)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type ReplaceRRsetRequestObject struct {
 	EnvironmentId EnvironmentId `json:"environment_id"`
 	ServerId      ServerId      `json:"server_id"`
 	ZoneId        ZoneId        `json:"zone_id"`
+	Params        ReplaceRRsetParams
 	Body          *ReplaceRRsetJSONRequestBody
 }
 
@@ -11771,6 +12949,22 @@ func (response ReplaceRRset404ApplicationProblemPlusJSONResponse) VisitReplaceRR
 	return err
 }
 
+type ReplaceRRset412ApplicationProblemPlusJSONResponse struct {
+	VersionMismatchApplicationProblemPlusJSONResponse
+}
+
+func (response ReplaceRRset412ApplicationProblemPlusJSONResponse) VisitReplaceRRsetResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(412)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type ReplaceRRset422ApplicationProblemPlusJSONResponse struct {
 	UnprocessableEntityApplicationProblemPlusJSONResponse
 }
@@ -11783,6 +12977,41 @@ func (response ReplaceRRset422ApplicationProblemPlusJSONResponse) VisitReplaceRR
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
 	w.WriteHeader(422)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ReplaceRRset428ApplicationProblemPlusJSONResponse struct {
+	VersionRequiredApplicationProblemPlusJSONResponse
+}
+
+func (response ReplaceRRset428ApplicationProblemPlusJSONResponse) VisitReplaceRRsetResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(428)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ReplaceRRset429ApplicationProblemPlusJSONResponse struct {
+	ProviderRateLimitedApplicationProblemPlusJSONResponse
+}
+
+func (response ReplaceRRset429ApplicationProblemPlusJSONResponse) VisitReplaceRRsetResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
+	w.WriteHeader(429)
 	_, err := buf.WriteTo(w)
 	return err
 }
@@ -11810,10 +13039,13 @@ type ReplaceRRset503ApplicationProblemPlusJSONResponse struct {
 func (response ReplaceRRset503ApplicationProblemPlusJSONResponse) VisitReplaceRRsetResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -11955,6 +13187,25 @@ func (response GetZoneSettings422ApplicationProblemPlusJSONResponse) VisitGetZon
 	return err
 }
 
+type GetZoneSettings429ApplicationProblemPlusJSONResponse struct {
+	ProviderRateLimitedApplicationProblemPlusJSONResponse
+}
+
+func (response GetZoneSettings429ApplicationProblemPlusJSONResponse) VisitGetZoneSettingsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
+	w.WriteHeader(429)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type GetZoneSettings502ApplicationProblemPlusJSONResponse struct {
 	BadGatewayApplicationProblemPlusJSONResponse
 }
@@ -11978,10 +13229,13 @@ type GetZoneSettings503ApplicationProblemPlusJSONResponse struct {
 func (response GetZoneSettings503ApplicationProblemPlusJSONResponse) VisitGetZoneSettingsResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -12124,6 +13378,25 @@ func (response PatchZoneSettings422ApplicationProblemPlusJSONResponse) VisitPatc
 	return err
 }
 
+type PatchZoneSettings429ApplicationProblemPlusJSONResponse struct {
+	ProviderRateLimitedApplicationProblemPlusJSONResponse
+}
+
+func (response PatchZoneSettings429ApplicationProblemPlusJSONResponse) VisitPatchZoneSettingsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
+	w.WriteHeader(429)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type PatchZoneSettings502ApplicationProblemPlusJSONResponse struct {
 	BadGatewayApplicationProblemPlusJSONResponse
 }
@@ -12147,10 +13420,13 @@ type PatchZoneSettings503ApplicationProblemPlusJSONResponse struct {
 func (response PatchZoneSettings503ApplicationProblemPlusJSONResponse) VisitPatchZoneSettingsResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -12249,10 +13525,13 @@ type ListGroups503ApplicationProblemPlusJSONResponse struct {
 func (response ListGroups503ApplicationProblemPlusJSONResponse) VisitListGroupsResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -12351,10 +13630,13 @@ type CreateGroup503ApplicationProblemPlusJSONResponse struct {
 func (response CreateGroup503ApplicationProblemPlusJSONResponse) VisitCreateGroupResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -12447,10 +13729,13 @@ type DeleteGroup503ApplicationProblemPlusJSONResponse struct {
 func (response DeleteGroup503ApplicationProblemPlusJSONResponse) VisitDeleteGroupResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -12549,10 +13834,13 @@ type GetGroup503ApplicationProblemPlusJSONResponse struct {
 func (response GetGroup503ApplicationProblemPlusJSONResponse) VisitGetGroupResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -12668,10 +13956,13 @@ type UpdateGroup503ApplicationProblemPlusJSONResponse struct {
 func (response UpdateGroup503ApplicationProblemPlusJSONResponse) VisitUpdateGroupResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -12770,10 +14061,13 @@ type ListGroupMembers503ApplicationProblemPlusJSONResponse struct {
 func (response ListGroupMembers503ApplicationProblemPlusJSONResponse) VisitListGroupMembersResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -12887,10 +14181,13 @@ type ReplaceGroupMembers503ApplicationProblemPlusJSONResponse struct {
 func (response ReplaceGroupMembers503ApplicationProblemPlusJSONResponse) VisitReplaceGroupMembersResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -12940,10 +14237,13 @@ type ListServerProviders503ApplicationProblemPlusJSONResponse struct {
 func (response ListServerProviders503ApplicationProblemPlusJSONResponse) VisitListServerProvidersResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -13026,10 +14326,13 @@ type ListGlobalServiceAccounts503ApplicationProblemPlusJSONResponse struct {
 func (response ListGlobalServiceAccounts503ApplicationProblemPlusJSONResponse) VisitListGlobalServiceAccountsResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -13128,10 +14431,13 @@ type CreateGlobalServiceAccount503ApplicationProblemPlusJSONResponse struct {
 func (response CreateGlobalServiceAccount503ApplicationProblemPlusJSONResponse) VisitCreateGlobalServiceAccountResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -13240,10 +14546,13 @@ type DeleteGlobalServiceAccount503ApplicationProblemPlusJSONResponse struct {
 func (response DeleteGlobalServiceAccount503ApplicationProblemPlusJSONResponse) VisitDeleteGlobalServiceAccountResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -13342,10 +14651,13 @@ type GetGlobalServiceAccount503ApplicationProblemPlusJSONResponse struct {
 func (response GetGlobalServiceAccount503ApplicationProblemPlusJSONResponse) VisitGetGlobalServiceAccountResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -13461,10 +14773,13 @@ type UpdateGlobalServiceAccount503ApplicationProblemPlusJSONResponse struct {
 func (response UpdateGlobalServiceAccount503ApplicationProblemPlusJSONResponse) VisitUpdateGlobalServiceAccountResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -13579,10 +14894,13 @@ type DisableGlobalServiceAccount503ApplicationProblemPlusJSONResponse struct {
 func (response DisableGlobalServiceAccount503ApplicationProblemPlusJSONResponse) VisitDisableGlobalServiceAccountResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -13697,10 +15015,13 @@ type EnableGlobalServiceAccount503ApplicationProblemPlusJSONResponse struct {
 func (response EnableGlobalServiceAccount503ApplicationProblemPlusJSONResponse) VisitEnableGlobalServiceAccountResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -13799,10 +15120,13 @@ type ListGlobalServiceAccountTokens503ApplicationProblemPlusJSONResponse struct 
 func (response ListGlobalServiceAccountTokens503ApplicationProblemPlusJSONResponse) VisitListGlobalServiceAccountTokensResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -13918,10 +15242,13 @@ type CreateGlobalServiceAccountToken503ApplicationProblemPlusJSONResponse struct
 func (response CreateGlobalServiceAccountToken503ApplicationProblemPlusJSONResponse) VisitCreateGlobalServiceAccountTokenResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -14031,10 +15358,13 @@ type DeleteGlobalServiceAccountToken503ApplicationProblemPlusJSONResponse struct
 func (response DeleteGlobalServiceAccountToken503ApplicationProblemPlusJSONResponse) VisitDeleteGlobalServiceAccountTokenResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -14150,10 +15480,13 @@ type DisableGlobalServiceAccountToken503ApplicationProblemPlusJSONResponse struc
 func (response DisableGlobalServiceAccountToken503ApplicationProblemPlusJSONResponse) VisitDisableGlobalServiceAccountTokenResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -14269,10 +15602,13 @@ type EnableGlobalServiceAccountToken503ApplicationProblemPlusJSONResponse struct
 func (response EnableGlobalServiceAccountToken503ApplicationProblemPlusJSONResponse) VisitEnableGlobalServiceAccountTokenResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -14433,10 +15769,13 @@ type RecordSessionActivity503ApplicationProblemPlusJSONResponse struct {
 func (response RecordSessionActivity503ApplicationProblemPlusJSONResponse) VisitRecordSessionActivityResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -14518,10 +15857,13 @@ type ListGlobalAdministrators503ApplicationProblemPlusJSONResponse struct {
 func (response ListGlobalAdministrators503ApplicationProblemPlusJSONResponse) VisitListGlobalAdministratorsResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -14631,10 +15973,13 @@ type RevokeGlobalAdministrator503ApplicationProblemPlusJSONResponse struct {
 func (response RevokeGlobalAdministrator503ApplicationProblemPlusJSONResponse) VisitRevokeGlobalAdministratorResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -14744,10 +16089,13 @@ type GrantGlobalAdministrator503ApplicationProblemPlusJSONResponse struct {
 func (response GrantGlobalAdministrator503ApplicationProblemPlusJSONResponse) VisitGrantGlobalAdministratorResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -14813,10 +16161,13 @@ type GetSystemCapabilities503ApplicationProblemPlusJSONResponse struct {
 func (response GetSystemCapabilities503ApplicationProblemPlusJSONResponse) VisitGetSystemCapabilitiesResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -15191,10 +16542,13 @@ type ListPersonalTokens503ApplicationProblemPlusJSONResponse struct {
 func (response ListPersonalTokens503ApplicationProblemPlusJSONResponse) VisitListPersonalTokensResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -15277,10 +16631,13 @@ type CreatePersonalToken503ApplicationProblemPlusJSONResponse struct {
 func (response CreatePersonalToken503ApplicationProblemPlusJSONResponse) VisitCreatePersonalTokenResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -15373,10 +16730,13 @@ type DeletePersonalToken503ApplicationProblemPlusJSONResponse struct {
 func (response DeletePersonalToken503ApplicationProblemPlusJSONResponse) VisitDeletePersonalTokenResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -15491,10 +16851,13 @@ type DisablePersonalToken503ApplicationProblemPlusJSONResponse struct {
 func (response DisablePersonalToken503ApplicationProblemPlusJSONResponse) VisitDisablePersonalTokenResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -15609,10 +16972,13 @@ type EnablePersonalToken503ApplicationProblemPlusJSONResponse struct {
 func (response EnablePersonalToken503ApplicationProblemPlusJSONResponse) VisitEnablePersonalTokenResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -15728,10 +17094,13 @@ type ReplacePersonalTokenGrants503ApplicationProblemPlusJSONResponse struct {
 func (response ReplacePersonalTokenGrants503ApplicationProblemPlusJSONResponse) VisitReplacePersonalTokenGrantsResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -15838,10 +17207,13 @@ type DeleteUser503ApplicationProblemPlusJSONResponse struct {
 func (response DeleteUser503ApplicationProblemPlusJSONResponse) VisitDeleteUserResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -16479,6 +17851,9 @@ type StrictServerInterface interface {
 
 	// (DELETE /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/rrsets)
 	DeleteRRset(ctx context.Context, request DeleteRRsetRequestObject) (DeleteRRsetResponseObject, error)
+
+	// (PATCH /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/rrsets)
+	PatchRRsetMembers(ctx context.Context, request PatchRRsetMembersRequestObject) (PatchRRsetMembersResponseObject, error)
 
 	// (PUT /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/rrsets)
 	ReplaceRRset(ctx context.Context, request ReplaceRRsetRequestObject) (ReplaceRRsetResponseObject, error)
@@ -17639,12 +19014,13 @@ func (sh *strictHandler) GetZoneMetadata(w http.ResponseWriter, r *http.Request,
 }
 
 // CreateRecord operation middleware
-func (sh *strictHandler) CreateRecord(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId) {
+func (sh *strictHandler) CreateRecord(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId, params CreateRecordParams) {
 	var request CreateRecordRequestObject
 
 	request.EnvironmentId = environmentId
 	request.ServerId = serverId
 	request.ZoneId = zoneId
+	request.Params = params
 
 	var body CreateRecordJSONRequestBody
 	if err := runtime.BindJSONBody(r, &body); err != nil {
@@ -17674,13 +19050,14 @@ func (sh *strictHandler) CreateRecord(w http.ResponseWriter, r *http.Request, en
 }
 
 // DeleteRecord operation middleware
-func (sh *strictHandler) DeleteRecord(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId, recordId RecordId) {
+func (sh *strictHandler) DeleteRecord(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId, recordId RecordId, params DeleteRecordParams) {
 	var request DeleteRecordRequestObject
 
 	request.EnvironmentId = environmentId
 	request.ServerId = serverId
 	request.ZoneId = zoneId
 	request.RecordId = recordId
+	request.Params = params
 
 	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
 		return sh.ssi.DeleteRecord(ctx, request.(DeleteRecordRequestObject))
@@ -17703,13 +19080,14 @@ func (sh *strictHandler) DeleteRecord(w http.ResponseWriter, r *http.Request, en
 }
 
 // UpdateRecord operation middleware
-func (sh *strictHandler) UpdateRecord(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId, recordId RecordId) {
+func (sh *strictHandler) UpdateRecord(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId, recordId RecordId, params UpdateRecordParams) {
 	var request UpdateRecordRequestObject
 
 	request.EnvironmentId = environmentId
 	request.ServerId = serverId
 	request.ZoneId = zoneId
 	request.RecordId = recordId
+	request.Params = params
 
 	var body UpdateRecordJSONRequestBody
 	if err := runtime.BindJSONBody(r, &body); err != nil {
@@ -17767,13 +19145,50 @@ func (sh *strictHandler) DeleteRRset(w http.ResponseWriter, r *http.Request, env
 	}
 }
 
+// PatchRRsetMembers operation middleware
+func (sh *strictHandler) PatchRRsetMembers(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId, params PatchRRsetMembersParams) {
+	var request PatchRRsetMembersRequestObject
+
+	request.EnvironmentId = environmentId
+	request.ServerId = serverId
+	request.ZoneId = zoneId
+	request.Params = params
+
+	var body PatchRRsetMembersJSONRequestBody
+	if err := runtime.BindJSONBody(r, &body); err != nil {
+		sh.options.RequestErrorHandlerFunc(w, r, fmt.Errorf("can't decode JSON body: %w", err))
+		return
+	}
+	request.Body = &body
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.PatchRRsetMembers(ctx, request.(PatchRRsetMembersRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "PatchRRsetMembers")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(PatchRRsetMembersResponseObject); ok {
+		if err := validResponse.VisitPatchRRsetMembersResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
 // ReplaceRRset operation middleware
-func (sh *strictHandler) ReplaceRRset(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId) {
+func (sh *strictHandler) ReplaceRRset(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId, params ReplaceRRsetParams) {
 	var request ReplaceRRsetRequestObject
 
 	request.EnvironmentId = environmentId
 	request.ServerId = serverId
 	request.ZoneId = zoneId
+	request.Params = params
 
 	var body ReplaceRRsetJSONRequestBody
 	if err := runtime.BindJSONBody(r, &body); err != nil {

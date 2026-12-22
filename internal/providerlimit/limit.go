@@ -1,0 +1,92 @@
+// Package providerlimit defines the per-origin policy shared by the DNS host and workers.
+package providerlimit
+
+import (
+	"context"
+	"net"
+	"net/netip"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"golang.org/x/net/idna"
+)
+
+type Limit struct {
+	Rate  int `json:"rate"`
+	Burst int `json:"burst"`
+}
+
+func (l Limit) Valid() bool {
+	return l.Rate >= 1 && l.Rate <= 10000 && l.Burst >= 1 && l.Burst <= 10000
+}
+
+type Limits map[string]Limit
+
+func (l Limits) For(origin string) Limit {
+	if v, ok := l[origin]; ok {
+		return v
+	}
+	if v, ok := l["*"]; ok {
+		return v
+	}
+	return Limit{Rate: 3, Burst: 12}
+}
+
+// Origin ignores paths, credentials and connection IDs. Collapse default
+// ports, case, internationalized hostnames and alternate IP spellings.
+func Origin(u *url.URL) string {
+	host := u.Hostname()
+	if ip, err := netip.ParseAddr(host); err == nil {
+		host = ip.Unmap().String()
+	} else {
+		// Match net/http. ASCII endpoints have already passed URL validation.
+		if strings.IndexFunc(host, func(r rune) bool { return r >= utf8.RuneSelf }) >= 0 {
+			host, err = idna.Lookup.ToASCII(host)
+			if err != nil {
+				return ""
+			}
+		}
+		host = strings.TrimSuffix(strings.ToLower(host), ".")
+		if host == "" {
+			return ""
+		}
+	}
+	port := u.Port()
+	if port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 {
+			return ""
+		}
+		port = strconv.Itoa(int(n))
+	}
+	defaultPort := u.Scheme == "http" && port == "80" || u.Scheme == "https" && port == "443"
+	if port != "" && !defaultPort {
+		host = net.JoinHostPort(host, port)
+	} else if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	return (&url.URL{Scheme: u.Scheme, Host: host}).String()
+}
+
+type Store interface {
+	AdmitProvider(context.Context, string, time.Duration, int) (time.Duration, bool, error)
+	ProviderDelay(context.Context, string, time.Duration, int) (time.Duration, bool, error)
+	BlockProvider(context.Context, string, time.Duration, time.Time) (time.Duration, error)
+}
+
+// Deferred describes a request stopped before dispatch or explicitly rejected.
+// A later readback failure must still preserve the mutation's uncertain outcome.
+type Deferred struct {
+	RetryAfter time.Duration
+	Upstream   bool
+}
+
+func (d *Deferred) Error() string {
+	if d.Upstream {
+		return "provider rate limited"
+	}
+	return "provider busy"
+}

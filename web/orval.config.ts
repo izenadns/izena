@@ -7,6 +7,7 @@ export default defineConfig({
       target: 'src/lib/api/openapi.gen.ts',
       client: 'react-query',
       httpClient: 'fetch',
+      headers: true,
       baseUrl: { getBaseUrlFromSpecification: true },
       urlEncodeParameters: true,
       override: {

@@ -26,6 +26,10 @@ func (scope readScope) overrides() map[uuid.UUID]map[string]authz.Relation {
 	return zones
 }
 
+func (s *Service) ZoneContext(row db.ServerRecord, id string) (string, error) {
+	return s.revision("dns-zone-v1", row.EnvironmentID, row.ID, row.ProviderID, row.ConfigurationUpdatedAt.UnixMicro(), id)
+}
+
 func (s *Service) revision(purpose string, inputs ...any) (string, error) {
 	data, err := json.Marshal(inputs)
 	if err != nil {

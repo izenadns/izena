@@ -3,6 +3,7 @@ package dns
 import (
 	"context"
 	"errors"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -11,46 +12,78 @@ import (
 	"github.com/izenadns/izena/internal/authz"
 )
 
-func (s *Service) ReplaceRRset(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string, input RRsetReplaceInput) (RRset, error) {
+func (s *Service) ReplaceRRset(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID, expected string, input RRsetReplaceInput) (SavedRRset, error) {
+	return s.saveSet(ctx, actor, environmentID, serverID, zoneID, expected, input, nil)
+}
+
+func (s *Service) PatchMembers(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID, expected string, patch MemberPatch) (SavedRRset, error) {
+	if strings.HasPrefix(expected, "create.") || len(patch.Changes) == 0 || len(patch.Changes) > maxRRsetRecords ||
+		(patch.Base.Type != "A" && patch.Base.Type != "AAAA") {
+		return SavedRRset{}, ErrZoneInput
+	}
+	for _, change := range patch.Changes {
+		if change.Original == nil && change.Replacement == nil {
+			return SavedRRset{}, ErrZoneInput
+		}
+	}
+	return s.saveSet(ctx, actor, environmentID, serverID, zoneID, expected, replaceInput(patch.Base), &patch)
+}
+
+func (s *Service) saveSet(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID, expected string, input RRsetReplaceInput, patch *MemberPatch) (SavedRRset, error) {
 	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidZoneID(zoneID) {
-		return RRset{}, ErrZoneInput
+		return SavedRRset{}, ErrZoneInput
 	}
 	validated, err := validateRRsetReplaceInput(input)
 	if err != nil {
-		return RRset{}, err
+		return SavedRRset{}, err
 	}
 	if validated.Type != "SOA" && !canCreateRecordType(validated.Type) {
-		return RRset{}, ErrZoneUnsupported
+		return SavedRRset{}, ErrZoneUnsupported
 	}
 	op := s.mutation(ctx, actor, environmentID, serverID, audit.ActionRRsetReplace, rrsetAuditResourceID(validated.Name, validated.Type), zoneID, validated.Name, validated.Type, map[string]string{"rrset_name": validated.Name, "rrset_type": validated.Type, "zone_id": zoneID})
-	return runMutation(ctx, op, func(ctx context.Context) (RRset, error) { return op.replaceRRset(ctx, validated) })
+	op.expected = expected
+	return runMutation(ctx, op, func(ctx context.Context) (SavedRRset, error) { return op.replaceRRset(ctx, validated, patch) })
 }
 
-func (s *execution) replaceRRset(ctx context.Context, validated RRsetReplaceInput) (RRset, error) {
+func (s *execution) replaceRRset(ctx context.Context, validated RRsetReplaceInput, patch *MemberPatch) (SavedRRset, error) {
 	zoneID := s.intent.ZoneID
 	mutator, err := s.zoneMutationClient(ctx)
 	if err != nil {
-		return RRset{}, err
+		return SavedRRset{}, err
+	}
+	merged, err := s.checkSet(ctx, mutator, strings.HasPrefix(s.expected, "create."), patch)
+	if err != nil {
+		return SavedRRset{}, err
+	}
+	if patch != nil {
+		validated = merged
 	}
 	if err := s.guard(ctx); err != nil {
-		return RRset{}, err
+		return SavedRRset{}, err
 	}
 	if err := mutator.ReplaceRRset(ctx, zoneID, connector.RRsetReplaceInput{
 		Name: validated.Name, Type: validated.Type, TTL: validated.TTL, AutomaticTTL: validated.AutomaticTTL,
-		Records: validated.Records, Comments: connectorComments(validated.Comments),
+		Records: validated.Records, Comments: validated.Comments,
 	}); err != nil {
-		return RRset{}, mapMutationError(err)
+		return SavedRRset{}, mapMutationError(err)
 	}
 	value, err := mutator.GetRRset(ctx, zoneID, validated.Name, validated.Type)
 	if err != nil {
 		mapped := errors.Join(ErrZoneMutationUncertain, mapReaderError(err))
-		return RRset{}, mapped
+		return SavedRRset{}, mapped
 	}
 	s.completion = audit.Completion{Details: map[string]string{"rrset_name": value.Name, "rrset_type": value.Type, "zone_id": zoneID}}
-	return value, nil
+	if !sameSet(value, validated.Name, validated.Type) {
+		return SavedRRset{}, ErrZoneMutationUncertain
+	}
+	version, err := s.rrsetVersion(s.binding, value)
+	if err != nil {
+		return SavedRRset{}, ErrZoneMutationUncertain
+	}
+	return SavedRRset{RRset: value, ResourceVersion: version}, nil
 }
 
-func (s *Service) DeleteRRset(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID, name, rrType string) error {
+func (s *Service) DeleteRRset(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID, name, rrType, expected string) error {
 	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidZoneID(zoneID) {
 		return ErrZoneInput
 	}
@@ -59,6 +92,7 @@ func (s *Service) DeleteRRset(ctx context.Context, actor authz.Principal, enviro
 		return err
 	}
 	op := s.mutation(ctx, actor, environmentID, serverID, audit.ActionRRsetDelete, rrsetAuditResourceID(name, rrType), zoneID, name, rrType, map[string]string{"rrset_name": name, "rrset_type": rrType, "zone_id": zoneID})
+	op.expected = expected
 	return op.execute(ctx, op.deleteRRset)
 }
 
@@ -67,6 +101,9 @@ func (s *execution) deleteRRset(ctx context.Context) error {
 	name, rrType := s.intent.RRsetName, s.intent.RRsetType
 	mutator, err := s.zoneMutationClient(ctx)
 	if err != nil {
+		return err
+	}
+	if _, err := s.checkSet(ctx, mutator, false, nil); err != nil {
 		return err
 	}
 	if err := s.guard(ctx); err != nil {
@@ -88,12 +125,4 @@ func rrsetAuditResourceID(name, rrType string) string {
 		return ""
 	}
 	return resourceID
-}
-
-func connectorComments(values []Comment) []connector.Comment {
-	result := make([]connector.Comment, 0, len(values))
-	for _, value := range values {
-		result = append(result, connector.Comment{Content: value.Content, Account: value.Account, ModifiedAt: value.ModifiedAt})
-	}
-	return result
 }

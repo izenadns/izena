@@ -70,7 +70,7 @@ func newEnvironmentHTTPFixture(t *testing.T, providers ...connector.Provider) *e
 	if err != nil {
 		t.Fatalf("environment.NewEnvironmentService() error = %v", err)
 	}
-	zoneService, err := dns.NewService(serverService, dns.Options{
+	zoneService, err := dns.NewService(serverService, dns.Options{EditKey: masterKey,
 		Dispatches:       pool,
 		Audit:            identityFixture.dependencies.Audits.Writer(),
 		ZoneGrantCleaner: authorization,

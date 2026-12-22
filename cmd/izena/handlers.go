@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/access"
@@ -16,6 +17,7 @@ import (
 	"github.com/izenadns/izena/internal/group"
 	"github.com/izenadns/izena/internal/httpserver"
 	"github.com/izenadns/izena/internal/identity"
+	"github.com/izenadns/izena/internal/providerlimit"
 	"github.com/izenadns/izena/internal/server"
 	"github.com/izenadns/izena/internal/serviceaccount"
 )
@@ -97,9 +99,18 @@ func problemError(status int, code, detail string) *httpserver.ProblemError {
 	return &httpserver.ProblemError{Status: status, Code: code, Detail: detail}
 }
 
-// Keep session errors when an operation would
+// Keep session and provider deferral details when an operation would
 // otherwise report a generic service outage.
 func preserveSessionError(err, fallback error) error {
+	var deferred *providerlimit.Deferred
+	if errors.As(err, &deferred) {
+		problem := problemError(503, "provider_busy", "The provider request was deferred. Try again later.")
+		if deferred.Upstream {
+			problem = problemError(429, "provider_rate_limited", "The DNS provider rate limit was reached. Try again later.")
+		}
+		problem.RetryAfter = max(1, int((deferred.RetryAfter-1)/time.Second)+1)
+		return problem
+	}
 	var sessionErr mutationSessionError
 	if errors.As(err, &sessionErr) {
 		return err

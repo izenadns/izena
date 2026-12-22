@@ -19,6 +19,7 @@ import {
   useDeleteZone,
   useZoneAction,
   useZone,
+  zoneReadUnavailable,
 } from '../queries'
 
 type ZoneTarget = { environmentId: string; server: Server; zone: Zone }
@@ -110,26 +111,38 @@ export function useDnsWorkbenchOperations(
     else if (stale === 'scope') setConfirmation({ submitted: target.kind })
   }
   const current = stale ? undefined : target
+  // Keep the original target active across browser navigation. A refetch
+  // updates access and conflict details, never the draft's edit condition.
+  const observed = current ?? editor?.target
   const boundZone = useZone(
-    current?.environmentId ?? '',
-    current?.server.id ?? '',
-    current?.zone.id ?? '',
-    current?.server,
+    observed?.environmentId ?? '',
+    observed?.server.id ?? '',
+    observed?.zone.id ?? '',
+    observed && (view.servers.get(observed.server.id) ?? observed.server),
   )
+  if (
+    editor &&
+    observed === editor.target &&
+    zoneReadUnavailable(boundZone.error)
+  )
+    setEditor(null)
   const capabilities = boundZone.data?.capabilities
   const canConfirm =
     Boolean(current) &&
     (!mutation.isError || dnsNotDispatched(mutation.error)) &&
     boundZone.isSuccess &&
+    boundZone.data.role !== 'viewer' &&
     (target?.kind !== 'zone-delete' || capabilities?.delete_zone === true) &&
     (target?.kind !== 'rrset-delete' ||
-      (capabilities?.write_rrsets === true &&
+      (Boolean(target.rrset.resource_version) &&
+        capabilities?.write_rrsets === true &&
         !isManagedRRType(
           target.rrset.type,
           capabilities.managed_record_types,
         ))) &&
     (target?.kind !== 'record-delete' ||
-      (capabilities?.write_records === true &&
+      (Boolean(target.record.resource_version) &&
+        capabilities?.write_records === true &&
         !isManagedRRType(
           target.record.type,
           capabilities.managed_record_types,
@@ -171,11 +184,17 @@ export function useDnsWorkbenchOperations(
         case 'rrset-delete':
           return deleteRRsetMutation.mutateAsync({
             ...identity,
+            headers: {
+              'Izena-Expected-Version': target.rrset.resource_version!,
+            },
             params: { name: target.rrset.name, type: target.rrset.type },
           })
         case 'record-delete':
           return deleteRecordMutation.mutateAsync({
             ...identity,
+            headers: {
+              'Izena-Expected-Version': target.record.resource_version!,
+            },
             recordId: target.recordId,
           })
         case 'zone-delete':
@@ -290,12 +309,8 @@ export function useDnsWorkbenchOperations(
             server={
               view.servers.get(editor.target.server.id) ?? editor.target.server
             }
-            zoneId={editor.target.zone.id}
-            zoneName={editor.target.zone.name}
-            capabilities={editor.target.zone.capabilities}
-            individual={
-              editor.target.zone.capabilities?.record_model === 'records'
-            }
+            zone={editor.target.zone}
+            liveZone={boundZone.isSuccess ? boundZone.data : undefined}
             {...(typeof editor.value === 'object'
               ? { rrset: editor.value }
               : {})}

@@ -36,6 +36,7 @@ test('creates duplicate owners and edits and deletes individual records by ID', 
     updated_at: '2026-01-01T00:00:00Z',
   }
   const zone: Zone = {
+    zone_context: 'A'.repeat(43),
     id: zoneId,
     name: 'example.test.',
     kind: 'full',
@@ -81,6 +82,7 @@ test('creates duplicate owners and edits and deletes individual records by ID', 
     {
       ...record,
       id: 'second',
+      resource_version: 'B'.repeat(43),
       content: '192.0.2.20',
       disabled: false,
       options: { pinned: { boolean: false } },
@@ -143,6 +145,9 @@ test('creates duplicate owners and edits and deletes individual records by ID', 
     }),
   )
   await page.route(`**${detailPath}/records`, (route) => {
+    expect(route.request().headers()['izena-expected-version']).toBe(
+      'create.' + 'A'.repeat(43),
+    )
     expect(route.request().method()).toBe('POST')
     expect(route.request().postDataJSON()).toMatchObject({
       ...record,
@@ -163,6 +168,9 @@ test('creates duplicate owners and edits and deletes individual records by ID', 
     return route.fulfill({ status: 201, json: created })
   })
   await page.route(`**${detailPath}/records/second`, (route) => {
+    expect(route.request().headers()['izena-expected-version']).toBe(
+      (route.request().method() === 'DELETE' ? 'D' : 'B').repeat(43),
+    )
     if (route.request().method() === 'DELETE') {
       records = records.filter(({ id }) => id !== 'second')
       return route.fulfill({ status: 204 })
@@ -178,6 +186,7 @@ test('creates duplicate owners and edits and deletes individual records by ID', 
     const updated = {
       ...record,
       id: 'second',
+      resource_version: 'C'.repeat(43),
       content: '192.0.2.30',
       disabled: false,
       ttl: 0,
@@ -232,6 +241,42 @@ test('creates duplicate owners and edits and deletes individual records by ID', 
   await expect(editor.getByLabel('TTL', { exact: true })).toHaveValue('Auto')
   await editor.getByRole('button', { name: 'Save record' }).click()
   await expect(row('192.0.2.30')).toBeVisible()
+
+  await row('192.0.2.30').getByRole('button', { name: 'Edit' }).click()
+  await page.route(
+    `**${detailPath}/records/second`,
+    (route) => {
+      expect(route.request().headers()['izena-expected-version']).toBe(
+        'C'.repeat(43),
+      )
+      records = records.map((item) =>
+        item.id === 'second'
+          ? {
+              ...item,
+              resource_version: 'D'.repeat(43),
+              options: { pinned: { boolean: false } },
+            }
+          : item,
+      )
+      return route.fulfill({
+        status: 412,
+        json: {
+          status: 412,
+          code: 'dns_version_mismatch',
+          detail: 'Changed',
+          title: 'Conflict',
+          errors: [],
+        },
+      })
+    },
+    { times: 1 },
+  )
+  await editor.getByRole('button', { name: 'Save record' }).click()
+  await expect(
+    editor.getByRole('region', { name: 'Current DNS data' }),
+  ).toContainText('Pinned · No')
+  await expect(pinned).toBeChecked()
+  await editor.getByRole('button', { name: 'Cancel' }).click()
 
   await page.getByRole('button', { name: '+ Record' }).click()
   await expect(pinned).not.toBeChecked()

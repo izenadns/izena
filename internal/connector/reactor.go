@@ -10,6 +10,7 @@ import (
 	"github.com/izenadns/izena-connector-interface/abi"
 	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/locking"
+	"github.com/izenadns/izena/internal/providerlimit"
 	"github.com/izenadns/izena/internal/requestcontext"
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
@@ -40,6 +41,8 @@ type invocation struct {
 	response  []byte
 	httpCalls int
 	wrote     bool
+	waited    time.Duration
+	deferred  *providerlimit.Deferred
 }
 
 type callKey struct{}
@@ -88,6 +91,13 @@ func newReactor(ctx context.Context, wasm []byte, options HTTPOptions) (*reactor
 }
 
 func (r *reactor) run(ctx context.Context, transport *httpConnection, request abi.Request) (*invocation, error) {
+	call := &invocation{request: request, transport: transport}
+	ctx = context.WithValue(ctx, callKey{}, call)
+	if transport != nil {
+		if err := transport.waitForCredit(ctx, false); err != nil {
+			return nil, err
+		}
+	}
 	var probeTimeout time.Duration
 	if request.Operation == abi.Probe {
 		probeTimeout = requestcontext.BackgroundProbeTimeout(ctx)
@@ -134,8 +144,7 @@ func (r *reactor) run(ctx context.Context, transport *httpConnection, request ab
 		ctx, cancel = context.WithTimeout(ctx, callTimeout)
 		defer cancel()
 	}
-	call := &invocation{request: request, transport: transport, input: raw}
-	ctx = context.WithValue(ctx, callKey{}, call)
+	call.input = raw
 	module, err := r.engine.InstantiateModule(ctx, r.compiled, wazero.NewModuleConfig().
 		WithName("").WithRandSource(rand.Reader).WithStartFunctions("_initialize"))
 	if err != nil {

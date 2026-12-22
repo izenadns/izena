@@ -15,7 +15,7 @@ func (h apiHandler) ReplaceRRset(ctx context.Context, request api.ReplaceRRsetRe
 	if request.Body == nil {
 		return nil, problemError(400, "invalid_rrset", "The RRset request is invalid")
 	}
-	value, err := h.zones.ReplaceRRset(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, dns.RRsetReplaceInput{
+	value, err := h.zones.ReplaceRRset(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, request.Params.IzenaExpectedVersion, dns.RRsetReplaceInput{
 		Name: request.Body.Name, Type: request.Body.Type, TTL: request.Body.Ttl,
 		AutomaticTTL: request.Body.AutomaticTtl != nil && *request.Body.AutomaticTtl,
 		Records:      mapRRsetRecords(request.Body.Records), Comments: mapRRsetComments(request.Body.Comments),
@@ -23,12 +23,53 @@ func (h apiHandler) ReplaceRRset(ctx context.Context, request api.ReplaceRRsetRe
 	if err != nil {
 		return nil, replaceRRsetError(err)
 	}
-	return api.ReplaceRRset200JSONResponse(rrsetResponse(value)), nil
+	return api.ReplaceRRset200JSONResponse(savedSetResponse(value)), nil
+}
+
+func savedSetResponse(value dns.SavedRRset) api.RRset {
+	out := rrsetResponse(value.RRset)
+	out.ResourceVersion = &value.ResourceVersion
+	return out
+}
+
+func storedMember(v api.RRsetRecord) dns.Record {
+	return dns.Record{Content: v.Content, Disabled: v.Disabled, Options: recordOptionsInput(v.Options)}
+}
+
+func (h apiHandler) PatchRRsetMembers(ctx context.Context, request api.PatchRRsetMembersRequestObject) (api.PatchRRsetMembersResponseObject, error) {
+	principal, _ := requestPrincipal(ctx)
+	if request.Body == nil {
+		return nil, replaceRRsetError(dns.ErrZoneInput)
+	}
+	base := request.Body.Base
+	if base.ResourceVersion != nil && *base.ResourceVersion != request.Params.IzenaExpectedVersion {
+		return nil, replaceRRsetError(dns.ErrZoneInput)
+	}
+	patch := dns.MemberPatch{Base: dns.RRset{Name: base.Name, Type: base.Type, TTL: base.Ttl, AutomaticTTL: base.AutomaticTtl != nil && *base.AutomaticTtl, Comments: mapRRsetComments(base.Comments)}}
+	for _, r := range base.Records {
+		patch.Base.Records = append(patch.Base.Records, storedMember(r))
+	}
+	for _, change := range request.Body.Changes {
+		var member dns.MemberChange
+		if change.Original != nil {
+			r := storedMember(*change.Original)
+			member.Original = &r
+		}
+		if to := change.Replacement; to != nil {
+			member.Replacement = &dns.Record{Content: to.Content, Options: recordOptionsInput(to.Options)}
+		}
+		patch.Changes = append(patch.Changes, member)
+	}
+	value, err := h.zones.PatchMembers(ctx, principal, request.EnvironmentId, request.ServerId, request.ZoneId, request.Params.IzenaExpectedVersion, patch)
+	if err != nil {
+		return nil, replaceRRsetError(err)
+	}
+	return api.PatchRRsetMembers200JSONResponse(savedSetResponse(value)), nil
 }
 
 func (h apiHandler) DeleteRRset(ctx context.Context, request api.DeleteRRsetRequestObject) (api.DeleteRRsetResponseObject, error) {
 	principal, _ := requestPrincipal(ctx)
-	if err := h.zones.DeleteRRset(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, request.Params.Name, request.Params.Type); err != nil {
+	if err := h.zones.DeleteRRset(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, request.Params.Name, request.Params.Type, request.Params.IzenaExpectedVersion); err != nil {
 		return nil, deleteRRsetError(err)
 	}
 	return api.DeleteRRset204Response{}, nil

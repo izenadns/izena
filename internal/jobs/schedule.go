@@ -146,6 +146,9 @@ func (w *sweepWorker) Work(ctx context.Context, _ *river.Job[sweepArgs]) (err er
 	if err := w.pool.ExpireDNS(ctx); err != nil {
 		return err
 	}
+	if err := w.pool.ExpireProviderBudgets(ctx); err != nil {
+		return err
+	}
 	return w.pool.ExpireReports(ctx)
 }
 

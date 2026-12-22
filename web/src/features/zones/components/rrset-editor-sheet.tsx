@@ -2,11 +2,10 @@ import { ConnectorSettingInput } from '@/components/forms/connector-setting-inpu
 import { useStore } from '@tanstack/react-form'
 import { FormSelect } from '@/components/forms/form-select'
 import { MutationErrorAlert } from '@/components/feedback/mutation-error-alert'
-import { dnsMutationError } from '../mutation-error'
+import { dnsEditConflict, dnsMutationError } from '../mutation-error'
 import { useDnsFormSubmission } from '../hooks/use-dns-form-submission'
 import { DnsChangeNotice } from './dns-change-notice'
 import { useRef, useState } from 'react'
-import { useQueryClient } from '@tanstack/react-query'
 
 import { useAppForm } from '@/components/forms/use-app-form'
 import { Button } from '@/components/ui/button'
@@ -31,14 +30,10 @@ import { isApiError } from '@/lib/api/errors'
 import { RecordTypeLabel } from './record-type-label'
 import type { Server } from '@/features/servers/api'
 import type { RecordRow, Zone } from '../api'
-import {
-  useCreateRecord,
-  useReplaceRRset,
-  useUpdateRecord,
-  zoneQueryOptions,
-} from '../queries'
+import { useCreateRecord, useSaveRRset, useUpdateRecord } from '../queries'
 import { commentDraft, commentPayload } from '../rrset-comments'
 import { rrsetOwnerDisplay } from '../rrset-owner-display'
+import { zoneRecordRows } from '../rrset-projection'
 import { ownerNameError, ownerNameForZone } from '../rrset-owner-name'
 import { creatableRecordTypes, schemaFor } from '../record-schemas'
 import {
@@ -49,8 +44,9 @@ import {
   recordDraft,
   recordDraftError,
   recordPayload,
+  memberPatch,
+  rrsetRequestBytes,
   rawRecordDraft,
-  validateRecordDraft,
   validateRecordDrafts,
   type RecordDraft,
 } from '../rrset-draft'
@@ -62,60 +58,56 @@ import {
   rrTypeDescription,
 } from '../record-types'
 
-function allowsRecordType(
-  capabilities: Zone['capabilities'],
-  type: string,
-  individual: boolean,
-) {
-  if (individual ? !capabilities?.write_records : !capabilities?.write_rrsets)
-    return false
-  return creatableRecordTypes(capabilities).includes(type)
-}
-
 export function RRsetEditorSheet({
   inventoryChanged,
   environmentId,
   server,
-  zoneId,
-  zoneName,
+  zone,
+  liveZone,
   rrset,
-  individual = false,
   fixedType,
   fixedName,
-  capabilities,
   onClose,
 }: {
   environmentId: string
   server: Server
-  zoneId: string
-  zoneName: string
+  zone: Zone
+  liveZone: Zone | undefined
   inventoryChanged?: boolean
   rrset?: RecordRow
-  individual?: boolean
   fixedType?: string
   fixedName?: string
-  capabilities: Zone['capabilities']
   onClose: () => void
 }) {
   const serverId = server.id
-  const queryClient = useQueryClient()
+  const { id: zoneId, name: zoneName, capabilities } = zone
+  const individual = capabilities?.record_model === 'records'
+  const expected = rrset
+    ? rrset.resource_version
+    : zone.zone_context && `create.${zone.zone_context}`
   const submit = useDnsFormSubmission()
-  const replace = useReplaceRRset()
+  const save = useSaveRRset()
   const createRecord = useCreateRecord()
   const updateRecord = useUpdateRecord()
   const editing = Boolean(rrset)
   const recordId = rrset?.recordId
-  const mutation = individual
-    ? recordId
-      ? updateRecord
-      : createRecord
-    : replace
+  const mutation = individual ? (recordId ? updateRecord : createRecord) : save
   const noun = individual ? 'record' : 'RRset'
   const ttlPolicy = capabilities?.ttl
   const automaticTTL = ttlPolicy?.automatic === true
   const normalizedFixedType = fixedType?.trim().toUpperCase()
   const creatingSOA = normalizedFixedType === 'SOA' && !editing
   const editingSOA = editing && rrset?.type.trim().toUpperCase() === 'SOA'
+  const live = liveZone?.capabilities
+  const readOnly =
+    !liveZone?.zone_context ||
+    liveZone.zone_context !== zone.zone_context ||
+    liveZone.role === 'viewer' ||
+    !(creatingSOA || editingSOA
+      ? live?.edit_soa
+      : individual
+        ? live?.write_records
+        : live?.write_rrsets)
   const lockedType = editing || Boolean(fixedType)
   const lockedName = editing || Boolean(fixedName)
   const apiError = isApiError(mutation.error) ? mutation.error : undefined
@@ -137,53 +129,33 @@ export function RRsetEditorSheet({
     }
   })
   const formElement = useRef<HTMLFormElement>(null)
+  const [offerReplacement, setOfferReplacement] = useState(false)
   const form = useAppForm({
     defaultValues: defaults,
+    listeners: { onChange: () => setOfferReplacement(false) },
     validators: {
-      onSubmit: ({ value }) =>
-        validateRRsetDraft(
+      onSubmit: ({ value }) => {
+        const error = validateRRsetDraft(
           value,
           zoneName,
           editingSOA || creatingSOA,
           capabilities?.managed_record_types,
           individual,
           capabilities,
-        ),
-      onSubmitAsync: async ({ value }) => {
-        if (editing) return undefined
-        try {
-          const zone = await queryClient.fetchQuery({
-            ...zoneQueryOptions(environmentId, serverId, zoneId, server),
-            staleTime: 0,
-          })
-          if (
-            creatingSOA
-              ? !zone.capabilities?.edit_soa
-              : !allowsRecordType(zone.capabilities, value.type, individual)
+        )
+        if (error) return error
+        if (!expected) return 'Reload the zone before saving changes.'
+        if (editing || individual) return
+        const name = ownerNameForZone(value.name, zoneName).toLowerCase()
+        const type = rrTypeIdentity(value.type)
+        if (
+          zone.rrsets.some(
+            (existing) =>
+              ownerNameForZone(existing.name, zoneName).toLowerCase() ===
+                name && rrTypeIdentity(existing.type) === type,
           )
-            return 'The current zone does not offer this record type.'
-          const name = ownerNameForZone(value.name, zoneName).toLowerCase()
-          const type = rrTypeIdentity(value.type)
-          if (
-            !creatingSOA &&
-            isManagedRRType(type, zone.capabilities?.managed_record_types)
-          )
-            return 'This record type is managed by the DNS provider.'
-          if (
-            !individual &&
-            zone.rrsets.some(
-              (existing) =>
-                ownerNameForZone(existing.name, zone.name).toLowerCase() ===
-                  name && rrTypeIdentity(existing.type) === type,
-            )
-          )
-            return 'This RRset already exists. Edit it instead.'
-        } catch (error) {
-          return isApiError(error)
-            ? error.message
-            : 'The zone could not be checked. Try again.'
-        }
-        return undefined
+        )
+          return 'This RRset already exists. Edit it instead.'
       },
     },
     onSubmitInvalid: () => {
@@ -196,9 +168,14 @@ export function RRsetEditorSheet({
     onSubmit: async ({ value }) => {
       const type = value.type.trim().toUpperCase()
       const records = recordPayload(type, value.records, capabilities)
-      if (individual && records.length !== 1) return
+      if (readOnly || !expected || (individual && records.length !== 1)) return
       await submit(async () => {
-        const identity = { environmentId, serverId, zoneId }
+        const identity = {
+          environmentId,
+          serverId,
+          zoneId,
+          headers: { 'Izena-Expected-Version': expected },
+        }
         const automatic =
           requiresAutomaticTTL(capabilities, type, value.records) ||
           (automaticTTL && value.ttl.toLowerCase() === 'auto')
@@ -218,10 +195,33 @@ export function RRsetEditorSheet({
             await updateRecord.mutateAsync({ ...identity, recordId, data })
           else await createRecord.mutateAsync({ ...identity, data })
         } else {
-          await replace.mutateAsync({
-            ...identity,
-            data: { ...fields, records },
-          })
+          const data = { ...fields, records }
+          const patch =
+            !offerReplacement &&
+            rrset &&
+            memberPatch(
+              rrset,
+              defaults.records,
+              value.records,
+              data,
+              capabilities,
+            )
+          setOfferReplacement(false)
+          if (!patch) return save.mutateAsync({ ...identity, data })
+          await save.mutateAsync(
+            { ...identity, data: patch },
+            {
+              onError: (error) => {
+                if (
+                  isApiError(error) &&
+                  error.status === 413 &&
+                  error.code === 'rrset_patch_too_large' &&
+                  rrsetRequestBytes(data) < rrsetRequestBytes(patch)
+                )
+                  setOfferReplacement(true)
+              },
+            },
+          )
         }
       }, onClose)
     },
@@ -230,6 +230,7 @@ export function RRsetEditorSheet({
     requiresAutomaticTTL(capabilities, values.type, values.records),
   )
 
+  const submitDraft = () => void form.handleSubmit()
   const close = () => {
     if (mutation.isPending || form.state.isSubmitting) return
     mutation.reset()
@@ -257,11 +258,23 @@ export function RRsetEditorSheet({
           </DialogTitle>
         </DialogHeader>
         {inventoryChanged && <DnsChangeNotice />}
+        {readOnly && (
+          <p
+            role="status"
+            className="page-body-copy border-border border-b px-5 py-3"
+          >
+            This edit is unavailable. Reopen the zone before editing again.
+          </p>
+        )}
         <MutationErrorAlert
           failed={mutation.isError}
           error={undefined}
           title={`${individual ? 'Record' : 'RRset'} request error`}
-          fallback={dnsMutationError(mutation.error)}
+          fallback={
+            offerReplacement
+              ? 'The edit exceeds the request size limit. A full replacement is smaller and will stop if the RRset changed. It cannot merge other edits.'
+              : dnsMutationError(mutation.error)
+          }
         />
         <form
           ref={formElement}
@@ -269,7 +282,7 @@ export function RRsetEditorSheet({
           className="flex min-h-0 flex-1 flex-col"
           onSubmit={(event) => {
             event.preventDefault()
-            void form.handleSubmit()
+            if (!offerReplacement) submitDraft()
           }}
         >
           <form.Subscribe
@@ -283,7 +296,7 @@ export function RRsetEditorSheet({
               <MutationErrorAlert
                 failed={Boolean(error)}
                 error={undefined}
-                title={`${individual ? 'Record' : 'RRset'} could not be created`}
+                title={`${individual ? 'Record' : 'RRset'} could not be saved`}
                 fallback={error ?? ''}
               />
             )}
@@ -292,6 +305,17 @@ export function RRsetEditorSheet({
             <form.FormFields>
               <DialogBody spacing="flush">
                 <div className="min-w-0">
+                  {dnsEditConflict(mutation.error) && mutation.variables && (
+                    <CurrentRecord
+                      zone={liveZone}
+                      original={
+                        rrset ??
+                        ('base' in mutation.variables.data
+                          ? mutation.variables.data.base
+                          : mutation.variables.data)
+                      }
+                    />
+                  )}
                   {creatingSOA ? (
                     <p className="page-body-copy border-border border-b px-5 py-3">
                       Create the zone-apex SOA for {zoneName}. The owner and
@@ -580,8 +604,10 @@ export function RRsetEditorSheet({
                         Cancel
                       </Button>
                       <Button
-                        type="submit"
-                        disabled={pending || mutation.isPending}
+                        type={offerReplacement ? 'button' : 'submit'}
+                        onClick={offerReplacement ? submitDraft : undefined}
+                        aria-busy={pending || undefined}
+                        disabled={readOnly || pending || mutation.isPending}
                       >
                         {pending
                           ? 'Saving…'
@@ -590,7 +616,9 @@ export function RRsetEditorSheet({
                             : editing
                               ? individual
                                 ? 'Save record'
-                                : 'Replace RRset'
+                                : offerReplacement
+                                  ? 'Replace full RRset'
+                                  : 'Replace RRset'
                               : `Create ${noun}`}
                       </Button>
                     </>
@@ -602,6 +630,76 @@ export function RRsetEditorSheet({
         </form>
       </DialogContent>
     </Dialog>
+  )
+}
+
+function CurrentRecord({
+  zone,
+  original,
+}: {
+  zone: Zone | undefined
+  original: Pick<RecordRow, 'name' | 'type' | 'recordId'>
+}) {
+  const current =
+    zone &&
+    zoneRecordRows(zone).find((row) =>
+      original.recordId
+        ? row.recordId === original.recordId
+        : row.name.toLowerCase() === original.name.toLowerCase() &&
+          rrTypeIdentity(row.type) === rrTypeIdentity(original.type),
+    )
+  return (
+    <section
+      aria-label="Current DNS data"
+      className="page-body-copy border-border border-b px-5 py-3 wrap-anywhere"
+    >
+      <h3 className="label">Current DNS data</h3>
+      {current ? (
+        <>
+          <p>
+            {current.name} · {current.type} · TTL{' '}
+            {current.automatic_ttl ? 'Auto' : current.ttl}
+          </p>
+          {current.records.map((record, index) => (
+            <div key={index}>
+              <p className="font-mono">
+                {record.content}
+                {record.disabled && ' (disabled)'}
+              </p>
+              {zone?.capabilities?.record_options?.map(({ key, label }) => {
+                const value = record.options?.[key]
+                if (!value) return null
+                const display =
+                  value.boolean !== undefined
+                    ? value.boolean
+                      ? 'Yes'
+                      : 'No'
+                    : (value.string ??
+                      value.integer ??
+                      value.string_list?.join(', '))
+                return (
+                  <p key={key}>
+                    {label} · {display}
+                  </p>
+                )
+              })}
+            </div>
+          ))}
+          {current.comments.map((comment, index) => (
+            <p key={index}>{comment.content}</p>
+          ))}
+        </>
+      ) : (
+        <p>
+          {!zone || zone.record_inventory_incomplete
+            ? 'Current data is unavailable.'
+            : 'The original record is no longer present.'}
+        </p>
+      )}
+      <p>
+        Your draft is unchanged. Reopen the editor to start from current data.
+      </p>
+    </section>
   )
 }
 
@@ -879,7 +977,7 @@ function RRsetPreview({
       </div>
       <div className="inspector-section-heading">
         {records.map((record, index) => {
-          const recordError = validateRecordDraft(type, record)
+          const recordError = recordDraftError(type, record)?.message
           const content = recordError
             ? 'INCOMPLETE RECORD'
             : recordContent(type, record)

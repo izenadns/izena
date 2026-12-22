@@ -16,6 +16,8 @@ import (
 	"github.com/izenadns/izena/internal/audit"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/db"
+	"github.com/izenadns/izena/internal/providerlimit"
+	"github.com/izenadns/izena/internal/secrets"
 	"github.com/izenadns/izena/internal/server"
 )
 
@@ -45,11 +47,7 @@ type RRset = connector.RRset
 
 type Record = connector.Record
 
-type Comment struct {
-	Content    string
-	Account    string
-	ModifiedAt time.Time
-}
+type Comment = connector.Comment
 
 type serverClientProvider interface {
 	WithZoneWrite(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string, authz.Relation, func(context.Context, server.WriteTarget) error) error
@@ -76,6 +74,7 @@ type DispatchStore interface {
 }
 
 type Service struct {
+	editKey       secrets.MasterKey
 	servers       serverClientProvider
 	zoneGrants    ZoneGrantCleaner
 	actionTimeout time.Duration
@@ -84,6 +83,7 @@ type Service struct {
 }
 
 type Options struct {
+	EditKey secrets.MasterKey
 	// ActionTimeout bounds every synchronous multi-request upstream DNS operation,
 	// including zone actions and DNSSEC mutation readback.
 	ActionTimeout time.Duration
@@ -103,7 +103,7 @@ func NewService(servers serverClientProvider, opts Options) (*Service, error) {
 	if opts.ActionTimeout <= 0 {
 		opts.ActionTimeout = defaultActionTimeout
 	}
-	return &Service{servers: servers, zoneGrants: opts.ZoneGrantCleaner, actionTimeout: opts.ActionTimeout, audit: opts.Audit, dispatches: opts.Dispatches}, nil
+	return &Service{editKey: opts.EditKey, servers: servers, zoneGrants: opts.ZoneGrantCleaner, actionTimeout: opts.ActionTimeout, audit: opts.Audit, dispatches: opts.Dispatches}, nil
 }
 
 func (s *execution) finalizer(err error) func(context.Context) error {
@@ -141,11 +141,23 @@ func (s *execution) finalizer(err error) func(context.Context) error {
 }
 
 func auditErrorCode(err error) string {
+	var deferred *providerlimit.Deferred
 	switch {
+	case errors.Is(err, ErrVersionRequired):
+		return "dns_version_required"
+	case errors.Is(err, ErrVersionMismatch):
+		return "dns_version_mismatch"
+	case errors.Is(err, ErrMemberConflict):
+		return "dns_member_conflict"
 	case errors.Is(err, ErrNotDispatched):
 		return "dns_not_dispatched"
 	case errors.Is(err, ErrZoneMutationUncertain):
 		return "dns_provider_outcome_unknown"
+	case errors.As(err, &deferred):
+		if deferred.Upstream {
+			return "provider_rate_limited"
+		}
+		return "provider_busy"
 	case errors.Is(err, ErrZoneTimeout):
 		return "dns_provider_timeout"
 	case errors.Is(err, ErrZoneAuthentication):
@@ -210,15 +222,15 @@ func (s *Service) ListZones(ctx context.Context, actor authz.Principal, environm
 	return zones, nil
 }
 
-func (s *Service) GetZone(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (Zone, error) {
+func (s *Service) GetZone(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (EditableZone, error) {
 	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidZoneID(zoneID) {
-		return Zone{}, ErrZoneInput
+		return EditableZone{}, ErrZoneInput
 	}
 	zone, err := s.servers.GetZone(ctx, actor, environmentID, serverID, zoneID)
 	if err != nil {
-		return Zone{}, mapZoneReadError(err)
+		return EditableZone{}, mapZoneReadError(err)
 	}
-	return zone, nil
+	return s.editable(zone)
 }
 
 func (s *Service) GetZoneMetadata(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (Zone, error) {
@@ -428,6 +440,11 @@ func unavailableZoneMutation(metadata connector.ZoneMetadata) error {
 }
 
 func mapMutationError(err error) error {
+	var deferred *providerlimit.Deferred
+	var attempt interface{ MutationAttempted() bool }
+	if errors.As(err, &deferred) {
+		return deferred
+	}
 	switch {
 	case errors.Is(err, connector.ErrConflict):
 		return preserveConnectorError(ErrZoneConflict, err)
@@ -437,10 +454,12 @@ func mapMutationError(err error) error {
 		return preserveConnectorError(ErrZoneUnsupported, err)
 	case errors.Is(err, connector.ErrValidation):
 		return preserveConnectorError(ErrZoneValidation, err)
-	case errors.Is(err, connector.ErrMalformed), errors.Is(err, connector.ErrResponseTooLarge):
-		return preserveConnectorError(errors.Join(ErrZoneMutationUncertain, ErrZoneMalformed), err)
 	case errors.Is(err, connector.ErrAuthentication):
 		return preserveConnectorError(ErrZoneAuthentication, err)
+	case errors.As(err, &attempt) && !attempt.MutationAttempted():
+		return ErrNotDispatched
+	case errors.Is(err, connector.ErrMalformed), errors.Is(err, connector.ErrResponseTooLarge):
+		return preserveConnectorError(errors.Join(ErrZoneMutationUncertain, ErrZoneMalformed), err)
 	case errors.Is(err, connector.ErrTimeout):
 		return preserveConnectorError(errors.Join(ErrZoneMutationUncertain, ErrZoneTimeout), err)
 	case errors.Is(err, connector.ErrUnavailable), errors.Is(err, connector.ErrTLS), errors.Is(err, connector.ErrRedirect):
@@ -480,6 +499,10 @@ func mapZoneReadError(err error) error {
 }
 
 func mapReaderError(err error) error {
+	var deferred *providerlimit.Deferred
+	if errors.As(err, &deferred) {
+		return deferred
+	}
 	switch {
 	case errors.Is(err, connector.ErrNotFound):
 		return ErrZoneNotFound

@@ -14,12 +14,14 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/izenadns/izena-connector-interface/abi"
 	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/api"
 	connectorhost "github.com/izenadns/izena/internal/connector"
 	"github.com/izenadns/izena/internal/connectortest"
+	"github.com/izenadns/izena/internal/providerlimit"
 )
 
 func fixtureConnectors(t *testing.T) connectorLoader {
@@ -29,10 +31,12 @@ func fixtureConnectors(t *testing.T) connectorLoader {
 }
 
 type connectorFixture struct {
-	url        string
-	calls      atomic.Int32
-	failDelete atomic.Bool
-	wantToken  atomic.Pointer[string]
+	url              string
+	calls            atomic.Int32
+	failDelete       atomic.Bool
+	throttleReadback atomic.Bool
+	replacements     atomic.Int32
+	wantToken        atomic.Pointer[string]
 }
 
 // This loopback endpoint speaks the test reactor's operations. IDs deliberately
@@ -42,7 +46,7 @@ func newConnectorFixture(t *testing.T) *connectorFixture {
 	f := &connectorFixture{}
 	var mu sync.Mutex
 	zones := map[string]connector.Zone{
-		"zone-1": {ID: "zone-1", Name: "example.test.", Kind: "hosted", DNSSEC: new(false)},
+		"zone-1": {ID: "zone-1", Name: "example.test.", Kind: "hosted", DNSSEC: new(false), RRsets: []connector.RRset{}},
 		"zone-2": {ID: "zone-2", Name: "sibling.test.", Kind: "hosted", DNSSEC: new(false)},
 	}
 	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -117,7 +121,7 @@ func newConnectorFixture(t *testing.T) *connectorFixture {
 				fail(connector.ErrConflict)
 				return
 			}
-			created := connector.Zone{ID: "created", Name: input.Name, Kind: input.Kind, DNSSEC: new(false)}
+			created := connector.Zone{ID: "created", Name: input.Name, Kind: input.Kind, DNSSEC: new(false), RRsets: []connector.RRset{}}
 			zones[created.ID] = created
 			result = created
 		case "update_zone":
@@ -152,6 +156,11 @@ func newConnectorFixture(t *testing.T) *connectorFixture {
 			}
 			index := slices.IndexFunc(zone.RRsets, func(s connector.RRset) bool { return s.Name == set.Name && s.Type == set.Type })
 			if op == "get_rrset" {
+				if f.throttleReadback.Swap(false) {
+					w.Header().Set("Retry-After", "60")
+					w.WriteHeader(http.StatusTooManyRequests)
+					return
+				}
 				if index < 0 {
 					fail(connector.ErrNotFound)
 					return
@@ -163,6 +172,7 @@ func newConnectorFixture(t *testing.T) *connectorFixture {
 				zone.RRsets = slices.Delete(zone.RRsets, index, index+1)
 			}
 			if op == "replace_rrset" {
+				f.replacements.Add(1)
 				zone.RRsets = append(zone.RRsets, set)
 			}
 			zones[id] = zone
@@ -189,13 +199,47 @@ func newConnectorFixture(t *testing.T) *connectorFixture {
 
 func routedConnector(t *testing.T) (*environmentHTTPFixture, *connectorFixture, api.Environment, *connectorhost.Provider) {
 	t.Helper()
+	return routedConnectorWithBudget(t, nil)
+}
+
+// Allow metadata to consume the first credit. Refuse either the check before
+// grant removal or the actual debit immediately before the delete.
+type fixtureBudget struct {
+	providerlimit.Store
+	refuseCheck, refuseDebit atomic.Int32
+}
+
+func (b *fixtureBudget) ProviderDelay(ctx context.Context, key string, interval time.Duration, burst int) (time.Duration, bool, error) {
+	if b.refuseCheck.Add(-1) == 0 {
+		return time.Minute, true, nil
+	}
+	return b.Store.ProviderDelay(ctx, key, interval, burst)
+}
+
+func (b *fixtureBudget) AdmitProvider(ctx context.Context, key string, interval time.Duration, burst int) (time.Duration, bool, error) {
+	if b.refuseDebit.Add(-1) == 0 {
+		return time.Minute, true, nil
+	}
+	return b.Store.AdmitProvider(ctx, key, interval, burst)
+}
+
+func routedConnectorWithBudget(t *testing.T, budget *fixtureBudget) (*environmentHTTPFixture, *connectorFixture, api.Environment, *connectorhost.Provider) {
+	t.Helper()
 	upstream := newConnectorFixture(t)
-	provider := connectorhost.NewProvider(connectortest.Wasm(t), connectorhost.HTTPOptions{})
+	options := connectorhost.HTTPOptions{}
+	if budget != nil {
+		options.Admission = budget
+		options.Limits = providerlimit.Limits{"*": {Rate: 100, Burst: 100}}
+	}
+	provider := connectorhost.NewProvider(connectortest.Wasm(t), options)
 	if err := provider.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = provider.Close(context.WithoutCancel(t.Context())) })
 	f := newEnvironmentHTTPFixture(t, provider)
+	if budget != nil {
+		budget.Store = f.pool
+	}
 	env := decodeResponse[api.Environment](t, connectorResponse(t, f.do(http.MethodPost, "/api/v1/environments", `{"name":"Connector access"}`), http.StatusCreated))
 	t.Cleanup(func() {
 		connectorResponse(t, f.do(http.MethodDelete, "/api/v1/environments/"+env.Id.String(), ""), http.StatusNoContent)

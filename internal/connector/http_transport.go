@@ -19,6 +19,7 @@ import (
 
 	"github.com/izenadns/izena-connector-interface/abi"
 	"github.com/izenadns/izena-connector-interface/connector"
+	"github.com/izenadns/izena/internal/providerlimit"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/net/http/httpguts"
@@ -28,6 +29,8 @@ const maxHTTPBody = 32 << 20
 
 type HTTPOptions struct {
 	MutationSlots                     int
+	Admission                         providerlimit.Store
+	Limits                            providerlimit.Limits
 	Timeout, ActionTimeout            time.Duration
 	MaxIdleConns, MaxIdleConnsPerHost int
 	Metrics                           interface {
@@ -37,6 +40,9 @@ type HTTPOptions struct {
 }
 
 type httpConnection struct {
+	bucket   string
+	interval time.Duration
+	burst    int
 	provider string
 	settings map[string]string
 	base     url.URL
@@ -151,7 +157,13 @@ func (p *transportPool) bind(manifest abi.Manifest, config connector.ConnectionC
 		// Connections without a persistent ID cannot share idle sockets.
 		template.DisableKeepAlives = true
 	}
+	origin := providerlimit.Origin(base)
+	if origin == "" {
+		return nil, connector.ErrInvalidServerURL
+	}
+	limit := p.options.Limits.For(origin)
 	return &httpConnection{
+		bucket: manifest.Description.ID + " " + origin, interval: time.Duration((1000000+limit.Rate-1)/limit.Rate) * time.Microsecond, burst: limit.Burst,
 		provider: manifest.Description.ID, settings: publicSettings(manifest.Description, config.Settings), base: *base,
 		headers: headers, secrets: secrets, options: p.options,
 		client: &http.Client{Transport: transport, CheckRedirect: rejectRedirect},
@@ -271,6 +283,13 @@ func (c *httpConnection) exchange(ctx context.Context, op abi.Operation, request
 		req.ContentLength = int64(len(request.Body))
 	}
 	maps.Copy(req.Header, c.headers)
+	if err := c.waitForCredit(ctx, true); err != nil {
+		errorType = "provider_busy"
+		return abi.HTTPResponse{}, err
+	}
+	if call, ok := ctx.Value(callKey{}).(*invocation); ok && !readMethod(request.Method) {
+		call.wrote = true
+	}
 	response, err := c.client.Do(req)
 	if err != nil {
 		failure := upstreamFailure(ctx, err)
@@ -279,6 +298,10 @@ func (c *httpConnection) exchange(ctx context.Context, op abi.Operation, request
 	}
 	defer func() { _ = response.Body.Close() }()
 	status = response.StatusCode
+	if status == http.StatusTooManyRequests && c.options.Admission != nil {
+		errorType = "429"
+		return abi.HTTPResponse{}, c.throttle(ctx, response.Header)
+	}
 	content, err := io.ReadAll(io.LimitReader(response.Body, int64(request.Limit)+1))
 	if err != nil {
 		failure := upstreamFailure(ctx, err)

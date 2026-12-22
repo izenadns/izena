@@ -42,8 +42,8 @@ type identityHTTPFixture struct {
 	authorization  *authz.RelationshipAdapter
 	dependencies   httpDependencies
 	httpServer     *http.Server
-	do             func(string, string, string) *httptest.ResponseRecorder
-	doAs           func(authz.Principal, string, string, string) *httptest.ResponseRecorder
+	do             func(string, string, string, ...string) *httptest.ResponseRecorder
+	doAs           func(authz.Principal, string, string, string, ...string) *httptest.ResponseRecorder
 }
 
 func newIdentityHTTPFixture(t *testing.T) *identityHTTPFixture {
@@ -134,9 +134,12 @@ func newIdentityHTTPFixture(t *testing.T) *identityHTTPFixture {
 			Sessions: sessions, Audits: auditService, Groups: groupService, Authorizer: requestAuthorizer,
 		},
 	}
-	fixture.doAs = func(principal authz.Principal, method, path, body string) *httptest.ResponseRecorder {
+	fixture.doAs = func(principal authz.Principal, method, path, body string, version ...string) *httptest.ResponseRecorder {
 		t.Helper()
 		request := httptest.NewRequestWithContext(ctx, method, identityHTTPOrigin+path, strings.NewReader(body))
+		if len(version) != 0 {
+			request.Header.Set("Izena-Expected-Version", version[0])
+		}
 		if principal.CredentialID != uuid.Nil {
 			request.Header.Set("Authorization", "Bearer "+rand.Text())
 		} else {
@@ -159,8 +162,8 @@ func newIdentityHTTPFixture(t *testing.T) *identityHTTPFixture {
 		fixture.httpServer.Handler.ServeHTTP(recorder, request)
 		return recorder
 	}
-	fixture.do = func(method, path, body string) *httptest.ResponseRecorder {
-		return fixture.doAs(adminPrincipal, method, path, body)
+	fixture.do = func(method, path, body string, version ...string) *httptest.ResponseRecorder {
+		return fixture.doAs(adminPrincipal, method, path, body, version...)
 	}
 	return fixture
 }

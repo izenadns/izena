@@ -70,6 +70,9 @@ export function zoneRecordRows(zone: ZoneRecords): RecordRow[] {
   if (model !== 'records') return []
   return (zone.records ?? []).map((record) => ({
     recordId: record.id,
+    ...(record.resource_version
+      ? { resource_version: record.resource_version }
+      : {}),
     name: record.name,
     type: record.type,
     ttl: record.ttl,

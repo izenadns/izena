@@ -191,7 +191,7 @@ class Client:
         self.password_max_length = config["password_max_length"]
         self.opener = urllib.request.build_opener(NoRedirects(), urllib.request.ProxyHandler({}))
 
-    def api(self, path, method="GET", body=None, token=None):
+    def api(self, path, method="GET", body=None, token=None, *, expected=None):
         url = urllib.parse.urljoin(self.origin, "/api/v1" + path)
         target, origin = urllib.parse.urlsplit(url), urllib.parse.urlsplit(self.origin)
         if (target.scheme, target.netloc) != (origin.scheme, origin.netloc):
@@ -200,6 +200,8 @@ class Client:
         if not credential:
             raise RuntimeError("The demo API client is not authenticated")
         headers = {"Authorization": "Bearer " + credential}
+        if expected is not None:
+            headers["Izena-Expected-Version"] = expected
         if body is not None:
             headers["Content-Type"] = "application/json"
             body = json.dumps(body).encode()
@@ -380,12 +382,13 @@ class Demo:
                 for z in self.zone_inventory(self.server_path(server) + "/zones")
             }
         if name not in self.zones[server]:
-            self.zones[server][name] = self.client.api(
+            created = self.client.api(
                 self.server_path(server) + "/zones", "POST",
                 {"name": name, "kind": kind, "settings": {
                     "transfer_primaries" if kind == "secondary" else "nameservers": nameservers
                 }},
             )
+            self.zones[server][name] = self.client.api(self.zone_path(server, created))
         zone = self.zones[server][name]
         if zone["kind"] != kind:
             raise RuntimeError(f"Existing demo zone has another kind: {name}")
@@ -404,7 +407,7 @@ class Demo:
             "name": name, "type": kind, "ttl": ttl, "comments": comments,
             "records": [{"content": value, **({"options": {"disabled": {"boolean": True}}} if disabled else {})}
                         for value in values],
-        })
+        }, expected="create." + zone["zone_context"])
         zone["rrsets"].append(rrset)
         self.added_rrsets += 1
 
@@ -458,8 +461,7 @@ class Demo:
             raise RuntimeError("The Cloudflare demo zone must be a full zone with the configured name")
         zone_path = zones_path + "/" + urllib.parse.quote(zone["id"], safe="")
 
-        def records():
-            snapshot = api(zone_path)
+        def records(snapshot):
             if "records" not in snapshot or not snapshot.get("capabilities", {}).get("write_records"):
                 raise RuntimeError("The Cloudflare demo zone does not support individual record writes")
             return {(record["name"].lower(), record["type"], record["content"])
@@ -471,7 +473,8 @@ class Demo:
             (owner, "A", "192.0.2.11"),
             (owner, "AAAA", "2001:db8::10"),
         ]
-        existing = records()
+        snapshot = api(zone_path)
+        existing = records(snapshot)
         if any(name == owner for name, _, _ in existing.difference(fixtures)):
             raise RuntimeError("An existing DNS record uses a reserved Cloudflare demo owner")
         added = 0
@@ -482,9 +485,10 @@ class Demo:
             try:
                 api(zone_path + "/records", "POST", {"name": owner, "type": kind,
                     "content": value, "ttl": 300, "comments": [],
-                    "options": {"proxied": {"boolean": False}}})
+                    "options": {"proxied": {"boolean": False}}},
+                    expected="create." + snapshot["zone_context"])
             except APIError:
-                if record not in records():
+                if record not in records(api(zone_path)):
                     raise
             else:
                 added += 1
@@ -499,7 +503,7 @@ class Demo:
                 "name": zone["name"], "type": "SOA", "ttl": rrset["ttl"],
                 "records": [{"content": " ".join(fields)}],
                 "comments": [],
-            })
+            }, expected=rrset["resource_version"])
 
     def secure(self, server, zone):
         path = self.zone_path(server, zone)
@@ -657,10 +661,12 @@ class Demo:
                for r in self.zones[server][zone]["rrsets"]):
             return
         path = self.zone_path(server, self.zones[server][zone])
+        expected = "create." + self.zones[server][zone]["zone_context"]
         for value in values:
             body = {"name": owner + "." + zone, "type": "TXT", "ttl": 60,
                     "records": [{"content": value}], "comments": []}
-            self.client.api(path + "/rrsets", "PUT", body, token=token)
+            saved = self.client.api(path + "/rrsets", "PUT", body, token=token, expected=expected)
+            expected = saved["resource_version"]
 
     def credentials(self):
         api = self.client.api

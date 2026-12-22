@@ -17,6 +17,12 @@ type wasmClient struct {
 	transport *httpConnection
 }
 
+// Only the host knows whether the connector handed a write to HTTP.
+type preflightError struct{ error }
+
+func (e preflightError) Unwrap() error         { return e.error }
+func (preflightError) MutationAttempted() bool { return false }
+
 func invoke[T any](ctx context.Context, host *reactor, transport *httpConnection, request abi.Request) (value T, err error) {
 	call, err := host.run(ctx, transport, request)
 	if call != nil && call.wrote {
@@ -26,10 +32,19 @@ func invoke[T any](ctx context.Context, host *reactor, transport *httpConnection
 			defer func() { update.Attempted = true }()
 		}
 	}
-	if err != nil {
-		return value, err
+	if call != nil && call.deferred != nil {
+		if call.wrote {
+			return value, connector.ErrUnavailable
+		}
+		return value, call.deferred
 	}
-	return decodeResult[T](call.output, transport)
+	if err == nil {
+		value, err = decodeResult[T](call.output, transport)
+	}
+	if err != nil && canMutate(request.Operation) && (call == nil || !call.wrote) {
+		err = preflightError{err}
+	}
+	return value, err
 }
 
 func decodeResult[T any](output []byte, transport *httpConnection) (value T, err error) {

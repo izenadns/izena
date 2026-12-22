@@ -53,6 +53,7 @@ async function editor(
     configured_fields: [],
   }
   const zone = {
+    zone_context: 'A'.repeat(43),
     role: 'owner',
     id: zoneId,
     name: zoneId,
@@ -60,6 +61,7 @@ async function editor(
     capabilities: zoneCapabilities('native'),
     rrsets: [
       {
+        resource_version: 'B'.repeat(43),
         name: type === 'SOA' ? zoneId : owner,
         type,
         ttl: 300,
@@ -114,6 +116,9 @@ async function editor(
     route.fulfill({ json: { items: [], next_cursor: null } }),
   )
   await page.route(`**${zonePath}/rrsets`, (route) => {
+    expect(route.request().headers()['izena-expected-version']).toBe(
+      mode === 'create' ? 'create.' + 'A'.repeat(43) : 'B'.repeat(43),
+    )
     submitted = route.request().postDataJSON()
     return route.fulfill({ json: submitted })
   })
@@ -192,7 +197,24 @@ for (const timing of ['already present', 'created while editing']) {
       'create',
     )
     const duplicateOwner = timing === 'already present' ? 'SERVICE' : '@'
-    if (timing === 'created while editing')
+    let conflicts = 0
+    if (timing === 'created while editing') {
+      await page.route(`**${zonePath}/rrsets`, (route) => {
+        conflicts++
+        expect(route.request().headers()['izena-expected-version']).toBe(
+          'create.' + 'A'.repeat(43),
+        )
+        return route.fulfill({
+          status: 412,
+          json: {
+            title: 'Precondition Failed',
+            status: 412,
+            code: 'dns_version_mismatch',
+            detail: 'The record or connection changed.',
+            errors: [],
+          },
+        })
+      })
       await page.route(`**${zonePath}`, (route) =>
         route.fulfill({
           json: {
@@ -211,6 +233,7 @@ for (const timing of ['already present', 'created while editing']) {
           },
         }),
       )
+    }
     await dialog.getByLabel('Owner name', { exact: true }).fill(duplicateOwner)
     const contentField = dialog.getByLabel('IPv4 address', { exact: true })
     await contentField.fill('192.0.2.99')
@@ -218,14 +241,20 @@ for (const timing of ['already present', 'created while editing']) {
       .getByRole('button', { name: 'Create RRset', exact: true })
       .click()
     await expect(dialog.getByRole('alert')).toContainText(
-      'This RRset already exists. Edit it instead.',
+      timing === 'already present'
+        ? 'This RRset already exists. Edit it instead.'
+        : 'The record or connection changed.',
     )
-    expect(submitted()).toBeUndefined()
     await expect(contentField).toHaveValue('192.0.2.99')
     if (timing === 'created while editing') {
+      await expect(
+        dialog.getByRole('region', { name: 'Current DNS data' }),
+      ).toContainText('192.0.2.11')
       await page.keyboard.press('Escape')
       await page.getByRole('button', { name: 'Edit', exact: true }).click()
       await expect(contentField).toHaveValue('192.0.2.11')
+      expect(conflicts).toBe(1)
+    } else {
       expect(submitted()).toBeUndefined()
     }
   })
@@ -298,36 +327,29 @@ for (const record of [
   })
 }
 
-test('new RRset locks its draft while checking current zone data', async ({
+test('new RRset locks its draft during conditional creation', async ({
   page,
 }) => {
   const { dialog, submitted } = await editor(page, 'A', '192.0.2.10', 'create')
   await dialog.getByLabel('Owner name', { exact: true }).fill('unused')
   await dialog.getByLabel('IPv4 address', { exact: true }).fill('192.0.2.99')
-  let releaseRead!: () => void
-  let startRead!: () => void
-  const reading = new Promise<void>((resolve) => {
-    startRead = resolve
+  let releaseWrite!: () => void
+  let startWrite!: () => void
+  const writing = new Promise<void>((resolve) => {
+    startWrite = resolve
   })
   const released = new Promise<void>((resolve) => {
-    releaseRead = resolve
+    releaseWrite = resolve
   })
-  await page.route(`**${zonePath}`, async (route) => {
-    startRead()
+  await page.route(`**${zonePath}/rrsets`, async (route) => {
+    startWrite()
     await released
-    await route.fulfill({
-      json: {
-        id: zoneId,
-        name: zoneId,
-        capabilities: zoneCapabilities('native'),
-        rrsets: [],
-      },
-    })
+    await route.fallback()
   })
   await dialog
     .getByRole('button', { name: 'Create RRset', exact: true })
     .click()
-  await reading
+  await writing
   try {
     await expect(
       dialog.getByLabel('Owner name', { exact: true }),
@@ -347,41 +369,51 @@ test('new RRset locks its draft while checking current zone data', async ({
     ).toBeDisabled()
     expect(submitted()).toBeUndefined()
   } finally {
-    releaseRead()
+    releaseWrite()
   }
   await expect(dialog).not.toBeVisible()
   expect(submitted()?.name).toBe('unused.example.test.')
 })
 
-test('new RRset keeps its draft when the existence check fails and can retry', async ({
+test('new RRset keeps its draft when the provider is busy and can retry', async ({
   page,
 }) => {
   const { dialog, submitted } = await editor(page, 'A', '192.0.2.10', 'create')
   await dialog.getByLabel('Owner name', { exact: true }).fill('@')
   await dialog.getByLabel('IPv4 address', { exact: true }).fill('192.0.2.99')
-  const fail = (route: import('@playwright/test').Route) =>
-    route.fulfill({
+  let attempts = 0
+  await page.route(`**${zonePath}/rrsets`, (route) => {
+    attempts++
+    expect(route.request().headers()['izena-expected-version']).toBe(
+      'create.' + 'A'.repeat(43),
+    )
+    if (attempts > 1) return route.fallback()
+    return route.fulfill({
       status: 503,
       json: {
         title: 'Unavailable',
+        code: 'provider_busy',
         status: 503,
-        detail: 'The zone is unavailable.',
+        detail: 'The provider request was deferred.',
         errors: [],
       },
     })
-  await page.route(`**${zonePath}`, fail)
+  })
   await dialog
     .getByRole('button', { name: 'Create RRset', exact: true })
     .click()
   await expect(dialog.getByRole('alert')).toContainText(
-    'The zone is unavailable.',
+    'The provider request was deferred.',
   )
-  expect(submitted()).toBeUndefined()
-  await page.unroute(`**${zonePath}`, fail)
+  await expect(dialog.getByRole('alert')).not.toContainText(
+    'may have taken effect',
+  )
+  expect(attempts).toBe(1)
   await dialog
     .getByRole('button', { name: 'Create RRset', exact: true })
     .click()
   await expect(dialog).not.toBeVisible()
+  expect(attempts).toBe(2)
   expect(submitted()?.records).toEqual([
     { content: '192.0.2.99', options: { disabled: { boolean: false } } },
   ])

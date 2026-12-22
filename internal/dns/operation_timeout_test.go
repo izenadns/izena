@@ -22,12 +22,12 @@ func (deadlineRRsetMutator) DeleteRRset(ctx context.Context, _, _, _ string) err
 
 func TestRRsetDeletionHonorsActionTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		service, err := newTestService(fakeServerReader{mutator: deadlineRRsetMutator{&fakeZoneMutator{}}}, Options{ActionTimeout: time.Second})
+		service, err := newTestService(fakeServerReader{mutator: deadlineRRsetMutator{testZoneMutator()}}, Options{ActionTimeout: time.Second})
 		if err != nil {
 			t.Fatal(err)
 		}
 		started := time.Now()
-		err = service.DeleteRRset(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", "www.example.org.", "A")
+		err = service.DeleteRRset(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", "www.example.org.", "A", setVersion(t, testSet()))
 		if !errors.Is(err, ErrZoneTimeout) || time.Since(started) != time.Second {
 			t.Fatalf("RRset deletion = %v after %v; want action deadline", err, time.Since(started))
 		}
@@ -44,7 +44,7 @@ func TestMutationReadbackSharesOverallOperationTimeout(t *testing.T) {
 		{
 			name: "replace rrset", wantWrites: 1,
 			invoke: func(service *Service) error {
-				_, err := service.ReplaceRRset(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", RRsetReplaceInput{
+				_, err := service.ReplaceRRset(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", setVersion(t, testSet()), RRsetReplaceInput{
 					Name: "www.example.org.", Type: "A", TTL: 300, Records: []Record{{Content: "192.0.2.1"}},
 				})
 				return err
@@ -151,5 +151,8 @@ func (m *twoRequestMutator) GetZone(ctx context.Context, _ string) (connector.Zo
 }
 
 func (m *twoRequestMutator) GetRRset(ctx context.Context, _, _, _ string) (connector.RRset, error) {
+	if m.writes == 0 {
+		return testSet(), nil
+	}
 	return connector.RRset{}, m.request(ctx)
 }

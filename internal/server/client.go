@@ -176,7 +176,8 @@ func (s *Service) connect(record db.ServerRecord, credentials map[string]string)
 
 // WriteTarget identifies the authorized registration under the mutation lock.
 type WriteTarget struct {
-	Record db.ServerRecord
+	Record  db.ServerRecord
+	Binding string
 }
 
 // Admission is short. Wait for local capacity with no connection checked out,
@@ -213,6 +214,13 @@ func (s *Service) WithZoneWrite(ctx context.Context, actor authz.Principal, env,
 				return ErrServerChanged
 			}
 			target := WriteTarget{Record: record}
+			if zoneID != "" {
+				var err error
+				target.Binding, err = s.ZoneContext(record, zoneID)
+				if err != nil {
+					return err
+				}
+			}
 			return run(ctx, target)
 		})
 	}

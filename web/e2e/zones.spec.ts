@@ -32,8 +32,10 @@ test.describe('Zone administration', () => {
       kind: 'native',
       capabilities: zoneCapabilities('native'),
       serial: 12,
+      zone_context: 'A'.repeat(43),
       rrsets: [
         {
+          resource_version: 'B'.repeat(43),
           name: 'www.example.test.',
           type: 'A',
           ttl: 300,
@@ -89,18 +91,26 @@ test.describe('Zone administration', () => {
         new URL(url).pathname ===
         `/api/v1/environments/${environmentId}/servers/${serverId}/zones/${encodeURIComponent(zoneId)}/rrsets`,
       async (route) => {
-        if (route.request().method() === 'PUT') {
-          const body = route.request().postDataJSON() as {
-            records: { content: string }[]
-          }
-          expect(body.records).toEqual([{ content: '192.0.2.10' }])
+        if (route.request().method() === 'PATCH') {
+          expect(route.request().headers()['izena-expected-version']).toBe(
+            'B'.repeat(43),
+          )
+          expect(route.request().postDataJSON()).toEqual({
+            base: zone.rrsets[0],
+            changes: [{ original: zone.rrsets[0]!.records[1] }],
+          })
           const replaced = {
             ...zone.rrsets[0]!,
+            resource_version: 'C'.repeat(43),
             records: [{ content: '192.0.2.10', disabled: false }],
           }
           zone = { ...zone, rrsets: [replaced] }
           return route.fulfill({ json: replaced })
         }
+        expect(route.request().method()).toBe('DELETE')
+        expect(route.request().headers()['izena-expected-version']).toBe(
+          'C'.repeat(43),
+        )
         rrsetDeleted = true
         zone = { ...zone, rrsets: [] }
         return route.fulfill({ status: 204 })
@@ -147,8 +157,10 @@ test.describe('Zone administration', () => {
       kind: 'native',
       capabilities: zoneCapabilities('native'),
       serial: 12,
+      zone_context: 'A'.repeat(43),
       rrsets: [
         {
+          resource_version: 'B'.repeat(43),
           name: 'www.example.test.',
           type: 'A',
           ttl: 300,

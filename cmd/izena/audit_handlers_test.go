@@ -236,6 +236,7 @@ func TestAuditRecordsRejectedDNSWritesWithPathContext(t *testing.T) {
 			server := newHTTPServer(&config.Config{}, t.Context(), httpDependencies{Audits: audits, Bearer: &testBearer{principal: authz.User(actorID)}})
 			path := "/api/v1/environments/" + environmentID.String() + "/servers/" + serverID.String() + "/zones/" + url.PathEscape(test.zoneID) + test.suffix
 			request := httptest.NewRequestWithContext(t.Context(), test.method, path, strings.NewReader(test.body))
+			request.Header.Set("Izena-Expected-Version", "create."+strings.Repeat("A", 43))
 			request.Header.Set("Content-Type", "application/json")
 			request.Header.Set("Authorization", "Bearer fixture")
 			response := httptest.NewRecorder()
@@ -276,6 +277,10 @@ func (p auditRRsetProvider) ClientForZoneMutation(context.Context, authz.Princip
 type auditRRsetRejection struct {
 	connector.ZoneMutator
 	err error
+}
+
+func (m auditRRsetRejection) GetZone(_ context.Context, id string) (connector.Zone, error) {
+	return connector.Zone{ID: id, RRsets: []connector.RRset{}, Capabilities: &connector.ZoneCapabilities{RecordModel: connector.RecordModelRRsets, WriteRRsets: true, RecordTypes: []string{"A"}}}, nil
 }
 
 func (m auditRRsetRejection) ReplaceRRset(context.Context, string, connector.RRsetReplaceInput) error {
@@ -323,6 +328,7 @@ func TestAuditKeepsPublicRRsetRejectionDetail(t *testing.T) {
 			path := "/api/v1/environments/" + environmentID.String() + "/servers/" + serverID.String() + "/zones/example.test./rrsets"
 			body := `{"name":"www.example.test.","type":"A","ttl":300,"records":[{"content":"` + test.content + `"}],"comments":[]}`
 			request := httptest.NewRequestWithContext(t.Context(), http.MethodPut, path, strings.NewReader(body))
+			request.Header.Set("Izena-Expected-Version", "create."+strings.Repeat("A", 43))
 			request.Header.Set("Content-Type", "application/json")
 			request.Header.Set("Authorization", "Bearer fixture")
 			response := httptest.NewRecorder()

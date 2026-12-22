@@ -8,6 +8,7 @@ import (
 
 	"github.com/izenadns/izena/internal/census"
 	"github.com/izenadns/izena/internal/db"
+	"github.com/izenadns/izena/internal/providerlimit"
 	"github.com/izenadns/izena/internal/requestcontext"
 	"github.com/izenadns/izena/internal/server"
 	"github.com/riverqueue/river"
@@ -51,6 +52,9 @@ func (w *serverWorker) Work(ctx context.Context, job *river.Job[serverArgs]) (er
 		}
 		persist, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
+		if result.Deferred != nil {
+			return w.pool.DeferServerWork(persist, a, result.Deferred.RetryAfter)
+		}
 		return w.pool.CompleteServerWork(persist, a, server.DefaultHealthCheckInterval, false, func(ctx context.Context) error {
 			return w.service.PersistHealth(ctx, record, result)
 		})
@@ -67,6 +71,10 @@ func (w *serverWorker) Work(ctx context.Context, job *river.Job[serverArgs]) (er
 	cancel()
 	if ctx.Err() != nil {
 		return nil
+	}
+	var deferred *providerlimit.Deferred
+	if errors.As(err, &deferred) {
+		return w.pool.DeferServerWork(ctx, a, deferred.RetryAfter)
 	}
 	if timeout {
 		err = context.DeadlineExceeded

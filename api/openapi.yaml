@@ -1327,6 +1327,7 @@ paths:
         required: true
         content: { application/json: { schema: { $ref: '#/components/schemas/EnvironmentGrantCreateRequest' } } }
       responses:
+        '429': { $ref: '#/components/responses/ProviderRateLimited' }
         '201':
           description: The created environment grant.
           content: { application/json: { schema: { $ref: '#/components/schemas/EnvironmentGrant' } } }
@@ -1430,6 +1431,7 @@ paths:
         required: true
         content: { application/json: { schema: { $ref: '#/components/schemas/EnvironmentGrantPatch' } } }
       responses:
+        '429': { $ref: '#/components/responses/ProviderRateLimited' }
         '200':
           description: The updated environment grant.
           content: { application/json: { schema: { $ref: '#/components/schemas/EnvironmentGrant' } } }
@@ -1505,6 +1507,7 @@ paths:
             schema:
               $ref: '#/components/schemas/ServerCreateRequest'
       responses:
+        '429': { $ref: '#/components/responses/ProviderRateLimited' }
         '201':
           description: The created server. Credentials are never returned.
           content:
@@ -1553,6 +1556,7 @@ paths:
             schema:
               $ref: '#/components/schemas/ServerPatch'
       responses:
+        '429': { $ref: '#/components/responses/ProviderRateLimited' }
         '200':
           description: The updated server without credentials.
           content:
@@ -1608,6 +1612,7 @@ paths:
         - browserSession: []
         - serviceAccountBearer: []
       responses:
+        '429': { $ref: '#/components/responses/ProviderRateLimited' }
         '200':
           description: The connector's capabilities for the connection.
           content:
@@ -1633,6 +1638,7 @@ paths:
         - browserSession: []
         - serviceAccountBearer: []
       responses:
+        '429': { $ref: '#/components/responses/ProviderRateLimited' }
         '200':
           description: The live server capability result.
           content:
@@ -1664,6 +1670,7 @@ paths:
           description: Opaque continuation from the previous page for this connection. Use the same limit.
           schema: { type: string, minLength: 1, maxLength: 4096 }
       responses:
+        '429': { $ref: '#/components/responses/ProviderRateLimited' }
         '200':
           description: One page of current authorized zones with effective roles. Selected-zone scopes include only those exact zones. Optional observed counts come from the latest eligible census and can be older than the live listing.
           content:
@@ -1691,6 +1698,7 @@ paths:
             schema:
               $ref: '#/components/schemas/ZoneCreateRequest'
       responses:
+        '429': { $ref: '#/components/responses/ProviderRateLimited' }
         '201':
           description: The zone created at the DNS provider.
           content:
@@ -1717,6 +1725,7 @@ paths:
         - browserSession: []
         - serviceAccountBearer: []
       responses:
+        '429': { $ref: '#/components/responses/ProviderRateLimited' }
         '200':
           description: Current zone state and DNS records from the provider.
           content:
@@ -1750,6 +1759,7 @@ paths:
             schema:
               $ref: '#/components/schemas/ZonePatch'
       responses:
+        '429': { $ref: '#/components/responses/ProviderRateLimited' }
         '200':
           description: The updated zone.
           content:
@@ -1775,6 +1785,7 @@ paths:
         - browserSession: []
         - serviceAccountBearer: []
       responses:
+        '429': { $ref: '#/components/responses/ProviderRateLimited' }
         '204': { description: The zone was deleted from the DNS provider. }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
@@ -1797,6 +1808,7 @@ paths:
         - browserSession: []
         - serviceAccountBearer: []
       responses:
+        '429': { $ref: '#/components/responses/ProviderRateLimited' }
         '200':
           description: Current authorized zone metadata from the DNS provider.
           content:
@@ -1819,6 +1831,8 @@ paths:
     put:
       operationId: replaceRRset
       tags: [rrsets]
+      parameters:
+        - $ref: '#/components/parameters/ExpectedVersion'
       security:
         - browserSession: []
         - serviceAccountBearer: []
@@ -1829,6 +1843,46 @@ paths:
             schema:
               $ref: '#/components/schemas/RRsetReplaceRequest'
       responses:
+        '412': { $ref: '#/components/responses/VersionMismatch' }
+        '428': { $ref: '#/components/responses/VersionRequired' }
+        '429': { $ref: '#/components/responses/ProviderRateLimited' }
+        '200':
+          description: The replaced RRset read back from the DNS provider.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RRset'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    patch:
+      operationId: patchRRsetMembers
+      parameters:
+        - $ref: '#/components/parameters/ExpectedVersion'
+      tags: [rrsets]
+      description: Change independent A or AAAA members while preserving other current members, TTL and comments. Never removes the last member.
+      security:
+        - browserSession: []
+        - serviceAccountBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RRsetMemberPatch'
+      responses:
+        '413':
+          description: The original set and changes exceed the request size limit. No replacement was sent.
+          content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '412': { $ref: '#/components/responses/VersionMismatch' }
+        '428': { $ref: '#/components/responses/VersionRequired' }
+        '429': { $ref: '#/components/responses/ProviderRateLimited' }
         '200':
           description: The replaced RRset read back from the DNS provider.
           content:
@@ -1850,9 +1904,13 @@ paths:
         - browserSession: []
         - serviceAccountBearer: []
       parameters:
+        - $ref: '#/components/parameters/ExpectedVersion'
         - $ref: '#/components/parameters/RRsetName'
         - $ref: '#/components/parameters/RRsetType'
       responses:
+        '412': { $ref: '#/components/responses/VersionMismatch' }
+        '428': { $ref: '#/components/responses/VersionRequired' }
+        '429': { $ref: '#/components/responses/ProviderRateLimited' }
         '204': { description: The RRset was deleted from the DNS provider. }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
@@ -1870,6 +1928,8 @@ paths:
     post:
       operationId: createRecord
       tags: [records]
+      parameters:
+        - $ref: '#/components/parameters/ExpectedVersion'
       security:
         - browserSession: []
         - serviceAccountBearer: []
@@ -1880,6 +1940,9 @@ paths:
             schema:
               $ref: '#/components/schemas/DNSRecordInput'
       responses:
+        '412': { $ref: '#/components/responses/VersionMismatch' }
+        '428': { $ref: '#/components/responses/VersionRequired' }
+        '429': { $ref: '#/components/responses/ProviderRateLimited' }
         '201':
           description: The individual record created by the DNS provider.
           content:
@@ -1904,6 +1967,8 @@ paths:
     put:
       operationId: updateRecord
       tags: [records]
+      parameters:
+        - $ref: '#/components/parameters/ExpectedVersion'
       security:
         - browserSession: []
         - serviceAccountBearer: []
@@ -1914,6 +1979,9 @@ paths:
             schema:
               $ref: '#/components/schemas/DNSRecordInput'
       responses:
+        '412': { $ref: '#/components/responses/VersionMismatch' }
+        '428': { $ref: '#/components/responses/VersionRequired' }
+        '429': { $ref: '#/components/responses/ProviderRateLimited' }
         '200':
           description: The individual record updated by the DNS provider.
           content:
@@ -1932,10 +2000,15 @@ paths:
     delete:
       operationId: deleteRecord
       tags: [records]
+      parameters:
+        - $ref: '#/components/parameters/ExpectedVersion'
       security:
         - browserSession: []
         - serviceAccountBearer: []
       responses:
+        '412': { $ref: '#/components/responses/VersionMismatch' }
+        '428': { $ref: '#/components/responses/VersionRequired' }
+        '429': { $ref: '#/components/responses/ProviderRateLimited' }
         '204': { description: The individual record was deleted from the DNS provider. }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
@@ -1959,6 +2032,7 @@ paths:
         - browserSession: []
         - serviceAccountBearer: []
       responses:
+        '429': { $ref: '#/components/responses/ProviderRateLimited' }
         '200':
           description: Current zone settings.
           content:
@@ -1988,6 +2062,7 @@ paths:
             schema:
               $ref: '#/components/schemas/ZoneSettingsPatch'
       responses:
+        '429': { $ref: '#/components/responses/ProviderRateLimited' }
         '200':
           description: The resulting zone settings.
           content:
@@ -2015,6 +2090,7 @@ paths:
         - browserSession: []
         - serviceAccountBearer: []
       responses:
+        '429': { $ref: '#/components/responses/ProviderRateLimited' }
         '200':
           description: Current DNSSEC state.
           content:
@@ -2042,6 +2118,7 @@ paths:
             schema:
               $ref: '#/components/schemas/DNSSECPutRequest'
       responses:
+        '429': { $ref: '#/components/responses/ProviderRateLimited' }
         '200':
           description: The resulting DNSSEC state.
           content:
@@ -2068,6 +2145,7 @@ paths:
         - browserSession: []
         - serviceAccountBearer: []
       responses:
+        '429': { $ref: '#/components/responses/ProviderRateLimited' }
         '200': { description: The DNS provider accepted and completed the rectify request synchronously; Izena does not track later DNS convergence., content: { application/json: { schema: { $ref: '#/components/schemas/ActionResult' } } } }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
@@ -2090,6 +2168,7 @@ paths:
         - browserSession: []
         - serviceAccountBearer: []
       responses:
+        '429': { $ref: '#/components/responses/ProviderRateLimited' }
         '200': { description: The DNS provider accepted the notify request synchronously; NOTIFY delivery and later convergence are not tracked by Izena., content: { application/json: { schema: { $ref: '#/components/schemas/ActionResult' } } } }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
@@ -2112,6 +2191,7 @@ paths:
         - browserSession: []
         - serviceAccountBearer: []
       responses:
+        '429': { $ref: '#/components/responses/ProviderRateLimited' }
         '200': { description: The DNS provider accepted the AXFR request synchronously. Izena does not track transfer completion., content: { application/json: { schema: { $ref: '#/components/schemas/ActionResult' } } } }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
@@ -2338,6 +2418,12 @@ components:
       bearerFormat: JWT access token
       description: Every request is validated through the configured token issuer. Native Izena bearer secrets are not accepted.
   parameters:
+    ExpectedVersion:
+      name: Izena-Expected-Version
+      in: header
+      required: true
+      description: Send the original resource_version to update or delete. For creation send create. followed by the original zone_context. Conditions apply only to the selected record or set.
+      schema: { type: string, pattern: '^(create\.)?[A-Za-z0-9_-]{43}$' }
     EnvironmentId:
       name: environment_id
       in: path
@@ -2492,6 +2578,17 @@ components:
       required: false
       schema: { type: integer, format: int32, minimum: 0, default: 0 }
   responses:
+    VersionMismatch:
+      description: The record, set or connection changed since the edit began. No mutation was sent.
+      content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
+    VersionRequired:
+      description: Supply the version of the original resource or the creation condition.
+      content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
+    ProviderRateLimited:
+      description: The provider explicitly limited this request (provider_rate_limited). Inspect Retry-After before a new attempt.
+      headers:
+        Retry-After: { description: Minimum delay in seconds., schema: { type: integer, minimum: 1 } }
+      content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
     BadRequest:
       description: The request is invalid.
       content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
@@ -2517,6 +2614,8 @@ components:
       description: The DNS provider operation exceeded its deadline. A dns_provider_outcome_unknown response means the write may have taken effect.
       content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
     ServiceUnavailable:
+      headers:
+        Retry-After: { description: Minimum delay in seconds when provider_busy., schema: { type: integer, minimum: 1 } }
       description: A required dependency is unavailable. A dns_not_dispatched response confirms the DNS write stopped before submission.
       content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
   schemas:
@@ -3565,6 +3664,7 @@ components:
       additionalProperties: false
       required: [id, name, kind, rrsets]
       properties:
+        zone_context: { type: string, description: Opaque edit condition issued for stored DNS data. Preserve the value from when the editor opened. }
         id: { type: string, minLength: 1, maxLength: 255, description: Opaque DNS provider zone identifier. }
         name: { type: string, minLength: 1, maxLength: 255 }
         kind: { type: string, minLength: 1, maxLength: 100 }
@@ -3718,6 +3818,7 @@ components:
       additionalProperties: false
       required: [id, name, type, ttl, content, comments]
       properties:
+        resource_version: { type: string, description: Opaque edit condition issued for stored DNS data. Preserve the value from when the editor opened. }
         id: { type: string, minLength: 1, maxLength: 255, description: Opaque provider record identifier within the zone. }
         name: { type: string, minLength: 1, maxLength: 255 }
         type: { type: string, minLength: 1, maxLength: 64 }
@@ -3758,6 +3859,7 @@ components:
       additionalProperties: false
       required: [name, type, ttl, records, comments]
       properties:
+        resource_version: { type: string, description: Opaque edit condition issued for stored DNS data. Preserve the value from when the editor opened. }
         name: { type: string, minLength: 1, maxLength: 255 }
         type: { type: string, minLength: 1, maxLength: 64 }
         ttl: { type: integer, format: int64, minimum: 0, maximum: 2147483647 }
@@ -3772,6 +3874,26 @@ components:
           type: array
           maxItems: 10000
           items: { $ref: '#/components/schemas/RRsetComment' }
+    RRsetMemberPatch:
+      type: object
+      additionalProperties: false
+      required: [base, changes]
+      properties:
+        base:
+          $ref: '#/components/schemas/RRset'
+          description: The original complete RRset. Send its resource_version in Izena-Expected-Version.
+        changes:
+          type: array
+          minItems: 1
+          maxItems: 10000
+          items:
+            type: object
+            additionalProperties: false
+            minProperties: 1
+            description: Supply original to remove a member, replacement to add, or both to change it.
+            properties:
+              original: { $ref: '#/components/schemas/RRsetRecord' }
+              replacement: { $ref: '#/components/schemas/RRsetRecordInput' }
     RRsetReplaceRequest:
       type: object
       additionalProperties: false
@@ -3996,6 +4118,9 @@ components:
           type: string
           minLength: 1
           maxLength: 128
+        zone_grants_removed:
+          type: boolean
+          description: True when a stopped zone deletion already removed selected zone grants.
         errors:
           type: array
           maxItems: 100

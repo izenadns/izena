@@ -154,6 +154,20 @@ identifies the owner and `details.credential_id` identifies the credential
 used. An event that remains `started` has an unknown outcome. Check the
 current resource state before repeating an operation.
 
+### Provider request limits
+
+Each connector shares **3 requests per second per origin, with a burst of 12**
+across replicas by default. Allow enough capacity for a full inventory
+within 20 minutes while respecting the provider's quota.
+
+Set `IZENA_DNS_PROVIDER_LIMITS` identically on all replicas. Use `*` for
+defaults and lowercase origins without paths or default ports for overrides.
+Both `rate` and `burst` accept integers from 1 to 10,000.
+
+```sh
+IZENA_DNS_PROVIDER_LIMITS='{"*":{"rate":3,"burst":12},"https://dns.example.org":{"rate":10,"burst":20}}'
+```
+
 ### Observability
 
 Logs go to stderr as JSON. Set `IZENA_LOG_FORMAT=text` for plain text and

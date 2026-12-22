@@ -19,6 +19,7 @@ import (
 	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/db/connection"
 	"github.com/izenadns/izena/internal/dbtest"
+	"github.com/izenadns/izena/internal/providerlimit"
 	"github.com/izenadns/izena/internal/requestcontext"
 	"github.com/izenadns/izena/internal/secrets"
 	"github.com/izenadns/izena/internal/server"
@@ -84,6 +85,54 @@ func scheduledServer(t *testing.T, pool *db.Pool) db.ServerRecord {
 	}
 	t.Cleanup(func() { _ = pool.DeleteServer(context.WithoutCancel(ctx), env.ID, record.ID) })
 	return record
+}
+
+type deferredProvider struct{ *testProvider }
+
+func (p deferredProvider) ReadServerInventory(context.Context, db.ServerRecord) (server.ServerInventory, error) {
+	p.reads.Add(1)
+	return server.ServerInventory{}, &providerlimit.Deferred{RetryAfter: time.Minute, Upstream: true}
+}
+
+func (p deferredProvider) ProbeHealth(context.Context, db.ServerRecord, time.Duration) server.TestResult {
+	p.probes.Add(1)
+	return server.TestResult{Deferred: &providerlimit.Deferred{RetryAfter: time.Minute}}
+}
+
+func (p deferredProvider) PersistHealth(context.Context, db.ServerRecord, server.TestResult) error {
+	p.t.Fatal("deferred probe changed health")
+	return nil
+}
+
+func TestThrottledWorkDefersWithoutPublishing(t *testing.T) {
+	ctx := t.Context()
+	pool := startPool(t)
+	s := scheduledServer(t, pool)
+	provider := deferredProvider{&testProvider{t: t}}
+	w := serverWorker{pool: pool, service: provider}
+	for _, kind := range []db.WorkKind{db.InventoryWork, db.HealthWork} {
+		if err := pool.ReserveServerWork(ctx, kind, s.ProviderID, func(context.Context, uuid.UUID, int64) (int64, error) { return 42, nil }); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Work(ctx, &river.Job[serverArgs]{JobRow: &rivertype.JobRow{ID: 42, Queue: queueName(kind, s.ProviderID)}, Args: serverArgs{ID: s.ID, Work: kind}}); err != nil {
+			t.Fatal(err)
+		}
+		attempt := db.ServerAttempt{ServerID: s.ID, Kind: kind, JobID: 42, Generation: 1}
+		if renewed, err := pool.RenewServerWork(ctx, attempt); err != nil || renewed {
+			t.Fatalf("throttled %s retained its lease: %v, %v", kind, renewed, err)
+		}
+		if err := pool.ReserveServerWork(ctx, kind, s.ProviderID, func(context.Context, uuid.UUID, int64) (int64, error) {
+			t.Fatal("retried during cooldown")
+			return 43, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	view, err := pool.ReadCensus(ctx, s.EnvironmentID, nil, 0)
+	if provider.reads.Load() != 1 || provider.probes.Load() != 1 || err != nil || len(view.Servers) != 1 || view.Servers[0].Failures != 0 || view.Servers[0].ObservedAt != 0 {
+		t.Fatalf("deferral changed census or did not run: %v", err)
+	}
 }
 
 type blockedInventory struct {

@@ -145,7 +145,15 @@ func (s *Service) liveRead(ctx context.Context, r read) (any, error) {
 	case "zones":
 		return scope.listZones(ctx, client, row.ID, r.Page)
 	case "zone":
-		return loadZone(ctx, client, scope.role, r.ZoneID)
+		zone, err := loadZone(ctx, client, scope.role, r.ZoneID)
+		if err != nil {
+			return nil, err
+		}
+		if zone.ID != r.ZoneID {
+			return nil, connector.ErrMalformed
+		}
+		zone.ZoneContext, err = s.ZoneContext(row, r.ZoneID)
+		return zone, err
 	case "metadata":
 		metadata, err := client.GetZoneMetadata(ctx, r.ZoneID)
 		if err == nil && metadata.ID != r.ZoneID {
@@ -175,5 +183,9 @@ func (s *Service) testConnection(ctx context.Context, row db.ServerRecord) (Test
 	if err != nil {
 		return TestResult{}, err
 	}
-	return s.probeRecord(ctx, row, secrets, 0), nil
+	result := s.probeRecord(ctx, row, secrets, 0)
+	if result.Deferred != nil {
+		return TestResult{}, result.Deferred
+	}
+	return result, nil
 }

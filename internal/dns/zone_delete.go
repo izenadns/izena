@@ -10,6 +10,8 @@ import (
 	"github.com/izenadns/izena/internal/authz"
 )
 
+var ErrZoneGrantsRemoved = errors.New("selected zone grants were removed")
+
 func (s *Service) DeleteZone(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) error {
 	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidZoneID(zoneID) {
 		return ErrZoneInput
@@ -36,6 +38,11 @@ func (s *execution) deleteZone(ctx context.Context) error {
 			return unavailableZoneMutation(metadata)
 		}
 	}
+	if check, ok := lifecycle.Client.(interface{ CheckProvider(context.Context) error }); ok {
+		if err := check.CheckProvider(ctx); err != nil {
+			return err
+		}
+	}
 	if err := s.guard(ctx); err != nil {
 		return err
 	}
@@ -47,14 +54,21 @@ func (s *execution) deleteZone(ctx context.Context) error {
 	for _, registration := range lifecycle.Registrations {
 		resources = append(resources, authz.Zone(registration.EnvironmentID, authz.ZoneTarget{ServerID: registration.ID, ZoneID: zoneID}))
 	}
-	if _, err := s.zoneGrants.DeleteResourceGrants(ctx, resources...); err != nil {
+	removed, err := s.zoneGrants.DeleteResourceGrants(ctx, resources...)
+	if err != nil {
 		return ErrZoneDependency
 	}
-	if err := s.dispatches.SendDNSDeletion(ctx, s.handle.ID); err != nil {
-		return ErrNotDispatched
+	if err = s.dispatches.SendDNSDeletion(ctx, s.handle.ID); err != nil {
+		err = ErrNotDispatched
+	} else {
+		err = lifecycle.Client.DeleteZone(ctx, zoneID)
+		if err == nil || errors.Is(err, connector.ErrNotFound) {
+			return nil
+		}
+		err = mapMutationError(err)
 	}
-	if err := lifecycle.Client.DeleteZone(ctx, zoneID); err != nil && !errors.Is(err, connector.ErrNotFound) {
-		return mapMutationError(err)
+	if removed {
+		return errors.Join(err, ErrZoneGrantsRemoved)
 	}
-	return nil
+	return err
 }

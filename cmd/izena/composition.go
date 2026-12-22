@@ -60,7 +60,8 @@ func newDependencies(cfg *config.Config, ctx context.Context, telemetry *observa
 
 	upstreamHTTP := connectorhost.HTTPOptions{
 		MutationSlots: server.MutationSlots(pool.DNSWriteCapacity()),
-		Timeout:       cfg.UpstreamHTTP.Timeout, ActionTimeout: cfg.DNS.MutationTimeout,
+		Admission:     pool, Limits: cfg.DNS.ProviderLimits,
+		Timeout: cfg.UpstreamHTTP.Timeout, ActionTimeout: cfg.DNS.MutationTimeout,
 		MaxIdleConns: cfg.UpstreamHTTP.MaxIdleConns, MaxIdleConnsPerHost: cfg.UpstreamHTTP.MaxIdleConnsPerHost,
 	}
 	if metrics != nil {
@@ -205,7 +206,7 @@ func newDependencies(cfg *config.Config, ctx context.Context, telemetry *observa
 			if err != nil {
 				return app.Services{}, err
 			}
-			zoneService, err := dns.NewService(serverService, dns.Options{ActionTimeout: cfg.DNS.MutationTimeout, Audit: auditService.Writer(), ZoneGrantCleaner: relationships, Dispatches: pool})
+			zoneService, err := dns.NewService(serverService, dns.Options{EditKey: masterKey, ActionTimeout: cfg.DNS.MutationTimeout, Audit: auditService.Writer(), ZoneGrantCleaner: relationships, Dispatches: pool})
 			if err != nil {
 				return app.Services{}, err
 			}

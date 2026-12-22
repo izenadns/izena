@@ -174,6 +174,7 @@ test('browser Back pauses an RRset draft when session revalidation fails and pre
   const serverId = '77777777-7777-4777-8777-777777777777'
   const zonePath = `/api/v1/environments/${environmentId}/servers/${serverId}/zones`
   const zones = ['first.test.', 'second.test.'].map((name) => ({
+    zone_context: (name === 'first.test.' ? 'A' : 'B').repeat(43),
     id: name,
     name,
     role: 'owner',
@@ -192,6 +193,9 @@ test('browser Back pauses an RRset draft when session revalidation fails and pre
   let savedPath: string | undefined
   let savedBody: unknown
   await page.route(`**${zonePath}/*/rrsets`, (route) => {
+    expect(route.request().headers()['izena-expected-version']).toBe(
+      'create.' + 'B'.repeat(43),
+    )
     savedPath = new URL(route.request().url()).pathname
     savedBody = route.request().postDataJSON()
     return route.fulfill({ json: savedBody })

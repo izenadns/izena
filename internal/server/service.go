@@ -15,6 +15,7 @@ import (
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/locking"
+	"github.com/izenadns/izena/internal/providerlimit"
 	"github.com/izenadns/izena/internal/secrets"
 )
 
@@ -67,6 +68,7 @@ type ServerPage struct {
 // Zone pairs live DNS state with the authority used to include it in a
 // server's zone collection.
 type Zone struct {
+	ZoneContext string `json:",omitempty"`
 	connector.Zone
 	Role           authz.Relation
 	Records        []connector.IndividualRecord
@@ -96,6 +98,7 @@ type UpdateInput struct {
 }
 
 type TestResult struct {
+	Deferred   *providerlimit.Deferred `json:"-"`
 	Status     string
 	Code       *string
 	Detail     *string
@@ -383,6 +386,9 @@ func (s *Service) probeRecord(ctx context.Context, record db.ServerRecord, crede
 	profile, probeErr := probeConnection(ctx, client, backgroundTimeout)
 	result := TestResult{Status: "passed", Code: stringPointer("ok"), DaemonType: stringPointer(profile.DaemonType), Version: stringPointer(profile.Version)}
 	if probeErr != nil {
+		if errors.As(probeErr, &result.Deferred) {
+			return TestResult{Deferred: result.Deferred}
+		}
 		result = failedProbeResult(probeErr)
 	}
 	return result

@@ -24,9 +24,9 @@ const recordFixtureZoneID = "opaque/record-zone"
 func testIndividualRecordHTTP(t *testing.T, fixture *environmentHTTPFixture) {
 	t.Helper()
 	viewer := authz.User(fixture.member.ID)
-	request := func(method, path, body string, expected int) *httptest.ResponseRecorder {
+	request := func(method, path, body string, expected int, version ...string) *httptest.ResponseRecorder {
 		t.Helper()
-		response := fixture.do(method, path, body)
+		response := fixture.do(method, path, body, version...)
 		if response.Code != expected {
 			t.Fatalf("%s %s returned %d, want %d: %s", method, path, response.Code, expected, response.Body.String())
 		}
@@ -47,7 +47,8 @@ func testIndividualRecordHTTP(t *testing.T, fixture *environmentHTTPFixture) {
 	if discovery.RecordModel == nil || *discovery.RecordModel != api.ServerCapabilitiesRecordModelRecords {
 		t.Fatal("the API did not expose the individual record model")
 	}
-	if zone := readZone(); zone.Capabilities == nil || zone.Capabilities.WriteRecords == nil || !*zone.Capabilities.WriteRecords || zone.Records == nil || len(*zone.Records) != 0 || len(zone.Rrsets) != 0 {
+	zone := readZone()
+	if zone.ZoneContext == nil || zone.Capabilities == nil || zone.Capabilities.WriteRecords == nil || !*zone.Capabilities.WriteRecords || zone.Records == nil || len(*zone.Records) != 0 || len(zone.Rrsets) != 0 {
 		t.Fatal("empty individual record zone lost its record model")
 	}
 	input := func(content string) string {
@@ -55,10 +56,10 @@ func testIndividualRecordHTTP(t *testing.T, fixture *environmentHTTPFixture) {
 	}
 	create := func(content string) api.DNSRecord {
 		t.Helper()
-		response := request(http.MethodPost, zonePath+"/records", input(content), http.StatusCreated)
+		response := request(http.MethodPost, zonePath+"/records", input(content), http.StatusCreated, "create."+*zone.ZoneContext)
 		fixture.assertAuditEvent(response, audit.ActionRecordCreate)
 		record := decodeResponse[api.DNSRecord](t, response.Body.Bytes())
-		if record.Id == "" || record.Name != "www.example.test." || record.Type != "A" || record.Content != content {
+		if record.ResourceVersion == nil || record.Id == "" || record.Name != "www.example.test." || record.Type != "A" || record.Content != content {
 			t.Fatal("record creation lost the ID, owner, type or content")
 		}
 		return record
@@ -72,11 +73,11 @@ func testIndividualRecordHTTP(t *testing.T, fixture *environmentHTTPFixture) {
 		t.Fatalf("viewer could not read the fixture zone: %d", response.Code)
 	}
 	firstPath := zonePath + "/records/" + url.PathEscape(first.Id)
-	if denied := fixture.doAs(viewer, http.MethodDelete, firstPath, ""); denied.Code != http.StatusForbidden {
+	if denied := fixture.doAs(viewer, http.MethodDelete, firstPath, "", *first.ResourceVersion); denied.Code != http.StatusForbidden {
 		t.Fatalf("viewer record deletion returned %d, want 403", denied.Code)
 	}
 	secondPath := zonePath + "/records/" + url.PathEscape(second.Id)
-	update := request(http.MethodPut, secondPath, input("192.0.2.3"), http.StatusOK)
+	update := request(http.MethodPut, secondPath, input("192.0.2.3"), http.StatusOK, *second.ResourceVersion)
 	fixture.assertAuditEvent(update, audit.ActionRecordUpdate)
 	updated := decodeResponse[api.DNSRecord](t, update.Body.Bytes())
 	if updated.Id != second.Id || updated.Content != "192.0.2.3" {
@@ -96,7 +97,9 @@ func testIndividualRecordHTTP(t *testing.T, fixture *environmentHTTPFixture) {
 	if contents[first.Id] != "192.0.2.1" || contents[second.Id] != "192.0.2.3" {
 		t.Fatal("updating the second record changed its sibling or lost the update")
 	}
-	fixture.assertAuditEvent(request(http.MethodDelete, secondPath, "", http.StatusNoContent), audit.ActionRecordDelete)
+	request(http.MethodPut, secondPath, input("192.0.2.4"), http.StatusPreconditionFailed, *second.ResourceVersion)
+	request(http.MethodDelete, secondPath, "", http.StatusPreconditionFailed, *second.ResourceVersion)
+	fixture.assertAuditEvent(request(http.MethodDelete, secondPath, "", http.StatusNoContent, *updated.ResourceVersion), audit.ActionRecordDelete)
 	if zone := readZone(); zone.Records == nil || len(*zone.Records) != 1 || (*zone.Records)[0].Id != first.Id {
 		t.Fatal("mutation by ID removed the other record with the same name and type")
 	}

@@ -262,3 +262,14 @@ func (p *Pool) InventoryRevisions(ctx context.Context, ids []uuid.UUID) (map[uui
 	}
 	return result, nil
 }
+
+// DeferServerWork releases just this claim. Throttling is neither a failed
+// probe nor an inventory publication and does not clear pending changes.
+func (p *Pool) DeferServerWork(ctx context.Context, a ServerAttempt, delay time.Duration) error {
+	q, err := p.queries(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = p.currentAttempt(q, a).Set("running = FALSE, job_id = 0, lease_until = 0, retry_at = ? + ?", p.clockMicros(), delay.Microseconds()).Exec(ctx)
+	return queryError("defer DNS work", err)
+}
