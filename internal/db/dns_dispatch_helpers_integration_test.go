@@ -31,9 +31,14 @@ func startDNSAudit(t *testing.T, p *db.Pool, server db.ServerRecord, action stri
 
 func withDNSMutation(t *testing.T, p *db.Pool, server db.ServerRecord, id uuid.UUID, kind db.DispatchKind, send func(context.Context) error) {
 	t.Helper()
+	withScopedDNSMutation(t, p, server, id, kind, "", send)
+}
+
+func withScopedDNSMutation(t *testing.T, p *db.Pool, server db.ServerRecord, id uuid.UUID, kind db.DispatchKind, key string, send func(context.Context) error) {
+	t.Helper()
 	var err error
 	run := func(ctx context.Context) error {
-		if err := p.BeginDNSDispatch(ctx, id, server.ID, kind); err != nil {
+		if err := p.BeginDNSDispatch(ctx, id, server.ID, kind, key); err != nil {
 			return err
 		}
 		return send(ctx)

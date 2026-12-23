@@ -32,7 +32,7 @@ func (l Limits) For(origin string) Limit {
 	if v, ok := l["*"]; ok {
 		return v
 	}
-	return Limit{Rate: 3, Burst: 12}
+	return Limit{Rate: 100, Burst: 20}
 }
 
 // Origin ignores paths, credentials and connection IDs. Collapse default

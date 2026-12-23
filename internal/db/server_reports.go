@@ -28,6 +28,7 @@ type ObservedServer struct {
 	ServerRecord
 	ServerReport
 	Failures int
+	Pending  bool
 }
 
 type CensusRows struct {
@@ -64,12 +65,17 @@ func (p *Pool) SaveServerReport(ctx context.Context, report ServerReport) error 
 	return queryError("publish DNS report", err)
 }
 
+// Overview and metrics can show the last observation during a DNS write
+// or its follow-up census. Live zone lookups require the current generation.
+const currentReport = "r.generation = w.generation AND w.mutation_id IS NULL"
+
 func (p *Pool) reportRows(q bun.IDB) *bun.SelectQuery {
 	return q.NewSelect().TableExpr("servers AS s").
 		Join("JOIN server_work w ON w.server_id = s.id AND w.kind = ?", InventoryWork).
 		Join("LEFT JOIN server_reports r").
-		JoinOn("r.server_id = s.id AND r.generation = w.generation").
-		JoinOn("w.mutation_id IS NULL AND s.last_test_status IS DISTINCT FROM 'failed' AND s.target_key <> ''").
+		ColumnExpr("r.job_id IS NOT NULL AND NOT ("+currentReport+") AS pending").
+		JoinOn("r.server_id = s.id AND w.report_hidden_by IS NULL").
+		JoinOn("s.last_test_status IS DISTINCT FROM 'failed' AND s.target_key <> ''").
 		JoinOn("r.completed_at > ? - ? AND r.completed_at <= ?", p.clockMicros(), ReportLifetime.Microseconds(), p.clockMicros())
 }
 
@@ -82,6 +88,7 @@ func (p *Pool) ReadServerReports(ctx context.Context, env uuid.UUID, ids []uuid.
 	}
 	var rows []ObservedServer
 	err = p.reportRows(q).Column("s.id", "s.configuration_updated_at", "r.*").
+		Where(currentReport).
 		Where("s.environment_id = ? AND r.server_id IN (?)", env, bun.List(ids)).Scan(ctx, &rows)
 	if err != nil {
 		return nil, queryError("read zone observations", err)
@@ -89,13 +96,33 @@ func (p *Pool) ReadServerReports(ctx context.Context, env uuid.UUID, ids []uuid.
 	return rows, nil
 }
 
+// Grant checks must also see pending reports and reports that could become
+// visible again if a zone mutation is rejected.
+func (p *Pool) ReadGrantReports(ctx context.Context, env uuid.UUID, ids []uuid.UUID) ([]ObservedServer, error) {
+	q, err := p.queries(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var rows []ObservedServer
+	err = q.NewSelect().TableExpr("server_reports r").
+		Join("JOIN servers s ON s.id = r.server_id").
+		Column("s.id", "s.configuration_updated_at", "r.*").
+		Where("s.environment_id = ? AND r.server_id IN (?)", env, bun.List(ids)).Scan(ctx, &rows)
+	return rows, queryError("read granted zone observations", err)
+}
+
 // SupersededReports checks the exact publications again after decryption.
 // The job ID changes even on a periodic refresh of the same generation.
 func (p *Pool) SupersededReports(ctx context.Context, env uuid.UUID, rows []ObservedServer) (map[uuid.UUID]bool, error) {
-	expected := make(map[uuid.UUID]int64)
+	type publication struct {
+		ID      uuid.UUID
+		JobID   int64
+		Pending bool
+	}
+	expected := make(map[uuid.UUID]publication)
 	for i := range rows {
 		if rows[i].JobID > 0 {
-			expected[rows[i].ID] = rows[i].JobID
+			expected[rows[i].ID] = publication{rows[i].ID, rows[i].JobID, rows[i].Pending}
 		}
 	}
 	if len(expected) == 0 {
@@ -105,17 +132,14 @@ func (p *Pool) SupersededReports(ctx context.Context, env uuid.UUID, rows []Obse
 	if err != nil {
 		return nil, err
 	}
-	var current []struct {
-		ID    uuid.UUID
-		JobID int64
-	}
+	var current []publication
 	err = p.reportRows(q).Column("s.id", "r.job_id").
 		Where("s.environment_id = ? AND s.id IN (?)", env, bun.List(slices.Collect(maps.Keys(expected)))).Scan(ctx, &current)
 	if err != nil {
 		return nil, queryError("check inventory publications", err)
 	}
 	for _, row := range current {
-		if expected[row.ID] == row.JobID {
+		if expected[row.ID] == row {
 			delete(expected, row.ID)
 		}
 	}

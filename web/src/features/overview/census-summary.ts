@@ -41,6 +41,7 @@ export function formatShortUTCDate(isoDay: string): string {
 export function formatMetricsFreshness(
   collectedAt: string | null | undefined,
   now: number,
+  pending: boolean,
 ): MetricsFreshness {
   if (!collectedAt) {
     return {
@@ -53,10 +54,11 @@ export function formatMetricsFreshness(
   const parsed = Date.parse(collectedAt)
   const isStale =
     !Number.isNaN(parsed) && now - parsed > staleMetricsThresholdMs
+  const gathered = age ? `Metrics gathered ${age}` : 'Metrics gathered'
   return {
-    statusLabel: age ? `Metrics gathered ${age}` : 'Metrics gathered',
+    statusLabel: pending ? `${gathered} · Refresh pending` : gathered,
     fullTimestamp: formatUTCTimestamp(collectedAt),
-    tone: isStale ? 'warning' : 'success',
+    tone: isStale ? 'warning' : pending ? 'muted' : 'success',
   }
 }
 
@@ -91,11 +93,11 @@ export function deriveServerIssue(
   if (server.test_status === 'failed') {
     return { label: connection.label, tone: 'error' }
   }
-  if (server.inventory_state === 'pending') {
-    return { label: 'Inventory pending', tone: 'muted' }
-  }
   if (server.refresh_failed) {
     return { label: 'Last refresh failed', tone: 'warning' }
+  }
+  if (server.inventory_state === 'pending') {
+    return { label: 'Inventory pending', tone: 'muted' }
   }
   if (server.inventory_state === 'stale') {
     return { label: 'Inventory stale', tone: 'warning' }

@@ -76,13 +76,39 @@ export const zoneQueryOptions = (
   revision?: ZoneRevision,
 ) => {
   const key = queryKeys.zones.detail(environmentId, serverId, zoneId)
-  return generated.getGetZoneQueryOptions(environmentId, serverId, zoneId, {
-    query: {
-      ...zoneRevisionOptions(key, revision),
-      enabled: Boolean(environmentId && serverId && zoneId),
-      staleTime: 10_000,
+  return generated.getGetZoneQueryOptions(
+    environmentId,
+    serverId,
+    zoneId,
+    undefined,
+    {
+      query: {
+        ...zoneRevisionOptions(key, revision),
+        enabled: Boolean(environmentId && serverId && zoneId),
+        queryFn: async ({ client, queryKey, signal }) => {
+          const state = client.getQueryState(queryKey)
+          const refresh =
+            state?.isInvalidated ||
+            (state && state.errorUpdatedAt > state.dataUpdatedAt)
+          const started = performance.now()
+          const zone = await generated.getZone(
+            environmentId,
+            serverId,
+            zoneId,
+            refresh ? undefined : { 'Izena-Allow-Cached': 'true' },
+            { signal },
+          )
+          // A cache hit must not start a second ten-second freshness window.
+          const elapsed = Math.ceil(performance.now() - started)
+          return {
+            ...zone,
+            cache_ttl_ms: Math.max(0, (zone.cache_ttl_ms ?? 0) - elapsed),
+          }
+        },
+        staleTime: ({ state }) => state.data?.cache_ttl_ms ?? 0,
+      },
     },
-  })
+  )
 }
 
 export const zoneMetadataQueryOptions = (

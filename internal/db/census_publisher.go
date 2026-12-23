@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/uptrace/bun"
 )
 
 const PublisherLease = 15 * time.Second
@@ -56,15 +57,13 @@ func (p *Pool) MetricLabelsNeeded(ctx context.Context) (bool, error) {
 	return needed, queryError("check inventory metric labels", err)
 }
 
-// RequestMetricLabels makes the next walk due without invalidating the
-// existing counts. It cannot disturb a newer publication or an active write.
+// Mark the next walk due even during a write. The dispatch lease prevents
+// an early start, and a rejected write leaves the request in place.
 func (p *Pool) RequestMetricLabels(ctx context.Context, id uuid.UUID, jobID int64) error {
-	q, err := p.queries(ctx)
-	if err != nil {
-		return err
-	}
-	_, err = q.NewUpdate().Model((*serverWork)(nil)).Set("due_at = 0").
-		Where("server_id = ? AND kind = ? AND mutation_id IS NULL AND dirty_since = 0 AND due_at <> 0", id, InventoryWork).
-		Where("EXISTS (SELECT 1 FROM server_reports r WHERE r.server_id = ? AND r.job_id = ? AND r.generation = server_work.generation)", id, jobID).Exec(ctx)
-	return queryError("request inventory labels", err)
+	return p.withInventoryLock(ctx, id, func(ctx context.Context, q bun.Tx) error {
+		_, err := q.NewUpdate().Model((*serverWork)(nil)).Set("due_at = 0").
+			Where("server_id = ? AND kind = ? AND dirty_since = 0 AND due_at <> 0", id, InventoryWork).
+			Where("EXISTS (SELECT 1 FROM server_reports r WHERE r.server_id = ? AND r.job_id = ? AND r.generation = server_work.generation)", id, jobID).Exec(ctx)
+		return queryError("request inventory labels", err)
+	})
 }

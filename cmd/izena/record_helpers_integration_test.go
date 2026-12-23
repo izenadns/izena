@@ -8,8 +8,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/google/uuid"
@@ -21,7 +24,7 @@ import (
 
 const recordFixtureZoneID = "opaque/record-zone"
 
-func testIndividualRecordHTTP(t *testing.T, fixture *environmentHTTPFixture) {
+func testIndividualRecordHTTP(t *testing.T, fixture *environmentHTTPFixture, provider *individualRecordFixture) {
 	t.Helper()
 	viewer := authz.User(fixture.member.ID)
 	request := func(method, path, body string, expected int, version ...string) *httptest.ResponseRecorder {
@@ -41,7 +44,7 @@ func testIndividualRecordHTTP(t *testing.T, fixture *environmentHTTPFixture) {
 	zonePath := serverPath + "/zones/" + url.PathEscape(recordFixtureZoneID)
 	readZone := func() api.Zone {
 		t.Helper()
-		return decodeResponse[api.Zone](t, request(http.MethodGet, zonePath, "", http.StatusOK).Body.Bytes())
+		return decodeResponse[api.Zone](t, connectorResponse(t, fixture.cachedZone(fixture.adminPrincipal, zonePath), http.StatusOK))
 	}
 	discovery := decodeResponse[api.ServerCapabilities](t, request(http.MethodGet, serverPath+"/capabilities", "", http.StatusOK).Body.Bytes())
 	if discovery.RecordModel == nil || *discovery.RecordModel != api.ServerCapabilitiesRecordModelRecords {
@@ -97,6 +100,24 @@ func testIndividualRecordHTTP(t *testing.T, fixture *environmentHTTPFixture) {
 	if contents[first.Id] != "192.0.2.1" || contents[second.Id] != "192.0.2.3" {
 		t.Fatal("updating the second record changed its sibling or lost the update")
 	}
+	lists := provider.lists.Load()
+	if warm := readZone(); lists == 0 || provider.lists.Load() != lists || !reflect.DeepEqual(warm.Records, both.Records) {
+		t.Fatal("warm read lost record details or repeated the provider listing")
+	}
+	// Change the provider behind Izena. The rejected comparison alone must
+	// retire the warm listing before any successful dispatch can clear it.
+	provider.mu.Lock()
+	external := provider.records[first.Id]
+	external.Content = "192.0.2.5"
+	provider.records[first.Id] = external
+	provider.mu.Unlock()
+	request(http.MethodPut, firstPath, input("192.0.2.6"), http.StatusPreconditionFailed, *first.ResourceVersion)
+	fresh := readZone()
+	if provider.lists.Load() != lists+1 || fresh.Records == nil || !slices.ContainsFunc(*fresh.Records, func(record api.DNSRecord) bool {
+		return record.Id == first.Id && record.Content == external.Content
+	}) {
+		t.Fatal("stale edit did not expose the upstream change on the next read")
+	}
 	request(http.MethodPut, secondPath, input("192.0.2.4"), http.StatusPreconditionFailed, *second.ResourceVersion)
 	request(http.MethodDelete, secondPath, "", http.StatusPreconditionFailed, *second.ResourceVersion)
 	fixture.assertAuditEvent(request(http.MethodDelete, secondPath, "", http.StatusNoContent, *updated.ResourceVersion), audit.ActionRecordDelete)
@@ -121,6 +142,7 @@ func testIndividualRecordHTTP(t *testing.T, fixture *environmentHTTPFixture) {
 
 type individualRecordFixture struct {
 	connector.Client
+	lists   atomic.Int32
 	mu      sync.Mutex
 	records map[string]connector.IndividualRecord
 }
@@ -150,6 +172,7 @@ func (*individualRecordFixture) GetZone(context.Context, string) (connector.Zone
 }
 
 func (f *individualRecordFixture) ListRecords(context.Context, string) ([]connector.IndividualRecord, error) {
+	f.lists.Add(1)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var records []connector.IndividualRecord

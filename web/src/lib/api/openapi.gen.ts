@@ -212,7 +212,7 @@ export interface EnvironmentCensus {
      * @nullable
      */
   collected_at?: string | null;
-  /** A visible connection is waiting for its initial or invalidated inventory. */
+  /** A visible connection is waiting for inventory. Counts can still reflect the last observation at observed_at. */
   refresh_pending: boolean;
   servers: EnvironmentCensusServer[];
   zones: EnvironmentCensusZones;
@@ -1079,6 +1079,12 @@ export interface Zone {
   /** Opaque edit condition issued for stored DNS data. Preserve the value from when the editor opened. */
   zone_context?: string;
   /**
+     * Remaining browser reuse time in milliseconds for a zone detail response, measured from the start of the shared read.
+     * @minimum 0
+     * @maximum 10000
+     */
+  cache_ttl_ms?: number;
+  /**
      * Opaque DNS provider zone identifier.
      * @minLength 1
      * @maxLength 255
@@ -1745,6 +1751,12 @@ export type ListZonesParams = {
   cursor?: string;
 };
 
+export type GetZoneHeaders = {
+  /** Set to true to share a complete zone read started within the last ten seconds. Omit for a live refresh. Writes always check live state. */
+  'Izena-Allow-Cached'?: GetZoneIzenaAllowCached;
+};
+
+export type GetZoneIzenaAllowCached = 'true';
 export type ReplaceRRsetHeaders = {
   /**
    * Send the original resource_version to update or delete. For creation send create. followed by the original zone_context. Conditions apply only to the selected record or set.
@@ -7384,13 +7396,28 @@ export const getGetZoneUrl = (environmentId: string,
 
 export const getZone = async (environmentId: string,
     serverId: string,
-    zoneId: string, options?: Parameters<typeof apiFetch>[1]): Promise<Zone> => {
+    zoneId: string,
+    headers?: GetZoneHeaders, options?: Parameters<typeof apiFetch>[1]): Promise<Zone> => {
 
-  return apiFetch<Zone>(getGetZoneUrl(environmentId,serverId,zoneId),
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+return apiFetch<Zone>(getGetZoneUrl(environmentId,serverId,zoneId),
   {
     ...options,
-    method: 'GET'
-
+    method: 'GET',
+    headers: { ...headers, ...getHeaders(options?.headers) }
 
   }
 );}
@@ -7410,7 +7437,8 @@ export const getGetZoneQueryKey = (environmentId: string,
 
 export const getGetZoneQueryOptions = <TData = Awaited<ReturnType<typeof getZone>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>>(environmentId: string,
     serverId: string,
-    zoneId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getZone>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
+    zoneId: string,
+    headers?: GetZoneHeaders, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getZone>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
 ) => {
 
 const {query: queryOptions, request: requestOptions} = options ?? {};
@@ -7419,7 +7447,7 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-    const queryFn: QueryFunction<Awaited<ReturnType<typeof getZone>>> = ({ signal }) => getZone(environmentId,serverId,zoneId, { signal, ...requestOptions });
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getZone>>> = ({ signal }) => getZone(environmentId,serverId,zoneId,headers, { signal, ...requestOptions });
 
 
 
@@ -7435,7 +7463,8 @@ export type GetZoneQueryError = ErrorType<BadRequestResponse | UnauthorizedRespo
 export function useGetZone<TData = Awaited<ReturnType<typeof getZone>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>>(
  environmentId: string,
     serverId: string,
-    zoneId: string, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getZone>>, TError, TData>> & Pick<
+    zoneId: string,
+    headers: undefined |  GetZoneHeaders, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getZone>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
           Awaited<ReturnType<typeof getZone>>,
           TError,
@@ -7447,7 +7476,8 @@ export function useGetZone<TData = Awaited<ReturnType<typeof getZone>>, TError =
 export function useGetZone<TData = Awaited<ReturnType<typeof getZone>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>>(
  environmentId: string,
     serverId: string,
-    zoneId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getZone>>, TError, TData>> & Pick<
+    zoneId: string,
+    headers?: GetZoneHeaders, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getZone>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
           Awaited<ReturnType<typeof getZone>>,
           TError,
@@ -7459,17 +7489,19 @@ export function useGetZone<TData = Awaited<ReturnType<typeof getZone>>, TError =
 export function useGetZone<TData = Awaited<ReturnType<typeof getZone>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>>(
  environmentId: string,
     serverId: string,
-    zoneId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getZone>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
+    zoneId: string,
+    headers?: GetZoneHeaders, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getZone>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
 export function useGetZone<TData = Awaited<ReturnType<typeof getZone>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>>(
  environmentId: string,
     serverId: string,
-    zoneId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getZone>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
+    zoneId: string,
+    headers?: GetZoneHeaders, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getZone>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
 
-  const queryOptions = getGetZoneQueryOptions(environmentId,serverId,zoneId,options)
+  const queryOptions = getGetZoneQueryOptions(environmentId,serverId,zoneId,headers,options)
 
   const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
 

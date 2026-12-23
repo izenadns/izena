@@ -113,7 +113,7 @@ func (r *Reports) project(ctx context.Context, rows db.CensusRows, permitted map
 		}
 		item.ObservedAt = time.UnixMicro(row.ObservedAt).UTC()
 		item.RefreshFailed = row.Failures > 0
-		item.Pending = false
+		item.Pending = row.Pending
 		view.addInventory(item, entry.data, permitted)
 	}
 	if metrics != nil {
@@ -165,7 +165,7 @@ func (r *Reports) InvalidateUntrackedZones(ctx context.Context, env uuid.UUID, t
 		}
 		expected[target.ServerID][key] = true
 	}
-	rows, err := r.pool.ReadServerReports(ctx, env, ids)
+	rows, err := r.pool.ReadGrantReports(ctx, env, ids)
 	if err != nil {
 		return
 	}

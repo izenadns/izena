@@ -16,10 +16,10 @@ import (
 	"github.com/izenadns/izena/internal/dbtest"
 )
 
-func TestInterruptedMutationOnlyDelaysInventory(t *testing.T) {
+func TestZoneMutationInventoryAcrossAliases(t *testing.T) {
 	ctx := t.Context()
 	p := dbtest.Open(t, db.TestDatabaseURL(t), 4)
-	for _, next := range []string{"sweep", "edit"} {
+	for _, next := range []string{"rejected", "applied", "uncertain", "sweep", "edit"} {
 		t.Run(next, func(t *testing.T) {
 			first := registerForWork(t, p, "test-"+next, uuid.NewString())
 			alias := registerForWork(t, p, first.ProviderID, first.TargetKey)
@@ -39,15 +39,23 @@ func TestInterruptedMutationOnlyDelaysInventory(t *testing.T) {
 			if _, err := p.Exec(ctx, "UPDATE server_work SET due_at = ? WHERE server_id IN (?, ?)", time.Now().Add(time.Hour).UnixMicro(), first.ID, alias.ID); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := p.Exec(ctx, `INSERT INTO server_reports (server_id, generation, job_id, observed_at, completed_at, version, nonce, ciphertext)
-				SELECT server_id, generation, 1, 1, 1, 1, ?, ? FROM server_work WHERE kind = 'inventory' AND server_id IN (?, ?)`, []byte{1}, []byte{2}, first.ID, alias.ID); err != nil {
+			now, err := p.DatabaseTime(ctx)
+			if err != nil {
 				t.Fatal(err)
 			}
-			abandoned := startDNSAudit(t, p, first, "zone.update")
-			withDNSMutation(t, p, first, abandoned, db.InventoryDispatch, func(context.Context) error {
-				return nil // worker exits before recording a result
-			})
-			check(1, true)
+			if _, err := p.Exec(ctx, `INSERT INTO server_reports (server_id, generation, job_id, observed_at, completed_at, version, nonce, ciphertext)
+				SELECT server_id, generation, 1, ?, ?, 1, ?, ? FROM server_work WHERE kind = 'inventory' AND server_id IN (?, ?)`, now.UnixMicro(), now.UnixMicro(), []byte{1}, []byte{2}, first.ID, alias.ID); err != nil {
+				t.Fatal(err)
+			}
+			visible := func(wantJob int64) {
+				t.Helper()
+				for _, row := range []db.ServerRecord{first, alias} {
+					view, err := p.ReadCensus(ctx, row.EnvironmentID, nil, 0)
+					if err != nil || len(view.Servers) != 1 || view.Servers[0].JobID != wantJob || view.Servers[0].Pending {
+						t.Fatalf("expected inventory job %d for %s: %v", wantJob, row.ID, err)
+					}
+				}
+			}
 			sweep := func(want int) {
 				t.Helper()
 				var scheduled int
@@ -59,6 +67,33 @@ func TestInterruptedMutationOnlyDelaysInventory(t *testing.T) {
 					t.Fatalf("scheduled %d, want %d: %v", scheduled, want, err)
 				}
 			}
+			visible(1)
+			id := startDNSAudit(t, p, first, "zone.update")
+			outcome, finished := map[string]db.DispatchOutcome{
+				"rejected": db.DispatchRejected, "applied": db.DispatchApplied, "uncertain": db.DispatchUncertain,
+			}[next]
+			withDNSMutation(t, p, first, id, db.InventoryDispatch, func(locked context.Context) error {
+				visible(0)
+				reports, err := p.ReadGrantReports(ctx, first.EnvironmentID, []uuid.UUID{first.ID})
+				if err != nil || len(reports) != 1 || reports[0].JobID != 1 {
+					t.Fatal("grant check lost the temporarily hidden report")
+				}
+				if !finished {
+					return nil // worker exits before recording a result
+				}
+				return p.FinishDNSDispatch(locked, id, outcome, func(context.Context) error { return nil })
+			})
+			if finished {
+				if outcome == db.DispatchRejected {
+					visible(1)
+					sweep(0)
+				} else {
+					visible(0)
+				}
+				return
+			}
+			abandoned := id
+			check(1, true)
 			sweep(0)
 			switch next {
 			case "sweep":
@@ -85,6 +120,7 @@ func TestInterruptedMutationOnlyDelaysInventory(t *testing.T) {
 			}
 			sweep(2)
 			check(2, false)
+			visible(0)
 			sweep(0)
 			// A second worker may exit before publishing the replacement.
 			if _, err := p.Exec(ctx, "UPDATE server_work SET lease_until = 0 WHERE server_id IN (?, ?)", first.ID, alias.ID); err != nil {

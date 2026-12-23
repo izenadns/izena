@@ -4,8 +4,8 @@
 
 Izena is a self-hosted DNS administration layer. Operators and automation use
 one web UI and HTTP API to manage identities, environments, provider
-connections, access grants, and audit history. DNS data stays on the connected
-provider; Izena does not store a second copy of desired DNS state.
+connections, access grants, and audit history. The connected provider remains
+the source of truth for DNS data.
 
 The binary includes the browser client, Dex for sign-in, and OpenFGA for
 authorization. Bundled Wasm connectors adapt each DNS provider. The UI and API
@@ -62,8 +62,9 @@ On Kubernetes, prefer the Helm chart for values and secret wiring.
 Use the same database, release, public URL, encryption key and identity
 settings on every replica. Each replica needs access to all DNS providers.
 
-- Use direct or session-pooled connections. Allow one extra connection per
-  replica for the River listener and keep sessions open throughout DNS writes.
+- Use direct or session-pooled connections. Budget 26 connections per replica
+  by default (12 for Izena, 8 for OpenFGA, 5 for Dex and 1 River listener).
+  `IZENA_DATABASE_MAX_CONNS` changes the Izena pool only.
 - Keep a single writable primary during failover.
 - Disable automatic retries for DNS writes in clients and proxies.
 
@@ -78,6 +79,7 @@ Required:
   (`openssl rand -base64 32`)
 
 Back up the encryption key with the database and reuse it on restart.
+Database backups can contain encrypted zone records from the ten-second cache.
 `IZENA_HTTP_ADDR` defaults to `:8080`.
 
 ### Bootstrap
@@ -156,16 +158,16 @@ current resource state before repeating an operation.
 
 ### Provider request limits
 
-Each connector shares **3 requests per second per origin, with a burst of 12**
-across replicas by default. Allow enough capacity for a full inventory
-within 20 minutes while respecting the provider's quota.
+Each connector shares **100 requests per second per origin, with a burst of 20**
+across replicas by default. Set lower limits for quota-bound providers.
+When `burst` exceeds 1, ordinary reads leave one credit for writes.
 
 Set `IZENA_DNS_PROVIDER_LIMITS` identically on all replicas. Use `*` for
 defaults and lowercase origins without paths or default ports for overrides.
 Both `rate` and `burst` accept integers from 1 to 10,000.
 
 ```sh
-IZENA_DNS_PROVIDER_LIMITS='{"*":{"rate":3,"burst":12},"https://dns.example.org":{"rate":10,"burst":20}}'
+IZENA_DNS_PROVIDER_LIMITS='{"https://dns.example.org":{"rate":3,"burst":12}}'
 ```
 
 ### Observability

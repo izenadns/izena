@@ -1721,13 +1721,20 @@ paths:
     get:
       operationId: getZone
       tags: [zones]
+      parameters:
+        - in: header
+          name: Izena-Allow-Cached
+          description: >-
+            Set to true to share a complete zone read started within the last
+            ten seconds. Omit for a live refresh. Writes always check live state.
+          schema: { type: string, enum: ['true'] }
       security:
         - browserSession: []
         - serviceAccountBearer: []
       responses:
         '429': { $ref: '#/components/responses/ProviderRateLimited' }
         '200':
-          description: Current zone state and DNS records from the provider.
+          description: Zone state and DNS records from the provider.
           content:
             application/json:
               schema:
@@ -2615,7 +2622,7 @@ components:
       content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
     ServiceUnavailable:
       headers:
-        Retry-After: { description: Minimum delay in seconds when provider_busy., schema: { type: integer, minimum: 1 } }
+        Retry-After: { description: Minimum delay in seconds for provider_busy or zone_read_busy., schema: { type: integer, minimum: 1 } }
       description: A required dependency is unavailable. A dns_not_dispatched response confirms the DNS write stopped before submission.
       content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
   schemas:
@@ -2790,7 +2797,7 @@ components:
           description: Start of the oldest visible contributing inventory read, or null when there are no eligible observations.
         refresh_pending:
           type: boolean
-          description: A visible connection is waiting for its initial or invalidated inventory.
+          description: A visible connection is waiting for inventory. Counts can still reflect the last observation at observed_at.
         servers:
           type: array
           items:
@@ -3665,6 +3672,11 @@ components:
       required: [id, name, kind, rrsets]
       properties:
         zone_context: { type: string, description: Opaque edit condition issued for stored DNS data. Preserve the value from when the editor opened. }
+        cache_ttl_ms:
+          type: integer
+          minimum: 0
+          maximum: 10000
+          description: Remaining browser reuse time in milliseconds for a zone detail response, measured from the start of the shared read.
         id: { type: string, minLength: 1, maxLength: 255, description: Opaque DNS provider zone identifier. }
         name: { type: string, minLength: 1, maxLength: 255 }
         kind: { type: string, minLength: 1, maxLength: 100 }

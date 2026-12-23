@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -20,12 +21,16 @@ import (
 	"github.com/izenadns/izena/internal/audit"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/census"
+	"github.com/izenadns/izena/internal/db"
+	"github.com/izenadns/izena/internal/server"
 )
 
 type stubCensusTestProvider struct {
 	mu             sync.Mutex
 	probeFail      bool
 	writes         atomic.Int32
+	reads          atomic.Int64
+	onZone         func(context.Context, *connector.Zone)
 	readback       bool
 	onList         func(context.Context) error
 	onCapabilities func(context.Context) error
@@ -93,10 +98,11 @@ func (c *stubCensusTestClient) ListZonesPage(ctx context.Context, _ connector.Pa
 	}, nil
 }
 
-func (*stubCensusTestClient) GetZone(_ context.Context, id string) (connector.Zone, error) {
-	return connector.Zone{
+func (c *stubCensusTestClient) GetZone(ctx context.Context, id string) (connector.Zone, error) {
+	zone := connector.Zone{
 		ID:           id,
 		Name:         id,
+		Serial:       new(c.provider.reads.Add(1)),
 		Kind:         "Native",
 		Capabilities: &connector.ZoneCapabilities{RecordModel: connector.RecordModelRRsets},
 		RRsets: []connector.RRset{
@@ -106,7 +112,52 @@ func (*stubCensusTestClient) GetZone(_ context.Context, id string) (connector.Zo
 		PublishedRRsets: []connector.PublishedRRset{
 			{Name: id, Type: "DNSKEY", Records: []string{"257 3 13 key-material"}},
 		},
-	}, nil
+	}
+	if c.provider.onZone != nil {
+		c.provider.onZone(ctx, &zone)
+	}
+	return zone, ctx.Err()
+}
+
+func (*stubCensusTestClient) CheckZoneExists(_ context.Context, id string) error {
+	if id == "example.test." || id == "new.test." {
+		return nil
+	}
+	return connector.ErrNotFound
+}
+
+func TestGrantOutsidePendingInventory(t *testing.T) {
+	provider := &stubCensusTestProvider{}
+	f := newEnvironmentHTTPFixture(t, provider)
+	row, _ := dispatchTarget(t, f, provider)
+	if err := f.pool.ReserveServerWork(f.ctx, db.InventoryWork, row.ProviderID, func(context.Context, uuid.UUID, int64) (int64, error) {
+		return 17, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	attempt, claimed, err := f.pool.ClaimServerWork(f.ctx, row.ID, db.InventoryWork, 17)
+	if err != nil || !claimed {
+		t.Fatalf("claim inventory: %v", err)
+	}
+	inventory := server.ServerInventory{RecordModel: "rrsets", Zones: []server.InventoryZone{{ID: "example.test.", Name: "example.test."}}}
+	if err := f.reports.Publish(f.ctx, attempt, row.ConfigurationUpdatedAt, inventory); err != nil {
+		t.Fatal(err)
+	}
+	// A record edit has invalidated the generation. The next walk is still pending.
+	if _, err := f.auditDB.ExecContext(f.ctx, "UPDATE server_work SET generation = generation + 1 WHERE server_id = $1 AND kind = 'inventory'", row.ID); err != nil {
+		t.Fatal(err)
+	}
+	base := "/api/v1/environments/" + row.EnvironmentID.String()
+	body := fmt.Sprintf(`{"principal_kind":"user","principal_id":%q,"role":"viewer","scope":"selected_zones","zone_targets":[{"server_id":%q,"zone_id":"new.test."}]}`, f.member.ID, row.ID)
+	connectorResponse(t, f.do(http.MethodPost, base+"/grants", body), http.StatusCreated)
+	if rows, err := f.pool.ReadGrantReports(f.ctx, row.EnvironmentID, []uuid.UUID{row.ID}); err != nil || len(rows) != 0 {
+		t.Fatal("grant did not retire the incomplete observation")
+	}
+	res := f.doAs(authz.User(f.member.ID), http.MethodGet, base+"/census", "")
+	view := decodeResponse[api.EnvironmentCensus](t, connectorResponse(t, res, http.StatusOK))
+	if !view.RefreshPending || len(view.Servers) != 1 || view.Servers[0].ZoneCount != nil || view.Servers[0].RecordCount != nil || view.Zones.Complete || view.Records.Complete {
+		t.Fatal("a newly granted zone absent from the pending inventory was reported as measured")
+	}
 }
 
 func TestHTTPMutationsInvalidateCensusAfterAuditAndCommit(t *testing.T) {

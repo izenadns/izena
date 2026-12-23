@@ -233,6 +233,12 @@ func summarizeScopedEnvironment(view Snapshot, environmentID uuid.UUID, scope *c
 
 	incomplete := make(map[uuid.UUID]bool)
 	zonesPerServer := make(map[uuid.UUID]int64, len(view.Servers))
+	selected := make(map[uuid.UUID]int64)
+	if scope != nil {
+		for target := range scope.zones {
+			selected[target.ServerID]++
+		}
+	}
 	var dnssec DNSSECSummary
 	providerCounts := make(map[string]int64)
 	kindCounts := make(map[string]int64)
@@ -280,7 +286,14 @@ func summarizeScopedEnvironment(view Snapshot, environmentID uuid.UUID, scope *c
 				continue
 			}
 			if !whole && item.ZonesRead {
-				item.Incomplete = incomplete[item.ID]
+				// A pending observation may predate a grant or token scope.
+				// Only report totals if it covers the selected zones.
+				item.ZonesRead = !item.Pending || zonesPerServer[item.ID] == selected[item.ID]
+				item.Incomplete = !item.ZonesRead || incomplete[item.ID]
+				if !item.ZonesRead && zonesPerServer[item.ID] == 0 {
+					item.ObservedAt = time.Time{}
+					item.RefreshFailed = false
+				}
 			}
 		}
 		recordModel := item.RecordModel

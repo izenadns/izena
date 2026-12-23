@@ -274,7 +274,7 @@ func TestGetZoneMapsCurrentRRsets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewService() error = %v", err)
 	}
-	zone, err := service.GetZone(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.")
+	zone, err := service.GetZone(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", false)
 	if err != nil {
 		t.Fatalf("GetZone() error = %v", err)
 	}
@@ -508,7 +508,7 @@ func TestZoneReadsFailClosedWhenRoleProjectionIsUnavailable(t *testing.T) {
 	if zones, err := service.ListZones(t.Context(), actor, environmentID, serverID, connector.PageInput{}); !errors.Is(err, ErrZoneDependency) || zones.Items != nil {
 		t.Fatalf("ListZones() = %+v, %v; want dependency failure without data", zones, err)
 	}
-	if zone, err := service.GetZone(t.Context(), actor, environmentID, serverID, "selected.example."); !errors.Is(err, ErrZoneDependency) || zone.ID != "" {
+	if zone, err := service.GetZone(t.Context(), actor, environmentID, serverID, "selected.example.", false); !errors.Is(err, ErrZoneDependency) || zone.ID != "" {
 		t.Fatalf("GetZone() = %+v, %v; want dependency failure without data", zone, err)
 	}
 }
@@ -939,10 +939,10 @@ func (f fakeServerReader) ListZones(context.Context, authz.Principal, uuid.UUID,
 }
 
 func (f fakeServerReader) GetZoneMetadata(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (server.Zone, error) {
-	return f.GetZone(ctx, actor, environmentID, serverID, zoneID)
+	return f.GetZone(ctx, actor, environmentID, serverID, zoneID, false)
 }
 
-func (f fakeServerReader) GetZone(ctx context.Context, _ authz.Principal, _, _ uuid.UUID, zoneID string) (server.Zone, error) {
+func (f fakeServerReader) GetZone(ctx context.Context, _ authz.Principal, _, _ uuid.UUID, zoneID string, _ bool) (server.Zone, error) {
 	if f.roleCalls != nil {
 		*f.roleCalls++
 	}
@@ -1001,6 +1001,7 @@ func recordVersion(t *testing.T, id string) string {
 func (fakeServerReader) WithZoneWrite(ctx context.Context, _ authz.Principal, _, _ uuid.UUID, _ string, _ authz.Relation, run func(context.Context, server.WriteTarget) error) error {
 	return run(locking.WithMutationLock(ctx), server.WriteTarget{Binding: testZoneContext})
 }
+func (fakeServerReader) InvalidateZoneReads(context.Context, uuid.UUID, string) {}
 
 func (f fakeZoneReader) GetDNSSEC(context.Context, string) (connector.DNSSEC, error) {
 	return connector.DNSSEC{}, f.err
@@ -1017,22 +1018,21 @@ func (*fakeZoneMutator) AxfrZone(context.Context, string) error                 
 type dnsCensusRecorder struct {
 	sendErr       error
 	metadataCalls int
+	maintenance   bool
 	dnsCalls      []uuid.UUID
 	lastServer    uuid.UUID
 }
 
-func (r *dnsCensusRecorder) BeginDNSDispatch(_ context.Context, _, serverID uuid.UUID, kind db.DispatchKind) error {
+func (r *dnsCensusRecorder) BeginDNSDispatch(_ context.Context, _, serverID uuid.UUID, kind db.DispatchKind, _ string) error {
 	r.lastServer = serverID
-	if kind == db.MaintenanceDispatch {
-		r.metadataCalls++
-	}
+	r.maintenance = kind == db.MaintenanceDispatch
 	return nil
 }
 
 func (r *dnsCensusRecorder) SendDNSDeletion(context.Context, uuid.UUID) error { return r.sendErr }
 
 func (r *dnsCensusRecorder) FinishDNSDispatch(ctx context.Context, _ uuid.UUID, outcome db.DispatchOutcome, finalize func(context.Context) error) error {
-	if outcome == db.DispatchRejected {
+	if r.maintenance || outcome == db.DispatchRejected {
 		r.metadataCalls++
 	} else {
 		r.dnsCalls = append(r.dnsCalls, r.lastServer)

@@ -65,10 +65,14 @@ type ServerAttempt struct {
 	Failures   int
 }
 
-// Inventory and browser revisions share the same deadline. A client
-// reading during an interrupted write must refresh again when it expires.
-const pendingTargetWrite = `EXISTS (SELECT 1 FROM dns_dispatch_targets d
-	WHERE d.provider_id = s.provider_id AND d.target_key = s.target_key AND d.deadline > ?)`
+const activeTarget = `SELECT 1 FROM dns_dispatch_targets d
+	WHERE d.provider_id = s.provider_id AND d.target_key = s.target_key AND d.deadline > ?`
+
+// Notify and rectify suppress zone reuse, but leave census and browser
+// inventory revisions alone.
+const pendingTargetWrite = "EXISTS (" + activeTarget + `
+	AND NOT EXISTS (SELECT 1 FROM audit_events a
+		WHERE a.id = d.id AND a.action IN ('zone.notify', 'zone.rectify')))`
 
 func (p *Pool) ReserveServerWork(ctx context.Context, kind WorkKind, provider string, enqueue func(context.Context, uuid.UUID, int64) (int64, error)) error {
 	return p.InTransaction(ctx, func(ctx context.Context) error {
@@ -218,7 +222,7 @@ func (p *Pool) CompleteServerWork(ctx context.Context, a ServerAttempt, delay ti
 			finish.Set(`due_at = CASE WHEN due_at = 0 THEN ? + ? ELSE due_at + ((? - due_at) / ? + 1) * ? END`, end, period, end, period, period)
 		default:
 			finish.Set("due_at = ? + ?, periodic_at = ? + ?", end, delay.Microseconds(), end, delay.Microseconds()).
-				Set("dirty_since = 0, failures = 0, retry_at = 0")
+				Set("dirty_since = 0, failures = 0, retry_at = 0, report_hidden_by = NULL")
 		}
 		res, err := finish.Exec(ctx)
 		if err != nil {

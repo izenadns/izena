@@ -88,7 +88,11 @@ import {
   type ZoneEntry,
 } from '../hooks/use-environment-zone-workspace'
 import { useZoneRRsets } from '../hooks/use-zone-rrsets'
-import { invalidateZones, zoneReadUnavailable } from '../queries'
+import {
+  invalidateZones,
+  zoneQueryOptions,
+  zoneReadUnavailable,
+} from '../queries'
 import {
   isLegacyRRType,
   isManagedRRType,
@@ -1037,7 +1041,17 @@ function DnsWorkbenchContent({
               zoneQuery.isSuccess &&
               capabilities?.delete_zone === true
             }
-            onRetryDNSSEC={() => void zoneQuery.refetch()}
+            onRetryDNSSEC={() =>
+              void queryClient.invalidateQueries({
+                queryKey: zoneQueryOptions(
+                  environmentId,
+                  server.id,
+                  zone.id,
+                  detailServer,
+                ).queryKey,
+                exact: true,
+              })
+            }
             dnssecMutation={dnssecMutation}
             onToggleDNSSEC={(enabled) =>
               operations.confirm({ ...target, kind: 'dnssec', enabled })

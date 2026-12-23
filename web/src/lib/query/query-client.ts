@@ -5,7 +5,9 @@ import { queryKeys } from './query-keys'
 export function retryQuery(failures: number, error: unknown) {
   if (
     isApiError(error) &&
-    (error.code === 'provider_busy' || error.code === 'provider_rate_limited')
+    (error.code === 'provider_busy' ||
+      error.code === 'provider_rate_limited' ||
+      error.code === 'zone_read_busy')
   )
     return false
   return failures < 1 && !isReadDenied(error)

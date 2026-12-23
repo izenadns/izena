@@ -282,9 +282,29 @@ func TestServerWorkReportVisibility(t *testing.T) {
 	if changed, err := pool.SupersededReports(ctx, row.EnvironmentID, before.Servers); err != nil || len(changed) != 0 {
 		t.Fatal("current report incorrectly rejected")
 	}
-	if err := pool.RequestMetricLabels(ctx, row.ID, 17); err != nil {
-		t.Fatal(err)
+	// A publisher can first encounter an unlabeled observation while an
+	// edit is in flight. Its request must survive rejection of that edit.
+	reservations := 0
+	sweep := func(want int) {
+		t.Helper()
+		err := pool.ReserveServerWork(ctx, db.InventoryWork, row.ProviderID, func(context.Context, uuid.UUID, int64) (int64, error) {
+			reservations++
+			return 18, nil
+		})
+		if err != nil || reservations != want {
+			t.Fatalf("label refresh reservations = %d, want %d: %v", reservations, want, err)
+		}
 	}
+	rejected := startDNSAudit(t, pool, row, "rrset.replace")
+	withScopedDNSMutation(t, pool, row, rejected, db.InventoryDispatch, "edited", func(locked context.Context) error {
+		if err := pool.RequestMetricLabels(ctx, row.ID, 17); err != nil {
+			return err
+		}
+		sweep(0)
+		return pool.FinishDNSDispatch(locked, rejected, db.DispatchRejected, func(context.Context) error { return nil })
+	})
+	sweep(1)
+	sweep(1)
 	check(nil, 1, 17)
 	tx, err := pool.Begin(ctx)
 	if err != nil {
@@ -298,10 +318,27 @@ func TestServerWorkReportVisibility(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(nil, 1, 17)
+	event := startDNSAudit(t, pool, row, "rrset.replace")
+	withScopedDNSMutation(t, pool, row, event, db.InventoryDispatch, "edited", func(locked context.Context) error {
+		return pool.FinishDNSDispatch(locked, event, db.DispatchApplied, func(context.Context) error { return nil })
+	})
+	if changed, err := pool.SupersededReports(ctx, row.EnvironmentID, before.Servers); err != nil || !changed[row.ID] {
+		t.Fatal("a mutation did not supersede a current report")
+	}
+	pending, err := pool.ReadCensus(ctx, row.EnvironmentID, nil, 0)
+	if err != nil || len(pending.Servers) != 1 || !pending.Servers[0].Pending || pending.Servers[0].JobID != report.JobID {
+		t.Fatal("lost the last observation while awaiting inventory")
+	}
+	if changed, err := pool.SupersededReports(ctx, row.EnvironmentID, pending.Servers); err != nil || len(changed) != 0 {
+		t.Fatal("pending observation rejected")
+	}
+	if live, err := pool.ReadServerReports(ctx, row.EnvironmentID, []uuid.UUID{row.ID}); err != nil || len(live) != 0 {
+		t.Fatal("pending observation used for a live zone lookup")
+	}
 	if err := pool.RefreshMissingZone(ctx, row.ID, report.JobID); err != nil {
 		t.Fatal(err)
 	}
-	if changed, err := pool.SupersededReports(ctx, row.EnvironmentID, before.Servers); err != nil || !changed[row.ID] {
+	if changed, err := pool.SupersededReports(ctx, row.EnvironmentID, pending.Servers); err != nil || !changed[row.ID] {
 		t.Fatal("accepted a report invalidated during a read")
 	}
 	check(nil, 1, 0)

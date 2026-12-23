@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,7 +16,8 @@ import (
 	fgaStorage "github.com/openfga/openfga/pkg/storage"
 )
 
-func TestAtomicBudgetSupportsMaximumAdministrativeReplacements(t *testing.T) {
+func integrationAdapter(t *testing.T) *RelationshipAdapter {
+	t.Helper()
 	databaseURL := os.Getenv("IZENA_TEST_DATABASE_URL")
 	pool := integrationPool(t, databaseURL)
 	runtime, err := NewRuntime(pool, databaseURL, 20*time.Second, activeTestPrincipals{})
@@ -38,6 +40,47 @@ func TestAtomicBudgetSupportsMaximumAdministrativeReplacements(t *testing.T) {
 		t.Fatal(err)
 	}
 	adapter.activity = activeTestPrincipals{}
+	return adapter
+}
+
+func TestConcurrentZoneRolesThroughGroup(t *testing.T) {
+	a := integrationAdapter(t)
+	user, group := User(uuid.New()), Group(uuid.New())
+	env := uuid.New()
+	zone := Zone(env, ZoneTarget{ServerID: uuid.New(), ZoneID: "example.org."})
+	if err := a.ReplaceGroupMembers(t.Context(), group.ID, activeGroupMembers(user)); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.ChangeEnvironmentGrant(t.Context(), group, "", RelationViewer, env, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// A synchronized wave of readers must make progress even when there
+	// are more membership lookups than SQL connections.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 32 {
+		wg.Go(func() {
+			<-start
+			if role, err := a.ResourceRole(ctx, user, zone); err != nil || role != RelationViewer {
+				t.Errorf("concurrent role %q, error %v", role, err)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	if err := a.ReplaceGroupMembers(ctx, group.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	if role, err := a.ResourceRole(ctx, user, zone); err != nil || role != "" {
+		t.Fatalf("after group removal: role %q, error %v", role, err)
+	}
+}
+
+func TestAtomicBudgetSupportsMaximumAdministrativeReplacements(t *testing.T) {
+	adapter := integrationAdapter(t)
 	assertInterruptedZoneGrantCleanup(t, adapter)
 	assertMaximumGroupReplacement(t, adapter)
 	assertFullSelectedZoneReplacement(t, adapter)

@@ -120,16 +120,25 @@ describe('census-summary helpers', () => {
 
   it('formats metrics freshness in plain language and formats short UTC dates', () => {
     const now = Date.parse('2026-12-07T19:05:00Z')
-    expect(formatMetricsFreshness(null, now)).toMatchObject({
+    expect(formatMetricsFreshness(null, now, true)).toMatchObject({
       statusLabel: 'Collecting metrics…',
       tone: 'muted',
     })
-    const fresh = formatMetricsFreshness('2026-12-07T19:04:00Z', now)
+    const fresh = formatMetricsFreshness('2026-12-07T19:04:00Z', now, false)
     expect(fresh.statusLabel).toMatch(/^Metrics gathered /)
     expect(fresh.statusLabel).not.toMatch(/census/i)
     expect(fresh.tone).toBe('success')
 
-    expect(formatMetricsFreshness('2026-12-07T18:30:00Z', now)).toMatchObject({
+    expect(
+      formatMetricsFreshness('2026-12-07T19:04:00Z', now, true),
+    ).toMatchObject({
+      statusLabel: `${fresh.statusLabel} · Refresh pending`,
+      fullTimestamp: fresh.fullTimestamp,
+      tone: 'muted',
+    })
+    expect(
+      formatMetricsFreshness('2026-12-07T18:30:00Z', now, false),
+    ).toMatchObject({
       tone: 'warning',
     })
     expect(formatShortUTCDate('2026-12-07')).toBe('Dec 7')

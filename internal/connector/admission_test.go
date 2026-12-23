@@ -17,6 +17,7 @@ import (
 )
 
 type testBudget struct {
+	start    time.Time
 	delay    time.Duration
 	refill   time.Duration
 	latency  time.Duration
@@ -25,9 +26,14 @@ type testBudget struct {
 	key      string
 }
 
-func (b *testBudget) ProviderDelay(_ context.Context, key string, _ time.Duration, _ int) (time.Duration, bool, error) {
+func (b *testBudget) ProviderDelay(_ context.Context, key string, interval time.Duration, burst int) (time.Duration, bool, error) {
 	if b.key != "" && key != b.key {
 		return 0, false, nil
+	}
+	if !b.start.IsZero() && b.attempts >= burst {
+		// In the burst test all initial credits are spent at the same instant.
+		available := b.start.Add(time.Duration(b.attempts-burst+1) * interval)
+		return max(0, time.Until(available)), false, nil
 	}
 	if b.refill > 0 {
 		delay := b.refill
@@ -37,8 +43,8 @@ func (b *testBudget) ProviderDelay(_ context.Context, key string, _ time.Duratio
 	return b.delay, b.delay > 0, nil
 }
 func (b *testBudget) AdmitProvider(ctx context.Context, key string, interval time.Duration, burst int) (time.Duration, bool, error) {
-	if b.refill > 0 {
-		return b.ProviderDelay(ctx, key, interval, burst)
+	if wait, blocked, err := b.ProviderDelay(ctx, key, interval, burst); wait > 0 {
+		return wait, blocked, err
 	}
 	time.Sleep(b.latency)
 	b.attempts++
@@ -49,6 +55,53 @@ func (b *testBudget) BlockProvider(_ context.Context, key string, delay time.Dur
 	b.key = key
 	b.delay = delay
 	return delay, nil
+}
+
+func TestMutationSharesRefillsWithReaders(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		budget := &testBudget{start: time.Now()}
+		c := httpConnection{interval: time.Second / 3, burst: 12, options: HTTPOptions{Admission: budget}}
+		reader := context.WithValue(t.Context(), callKey{}, &invocation{request: abi.Request{Operation: abi.GetRRset}})
+		for range c.burst - 1 {
+			if err := c.waitForCredit(reader, true); err != nil {
+				t.Fatal(err)
+			}
+		}
+		short, cancel := context.WithTimeout(reader, 100*time.Millisecond)
+		defer cancel()
+		locked := locking.WithMutationLock(t.Context())
+		write := context.WithValue(locked, callKey{}, &invocation{request: abi.Request{Operation: abi.ReplaceRRset}})
+		for _, spend := range []bool{false, true} {
+			var deferred *providerlimit.Deferred
+			if err := c.waitForCredit(short, spend); !errors.As(err, &deferred) {
+				t.Fatalf("probe competed for the last credit (spend=%t): %v", spend, err)
+			}
+			if err := c.waitForCredit(write, spend); err != nil || time.Since(budget.start) != 0 {
+				t.Fatalf("write lost its credit (spend=%t): %v", spend, err)
+			}
+		}
+
+		// The write emptied the bucket. A reader takes one of the two
+		// replenished credits between readback preflight and dispatch.
+		read := context.WithValue(locked, callKey{}, &invocation{request: abi.Request{Operation: abi.GetRRset}})
+		if err := c.waitForCredit(read, false); err != nil || time.Since(budget.start) != 2*c.interval {
+			t.Fatalf("readback did not share a refill: %v, %v", time.Since(budget.start), err)
+		}
+		if err := c.waitForCredit(reader, true); err != nil {
+			t.Fatal(err)
+		}
+		urgent, stop := context.WithTimeout(read, 100*time.Millisecond)
+		defer stop()
+		if err := c.waitForCredit(urgent, false); err != nil {
+			t.Fatalf("readback yielded past its deadline: %v", err)
+		}
+		if err := c.waitForCredit(read, true); err != nil {
+			t.Fatalf("readback failed to spend its credit: %v", err)
+		}
+		if budget.attempts != c.burst+2 || time.Since(budget.start) != 2*c.interval {
+			t.Fatalf("spent %d credits in %v", budget.attempts, time.Since(budget.start))
+		}
+	})
 }
 
 func TestMutationAdmissionCountsPreflightAndLateDebit(t *testing.T) {

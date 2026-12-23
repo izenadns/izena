@@ -71,6 +71,7 @@ func startReplica(t *testing.T, ctx context.Context, origin string) (*httputil.R
 
 func replicaEndpoint(t *testing.T, entered, wait chan struct{}) string {
 	var enabled atomic.Bool
+	var reads atomic.Int64
 	probe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var result any
 		switch r.URL.Path {
@@ -83,7 +84,8 @@ func replicaEndpoint(t *testing.T, entered, wait chan struct{}) string {
 				{ID: "zone-17", Name: "example.test.", Kind: "hosted", DNSSEC: new(enabled.Load())},
 			}}
 		case "/get_zone":
-			result = connector.Zone{ID: "zone-17", Name: "example.test.", Kind: "hosted"}
+			result = connector.Zone{ID: "zone-17", Name: "example.test.", Kind: "hosted",
+				Serial: new(reads.Add(1)), Capabilities: &connector.ZoneCapabilities{RecordModel: connector.RecordModelRRsets}}
 		case "/set_dnssec/zone-17":
 			var requested *bool
 			if r.Method != http.MethodPut || json.NewDecoder(r.Body).Decode(&requested) != nil || requested == nil {
@@ -234,6 +236,23 @@ func TestPostgreSQLReplicas(t *testing.T) {
 		})
 	}
 	renewals.Wait()
+	// Each provider read increments the serial. Switch origins without
+	// restarting the browser session or giving either process a local fixture.
+	detail := path + "/zones/zone-17"
+	live := decodeResponse[api.Zone](t, browser.request(http.MethodGet, detail, nil, "", http.StatusOK))
+	backend.Store(first)
+	req := browser.newRequest(http.MethodGet, detail, "", "", nil)
+	req.Header.Set("Izena-Allow-Cached", "true")
+	res, err := browser.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var shared api.Zone
+	if err := json.NewDecoder(res.Body).Decode(&shared); err != nil || live.Serial == nil || shared.Serial == nil || *shared.Serial != *live.Serial {
+		t.Fatalf("zone read was not shared across replicas (HTTP %d): %v", res.StatusCode, err)
+	}
+	backend.Store(second)
 	other := register("independent", secondWrite, firstWrite)
 	otherPath := base + "/servers/" + other.Id.String()
 	const dnssec = "/zones/zone-17/dnssec"

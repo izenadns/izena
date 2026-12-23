@@ -30,14 +30,17 @@ func (c *httpConnection) waitForCredit(ctx context.Context, spend bool) error {
 		check = c.options.Admission.AdmitProvider
 	}
 	budget := 3 * time.Second
-	if locking.MutationLockHeld(ctx) {
+	locked := locking.MutationLockHeld(ctx)
+	call, _ := ctx.Value(callKey{}).(*invocation)
+	writing := call != nil && canMutate(call.request.Operation) && !call.wrote
+	if locked {
 		// Include one scheduling and SQL allowance so the deadline doesn't
 		// expire at the exact instant the last credit becomes available.
 		const refillSlack = 100 * time.Millisecond
 		budget = max(time.Second, c.interval+refillSlack)
 		// Share one allowance across preflight and all checks up to the
 		// write. Allow ordinary refill even on a one-request/second origin.
-		if call, ok := ctx.Value(callKey{}).(*invocation); ok && canMutate(call.request.Operation) && !call.wrote {
+		if writing {
 			budget = max(budget, (maxHTTPCalls-1)*c.interval+refillSlack) - call.waited
 			start := time.Now()
 			defer func() { call.waited += time.Since(start) }()
@@ -46,8 +49,15 @@ func (c *httpConnection) waitForCredit(ctx context.Context, spend bool) error {
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
+	// Leave one burst credit for a mutation without increasing the shared
+	// limit. Between writes, a locked read can wait for two credits once,
+	// giving another reader a turn before we take a Wasm slot.
+	burst := c.burst
+	if !locked || (!spend && call != nil && !writing && time.Until(deadline) > 2*c.interval) {
+		burst = max(1, burst-1)
+	}
 	for {
-		wait, blocked, err := check(ctx, c.bucket, c.interval, c.burst)
+		wait, blocked, err := check(ctx, c.bucket, c.interval, burst)
 		if err != nil || ctx.Err() != nil || time.Until(deadline) <= 0 {
 			return &providerlimit.Deferred{RetryAfter: time.Second}
 		}
@@ -61,6 +71,9 @@ func (c *httpConnection) waitForCredit(ctx context.Context, spend bool) error {
 		case <-ctx.Done():
 			return &providerlimit.Deferred{RetryAfter: wait}
 		case <-time.After(wait):
+			if locked {
+				burst = c.burst
+			}
 		}
 	}
 }

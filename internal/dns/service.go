@@ -22,6 +22,7 @@ import (
 )
 
 var (
+	ErrZoneReadBusy          = db.ErrZoneReadBusy
 	ErrZoneInput             = errors.New("invalid zone input")
 	ErrServerNotFound        = errors.New("upstream DNS server not found")
 	ErrZoneNotFound          = errors.New("upstream DNS zone not found")
@@ -51,13 +52,14 @@ type Comment = connector.Comment
 
 type serverClientProvider interface {
 	WithZoneWrite(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string, authz.Relation, func(context.Context, server.WriteTarget) error) error
+	InvalidateZoneReads(context.Context, uuid.UUID, string)
 	PrepareZoneLifecycle(context.Context, authz.Principal, uuid.UUID, uuid.UUID, bool) (server.ZoneLifecycle, error)
 	GetDNSSEC(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (connector.DNSSEC, error)
 	GetZoneSettings(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (connector.ZoneSettings, error)
 	ClientForZoneMutation(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (connector.ZoneMutator, error)
 	ClientForZoneAdministration(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (connector.ZoneMutator, error)
 	ListZones(context.Context, authz.Principal, uuid.UUID, uuid.UUID, connector.PageInput) (server.ZonePage, error)
-	GetZone(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (server.Zone, error)
+	GetZone(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string, bool) (server.Zone, error)
 	GetZoneMetadata(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (server.Zone, error)
 }
 
@@ -68,7 +70,7 @@ type ZoneGrantCleaner interface {
 // DispatchStore commits a guard before a possible send and resolves it with
 // the original audit event. It never stores the provider command.
 type DispatchStore interface {
-	BeginDNSDispatch(context.Context, uuid.UUID, uuid.UUID, db.DispatchKind) error
+	BeginDNSDispatch(context.Context, uuid.UUID, uuid.UUID, db.DispatchKind, string) error
 	SendDNSDeletion(context.Context, uuid.UUID) error
 	FinishDNSDispatch(context.Context, uuid.UUID, db.DispatchOutcome, func(context.Context) error) error
 }
@@ -126,7 +128,7 @@ func (s *execution) finalizer(err error) func(context.Context) error {
 	finalize := func(ctx context.Context) error {
 		return s.audit.Finalize(ctx, s.handle, status, code, completion)
 	}
-	if !s.pausedInventory {
+	if !s.dispatched {
 		return finalize
 	}
 	outcome := db.DispatchApplied
@@ -222,11 +224,11 @@ func (s *Service) ListZones(ctx context.Context, actor authz.Principal, environm
 	return zones, nil
 }
 
-func (s *Service) GetZone(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (EditableZone, error) {
+func (s *Service) GetZone(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string, allowCached bool) (EditableZone, error) {
 	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidZoneID(zoneID) {
 		return EditableZone{}, ErrZoneInput
 	}
-	zone, err := s.servers.GetZone(ctx, actor, environmentID, serverID, zoneID)
+	zone, err := s.servers.GetZone(ctx, actor, environmentID, serverID, zoneID, allowCached)
 	if err != nil {
 		return EditableZone{}, mapZoneReadError(err)
 	}

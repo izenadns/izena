@@ -32,6 +32,31 @@ afterEach(() => {
 })
 
 describe('zone query options', () => {
+  it('uses the remaining freshness once and requests live data after invalidation', async () => {
+    const client = new QueryClient()
+    const requests: (string | null)[] = []
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_, init) => {
+      requests.push(new Headers(init?.headers).get('Izena-Allow-Cached'))
+      return Response.json({ id: 'one', cache_ttl_ms: 1000 })
+    })
+    const options = zoneQueryOptions('env', 'server', 'one')
+    await client.fetchQuery(options)
+    await client.fetchQuery(options)
+    expect(requests).toEqual(['true'])
+    client.setQueryData(
+      options.queryKey,
+      client.getQueryData(options.queryKey),
+      {
+        updatedAt: Date.now() - 1500,
+      },
+    )
+    await client.fetchQuery(options)
+    await invalidateZones(client, 'env', 'server', 'one')
+    await client.fetchQuery(options)
+    expect(requests).toEqual(['true', 'true', null])
+    client.clear()
+  })
+
   it('can pause reads for a server with a failed probe', () => {
     expect(
       zonesQueryOptions('environment', 'server', { enabled: false }).enabled,

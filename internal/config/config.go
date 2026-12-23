@@ -310,7 +310,7 @@ func loadDatabase(get lookupEnv, engine connection.Engine) (DatabaseConfig, erro
 	if engine == connection.SQLite {
 		return settings, nil
 	}
-	maxConns, err := integer(get, EnvDatabaseMaxConns, 20, 2, 1000)
+	maxConns, err := integer(get, EnvDatabaseMaxConns, 12, 2, 1000)
 	if err != nil {
 		return DatabaseConfig{}, err
 	}

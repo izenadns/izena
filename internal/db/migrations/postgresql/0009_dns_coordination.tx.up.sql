@@ -50,6 +50,7 @@ create table if not exists dns_dispatch_targets (
     id uuid primary key not null,
     provider_id text not null,
     target_key text not null,
+    zone_key text not null,
     deadline bigint not null
 );
 

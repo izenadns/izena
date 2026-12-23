@@ -66,12 +66,14 @@ func (h apiHandler) CreateZone(ctx context.Context, request api.CreateZoneReques
 
 func (h apiHandler) GetZone(ctx context.Context, request api.GetZoneRequestObject) (api.GetZoneResponseObject, error) {
 	principal, _ := requestPrincipal(ctx)
-	value, err := h.zones.GetZone(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId)
+	allowCached := request.Params.IzenaAllowCached != nil && *request.Params.IzenaAllowCached == api.True
+	value, err := h.zones.GetZone(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, allowCached)
 	if err != nil {
 		return nil, getZoneError(err)
 	}
 	response := zoneResponse(value.Zone)
 	response.ZoneContext = &value.ZoneContext
+	response.CacheTtlMs = new(int(value.CacheTTL.Milliseconds()))
 	for i, v := range value.RRsetVersions {
 		response.Rrsets[i].ResourceVersion = &v
 	}
@@ -194,6 +196,10 @@ func listZonesError(err error) error {
 
 func getZoneError(err error) error {
 	switch {
+	case errors.Is(err, dns.ErrZoneReadBusy):
+		problem := problemError(503, "zone_read_busy", "The zone is being refreshed or updated. Try again later.")
+		problem.RetryAfter = 1
+		return problem
 	case errors.Is(err, dns.ErrZoneInput):
 		return problemError(400, "invalid_zone", "The zone request is invalid")
 	case errors.Is(err, authz.ErrForbidden):

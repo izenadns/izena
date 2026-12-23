@@ -44,6 +44,7 @@ type identityHTTPFixture struct {
 	httpServer     *http.Server
 	do             func(string, string, string, ...string) *httptest.ResponseRecorder
 	doAs           func(authz.Principal, string, string, string, ...string) *httptest.ResponseRecorder
+	cachedZone     func(authz.Principal, string) *httptest.ResponseRecorder
 }
 
 func newIdentityHTTPFixture(t *testing.T) *identityHTTPFixture {
@@ -134,9 +135,12 @@ func newIdentityHTTPFixture(t *testing.T) *identityHTTPFixture {
 			Sessions: sessions, Audits: auditService, Groups: groupService, Authorizer: requestAuthorizer,
 		},
 	}
-	fixture.doAs = func(principal authz.Principal, method, path, body string, version ...string) *httptest.ResponseRecorder {
+	send := func(principal authz.Principal, method, path, body string, allowCached bool, version ...string) *httptest.ResponseRecorder {
 		t.Helper()
 		request := httptest.NewRequestWithContext(ctx, method, identityHTTPOrigin+path, strings.NewReader(body))
+		if allowCached {
+			request.Header.Set("Izena-Allow-Cached", "true")
+		}
 		if len(version) != 0 {
 			request.Header.Set("Izena-Expected-Version", version[0])
 		}
@@ -161,6 +165,12 @@ func newIdentityHTTPFixture(t *testing.T) *identityHTTPFixture {
 		recorder := httptest.NewRecorder()
 		fixture.httpServer.Handler.ServeHTTP(recorder, request)
 		return recorder
+	}
+	fixture.cachedZone = func(actor authz.Principal, path string) *httptest.ResponseRecorder {
+		return send(actor, http.MethodGet, path, "", true)
+	}
+	fixture.doAs = func(principal authz.Principal, method, path, body string, version ...string) *httptest.ResponseRecorder {
+		return send(principal, method, path, body, false, version...)
 	}
 	fixture.do = func(method, path, body string, version ...string) *httptest.ResponseRecorder {
 		return fixture.doAs(adminPrincipal, method, path, body, version...)

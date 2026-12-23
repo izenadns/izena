@@ -38,6 +38,7 @@ type Pool struct {
 	sqliteLock       chan struct{}
 	sqliteCallbacks  sync.WaitGroup
 	dnsWriters       chan struct{}
+	cacheWriter      chan struct{}
 	activityWriter   chan struct{}
 }
 
@@ -77,8 +78,11 @@ func NewPool(databaseURL string, cfg config.DatabaseConfig) (*Pool, error) {
 		settings.MaxConnLifetime = cfg.ConnMaxLifetime
 		settings.MaxConnIdleTime = cfg.ConnMaxIdleTime
 		p.engine, p.config = connection.PostgreSQL, settings
-
+		// Bound cache contention before checkout. Keep most sessions
+		// available for authorization and writes.
+		p.cacheWriter = make(chan struct{}, min(4, max(1, cfg.MaxConns/3)))
 		p.activityWriter = make(chan struct{}, 1)
+
 		p.dnsWriters = make(chan struct{}, max(1, cfg.MaxConns-1))
 	} else {
 		p.sqliteLock = make(chan struct{}, 1)

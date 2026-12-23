@@ -1303,7 +1303,11 @@ test('DNS discards cached signing metadata after readback fails and recovers wit
     page.getByRole('button', { name: 'Disable DNSSEC' }),
   ).toHaveCount(0)
   metadataUnavailable = false
+  const retry = page.waitForRequest(
+    (request) => new URL(request.url()).pathname === zonePath,
+  )
   await page.getByRole('button', { name: 'Try again', exact: true }).click()
+  expect((await retry).headers()['izena-allow-cached']).toBeUndefined()
   await expect(page.getByText(publishedKey)).toBeVisible()
   await expect(
     page.getByText('RRsets', { exact: true }).locator('..'),
@@ -2345,13 +2349,14 @@ test('refresh reads zone details and audit with the complete server and zone ide
   page,
 }) => {
   let signed = false
-  let detailReads = 0
+  const detailReads: (string | undefined)[] = []
   const auditIdentities: { server: string | null; zone: string | null }[] = []
   await page.route(`**${zonePath}`, (route) => {
-    detailReads++
+    detailReads.push(route.request().headers()['izena-allow-cached'])
     return route.fulfill({
       json: {
         ...zone,
+        cache_ttl_ms: 10_000,
         dnssec: signed,
         dnssec_details: signed ? signedDetails : zone.dnssec_details,
       },
@@ -2375,7 +2380,7 @@ test('refresh reads zone details and audit with the complete server and zone ide
     exact: true,
   })
   await expect(refresh).toBeEnabled()
-  const readsBeforeRefresh = detailReads
+  expect(detailReads).toEqual(['true'])
   const matchingAudits = () =>
     auditIdentities.filter(
       (identity) => identity.server === serverId && identity.zone === zoneId,
@@ -2386,7 +2391,7 @@ test('refresh reads zone details and audit with the complete server and zone ide
   await expect(
     page.getByRole('button', { name: 'Disable DNSSEC', exact: true }),
   ).toBeVisible()
-  await expect.poll(() => detailReads).toBe(readsBeforeRefresh + 1)
+  expect(detailReads).toEqual(['true', undefined])
   await expect.poll(matchingAudits).toBeGreaterThan(auditsBeforeRefresh)
 })
 

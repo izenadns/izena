@@ -3,11 +3,14 @@ package server
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/db"
+	"github.com/izenadns/izena/internal/requestcontext"
 )
 
 // Admit requests before taking a database lock.
@@ -36,6 +39,8 @@ func (s *Service) acquire(ctx context.Context, slots chan struct{}) (func(), err
 }
 
 type read struct {
+	AllowCached             bool
+	CacheRevision           string
 	Kind, Provider, ZoneID  string
 	Actor                   authz.Principal
 	EnvironmentID, ServerID uuid.UUID
@@ -82,6 +87,20 @@ func (s *Service) readAccess(ctx context.Context, r *read) (db.ServerRecord, rea
 	if err != nil {
 		return row, scope, err
 	}
+	if r.Kind == "zone" {
+		var build [32]byte
+		if p, ok := s.registry.provider(row.ProviderID).(interface{ CacheRevision() [32]byte }); ok {
+			build = p.CacheRevision()
+		}
+		binding, err := s.revision("zone-read-v1", env, id, row.ProviderID, row.ConfigurationUpdatedAt.UnixMicro(), build)
+		if err != nil {
+			return row, scope, err
+		}
+		if r.Provider != "" && r.CacheRevision != binding {
+			return row, scope, ErrServerChanged
+		}
+		r.CacheRevision = binding
+	}
 	if r.Provider == "" {
 		r.Provider, r.Configuration, r.Scope = row.ProviderID, row.ConfigurationUpdatedAt.UnixMicro(), revision
 	} else if r.Provider != row.ProviderID || r.Configuration != row.ConfigurationUpdatedAt.UnixMicro() || r.Scope != revision {
@@ -113,7 +132,7 @@ func browse[T any](ctx context.Context, s *Service, r read) (T, error) {
 		}
 		s.observations.AddZoneCounts(ctx, r.EnvironmentID, r.ServerID, page.Items)
 	}
-	_, _, check := s.recheckRead(ctx, &r)
+	row, scope, check := s.recheckRead(ctx, &r)
 	if check != nil {
 		return zero, check
 	}
@@ -124,10 +143,26 @@ func browse[T any](ctx context.Context, s *Service, r read) (T, error) {
 	if !ok {
 		return zero, connector.ErrMalformed
 	}
+	if zone, ok := any(&result).(*Zone); ok && r.Kind == "zone" {
+		// A shared read carries no caller permissions or edit conditions.
+		zone.Role = scope.role
+		zone.ZoneContext, err = s.ZoneContext(row, r.ZoneID)
+		if err == nil && zone.ReadID != uuid.Nil {
+			zone.CacheTTL, err = s.store.FinishZoneRead(ctx, zone.ReadID, !r.AllowCached)
+		}
+		if err != nil {
+			return zero, err
+		}
+	}
 	return result, nil
 }
 
 func (s *Service) liveRead(ctx context.Context, r read) (any, error) {
+	if r.Kind == "zone" {
+		var zone Zone
+		err := s.readZone(ctx, r, &zone)
+		return zone, err
+	}
 	release, err := s.acquire(ctx, s.slots[r.Provider].reads)
 	if err != nil {
 		return nil, err
@@ -144,16 +179,6 @@ func (s *Service) liveRead(ctx context.Context, r read) (any, error) {
 	switch r.Kind {
 	case "zones":
 		return scope.listZones(ctx, client, row.ID, r.Page)
-	case "zone":
-		zone, err := loadZone(ctx, client, scope.role, r.ZoneID)
-		if err != nil {
-			return nil, err
-		}
-		if zone.ID != r.ZoneID {
-			return nil, connector.ErrMalformed
-		}
-		zone.ZoneContext, err = s.ZoneContext(row, r.ZoneID)
-		return zone, err
 	case "metadata":
 		metadata, err := client.GetZoneMetadata(ctx, r.ZoneID)
 		if err == nil && metadata.ID != r.ZoneID {
@@ -188,4 +213,12 @@ func (s *Service) testConnection(ctx context.Context, row db.ServerRecord) (Test
 		return TestResult{}, result.Deferred
 	}
 	return result, nil
+}
+
+func (s *Service) InvalidateZoneReads(ctx context.Context, serverID uuid.UUID, key string) {
+	cleanup, cancel := requestcontext.Cleanup(ctx, time.Second)
+	defer cancel()
+	if err := s.store.InvalidateZoneReads(cleanup, serverID, key); err != nil {
+		slog.ErrorContext(ctx, "zone cache invalidation failed", "server_id", serverID)
+	}
 }

@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena-connector-interface/connector"
+	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/audit"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/config"
@@ -193,7 +194,101 @@ func TestMutationChecksLiveOriginAndDeliversOnce(t *testing.T) {
 func TestIndividualRecords(t *testing.T) {
 	provider := &individualRecordFixture{records: make(map[string]connector.IndividualRecord)}
 	f := newEnvironmentHTTPFixture(t, provider)
-	testIndividualRecordHTTP(t, f)
+	testIndividualRecordHTTP(t, f, provider)
+}
+
+func TestConcurrentZoneRefresh(t *testing.T) {
+	entered, resume := make(chan struct{}), make(chan struct{})
+	provider := &stubCensusTestProvider{onZone: func(ctx context.Context, z *connector.Zone) {
+		if *z.Serial == 1 {
+			close(entered)
+			select {
+			case <-resume:
+			case <-ctx.Done():
+			}
+		}
+	}}
+	f := newEnvironmentHTTPFixture(t, provider)
+	_, base := dispatchTarget(t, f, provider)
+	path := base + "/zones/example.test."
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- f.do(http.MethodGet, path, "") }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		close(resume)
+		t.Fatal("first refresh never reached the provider")
+	}
+	second := f.do(http.MethodGet, path, "")
+	close(resume)
+	first := <-done
+	if first.Code != http.StatusOK || second.Code != http.StatusServiceUnavailable || second.Header().Get("Retry-After") == "" || !strings.Contains(second.Body.String(), "zone_read_busy") || provider.reads.Load() != 1 {
+		t.Fatalf("refreshes returned %d and %d with %d provider reads", first.Code, second.Code, provider.reads.Load())
+	}
+	connectorResponse(t, f.do(http.MethodGet, path, ""), http.StatusOK)
+}
+
+func TestZoneUnshareableBurst(t *testing.T) {
+	provider := &stubCensusTestProvider{onZone: func(ctx context.Context, z *connector.Zone) {
+		z.RecordInventoryIncomplete = true
+		select {
+		case <-time.After(100 * time.Millisecond):
+		case <-ctx.Done():
+		}
+	}}
+	f := newEnvironmentHTTPFixture(t, provider)
+	_, base := dispatchTarget(t, f, provider)
+	const readers = 12
+	results := make(chan *httptest.ResponseRecorder, readers)
+	for range readers {
+		go func() { results <- f.cachedZone(f.adminPrincipal, base+"/zones/example.test.") }()
+	}
+	var delivered int64
+	for range readers {
+		res := <-results
+		switch res.Code {
+		case http.StatusOK:
+			delivered++
+		case http.StatusServiceUnavailable:
+			if res.Header().Get("Retry-After") == "" || !strings.Contains(res.Body.String(), "zone_read_busy") {
+				t.Error("missing retry guidance")
+			}
+		default:
+			t.Errorf("unexpected response %d", res.Code)
+		}
+	}
+	if delivered == 0 || delivered == readers || delivered != provider.reads.Load() {
+		t.Fatalf("delivered %d partial responses from %d provider reads", delivered, provider.reads.Load())
+	}
+}
+
+func TestZoneExpiresDuringSessionCheck(t *testing.T) {
+	provider := &stubCensusTestProvider{}
+	f := newEnvironmentHTTPFixture(t, provider)
+	server, base := dispatchTarget(t, f, provider)
+	path := base + "/zones/example.test."
+	expire := func(ctx context.Context) error {
+		if provider.reads.Load() == 0 {
+			return nil // Initial access check, before the first provider read.
+		}
+		f.dnsAccess.before = nil
+		res, err := f.auditDB.ExecContext(ctx, "UPDATE zone_cache SET expires_at = 0 WHERE server_id = $1 AND ciphertext IS NOT NULL", server.ID)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n != 1 {
+			t.Errorf("expected a warm zone read: %d, %v", n, err)
+		}
+		return nil
+	}
+	// Expire the original fill at delivery, then a hit on its replacement.
+	for _, want := range []int64{2, 3} {
+		f.dnsAccess.before = expire
+		fresh := decodeResponse[api.Zone](t, connectorResponse(t, f.cachedZone(f.adminPrincipal, path), http.StatusOK))
+		if f.dnsAccess.before != nil || fresh.Serial == nil || *fresh.Serial != want {
+			t.Fatalf("expected replacement serial %d after expiry during session revalidation", want)
+		}
+	}
 }
 
 func TestMutationReloadsTheActiveBearer(t *testing.T) {

@@ -15,7 +15,13 @@ var ErrInvalidServer = errors.New("invalid DNS connection")
 // exposes encrypted credential columns only to the server service.
 type Store interface {
 	DNSWriteCapacity() int
+	FindZoneRead(context.Context, uuid.UUID, string, string) (db.ZoneRead, error)
+	ClaimZoneRead(context.Context, db.ZoneRead) (db.ZoneRead, error)
+	PublishZoneRead(context.Context, db.ZoneRead) (bool, error)
+	InvalidateZoneReads(context.Context, uuid.UUID, string) error
+	ReleaseZoneRead(context.Context, uuid.UUID) (bool, error)
 	LockDNS(context.Context, uuid.UUID, bool, func(context.Context) error) error
+	FinishZoneRead(context.Context, uuid.UUID, bool) (time.Duration, error)
 	PendingZoneDeletions(context.Context, []uuid.UUID) ([]db.PendingZone, error)
 	InventoryRevisions(context.Context, []uuid.UUID) (map[uuid.UUID]db.InventoryRevision, error)
 	LoadStates(context.Context, ...string) (map[string][]byte, error)

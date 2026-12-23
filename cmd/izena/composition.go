@@ -153,7 +153,7 @@ func newDependencies(cfg *config.Config, ctx context.Context, telemetry *observa
 				return app.Services{}, fmt.Errorf("clear disconnected directory memberships: %w", err)
 			}
 			reports := census.NewReports(pool, database.workKey, cfg.Telemetry.Metrics.Enabled || cfg.Telemetry.Prometheus.Enabled)
-			serverService, err := server.NewService(pool, requestAuthorizer, relationships, mutationLocker, masterKey, dnsProviders, reports)
+			serverService, err := server.NewService(pool, requestAuthorizer, relationships, mutationLocker, masterKey, database.workKey, dnsProviders, reports)
 			if err != nil {
 				return app.Services{}, err
 			}

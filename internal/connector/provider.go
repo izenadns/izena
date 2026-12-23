@@ -3,6 +3,7 @@ package connector
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 // Provider presents one embedded reactor through the shared connector interface.
 type Provider struct {
 	wasm     []byte
+	revision [32]byte
 	pool     *transportPool
 	manifest abi.Manifest
 	runtime  *reactor
@@ -25,7 +27,7 @@ func NewProvider(wasm []byte, options HTTPOptions) *Provider {
 	if options.ActionTimeout <= 0 {
 		options.ActionTimeout = 30 * time.Second
 	}
-	return &Provider{wasm: wasm, pool: newTransportPool(options, transportPoolCapacity, maxConcurrentRequests)}
+	return &Provider{wasm: wasm, revision: sha256.Sum256(wasm), pool: newTransportPool(options, transportPoolCapacity, maxConcurrentRequests)}
 }
 
 func (p *Provider) Start(ctx context.Context) error {
@@ -52,6 +54,8 @@ func (p *Provider) Close(ctx context.Context) error {
 	}
 	return err
 }
+
+func (p *Provider) CacheRevision() [32]byte { return p.revision }
 
 func (p *Provider) Describe() connector.Description { return p.manifest.Description }
 

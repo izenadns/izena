@@ -62,7 +62,7 @@ func newEnvironmentHTTPFixture(t *testing.T, providers ...connector.Provider) *e
 	}
 	reports := census.NewReports(pool, masterKey, true)
 	dnsAccess := &fixtureAccess{browserMutationLocker: mutationLocker}
-	serverService, err := server.NewService(pool, requestAuthorizer, authorization, dnsAccess, masterKey, registry, reports)
+	serverService, err := server.NewService(pool, requestAuthorizer, authorization, dnsAccess, masterKey, masterKey, registry, reports)
 	if err != nil {
 		t.Fatalf("server.NewService() error = %v", err)
 	}

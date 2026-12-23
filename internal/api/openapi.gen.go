@@ -827,6 +827,21 @@ func (e ListGrantableIdentitiesParamsPrincipalKind) Valid() bool {
 	}
 }
 
+// Defines values for GetZoneParamsIzenaAllowCached.
+const (
+	True GetZoneParamsIzenaAllowCached = "true"
+)
+
+// Valid indicates whether the value is a known member of the GetZoneParamsIzenaAllowCached enum.
+func (e GetZoneParamsIzenaAllowCached) Valid() bool {
+	switch e {
+	case True:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ListUsersParamsStatus.
 const (
 	ListUsersParamsStatusActive   ListUsersParamsStatus = "active"
@@ -1082,7 +1097,7 @@ type EnvironmentCensus struct {
 	CollectedAt *time.Time               `json:"collected_at,omitempty"`
 	Records     EnvironmentCensusRecords `json:"records"`
 
-	// RefreshPending A visible connection is waiting for its initial or invalidated inventory.
+	// RefreshPending A visible connection is waiting for inventory. Counts can still reflect the last observation at observed_at.
 	RefreshPending bool                      `json:"refresh_pending"`
 	Servers        []EnvironmentCensusServer `json:"servers"`
 	Zones          EnvironmentCensusZones    `json:"zones"`
@@ -1749,6 +1764,9 @@ type UserProfilePatch struct {
 
 // Zone defines model for Zone.
 type Zone struct {
+	// CacheTtlMs Remaining browser reuse time in milliseconds for a zone detail response, measured from the start of the shared read.
+	CacheTtlMs *int `json:"cache_ttl_ms,omitempty"`
+
 	// Capabilities Connector capabilities included when reading an individual zone.
 	Capabilities *ZoneCapabilities `json:"capabilities,omitempty"`
 
@@ -2207,6 +2225,15 @@ type ListZonesParams struct {
 	Cursor *string `form:"cursor,omitempty" json:"cursor,omitempty"`
 }
 
+// GetZoneParams defines parameters for GetZone.
+type GetZoneParams struct {
+	// IzenaAllowCached Set to true to share a complete zone read started within the last ten seconds. Omit for a live refresh. Writes always check live state.
+	IzenaAllowCached *GetZoneParamsIzenaAllowCached `json:"Izena-Allow-Cached,omitempty"`
+}
+
+// GetZoneParamsIzenaAllowCached defines parameters for GetZone.
+type GetZoneParamsIzenaAllowCached string
+
 // CreateRecordParams defines parameters for CreateRecord.
 type CreateRecordParams struct {
 	// IzenaExpectedVersion Send the original resource_version to update or delete. For creation send create. followed by the original zone_context. Conditions apply only to the selected record or set.
@@ -2441,7 +2468,7 @@ type ServerInterface interface {
 	DeleteZone(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId)
 
 	// (GET /environments/{environment_id}/servers/{server_id}/zones/{zone_id})
-	GetZone(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId)
+	GetZone(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId, params GetZoneParams)
 
 	// (PATCH /environments/{environment_id}/servers/{server_id}/zones/{zone_id})
 	UpdateZone(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId)
@@ -2753,7 +2780,7 @@ func (_ Unimplemented) DeleteZone(w http.ResponseWriter, r *http.Request, enviro
 }
 
 // (GET /environments/{environment_id}/servers/{server_id}/zones/{zone_id})
-func (_ Unimplemented) GetZone(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId) {
+func (_ Unimplemented) GetZone(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId, params GetZoneParams) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -4830,8 +4857,32 @@ func (siw *ServerInterfaceWrapper) GetZone(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	// Parameter object where we will unmarshal all parameters from the context
+	var params GetZoneParams
+
+	headers := r.Header
+
+	// ------------- Optional header parameter "Izena-Allow-Cached" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("Izena-Allow-Cached")]; found {
+		var IzenaAllowCached GetZoneParamsIzenaAllowCached
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "Izena-Allow-Cached", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "Izena-Allow-Cached", valueList[0], &IzenaAllowCached, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "Izena-Allow-Cached", Err: err})
+			return
+		}
+
+		params.IzenaAllowCached = &IzenaAllowCached
+
+	}
+
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		siw.Handler.GetZone(w, r, environmentId, serverId, zoneId)
+		siw.Handler.GetZone(w, r, environmentId, serverId, zoneId, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -10299,6 +10350,7 @@ type GetZoneRequestObject struct {
 	EnvironmentId EnvironmentId `json:"environment_id"`
 	ServerId      ServerId      `json:"server_id"`
 	ZoneId        ZoneId        `json:"zone_id"`
+	Params        GetZoneParams
 }
 
 type GetZoneResponseObject interface {
@@ -18776,12 +18828,13 @@ func (sh *strictHandler) DeleteZone(w http.ResponseWriter, r *http.Request, envi
 }
 
 // GetZone operation middleware
-func (sh *strictHandler) GetZone(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId) {
+func (sh *strictHandler) GetZone(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, zoneId ZoneId, params GetZoneParams) {
 	var request GetZoneRequestObject
 
 	request.EnvironmentId = environmentId
 	request.ServerId = serverId
 	request.ZoneId = zoneId
+	request.Params = params
 
 	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
 		return sh.ssi.GetZone(ctx, request.(GetZoneRequestObject))

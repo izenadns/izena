@@ -35,14 +35,14 @@ import { useEnvironmentOverviewData } from '../hooks/use-environment-overview-da
 
 function MetricsFreshnessBadge({
   collectedAt,
-  unavailable,
+  pending,
 }: {
   collectedAt: string | null | undefined
-  unavailable: boolean
+  pending: boolean
 }) {
   const now = useNow()
-  const freshness = formatMetricsFreshness(collectedAt, now)
-  if (unavailable) {
+  const freshness = formatMetricsFreshness(collectedAt, now, pending)
+  if (!pending && !collectedAt) {
     return (
       <span className="text-text-muted text-[12px]">Inventory unavailable</span>
     )
@@ -156,7 +156,7 @@ function OverviewContent({
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
             <Badge>{environment.role ?? 'Scoped access'}</Badge>
             <MetricsFreshnessBadge
-              unavailable={!census.refresh_pending && !census.collected_at}
+              pending={census.refresh_pending}
               collectedAt={census.collected_at}
             />
           </div>

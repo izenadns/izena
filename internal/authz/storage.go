@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io/fs"
 
+	openfgav1 "github.com/openfga/api/proto/openfga/v1"
 	"github.com/openfga/openfga/assets"
 	openfgaserver "github.com/openfga/openfga/pkg/server"
 	"github.com/openfga/openfga/pkg/storage"
@@ -34,7 +35,7 @@ func applyMigrations(ctx context.Context, database *sql.DB, dialect goose.Dialec
 
 func newStorage(datastore storage.OpenFGADatastore) (*RelationshipAdapter, error) {
 	backend, err := openfgaserver.NewServerWithOpts(
-		openfgaserver.WithDatastore(datastore),
+		openfgaserver.WithDatastore(membershipStore{datastore}),
 		openfgaserver.WithContextPropagationToDatastore(true),
 		// Complete discovery is bounded by the caller's context.
 		openfgaserver.WithListObjectsMaxResults(0),
@@ -46,4 +47,31 @@ func newStorage(datastore storage.OpenFGADatastore) (*RelationshipAdapter, error
 		return nil, ErrUnavailable
 	}
 	return &RelationshipAdapter{server: backend, datastore: datastore}, nil
+}
+
+// OpenFGA merges the ordered local and directory membership streams. A
+// streaming SQL cursor can hold the last connection while the merge waits
+// for the head of the other stream. Consume each user's memberships before
+// returning it to the merge. Nothing is retained between checks.
+type membershipStore struct {
+	storage.OpenFGADatastore
+}
+
+func (s membershipStore) ReadStartingWithUser(ctx context.Context, store string, filter storage.ReadStartingWithUserFilter, opts storage.ReadStartingWithUserOptions) (storage.TupleIterator, error) {
+	it, err := s.OpenFGADatastore.ReadStartingWithUser(ctx, store, filter, opts)
+	if err != nil || filter.ObjectType != string(PrincipalGroup) || !opts.WithResultsSortedAscending {
+		return it, err
+	}
+	defer it.Stop()
+	var members []*openfgav1.Tuple
+	for {
+		member, err := it.Next(ctx)
+		if errors.Is(err, storage.ErrIteratorDone) {
+			return storage.NewStaticTupleIterator(members), nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		members = append(members, member)
+	}
 }

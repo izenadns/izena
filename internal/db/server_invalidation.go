@@ -21,8 +21,15 @@ func resetServerWork(ctx context.Context, queries bun.IDB, id uuid.UUID, invento
 	} else {
 		update.Set("mutation_id = NULL")
 	}
-	_, err := update.Exec(ctx)
-	return queryError("reschedule DNS work", err)
+	if _, err := queries.NewDelete().Model((*ZoneRead)(nil)).Where("server_id = ?", id).Exec(ctx); err != nil {
+		return queryError("clear old connection reads", err)
+	}
+	if _, err := update.Exec(ctx); err != nil {
+		return queryError("reschedule DNS work", err)
+	}
+	// A different connection must never inherit the old observation.
+	_, err := queries.NewDelete().Model((*ServerReport)(nil)).Where("server_id = ?", id).Exec(ctx)
+	return queryError("clear old inventory", err)
 }
 
 func (p *Pool) invalidateInventory(ctx context.Context, update *bun.UpdateQuery) error {
@@ -43,13 +50,29 @@ func (p *Pool) invalidateInventory(ctx context.Context, update *bun.UpdateQuery)
 	return queryError("invalidate provider inventory", err)
 }
 
+// Wait for any publisher before checking the report ID. On PostgreSQL a
+// subquery in a blocked UPDATE still sees the pre-publication snapshot.
+func (p *Pool) withInventoryLock(ctx context.Context, id uuid.UUID, run func(context.Context, bun.Tx) error) error {
+	return p.InTransaction(ctx, func(ctx context.Context) error {
+		q := p.transaction(ctx).sql
+		if p.engine == enginePostgres {
+			if err := p.execBound(ctx, "SELECT 1 FROM server_work WHERE server_id = $1 AND kind = $2 FOR UPDATE", id, InventoryWork); err != nil {
+				return queryError("lock inventory work", err)
+			}
+		}
+		return run(ctx, q)
+	})
+}
+
 // RefreshMissingZone only supersedes the exact report used for the grant hint.
 func (p *Pool) RefreshMissingZone(ctx context.Context, id uuid.UUID, jobID int64) error {
-	q, err := p.queries(ctx)
-	if err != nil {
-		return err
-	}
-	ids := q.NewSelect().TableExpr("server_reports r").Column("r.server_id").
-		Where("r.server_id = ? AND r.job_id = ?", id, jobID)
-	return p.invalidateInventory(ctx, q.NewUpdate().Model((*serverWork)(nil)).Where("mutation_id IS NULL AND server_id IN (?)", ids))
+	return p.withInventoryLock(ctx, id, func(ctx context.Context, q bun.Tx) error {
+		ids := q.NewSelect().TableExpr("server_reports r").Column("r.server_id").
+			Where("r.server_id = ? AND r.job_id = ?", id, jobID)
+		if err := p.invalidateInventory(ctx, q.NewUpdate().Model((*serverWork)(nil)).Where("mutation_id IS NULL AND server_id IN (?)", ids)); err != nil {
+			return err
+		}
+		// A report known to omit a newly granted zone cannot describe its scope.
+		return p.DiscardReport(ctx, id, jobID)
+	})
 }

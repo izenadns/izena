@@ -52,16 +52,23 @@ func (s *Service) PrepareZoneLifecycle(ctx context.Context, actor authz.Principa
 }
 
 // GetZone binds the upstream read to the same path and role that authorized it.
-func (s *Service) GetZone(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (Zone, error) {
-	return browse[Zone](ctx, s, read{Kind: "zone", Actor: actor, EnvironmentID: environmentID, ServerID: serverID, ZoneID: zoneID})
+func (s *Service) GetZone(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string, allowCached bool) (Zone, error) {
+	read := read{Kind: "zone", AllowCached: allowCached, Actor: actor, EnvironmentID: environmentID, ServerID: serverID, ZoneID: zoneID}
+	zone, err := browse[Zone](ctx, s, read)
+	// A hit can expire or be superseded during the final access check.
+	// Join the replacement once, under the original request deadline.
+	if allowCached && errors.Is(err, ErrServerChanged) && ctx.Err() == nil {
+		return browse[Zone](ctx, s, read)
+	}
+	return zone, err
 }
 
-func loadZone(ctx context.Context, client connector.ZoneReader, role authz.Relation, zoneID string) (Zone, error) {
+func loadZone(ctx context.Context, client connector.ZoneReader, zoneID string) (Zone, error) {
 	zone, err := client.GetZone(ctx, zoneID)
 	if err != nil {
 		return Zone{}, err
 	}
-	result := Zone{Zone: zone, Role: role}
+	result := Zone{Zone: zone}
 	if zone.Capabilities == nil {
 		return Zone{}, connector.ErrMalformed
 	}
@@ -178,6 +185,7 @@ func (s *Service) connect(record db.ServerRecord, credentials map[string]string)
 type WriteTarget struct {
 	Record  db.ServerRecord
 	Binding string
+	ZoneKey string
 }
 
 // Admission is short. Wait for local capacity with no connection checked out,
@@ -217,6 +225,10 @@ func (s *Service) WithZoneWrite(ctx context.Context, actor authz.Principal, env,
 			if zoneID != "" {
 				var err error
 				target.Binding, err = s.ZoneContext(record, zoneID)
+				if err != nil {
+					return err
+				}
+				target.ZoneKey, err = s.zoneKey(zoneID)
 				if err != nil {
 					return err
 				}

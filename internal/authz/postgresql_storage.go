@@ -34,6 +34,8 @@ func openPostgresStorage(ctx context.Context, schemaURL string, startupTimeout t
 	}
 
 	datastore, err := postgres.New(schemaURL, sqlcommon.NewConfig(
+		// The default pgx pool grows with host CPU count on every replica.
+		sqlcommon.WithMaxOpenConns(8),
 		sqlcommon.WithMaxTuplesPerWrite(maxEmbeddedRequestItems),
 		sqlcommon.WithPingTimeout(min(5*time.Second, startupTimeout)),
 		sqlcommon.WithPingRetryMaxElapsedTime(startupTimeout),

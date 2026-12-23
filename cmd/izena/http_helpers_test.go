@@ -185,7 +185,7 @@ func (p actionHandlerServerProvider) ClientForZoneAdministration(context.Context
 	return nil, p.err
 }
 
-func (p actionHandlerServerProvider) GetZone(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (server.Zone, error) {
+func (p actionHandlerServerProvider) GetZone(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string, bool) (server.Zone, error) {
 	return server.Zone{}, p.err
 }
 

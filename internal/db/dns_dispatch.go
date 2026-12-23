@@ -59,7 +59,7 @@ func (p *Pool) watchDNSLock(parent context.Context, conn *sql.Conn) (context.Con
 }
 
 // Pause affected reads across aliases before sending the provider request.
-func (p *Pool) BeginDNSDispatch(ctx context.Context, eventID, serverID uuid.UUID, kind DispatchKind) error {
+func (p *Pool) BeginDNSDispatch(ctx context.Context, eventID, serverID uuid.UUID, kind DispatchKind, zoneKey string) error {
 	scope := p.lockScope(ctx)
 	if scope == nil || !locking.MutationLockHeld(ctx) || p.transaction(ctx) != nil ||
 		scope.shared && (scope.server != serverID || kind == DeleteDispatch) {
@@ -69,8 +69,7 @@ func (p *Pool) BeginDNSDispatch(ctx context.Context, eventID, serverID uuid.UUID
 	if !ok || ctx.Err() != nil {
 		return ErrServerChanged
 	}
-	return p.InTransaction(ctx, func(ctx context.Context) error {
-		q := p.transaction(ctx).sql
+	return p.cacheWrite(ctx, func(ctx context.Context, q bun.Tx) error {
 		now, err := p.DatabaseTime(ctx)
 		if err != nil {
 			return err
@@ -79,26 +78,36 @@ func (p *Pool) BeginDNSDispatch(ctx context.Context, eventID, serverID uuid.UUID
 		if deadline <= now.UnixMicro() {
 			return ErrServerChanged
 		}
-		if kind == MaintenanceDispatch {
-			return nil
+		if err := p.InvalidateZoneReads(ctx, serverID, zoneKey); err != nil {
+			return err
 		}
 		// Record the target, independent of any registration. A later edit
 		// may supersede the work marker before this provider call finishes.
-		err = requireDispatchChange(q.ExecContext(ctx, `INSERT INTO dns_dispatch_targets (id, provider_id, target_key, deadline)
-			SELECT a.id, s.provider_id, s.target_key, ? FROM servers s
+		err = requireDispatchChange(q.ExecContext(ctx, `INSERT INTO dns_dispatch_targets (id, provider_id, target_key, deadline, zone_key)
+			SELECT a.id, s.provider_id, s.target_key, ?, ? FROM servers s
 			JOIN audit_events a ON a.server_id = s.id AND a.environment_id = s.environment_id
-			WHERE s.id = ? AND s.target_key <> '' AND a.id = ? AND a.status = 'started'`, deadline, serverID, eventID))
+			WHERE s.id = ? AND s.target_key <> '' AND a.id = ? AND a.status = 'started'`, deadline, zoneKey, serverID, eventID))
 		if err != nil {
 			return err
+		}
+		if kind == MaintenanceDispatch {
+			return nil
 		}
 		ids := q.NewSelect().TableExpr("servers s").Column("s.id").
 			Join("JOIN dns_dispatch_targets d ON d.provider_id = s.provider_id AND d.target_key = s.target_key").
 			Where("d.id = ?", eventID)
-		result, err := q.NewUpdate().Model((*serverWork)(nil)).
+		pause := q.NewUpdate().Model((*serverWork)(nil)).
 			Set("generation = generation + CASE WHEN mutation_id IS NULL THEN 0 ELSE 1 END").
 			Set("due_at = CASE WHEN mutation_id IS NULL THEN due_at ELSE 0 END").
 			Set("mutation_id = ?, running = FALSE, job_id = 0, lease_until = ?", eventID, deadline).
-			Where("kind = ? AND server_id IN (?)", InventoryWork, ids).Exec(ctx)
+			Where("kind = ? AND server_id IN (?)", InventoryWork, ids)
+		// Record edits preserve the catalog and signing posture. A wider
+		// change hides them until that write is rejected or a new census
+		// publishes. A later rejection cannot undo an earlier invalidation.
+		if zoneKey == "" {
+			pause.Set("report_hidden_by = COALESCE(report_hidden_by, ?)", eventID)
+		}
+		result, err := pause.Exec(ctx)
 		if err != nil {
 			return queryError("pause inventory during DNS write", err)
 		}
@@ -181,6 +190,7 @@ func (p *Pool) resumeInventory(ctx context.Context, id uuid.UUID, refresh bool) 
 	q := p.transaction(ctx).sql
 	if !refresh {
 		_, err := q.NewUpdate().Model((*serverWork)(nil)).
+			Set("report_hidden_by = NULLIF(report_hidden_by, mutation_id)").
 			Set("mutation_id = NULL, lease_until = 0").Where("mutation_id = ?", id).Exec(ctx)
 		return queryError("resume DNS inventory", err)
 	}

@@ -65,10 +65,11 @@ type ServerPage struct {
 	Offset int
 }
 
-// Zone pairs live DNS state with the authority used to include it in a
-// server's zone collection.
+// Zone pairs provider state with the authority of the current caller.
 type Zone struct {
-	ZoneContext string `json:",omitempty"`
+	ReadID      uuid.UUID     `json:"-"`
+	CacheTTL    time.Duration `json:"-"`
+	ZoneContext string        `json:",omitempty"`
 	connector.Zone
 	Role           authz.Relation
 	Records        []connector.IndividualRecord
@@ -127,6 +128,7 @@ type accessLocker interface {
 type Service struct {
 	pending       chan struct{}
 	slots         map[string]providerSlots
+	workKey       secrets.MasterKey
 	store         Store
 	locker        accessLocker
 	authorizer    authorizer
@@ -136,7 +138,7 @@ type Service struct {
 	observations  ZoneObservations
 }
 
-func NewService(store Store, authorizer authorizer, relationships serverRelationships, locker accessLocker, masterKey secrets.MasterKey, registry *Registry, observations ZoneObservations) (*Service, error) {
+func NewService(store Store, authorizer authorizer, relationships serverRelationships, locker accessLocker, masterKey, workKey secrets.MasterKey, registry *Registry, observations ZoneObservations) (*Service, error) {
 	if store == nil || authorizer == nil || relationships == nil || locker == nil || registry == nil || observations == nil {
 		return nil, ErrInvalidServer
 	}
@@ -144,7 +146,7 @@ func NewService(store Store, authorizer authorizer, relationships serverRelation
 	for _, id := range registry.ids {
 		slots[id] = providerSlots{reads: make(chan struct{}, 6), writes: make(chan struct{}, MutationSlots(store.DNSWriteCapacity()))}
 	}
-	return &Service{slots: slots, pending: make(chan struct{}, 64), observations: observations,
+	return &Service{slots: slots, pending: make(chan struct{}, 64), workKey: workKey, observations: observations,
 		store: store, authorizer: authorizer, relationships: relationships,
 		locker: locker, masterKey: masterKey, registry: registry,
 	}, nil

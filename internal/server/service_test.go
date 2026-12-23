@@ -43,6 +43,10 @@ func (s *serverTestStore) PendingZoneDeletions(context.Context, []uuid.UUID) ([]
 	return s.pendingDeletes, nil
 }
 
+func (s *serverTestStore) FinishZoneRead(context.Context, uuid.UUID, bool) (time.Duration, error) {
+	panic("unexpected cached read")
+}
+
 func (s *serverTestStore) InventoryRevisions(_ context.Context, ids []uuid.UUID) (map[uuid.UUID]db.InventoryRevision, error) {
 	states := make(map[uuid.UUID]db.InventoryRevision, len(ids))
 	for _, id := range ids {
@@ -239,7 +243,7 @@ func TestScopedZoneDiscoveryRejectsInactiveActors(t *testing.T) {
 	if _, err := service.ListZones(t.Context(), actor, environmentID, serverID, connector.PageInput{}); !errors.Is(err, authz.ErrForbidden) {
 		t.Fatalf("server-zone discovery for disabled actor = %v, want forbidden", err)
 	}
-	if _, err := service.GetZone(t.Context(), actor, environmentID, serverID, "selected.example."); !errors.Is(err, authz.ErrForbidden) {
+	if _, err := service.GetZone(t.Context(), actor, environmentID, serverID, "selected.example.", false); !errors.Is(err, authz.ErrForbidden) {
 		t.Fatalf("zone role for disabled actor = %v, want forbidden", err)
 	}
 }
@@ -476,7 +480,7 @@ func TestServerHierarchyReadsFailClosedOnAuthorizationDependencyFailure(t *testi
 	if zones, err := service.ListZones(t.Context(), authz.User(uuid.New()), environmentID, serverID, connector.PageInput{}); !errors.Is(err, authz.ErrAuthorizationStore) || zones.Items != nil {
 		t.Fatalf("ListZones() = %+v, %v; want dependency failure without data", zones, err)
 	}
-	if _, err := service.GetZone(t.Context(), authz.User(uuid.New()), environmentID, serverID, "selected.example."); !errors.Is(err, authz.ErrAuthorizationStore) {
+	if _, err := service.GetZone(t.Context(), authz.User(uuid.New()), environmentID, serverID, "selected.example.", false); !errors.Is(err, authz.ErrAuthorizationStore) {
 		t.Fatalf("GetZone() = %v; want dependency failure", err)
 	}
 }
@@ -498,7 +502,7 @@ func newServerTestService(t *testing.T, store Store, auth authorizer, relationsh
 	if len(providers) == 0 {
 		providers = []connector.Provider{testProviderForClient(&serverTestClient{profile: connector.Profile{DaemonType: "Authoritative", Version: "5.0.0"}})}
 	}
-	service, err := NewService(store, auth, relationships, serverTestLocker{}, key, registryWithTestProvider(t, providers...), testObservations(nil))
+	service, err := NewService(store, auth, relationships, serverTestLocker{}, key, key, registryWithTestProvider(t, providers...), testObservations(nil))
 	if err != nil {
 		t.Fatalf("NewService() error = %v", err)
 	}
@@ -513,6 +517,18 @@ func (*serverTestStore) DNSWriteCapacity() int { return 1 }
 func (*serverTestStore) LockDNS(ctx context.Context, _ uuid.UUID, _ bool, run func(context.Context) error) error {
 	return run(ctx)
 }
+
+func (*serverTestStore) FindZoneRead(context.Context, uuid.UUID, string, string) (db.ZoneRead, error) {
+	return db.ZoneRead{}, nil
+}
+func (*serverTestStore) ClaimZoneRead(context.Context, db.ZoneRead) (db.ZoneRead, error) {
+	return db.ZoneRead{}, nil
+}
+func (*serverTestStore) PublishZoneRead(context.Context, db.ZoneRead) (bool, error) {
+	return false, nil
+}
+func (*serverTestStore) ReleaseZoneRead(context.Context, uuid.UUID) (bool, error)     { return false, nil }
+func (*serverTestStore) InvalidateZoneReads(context.Context, uuid.UUID, string) error { return nil }
 
 type serverTestClient struct {
 	profile connector.Profile
@@ -602,7 +618,7 @@ func TestGetZoneDoesNotFetchIndividualRecordsForAnEmptyRRsetZone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	zone, err := service.GetZone(t.Context(), actor, environmentID, server.ID, "example.test.")
+	zone, err := service.GetZone(t.Context(), actor, environmentID, server.ID, "example.test.", false)
 	if err != nil || zone.ID != "example.test." || zone.Records != nil || zone.RRsets == nil {
 		t.Fatalf("GetZone() = %+v, %v", zone, err)
 	}
@@ -629,7 +645,7 @@ func TestGetZoneReadsReadOnlyIndividualRecordInventory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	zone, err := service.GetZone(t.Context(), actor, environmentID, server.ID, "example.test.")
+	zone, err := service.GetZone(t.Context(), actor, environmentID, server.ID, "example.test.", false)
 	if err != nil || len(zone.Records) != 1 || zone.Records[0].ID != "opaque-id" {
 		t.Fatalf("GetZone() = %+v, %v", zone, err)
 	}
@@ -837,7 +853,7 @@ func TestZoneReadsVerifyServerParentBeforeLoadingCredentials(t *testing.T) {
 		if !errors.Is(err, ErrServerNotFound) || zones.Items != nil {
 			t.Fatalf("ListZones(%s) = %+v, %v; want server not found", role, zones, err)
 		}
-		if _, err := service.GetZone(t.Context(), actor, environmentID, serverID, "selected.example."); !errors.Is(err, ErrServerNotFound) {
+		if _, err := service.GetZone(t.Context(), actor, environmentID, serverID, "selected.example.", false); !errors.Is(err, ErrServerNotFound) {
 			t.Fatalf("GetZone(%s) = %v; want server not found", role, err)
 		}
 		if _, err := service.GetDNSSEC(t.Context(), actor, environmentID, serverID, "selected.example."); !errors.Is(err, ErrServerNotFound) {

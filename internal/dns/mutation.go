@@ -27,10 +27,10 @@ func (s *execution) guard(ctx context.Context) error {
 	case audit.ActionZoneDelete:
 		kind = db.DeleteDispatch
 	}
-	if err := s.dispatches.BeginDNSDispatch(ctx, s.handle.ID, *s.intent.ServerID, kind); err != nil {
+	if err := s.dispatches.BeginDNSDispatch(ctx, s.handle.ID, *s.intent.ServerID, kind, s.zoneKey); err != nil {
 		return ErrNotDispatched
 	}
-	s.pausedInventory = kind != db.MaintenanceDispatch
+	s.dispatched = true
 	if ctx.Err() != nil {
 		return ErrNotDispatched
 	}
@@ -40,10 +40,11 @@ func (s *execution) guard(ctx context.Context) error {
 type execution struct {
 	expected, binding string
 	*Service
-	handle          audit.Handle
-	intent          audit.Input
-	completion      audit.Completion
-	pausedInventory bool
+	zoneKey    string
+	handle     audit.Handle
+	intent     audit.Input
+	completion audit.Completion
+	dispatched bool
 }
 
 func (s *Service) mutation(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, action audit.Action, resourceID, zoneID, rrsetName, rrsetType string, details map[string]string) *execution {
@@ -85,7 +86,18 @@ func (s *execution) execute(ctx context.Context, run func(context.Context) error
 		}
 		s.handle = handle
 		s.binding = target.Binding
+
+		switch i.Action {
+		case audit.ActionRRsetReplace, audit.ActionRRsetDelete, audit.ActionRecordCreate, audit.ActionRecordUpdate, audit.ActionRecordDelete:
+			s.zoneKey = target.ZoneKey
+		}
 		err = run(ctx)
+
+		if errors.Is(err, ErrVersionMismatch) || errors.Is(err, ErrMemberConflict) {
+			s.servers.InvalidateZoneReads(ctx, *i.ServerID, target.ZoneKey)
+		} else if errors.Is(err, ErrZoneAuthentication) {
+			s.servers.InvalidateZoneReads(ctx, *i.ServerID, "")
+		}
 
 		cleanup, stop := requestcontext.Cleanup(ctx, 2*time.Second)
 		defer stop()

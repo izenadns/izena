@@ -131,6 +131,23 @@ func TestEncryptedProjectionUsesOnlyTheAuthorizedPair(t *testing.T) {
 		if summary.Zones.DNSSEC.Unknown != 1 || summary.Zones.DNSSEC.Signed != 0 || !summary.Records.Complete || len(summary.Records.ByType) != 1 || summary.Records.ByType[0].Type != "TXT" {
 			t.Fatal("hidden observations affected the breakdown")
 		}
+		view.Servers[0].Pending = true
+		if got := summarizeScopedEnvironment(view, env, scope); !got.RefreshPending || !got.Records.Complete {
+			t.Fatal("lost covered observations while refreshing")
+		}
+		scope.zones[authz.ZoneTarget{ServerID: id, ZoneID: "new"}] = true
+		for _, partial := range []bool{true, false} {
+			if !partial {
+				delete(scope.zones, authz.ZoneTarget{ServerID: id, ZoneID: "scope/a"})
+			}
+			got := summarizeScopedEnvironment(view, env, scope)
+			if got.Zones.Complete || got.Records.Complete || got.Servers[0].ZoneCount != nil || got.Servers[0].RecordCount != nil {
+				t.Fatalf("pending report claimed full coverage of a new scope (partial=%t)", partial)
+			}
+			if (got.CollectedAt != nil) != partial || got.Servers[0].RefreshFailed != partial {
+				t.Fatalf("observation metadata did not match coverage (partial=%t)", partial)
+			}
+		}
 	}
 }
 
@@ -227,7 +244,7 @@ func TestUnavailablePendingAndMeasuredEmptyReports(t *testing.T) {
 		view, _ := r.project(t.Context(), db.CensusRows{Now: now, Environments: []db.EnvironmentRecord{{ID: env}}, Servers: []db.ObservedServer{row}}, nil, nil)
 		s := summarizeScopedEnvironment(view, env, nil)
 		item := s.Servers[0]
-		if item.InventoryState != state || s.RefreshPending != (state == "pending") || (s.CollectedAt != nil) != measured || (item.ZoneCount != nil) != measured || (item.RecordCount != nil) != measured {
+		if item.InventoryState != state || item.RefreshFailed != (measured && row.Failures > 0) || s.RefreshPending != (state == "pending") || (s.CollectedAt != nil) != measured || (item.ZoneCount != nil) != measured || (item.RecordCount != nil) != measured {
 			t.Fatalf("expected %s, measured %v", state, measured)
 		}
 		if measured && (*item.ZoneCount != 0 || *item.RecordCount != 0) {
@@ -244,4 +261,8 @@ func TestUnavailablePendingAndMeasuredEmptyReports(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("current", true)
+	row.Pending = true
+	check("pending", true)
+	row.Failures = 1
+	check("pending", true)
 }

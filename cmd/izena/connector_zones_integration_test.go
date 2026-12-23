@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"maps"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -299,4 +300,67 @@ func TestConnectorThrottledReadback(t *testing.T) {
 		t.Fatal("alias did not share the cooldown")
 	}
 	connectorResponse(t, f.do("GET", path(other), ""), 200)
+}
+
+func TestSharedZoneBrowsing(t *testing.T) {
+	f, upstream, env, _ := routedConnector(t)
+	base := "/api/v1/environments/" + env.Id.String() + "/servers"
+	registered := registerConnector(t, f, base, "Primary", upstream.url)
+	alias := registerConnector(t, f, base, "Alias", upstream.url+"/")
+	path := base + "/" + registered.Id.String() + "/zones/zone-1"
+	other := base + "/" + alias.Id.String() + "/zones/zone-1"
+	viewer := authz.User(f.member.ID)
+	target := []authz.ZoneTarget{{ServerID: registered.Id, ZoneID: "zone-1"}}
+	if err := f.authorization.ChangeEnvironmentGrant(f.ctx, viewer, "", authz.RelationViewer, env.Id, nil, target); err != nil {
+		t.Fatal(err)
+	}
+	read := func(res *httptest.ResponseRecorder, role string) api.Zone {
+		t.Helper()
+		z := decodeResponse[api.Zone](t, connectorResponse(t, res, 200))
+		if z.Role == nil || string(*z.Role) != role || z.ZoneContext == nil || z.CacheTtlMs == nil || *z.CacheTtlMs <= 0 || *z.CacheTtlMs > 10000 {
+			t.Fatalf("unexpected zone role, edit context or cache lifetime for %s", role)
+		}
+		return z
+	}
+	const readers = 8
+	results := make(chan *httptest.ResponseRecorder, readers)
+	before := upstream.calls.Load()
+	for range readers {
+		go func() { results <- f.cachedZone(f.adminPrincipal, path) }()
+	}
+	for range readers {
+		read(<-results, "owner")
+	}
+	read(f.cachedZone(viewer, path), "viewer")
+	if n := upstream.calls.Load() - before; n != 1 {
+		t.Fatalf("cold readers and viewer used %d provider calls", n)
+	}
+	connectorResponse(t, f.cachedZone(viewer, other), 403)
+	if err := f.authorization.ChangeEnvironmentGrant(f.ctx, viewer, authz.RelationViewer, "", env.Id, target, nil); err != nil {
+		t.Fatal(err)
+	}
+	connectorResponse(t, f.cachedZone(viewer, path), 403)
+	read(f.cachedZone(f.adminPrincipal, other), "owner")
+	read(f.do("GET", path, ""), "owner")
+	read(f.cachedZone(f.adminPrincipal, other), "owner")
+	if n := upstream.calls.Load() - before; n != 4 {
+		t.Fatalf("registration isolation and forced refresh across aliases used %d calls", n)
+	}
+	sibling := base + "/" + registered.Id.String() + "/zones/zone-2"
+	read(f.cachedZone(f.adminPrincipal, sibling), "owner")
+	detail := read(f.cachedZone(f.adminPrincipal, other), "owner")
+	const input = `{"name":"www.example.test.","type":"A","ttl":300,"records":[{"content":"192.0.2.1"}],"comments":[]}`
+	connectorResponse(t, f.do("PUT", other+"/rrsets", input, "create."+*detail.ZoneContext), 200)
+	before = upstream.calls.Load()
+	read(f.cachedZone(f.adminPrincipal, sibling), "owner")
+	if upstream.calls.Load() != before {
+		t.Fatal("an edit evicted an unrelated zone")
+	}
+	if z := read(f.cachedZone(f.adminPrincipal, path), "owner"); len(z.Rrsets) != 1 || z.Rrsets[0].Name != "www.example.test." {
+		t.Fatal("an edit through an alias left stale records")
+	}
+	connectorResponse(t, f.do("PATCH", other, `{"kind":"managed"}`), 200)
+	if z := read(f.cachedZone(f.adminPrincipal, path), "owner"); z.Kind != "managed" {
+		t.Fatal("write through an alias left a stale zone")
+	}
 }
