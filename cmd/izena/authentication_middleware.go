@@ -158,7 +158,7 @@ func allowsBrowserPrincipal(ctx context.Context, principal authz.Principal) bool
 type browserMutationLocker struct {
 	locker interface {
 		locking.Locker
-		LockDNSAdmission(context.Context, func(context.Context) error) error
+		LockAdmission(context.Context, func(context.Context) error) error
 	}
 	sessions *session.Service
 }
@@ -180,7 +180,7 @@ func (l browserMutationLocker) WithDNSAccess(ctx context.Context, actor authz.Pr
 		return l.WithVerifiedSession(ctx, check)
 	}
 	if route == nil || unsafeMethod(route.Method) {
-		return l.locker.LockDNSAdmission(ctx, func(ctx context.Context) error {
+		return l.locker.LockAdmission(ctx, func(ctx context.Context) error {
 			return l.WithVerifiedSession(ctx, check)
 		})
 	}

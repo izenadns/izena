@@ -29,12 +29,6 @@ const (
 	EnvBootstrapEnvironmentName          = "IZENA_BOOTSTRAP_ENVIRONMENT_NAME"
 	EnvBootstrapServiceAccountName       = "IZENA_BOOTSTRAP_SERVICE_ACCOUNT_NAME"
 	EnvBootstrapServiceAccountSecretFile = "IZENA_BOOTSTRAP_SERVICE_ACCOUNT_SECRET_FILE" //nolint:gosec // configuration key, not a credential
-	EnvUpstreamHTTPTimeout               = "IZENA_UPSTREAM_HTTP_TIMEOUT"
-	EnvDNSProviderLimits                 = "IZENA_DNS_PROVIDER_LIMITS"
-	EnvDNSHealthTimeout                  = "IZENA_DNS_HEALTH_TIMEOUT"
-	EnvDNSMutationTimeout                = "IZENA_DNS_MUTATION_TIMEOUT"
-	EnvUpstreamHTTPMaxIdleConns          = "IZENA_UPSTREAM_HTTP_MAX_IDLE_CONNS"
-	EnvUpstreamHTTPMaxIdleConnsPerHost   = "IZENA_UPSTREAM_HTTP_MAX_IDLE_CONNS_PER_HOST"
 	EnvLogLevel                          = "IZENA_LOG_LEVEL"
 	EnvLogFormat                         = "IZENA_LOG_FORMAT"
 	EnvLogSource                         = "IZENA_LOG_SOURCE"

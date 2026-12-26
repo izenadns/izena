@@ -9,7 +9,7 @@ import (
 func TestTrustedProxiesRequireExplicitBoundedCIDRs(t *testing.T) {
 	for _, value := range []string{"0.0.0.0/0", "::/0", "10.0.0.1", "::ffff:10.0.0.1/120", "10.0.0.1/32,", strings.Repeat("10.0.0.1/32,", 32) + "10.0.0.1/32"} {
 		_, err := loadTrustedProxies(func(string) (string, bool) { return value, true })
-		if !errors.Is(err, ErrInvalid) {
+		if !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), EnvTrustedProxyCIDRs) {
 			t.Fatal("unsafe or malformed proxy range accepted")
 		}
 	}

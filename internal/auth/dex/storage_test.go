@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -14,21 +13,23 @@ import (
 	"github.com/dexidp/dex/storage/memory"
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/config"
+	"github.com/izenadns/izena/internal/db/connection"
 )
 
 func TestPostgresConfigMapsURLWithoutExposingCredentials(t *testing.T) {
-	parsed, err := url.Parse("postgres://alice@example.test:5433/izena?sslmode=verify-full&sslrootcert=/etc/ssl/ca.pem")
+	location, err := connection.ParseURL("postgres://alice@example.test:5433/izena?sslmode=verify-full&sslrootcert=/etc/ssl/ca.pem&sslcert=/client+1.crt&sslkey=/client.key")
 	if err != nil {
 		t.Fatal(err)
 	}
-	config, err := postgresConfig(parsed, 1500*time.Millisecond)
+	config, err := postgresConfig(location.PostgresURL, 1500*time.Millisecond)
 	if err != nil {
 		t.Fatalf("postgresConfig() error = %v", err)
 	}
 	if config.Database != "izena" || config.User != "alice" || config.Password != "" || config.Host != "example.test" || config.Port != 5433 {
 		t.Fatal("unexpected database mapping")
 	}
-	if config.SSL.Mode != "verify-full" || config.SSL.CAFile != "/etc/ssl/ca.pem" {
+	if config.SSL.Mode != "verify-full" || config.SSL.CAFile != "/etc/ssl/ca.pem" ||
+		config.SSL.CertFile != "/client+1.crt" || config.SSL.KeyFile != "/client.key" {
 		t.Fatalf("unexpected TLS config: %+v", config.SSL)
 	}
 	if config.ConnectionTimeout != 2 {
@@ -50,7 +51,7 @@ func TestStorageFormattingDoesNotExposeDatabaseURL(t *testing.T) {
 }
 
 func TestStorageForRejectsUnsupportedURL(t *testing.T) {
-	for _, value := range []string{"", "sqlite://file.db", "postgres:///missing-host", "postgres://host/", "postgres://host:65536/izena?port=5432"} {
+	for _, value := range []string{"", "sqlite://file.db", "postgres:///missing-host", "postgres://host/", "postgres://host:65536/izena"} {
 		if _, err := storageFor(value, time.Second, slog.Default()); !errors.Is(err, ErrInvalidDatabaseURL) {
 			t.Errorf("storageFor(%q) error = %v, want ErrInvalidDatabaseURL", value, err)
 		}

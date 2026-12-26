@@ -10,18 +10,48 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/izenadns/izena/internal/db/connection"
-	"github.com/izenadns/izena/internal/locking"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/uptrace/bun"
+
+	"github.com/izenadns/izena/internal/locking"
 )
+
+// database/sql can discard its wrapper and return a still-locked pgx
+// session before deferred cleanup runs. Only lend it again after a
+// confirmed miss or the last successful unlock.
+const lockMarker = "izena:advisory"
+
+func reusableSession(conn *pgx.Conn) bool {
+	return conn.PgConn().CustomData()[lockMarker] == nil
+}
+
+func markLockOwner(raw any) error {
+	conn, ok := raw.(*stdlib.Conn)
+	if !ok {
+		return driver.ErrBadConn
+	}
+	conn.Conn().PgConn().CustomData()[lockMarker] = true
+	return nil
+}
+
+func clearLockOwner(raw any) error {
+	conn, ok := raw.(*stdlib.Conn)
+	if !ok {
+		return driver.ErrBadConn
+	}
+	delete(conn.Conn().PgConn().CustomData(), lockMarker)
+	return nil
+}
 
 type lockKey struct{ pool *Pool }
 
 type lockRequest struct {
-	shared  bool
-	server  uuid.UUID
-	zoneKey string
+	shared    bool
+	parentID  uuid.UUID
+	slots     chan struct{}
+	itemKey   string
+	targetKey func(*advisorySession, context.Context) ([2]int32, error)
 }
 
 type heldLock struct {
@@ -34,29 +64,14 @@ func (p *Pool) lockScope(ctx context.Context) *heldLock {
 	return scope
 }
 
-// Lock excludes every writer, including DNS workers using shared membership.
+// Lock excludes every writer. Nested callbacks reuse the pinned session.
 func (p *Pool) Lock(ctx context.Context, run func(context.Context) error) error {
 	return p.lock(ctx, lockRequest{}, run)
 }
 
-// LockDNSAdmission protects preflight and enqueue without reserving a target.
-func (p *Pool) LockDNSAdmission(ctx context.Context, run func(context.Context) error) error {
+// LockAdmission protects authorization without reserving a target.
+func (p *Pool) LockAdmission(ctx context.Context, run func(context.Context) error) error {
 	return p.lock(ctx, lockRequest{shared: true}, run)
-}
-
-// DNSWriteCapacity is the number of independent writes that can hold
-// locks on this pool. SQLite serializes all writers.
-func (p *Pool) DNSWriteCapacity() int {
-	return max(1, cap(p.dnsWriters))
-}
-
-// LockDNS protects an existing-zone operation against revocation and competing
-// writes to the same zone through any registration. Zone lifecycle uses Lock.
-func (p *Pool) LockDNS(ctx context.Context, server uuid.UUID, zoneKey string, run func(context.Context) error) error {
-	if server == uuid.Nil {
-		return ErrInvalidLock
-	}
-	return p.lock(ctx, lockRequest{shared: zoneKey != "", server: server, zoneKey: zoneKey}, run)
 }
 
 func (p *Pool) lock(ctx context.Context, request lockRequest, run func(context.Context) error) error {
@@ -73,7 +88,7 @@ func (p *Pool) lock(ctx context.Context, request lockRequest, run func(context.C
 		}
 	}
 	if scope := p.lockScope(ctx); scope != nil {
-		if scope.shared && scope.lockRequest != request {
+		if scope.shared && (!request.shared || scope.parentID != request.parentID || scope.itemKey != request.itemKey) {
 			return ErrInvalidLock
 		}
 		return run(ctx)
@@ -85,159 +100,168 @@ func (p *Pool) lock(ctx context.Context, request lockRequest, run func(context.C
 		}
 		return run(locking.WithMutationLock(ctx))
 	}
-	scope := &heldLock{lockRequest: request}
-	if p.engine == connection.PostgreSQL {
-		conn, release, err := p.advisoryLock(ctx, request)
-		if err != nil {
-			return err
-		}
-		defer release()
-		scope.connection = conn
-	} else {
-		p.mu.Lock()
-		if p.database == nil {
-			p.mu.Unlock()
-			return NewError("acquire lock", ErrClosed, nil)
-		}
-		p.sqliteCallbacks.Add(1)
-		p.mu.Unlock()
-		defer p.sqliteCallbacks.Done()
-		release, err := p.lockSQLite(ctx)
-		if err != nil {
-			return err
-		}
-		defer release()
+	conn, release, err := p.acquireLock(ctx, p, request)
+	if err != nil {
+		return err
 	}
+	defer release()
+	scope := &heldLock{lockRequest: request, connection: conn}
 	ctx = context.WithValue(ctx, lockKey{p}, scope)
-	if !request.shared || request.server != uuid.Nil {
+	if !request.shared || request.parentID != uuid.Nil {
 		ctx = locking.WithMutationLock(ctx)
 	}
-	if request.server != uuid.Nil && scope.connection != nil {
-		watched, stop := p.watchDNSLock(ctx, scope.connection.Conn)
+	if request.parentID != uuid.Nil && scope.connection != nil {
+		watched, stop := p.watchTargetLock(ctx, scope.connection.Conn)
 		defer stop()
 		return run(watched)
 	}
 	return run(ctx)
 }
 
+// PostgreSQL can drop an idle advisory-lock session during a slow write.
+// Check only the pinned session of targeted writes.
+func (p *Pool) watchTargetLock(parent context.Context, conn *sql.Conn) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(parent)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				err := conn.Raw(func(raw any) error {
+					pg := raw.(*stdlib.Conn).Conn().PgConn()
+					if ctx.Err() != nil || pg.IsBusy() || pg.TxStatus() != 'I' {
+						return nil
+					}
+					// Ping the pinned connection directly. The stdlib wrapper
+					// releases it on error before the lock owner can clean up.
+					probe, stop := context.WithTimeout(parent, min(time.Second, p.queryTimeout))
+					defer stop()
+					return pg.Ping(probe)
+				})
+				if err != nil {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	return ctx, func() { cancel(); <-done }
+}
+
+func (postgresDriver) acquireLock(ctx context.Context, p *Pool, request lockRequest) (*bun.Conn, func(), error) {
+	if request.shared {
+		return p.advisoryLock(ctx, request)
+	}
+	// Only one caller per replica needs to compete for the same exclusive
+	// PostgreSQL lock. Queue the rest before they check out a connection.
+	select {
+	case p.mutationWriter <- struct{}{}:
+	case <-ctx.Done():
+		return nil, nil, queryError("acquire advisory lock", ctx.Err())
+	}
+	conn, release, err := p.advisoryLock(ctx, request)
+	if err != nil {
+		<-p.mutationWriter
+		return nil, nil, err
+	}
+	return conn, func() {
+		release()
+		<-p.mutationWriter
+	}, nil
+}
+
+const tryMutationLock = "SELECT pg_try_advisory_lock($1)"
+
+// A blocking advisory lock can keep a snapshot alive while a concurrent
+// index build is waiting for older snapshots. End each attempt before waiting.
+func waitForMutationLock(ctx context.Context, try func() (bool, error)) error {
+	for delay := 5 * time.Millisecond; ; delay = min(2*delay, 100*time.Millisecond) {
+		acquired, err := try()
+		if err != nil {
+			return queryError("acquire advisory lock", err)
+		}
+		if acquired {
+			return nil
+		}
+		if err := wait(ctx, delay/2+rand.N(delay/2)); err != nil { //nolint:gosec // contention jitter only
+			return queryError("acquire advisory lock", err)
+		}
+	}
+}
+
 func (p *Pool) advisoryLock(ctx context.Context, request lockRequest) (*bun.Conn, func(), error) {
 	var renew time.Time
-	for delay := 5 * time.Millisecond; ; delay = min(2*delay, 100*time.Millisecond) {
-		if request.server != uuid.Nil {
+	var owner *bun.Conn
+	var done func()
+	err := waitForMutationLock(ctx, func() (bool, error) {
+		if request.slots != nil {
 			select {
-			case p.dnsWriters <- struct{}{}:
+			case request.slots <- struct{}{}:
 			case <-ctx.Done():
-				return nil, nil, ctx.Err()
+				return false, ctx.Err()
 			}
 		}
 		attempt, cancel := p.QueryContext(ctx)
+		defer cancel()
 		conn, err := p.checkout(attempt)
 		lock := advisorySession{lockRequest: request, conn: conn}
 		var acquired bool
 		if err == nil {
-			acquired, err = lock.try(attempt, &renew)
+			err = conn.Raw(markLockOwner)
 		}
-		cancel()
+		if err == nil {
+			acquired, err = lock.try(attempt, &renew)
+			if err == nil && !lock.membership {
+				err = conn.Raw(clearLockOwner)
+			}
+		}
+		if err == nil && acquired && request.parentID == uuid.Nil {
+			// Native stores can use their own connections for longer than the
+			// role's idle limit. Targeted writes have an active session watcher.
+			_, err = conn.Conn.ExecContext(attempt, "set idle_session_timeout = 0")
+			lock.restoreTimeout = err == nil
+		}
 		release := func() {
 			if conn != nil {
 				lock.unlock(ctx)
 				p.release(conn)
 			}
-			if request.server != uuid.Nil {
-				<-p.dnsWriters
+			if request.slots != nil {
+				<-request.slots
 			}
 		}
 		if err != nil {
 			// A lost query response may hide a successful acquisition.
-			if conn != nil && !errors.Is(err, ErrServerNotFound) {
+			if conn != nil && !lock.missingTarget {
 				discardConnection(conn)
 				lock.membership = false
 			}
 			release()
-			return nil, nil, queryError("acquire advisory lock", err)
+			return false, err
 		}
 		if acquired {
-			return conn, release, nil
+			owner, done = conn, release
+			return true, nil
 		}
 		// Drop both the membership lock and the pool slot between attempts.
 		release()
-		if err := wait(ctx, delay/2+rand.N(delay/2)); err != nil { //nolint:gosec // contention jitter only
-			return nil, nil, queryError("acquire advisory lock", err)
-		}
-	}
+		return false, nil
+	})
+	return owner, done, err
 }
 
 type advisorySession struct {
 	lockRequest
-	conn       *bun.Conn
-	membership bool
-	target     *[2]int32
-}
-
-func (s *advisorySession) try(ctx context.Context, renew *time.Time) (bool, error) {
-	conn := s.conn.Conn
-	if s.shared {
-		acquired, err := s.tryShared(ctx)
-		if err != nil || acquired || s.server == uuid.Nil {
-			return acquired, err
-		}
-	} else {
-		// Migrations acquire this same lock before system_state exists.
-		var ready bool
-		err := conn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock($1), to_regclass('system_state') IS NOT NULL", locking.MembershipMutationLockKey).Scan(&s.membership, &ready)
-		if err != nil || !ready {
-			return s.membership, err
-		}
-		if s.membership {
-			if !renew.IsZero() {
-				_, err = conn.ExecContext(ctx, "DELETE FROM system_state WHERE key = 'dns.exclusive_until'")
-			}
-			return true, err
-		}
-	}
-
-	if time.Now().Before(*renew) {
-		return false, nil
-	}
-	var err error
-	if !s.shared {
-		// Give exclusive waiters a turn under sustained DNS traffic. This
-		// hint expires on the database clock if the waiter disappears.
-		_, err = conn.ExecContext(ctx, `INSERT INTO system_state (key, value)
-			VALUES ('dns.exclusive_until', int8send((extract(epoch FROM clock_timestamp()) * 1000000)::bigint + 500000))
-			ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`)
-	}
-	*renew = time.Now().Add(150 * time.Millisecond)
-	return false, err
-}
-
-func (s *advisorySession) tryShared(ctx context.Context) (bool, error) {
-	conn := s.conn.Conn
-	err := conn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock_shared($1)", locking.MembershipMutationLockKey).Scan(&s.membership)
-	if err != nil || !s.membership {
-		return false, err
-	}
-	var yield bool
-	err = conn.QueryRowContext(ctx, `SELECT EXISTS (SELECT FROM system_state
-		WHERE key = 'dns.exclusive_until' AND value > int8send((extract(epoch FROM clock_timestamp()) * 1000000)::bigint))`).Scan(&yield)
-	if err != nil || yield || s.server == uuid.Nil {
-		return !yield, err
-	}
-	var provider, target string
-	err = conn.QueryRowContext(ctx, "SELECT provider_id, target_key FROM servers WHERE id = $1 AND target_key <> ''", s.server).Scan(&provider, &target)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, ErrServerNotFound
-	}
-	if err != nil {
-		return false, err
-	}
-	key := locking.DNSZoneKey(provider, target, s.zoneKey)
-	var acquired bool
-	err = conn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock($1, $2)", key[0], key[1]).Scan(&acquired)
-	if acquired {
-		s.target = &key
-	}
-	return acquired, err
+	conn           *bun.Conn
+	membership     bool
+	restoreTimeout bool
+	missingTarget  bool
+	target         *[2]int32
 }
 
 func (s advisorySession) unlock(ctx context.Context) {
@@ -246,15 +270,31 @@ func (s advisorySession) unlock(ctx context.Context) {
 	}
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 	defer cancel()
-	unlock := func(query string, args ...any) bool {
+	unlock := func(query string, args ...any) (bool, error) {
 		var released bool
-		return s.conn.Conn.QueryRowContext(cleanup, query, args...).Scan(&released) == nil && released
+		err := s.conn.Conn.QueryRowContext(cleanup, query, args...).Scan(&released)
+		return released, err
 	}
 	membership := "SELECT pg_advisory_unlock($1)"
 	if s.shared {
 		membership = "SELECT pg_advisory_unlock_shared($1)"
 	}
-	if s.target != nil && !unlock("SELECT pg_advisory_unlock($1, $2)", s.target[0], s.target[1]) || !unlock(membership, locking.MembershipMutationLockKey) {
+	var err error
+	released := true
+	if s.target != nil {
+		released, err = unlock("SELECT pg_advisory_unlock($1, $2)", s.target[0], s.target[1])
+	}
+	if err == nil && released {
+		released, err = unlock(membership, locking.MembershipMutationLockKey)
+	}
+	if errors.Is(err, sql.ErrConnDone) {
+		// The driver already passed the marked session to the pool for disposal.
+		return
+	}
+	if err == nil && released && s.restoreTimeout {
+		_, err = s.conn.Conn.ExecContext(cleanup, "reset idle_session_timeout")
+	}
+	if err != nil || !released || s.conn.Raw(clearLockOwner) != nil {
 		slog.ErrorContext(ctx, "database advisory lock release failed")
 		discardConnection(s.conn)
 	}
@@ -269,17 +309,4 @@ func discardConnection(conn *bun.Conn) {
 		}
 		return driver.ErrBadConn
 	})
-}
-
-func (p *Pool) lockSQLite(ctx context.Context) (func(), error) {
-	select {
-	case p.sqliteLock <- struct{}{}:
-		if err := ctx.Err(); err != nil {
-			<-p.sqliteLock
-			return nil, queryError("acquire lock", err)
-		}
-		return func() { <-p.sqliteLock }, nil
-	case <-ctx.Done():
-		return nil, queryError("acquire lock", ctx.Err())
-	}
 }

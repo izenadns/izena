@@ -16,13 +16,13 @@ type providerAdmission struct {
 	BlockedUntil  int64
 }
 
-// PostgreSQL can wait for a competing debit after statement_timestamp().
-// Re-evaluate the clock in the conflict update while holding the row lock.
+// The conflict update can wait on another transaction after statement_timestamp().
+// Debit the bucket using the time at which we hold its row lock.
 func (p *Pool) admissionClock() bun.Safe {
 	if p.engine == enginePostgres {
-		return bun.Safe("CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000000 AS bigint)")
+		return "CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000000 AS bigint)"
 	}
-	return sqliteAdmissionClock
+	return p.clockMicros()
 }
 
 // AdmitProvider represents a token bucket by the time at which it will be full.

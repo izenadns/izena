@@ -78,4 +78,15 @@ func TestProviderAdmissionShared(t *testing.T) {
 	if wait, _, err := second.AdmitProvider(ctx, key+"other", time.Second, 1); err != nil || wait != 0 {
 		t.Fatalf("unrelated origin %v %v", wait, err)
 	}
+	if _, err := first.Exec(ctx, "UPDATE provider_admission SET next_at = ? WHERE bucket = ?", now.Add(-2*time.Hour).UnixMicro(), key+"other"); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.ExpireProviderBudgets(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var remaining string
+	var count int
+	if err := first.QueryRow(ctx, "SELECT count(*), min(bucket) FROM provider_admission WHERE bucket IN (?, ?)", key, key+"other").Scan(&count, &remaining); err != nil || count != 1 || remaining != key {
+		t.Fatalf("remaining budgets = %d, %q, %v", count, remaining, err)
+	}
 }

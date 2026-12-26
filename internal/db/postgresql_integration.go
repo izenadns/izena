@@ -7,8 +7,9 @@ import (
 	"regexp"
 	"testing"
 
-	"github.com/izenadns/izena/internal/db/connection"
 	"github.com/jackc/pgx/v5"
+
+	"github.com/izenadns/izena/internal/db/connection"
 )
 
 // TestDatabase selects the integration fixture and refuses PostgreSQL
@@ -20,7 +21,7 @@ func TestDatabase(t *testing.T) (string, connection.Engine) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if location.Engine == connection.SQLite {
+	if location.Engine != connection.PostgreSQL {
 		return databaseURL, location.Engine
 	}
 	name := os.Getenv("IZENA_TEST_DB")

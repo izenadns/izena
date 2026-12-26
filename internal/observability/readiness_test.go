@@ -2,51 +2,59 @@ package observability
 
 import (
 	"context"
+	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 )
 
-func TestReadinessStartsFalseAndPublishesOnlyState(t *testing.T) {
-	readiness := NewReadiness()
-	recorder := httptest.NewRecorder()
-	readiness.Handler().ServeHTTP(recorder, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/health/ready", nil))
-	if recorder.Code != http.StatusServiceUnavailable || !strings.Contains(recorder.Body.String(), `"status":"not_ready"`) {
-		t.Fatalf("initial readiness = %d %s, want 503 not_ready", recorder.Code, recorder.Body.String())
+func TestReadinessRequiresLiveDependenciesAndDropsOnDrain(t *testing.T) {
+	ready := true
+	probe := NewReadiness(
+		func(ctx context.Context) bool { _, bounded := ctx.Deadline(); return bounded },
+		func(context.Context) bool { return ready },
+	)
+	status := func(handler http.Handler, path string, want int, state string) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil))
+		var body map[string]string
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || w.Code != want || !maps.Equal(body, map[string]string{"status": state}) {
+			t.Fatalf("readiness = %d %s, want %d with only status %q", w.Code, w.Body, want, state)
+		}
 	}
-	readiness.SetReady()
-	recorder = httptest.NewRecorder()
-	readiness.Handler().ServeHTTP(recorder, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/health/ready", nil))
-	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), `"status":"ready"`) {
-		t.Fatalf("ready response = %d %s, want 200 ready", recorder.Code, recorder.Body.String())
-	}
-	if strings.Contains(recorder.Body.String(), "password") || strings.Contains(recorder.Body.String(), "database") {
-		t.Fatal("readiness response exposed diagnostic details")
-	}
+	status(probe.Handler(), "/health/ready", http.StatusServiceUnavailable, "not_ready")
+	status(LivenessHandler(), "/health/live", http.StatusOK, "live")
+	probe.SetReady()
+	status(probe.Handler(), "/health/ready", http.StatusOK, "ready")
+	ready = false
+	status(probe.Handler(), "/health/ready", http.StatusServiceUnavailable, "not_ready")
+	ready = true
+	status(probe.Handler(), "/health/ready", http.StatusOK, "ready")
+	probe.SetNotReady()
+	status(probe.Handler(), "/health/ready", http.StatusServiceUnavailable, "not_ready")
 }
 
-func TestLivenessIsIndependentOfReadiness(t *testing.T) {
-	recorder := httptest.NewRecorder()
-	LivenessHandler().ServeHTTP(recorder, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/health/live", nil))
-	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), `"status":"live"`) {
-		t.Fatalf("liveness response = %d %s, want 200 live", recorder.Code, recorder.Body.String())
-	}
-}
-
-func TestReadinessChecksRequiredDependenciesAfterStartup(t *testing.T) {
-	available := false
-	readiness := NewReadiness(func(context.Context) bool { return true }, func(context.Context) bool { return available })
+func TestReadinessRejectsStaleDependencySuccess(t *testing.T) {
+	var readiness *Readiness
+	readiness = NewReadiness(func(context.Context) bool {
+		readiness.SetNotReady()
+		return true
+	})
 	readiness.SetReady()
-	recorder := httptest.NewRecorder()
-	readiness.Handler().ServeHTTP(recorder, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/health/ready", nil))
-	if recorder.Code != http.StatusServiceUnavailable {
-		t.Fatalf("unavailable dependency readiness = %d, want 503", recorder.Code)
+	if readiness.ReadyContext(t.Context()) {
+		t.Error("reported ready after drain began during the check")
 	}
-	available = true
-	recorder = httptest.NewRecorder()
-	readiness.Handler().ServeHTTP(recorder, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/health/ready", nil))
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("available dependency readiness = %d, want 200", recorder.Code)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	readiness = NewReadiness(func(context.Context) bool {
+		cancel()
+		return true
+	})
+	readiness.SetReady()
+	if readiness.ReadyContext(ctx) {
+		t.Error("reported ready after the probe was canceled")
 	}
 }

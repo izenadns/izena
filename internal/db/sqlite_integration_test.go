@@ -33,7 +33,7 @@ func TestSQLiteDirectoryOwnership(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := second.Start(ctx); !errors.Is(err, db.ErrDirectoryInUse) {
+	if err := second.Start(ctx); !errors.Is(err, db.ErrDirectoryInUse) || !errors.Is(err, db.ErrStartup) {
 		t.Fatalf("second process could open the same directory: %v", err)
 	}
 	if err := first.Close(ctx); err != nil {

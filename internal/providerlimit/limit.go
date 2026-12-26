@@ -1,8 +1,10 @@
-// Package providerlimit defines the per-origin policy shared by the DNS host and workers.
+// Package providerlimit defines per-origin request budgets for upstream services.
 package providerlimit
 
 import (
 	"context"
+	"encoding/json"
+	"io"
 	"net"
 	"net/netip"
 	"net/url"
@@ -24,6 +26,29 @@ func (l Limit) Valid() bool {
 }
 
 type Limits map[string]Limit
+
+// Parse accepts only canonical origin keys and the wildcard default.
+func Parse(raw string) (Limits, bool) {
+	var limits Limits
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&limits) != nil || limits == nil || decoder.Decode(new(any)) != io.EOF {
+		return nil, false
+	}
+	for origin, limit := range limits {
+		if !limit.Valid() {
+			return nil, false
+		}
+		if origin == "*" {
+			continue
+		}
+		u, err := url.Parse(origin)
+		if err != nil || u.Scheme != "https" && u.Scheme != "http" || Origin(u) != origin {
+			return nil, false
+		}
+	}
+	return limits, true
+}
 
 func (l Limits) For(origin string, suggested *Limit) Limit {
 	if v, ok := l[origin]; ok {

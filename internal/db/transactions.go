@@ -5,8 +5,9 @@ import (
 	"database/sql"
 	"sync"
 
-	"github.com/izenadns/izena/internal/db/connection"
 	"github.com/uptrace/bun"
+
+	"github.com/izenadns/izena/internal/requestcontext"
 )
 
 type transactionKey struct{}
@@ -87,33 +88,23 @@ func (p *Pool) transactionConnection(ctx context.Context, locked bool) (*bun.Con
 	if p.transaction(ctx) != nil || locked && scope != nil && scope.shared {
 		return nil, nil, ErrInvalidLock
 	}
-	if p.engine == connection.PostgreSQL {
-		if scope != nil {
-			return scope.connection, func() {}, nil
-		}
-		if locked {
-			return p.advisoryLock(ctx, lockRequest{})
-		}
+	if scope != nil && scope.connection != nil {
+		return scope.connection, func() {}, nil
+	}
+	if locked && scope == nil {
+		return p.lockedTransaction(ctx, p)
 	}
 	deadline, cancel := p.QueryContext(ctx)
 	defer cancel()
-	releaseLock := func() {}
-	if p.engine == connection.SQLite && locked && scope == nil {
-		release, err := p.lockSQLite(deadline)
-		if err != nil {
-			return nil, nil, err
-		}
-		releaseLock = release
-	}
 	conn, err := p.checkout(deadline)
 	if err != nil {
-		releaseLock()
 		return nil, nil, err
 	}
-	return conn, func() {
-		p.release(conn)
-		releaseLock()
-	}, nil
+	return conn, func() { p.release(conn) }, nil
+}
+
+func (d postgresDriver) lockedTransaction(ctx context.Context, p *Pool) (*bun.Conn, func(), error) {
+	return d.acquireLock(ctx, p, lockRequest{})
 }
 
 func (p *Pool) checkout(ctx context.Context) (*bun.Conn, error) {
@@ -159,7 +150,7 @@ func (tx *Transaction) complete(ctx context.Context, commit bool) error {
 	}()
 	defer tx.cancel()
 	if !commit || ctx.Err() != nil {
-		cleanup, cancel := tx.pool.QueryContext(context.WithoutCancel(ctx))
+		cleanup, cancel := requestcontext.Cleanup(ctx, tx.pool.queryTimeout)
 		defer cancel()
 		stop := context.AfterFunc(cleanup, tx.cancel)
 		defer stop()

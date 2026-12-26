@@ -6,9 +6,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/izenadns/izena/internal/db/connection"
-
 	"github.com/izenadns/izena/internal/db"
+	"github.com/izenadns/izena/internal/db/connection"
 )
 
 // Runtime combines the embedded OpenFGA storage, durable model bootstrap and
@@ -28,7 +27,7 @@ func NewRuntime(pool *db.Pool, databaseURL string, startupTimeout time.Duration,
 		return nil, ErrBootstrap
 	}
 	location, err := connection.ParseURL(databaseURL)
-	if err != nil || location.Engine == connection.PostgreSQL && location.PostgresURL.Host == "" {
+	if err != nil {
 		return nil, ErrInvalidDatabaseURL
 	}
 	open := func(ctx context.Context) (*RelationshipAdapter, error) {

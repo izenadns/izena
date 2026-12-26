@@ -15,8 +15,6 @@ type authenticationAdmission struct {
 	Attempts      int
 }
 
-const sqliteAdmissionClock = bun.Safe("CAST(unixepoch('subsec') * 1000000 AS INTEGER)")
-
 func (p *Pool) TakeAuthenticationAdmission(ctx context.Context, bucket []byte, maximum int) (bool, time.Duration, error) {
 	if len(bucket) != 32 || maximum < 1 || maximum > 10000 {
 		return false, 0, ErrInvalidConfig
@@ -25,14 +23,22 @@ func (p *Pool) TakeAuthenticationAdmission(ctx context.Context, bucket []byte, m
 	if err != nil {
 		return false, 0, queryError("take authentication admission", err)
 	}
-	// Every clock expression uses the same database time within this upsert.
-	clock := bun.Safe("statement_timestamp()")
-	windowEnd := bun.Safe("date_trunc('minute', statement_timestamp(), 'UTC') + interval '1 minute'")
-	clockMicros := bun.Safe("CAST(EXTRACT(EPOCH FROM statement_timestamp()) * 1000000 AS bigint)")
-	if p.engine == engineSQLite {
-		clock, clockMicros = sqliteAdmissionClock, sqliteAdmissionClock
-		windowEnd = "(" + sqliteAdmissionClock + " / 60000000 + 1) * 60000000"
+	ctx, cancel := p.QueryContext(ctx)
+	defer cancel()
+	// Bound contention before checkout. A caller already holding a transaction
+	// or lock session must never queue behind a writer waiting for that session.
+	if _, pooled := dbConn.(*bun.DB); p.engine == enginePostgres && pooled {
+		select {
+		case p.admissionWriters <- struct{}{}:
+			defer func() { <-p.admissionWriters }()
+		case <-ctx.Done():
+			return false, 0, queryError("take authentication admission", ctx.Err())
+		}
 	}
+	// Every clock expression uses the same database time within this upsert.
+	clock := p.statementTime()
+	windowEnd := p.admissionWindowEnd()
+	clockMicros := p.clockMicros()
 	row := authenticationAdmission{Bucket: bucket, Attempts: 1}
 	var nowMicros int64
 	err = dbConn.NewInsert().Model(&row).
@@ -49,11 +55,4 @@ func (p *Pool) TakeAuthenticationAdmission(ctx context.Context, bucket []byte, m
 	}
 	retry := min(max(1, math.Ceil(row.WindowEnd.Sub(time.UnixMicro(nowMicros)).Round(time.Millisecond).Seconds())), math.MaxInt32)
 	return row.Attempts <= maximum, time.Duration(retry) * time.Second, nil
-}
-
-func (p *Pool) admissionCleanupCutoff() bun.Safe {
-	if p.engine == engineSQLite {
-		return sqliteAdmissionClock + " - 120000000"
-	}
-	return "statement_timestamp() - interval '2 minutes'"
 }

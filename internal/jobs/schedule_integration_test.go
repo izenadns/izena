@@ -42,7 +42,7 @@ func TestMaintenanceSurvivesLeaderLoss(t *testing.T) {
 	latest := func() int64 {
 		t.Helper()
 		var id int64
-		if err := probe.QueryRow(ctx, "select coalesce(max(id),0) from izena.river_job").Scan(&id); err != nil {
+		if err := probe.QueryRow(ctx, "select coalesce(max(id),0) from izena_app.river_job").Scan(&id); err != nil {
 			t.Fatal(err)
 		}
 		return id
@@ -51,7 +51,7 @@ func TestMaintenanceSurvivesLeaderLoss(t *testing.T) {
 	// A full pass must enqueue a continuation without waiting for the next tick.
 	seed := func(n int) {
 		t.Helper()
-		_, err := probe.Exec(ctx, `insert into izena.login_states (state_hash,browser_flow_hash,return_path,expires_at)
+		_, err := probe.Exec(ctx, `insert into izena_app.login_states (state_hash,browser_flow_hash,return_path,expires_at)
 			select sha256(('maintenance-' || i)::bytea), sha256('maintenance'::bytea), '/', now() - interval '1 minute'
 			from generate_series(1,$1::integer) as i`, n)
 		if err != nil {
@@ -95,9 +95,9 @@ func TestMaintenanceSurvivesLeaderLoss(t *testing.T) {
 			var leader string
 			var pending, completed int
 			err := probe.QueryRow(ctx, `select
-				coalesce((select leader_id from izena.river_leader where expires_at>now() limit 1),''),
-				(select count(*) from izena.login_states where browser_flow_hash = sha256('maintenance'::bytea)),
-				(select count(*) from izena.river_job where kind=$1 and state='completed' and id > $2)`, authenticationArgs{}.Kind(), after).Scan(&leader, &pending, &completed)
+				coalesce((select leader_id from izena_app.river_leader where expires_at>now() limit 1),''),
+				(select count(*) from izena_app.login_states where browser_flow_hash = sha256('maintenance'::bytea)),
+				(select count(*) from izena_app.river_job where kind=$1 and state='completed' and id > $2)`, authenticationArgs{}.Kind(), after).Scan(&leader, &pending, &completed)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -115,7 +115,7 @@ func TestMaintenanceSurvivesLeaderLoss(t *testing.T) {
 	// Two ticks alone must not satisfy the continuation check. River marks
 	// periodic jobs in metadata, while the transactional enqueue has no marker.
 	var continued bool
-	err = probe.QueryRow(ctx, `select exists(select 1 from izena.river_job
+	err = probe.QueryRow(ctx, `select exists(select 1 from izena_app.river_job
 		where kind=$1 and state='completed' and id > $2 and not (metadata ? 'periodic'))`, authenticationArgs{}.Kind(), initial).Scan(&continued)
 	if err != nil || !continued {
 		t.Fatal("missing transactionally queued continuation", err)

@@ -8,7 +8,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/locking"
-	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/uptrace/bun"
 )
 
@@ -31,42 +30,6 @@ type DNSDispatch struct {
 	ZoneKey, Apex            string
 	Effect                   DispatchEffect
 	previous                 []byte
-}
-
-// PostgreSQL can drop an idle advisory-lock session during a provider call.
-// Check the pinned session only on slow writes. Cancellation cannot recall a
-// request already accepted upstream, so its outcome remains uncertain.
-func (p *Pool) watchDNSLock(parent context.Context, conn *sql.Conn) (context.Context, func()) {
-	ctx, cancel := context.WithCancel(parent)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		ticker := time.NewTicker(time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				err := conn.Raw(func(raw any) error {
-					pg := raw.(*stdlib.Conn).Conn().PgConn()
-					if ctx.Err() != nil || pg.IsBusy() || pg.TxStatus() != 'I' {
-						return nil
-					}
-					// Ping the pinned connection directly. The stdlib wrapper
-					// releases it on error before the lock owner can clean up.
-					probe, stop := context.WithTimeout(parent, min(time.Second, p.queryTimeout))
-					defer stop()
-					return pg.Ping(probe)
-				})
-				if err != nil {
-					cancel()
-					return
-				}
-			}
-		}
-	}()
-	return ctx, func() { cancel(); <-done }
 }
 
 var ErrDispatchBusy = errors.New("DNS write in progress")
@@ -103,8 +66,8 @@ func (p *Pool) CheckDNSDispatch(ctx context.Context, serverID uuid.UUID, zoneKey
 func (p *Pool) BeginDNSDispatch(ctx context.Context, d *DNSDispatch) error {
 	scope := p.lockScope(ctx)
 	lifecycle := d.Effect == CreateDispatch || d.Effect == DeleteDispatch
-	if scope == nil || scope.server != d.ServerID || !locking.MutationLockHeld(ctx) || p.transaction(ctx) != nil ||
-		scope.shared == lifecycle || scope.shared && scope.zoneKey != d.ZoneKey {
+	if scope == nil || scope.parentID != d.ServerID || !locking.MutationLockHeld(ctx) || p.transaction(ctx) != nil ||
+		scope.shared == lifecycle || scope.shared && scope.itemKey != d.ZoneKey {
 		return ErrInvalidLock
 	}
 	return p.cacheWrite(ctx, d.ZoneKey, func(ctx context.Context, q bun.Tx) error {
@@ -192,7 +155,7 @@ func (p *Pool) PendingZoneDeletions(ctx context.Context, servers []uuid.UUID) ([
 // Removing zone grants may outlast the request. Recheck the deadline before
 // allowing the single destructive provider call.
 func (p *Pool) SendDNSDeletion(ctx context.Context, d DNSDispatch) error {
-	if scope := p.lockScope(ctx); scope == nil || scope.server != d.ServerID || scope.shared || p.transaction(ctx) != nil {
+	if scope := p.lockScope(ctx); scope == nil || scope.parentID != d.ServerID || scope.shared || p.transaction(ctx) != nil {
 		return ErrInvalidLock
 	}
 	return p.InTransaction(ctx, func(ctx context.Context) error {
@@ -208,7 +171,7 @@ func (p *Pool) SendDNSDeletion(ctx context.Context, d DNSDispatch) error {
 // FinishDNSDispatch settles the guard and audit in one attempt. On failure
 // the earlier reservation and invalidations stand until normal expiry.
 func (p *Pool) FinishDNSDispatch(ctx context.Context, d DNSDispatch, uncertain bool, createdKey string, finalize func(context.Context) error) (time.Time, error) {
-	if scope := p.lockScope(ctx); scope == nil || scope.server != d.ServerID || !locking.MutationLockHeld(ctx) || p.transaction(ctx) != nil {
+	if scope := p.lockScope(ctx); scope == nil || scope.parentID != d.ServerID || !locking.MutationLockHeld(ctx) || p.transaction(ctx) != nil {
 		return time.Time{}, ErrInvalidLock
 	}
 	var completed time.Time

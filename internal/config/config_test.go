@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
+	"maps"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -21,360 +23,261 @@ func loadFrom(values map[string]string, read readFile) (*Config, error) {
 	}, read)
 }
 
-func TestServiceAccountBootstrapConfigurationAndRedaction(t *testing.T) {
-	secret := rand.Text() + rand.Text()
-	env := map[string]string{EnvDatabaseURL: "postgres://example.test/izena", EnvPublicURL: "https://izena.example.test", EnvEncryptionKeyFile: "/secrets/key", EnvBootstrapServiceAccountName: "seeder", EnvBootstrapServiceAccountSecretFile: "/secrets/client"}
-	read := func(path string) ([]byte, error) {
-		if path == "/secrets/key" {
-			return []byte(base64.StdEncoding.EncodeToString(make([]byte, 32))), nil
+func TestLoad(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	write := func(name, value string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(value+"\n"), 0600); err != nil {
+			t.Fatal(err)
 		}
-		return []byte(secret + "\n"), nil
+		return path
 	}
-	cfg, err := loadFrom(env, read)
-	if err != nil {
-		t.Fatal(err)
+	key := make([]byte, secrets.MasterKeySize)
+	rand.Read(key)
+	encodedKey := base64.StdEncoding.EncodeToString(key)
+	password := rand.Text()
+	valid := map[string]string{
+		EnvPublicURL:                  "https://Hub.example.test/",
+		EnvDatabaseURL:                "postgres://svc:" + password + "@db.example.test/app?sslmode=verify-full",
+		EnvEncryptionKeyFile:          write("key", encodedKey),
+		EnvBootstrapAdminEmail:        "Dev@example.test",
+		EnvBootstrapAdminPasswordFile: filepath.Base(write("password", password)),
 	}
-	if cfg.Bootstrap.ServiceAccountName != "seeder" || len(cfg.BootstrapAdminPassword()) != 0 || string(cfg.BootstrapServiceAccountSecret()) != secret {
-		t.Fatal("service-account-only bootstrap was not loaded")
-	}
-	for _, format := range []string{"%v", "%+v", "%#v", "%s", "%q"} {
-		if strings.Contains(fmt.Sprintf(format, cfg), secret) {
-			t.Fatal("configuration formatting exposed the client secret")
+	checkRedaction := func(t *testing.T, cfg *Config, sensitive ...string) {
+		t.Helper()
+		encoded, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		diagnostics := string(encoded) + fmt.Sprintf("%v %+v %#v %s %q", cfg, *cfg, cfg, cfg, cfg)
+		for _, secret := range sensitive {
+			if strings.Contains(diagnostics, secret) {
+				t.Fatal("configuration diagnostics exposed a secret or its location")
+			}
 		}
 	}
-	delete(env, EnvBootstrapServiceAccountName)
-	if _, err := loadFrom(env, read); !errors.Is(err, ErrConflict) {
-		t.Fatal("client secret without service-account name was accepted")
-	}
-	env[EnvBootstrapServiceAccountName] = "seeder"
-	secret = "short"
-	if _, err := loadFrom(env, read); !errors.Is(err, ErrInvalid) {
-		t.Fatal("short client secret was accepted")
-	}
-	secret = rand.Text() + "\x00" + rand.Text()
-	if _, err := loadFrom(env, read); !errors.Is(err, ErrInvalid) {
-		t.Fatal("client secret with control characters was accepted")
-	}
-}
 
-func TestLoadDefaultsAndSecretsAreRedacted(t *testing.T) {
-	key := base64.StdEncoding.EncodeToString(make([]byte, 32))
-	env := map[string]string{
-		EnvDatabaseURL:                "postgres://example.test/izena",
-		EnvPublicURL:                  "https://izena.example.test",
-		EnvEncryptionKeyFile:          "/secrets/key",
-		EnvBootstrapAdminEmail:        "admin@example.test",
-		EnvBootstrapAdminPasswordFile: "/secrets/password",
-	}
-	files := map[string][]byte{
-		"/secrets/key":      []byte(key),
-		"/secrets/password": []byte("correct horse battery staple\n"),
-	}
-	cfg, err := loadFrom(env, func(path string) ([]byte, error) {
-		return files[path], nil
+	t.Run("defaults and redaction", func(t *testing.T) {
+		cfg, err := loadFrom(valid, readSecretFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.PublicURL != "https://hub.example.test" || cfg.Bootstrap.AdminEmail != "dev@example.test" || cfg.Bootstrap.AdminDisplayName != "Dev" ||
+			string(cfg.BootstrapAdminPassword()) != password || cfg.DatabaseURL() != valid[EnvDatabaseURL] {
+			t.Fatal("unexpected configuration")
+		}
+		encryptionKey, err := cfg.EncryptionMasterKey()
+		if err != nil {
+			t.Fatalf("EncryptionMasterKey() error = %v", err)
+		}
+		expectedKey, err := secrets.NewMasterKey(key)
+		if err != nil || encryptionKey != expectedKey {
+			t.Fatalf("encryption key mismatch")
+		}
+		if cfg.HTTP != (HTTPConfig{
+			Addr: ":8080", ShutdownTimeout: 30 * time.Second, ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout: 30 * time.Second, WriteTimeout: time.Minute, IdleTimeout: 2 * time.Minute, MaxRequestBodyBytes: 1 << 20,
+		}) || cfg.Database != (DatabaseConfig{
+			MaxConns: 12, MinConns: 2, ConnMaxLifetime: 30 * time.Minute, ConnMaxIdleTime: 5 * time.Minute,
+			StartupTimeout: time.Minute, QueryTimeout: 10 * time.Second,
+		}) || cfg.Session != (SessionConfig{
+			IdleTimeout: time.Hour, AbsoluteTimeout: 12 * time.Hour, LoginStateTimeout: 10 * time.Minute,
+			PasswordMinLength: 12, PasswordMaxLength: 72,
+		}) || cfg.Logging != (LoggingConfig{Level: "info", Format: "json"}) || cfg.Telemetry != (TelemetryConfig{}) {
+			t.Fatalf("unexpected server defaults: %v", cfg)
+		}
+		checkRedaction(t, cfg, password, encodedKey, valid[EnvDatabaseURL])
 	})
-	if err != nil {
-		t.Fatalf("loadFrom() error = %v", err)
-	}
-	if cfg.HTTP.Addr != ":8080" || cfg.HTTP.ShutdownTimeout != 30*time.Second {
-		t.Fatalf("unexpected HTTP defaults: %+v", cfg.HTTP)
-	}
-	if cfg.Telemetry != (TelemetryConfig{}) {
-		t.Fatal("telemetry must require an explicit opt-in before exposing operational data")
-	}
-	if cfg.DatabaseURL() != env[EnvDatabaseURL] {
-		t.Fatalf("database URL was not loaded")
-	}
-	encryptionKey, err := cfg.EncryptionMasterKey()
-	if err != nil {
-		t.Fatalf("EncryptionMasterKey() error = %v", err)
-	}
-	expectedKey, err := secrets.NewMasterKey(make([]byte, secrets.MasterKeySize))
-	if err != nil || encryptionKey != expectedKey {
-		t.Fatalf("encryption key mismatch")
-	}
-	if got := string(cfg.BootstrapAdminPassword()); got != "correct horse battery staple" {
-		t.Fatalf("bootstrap password mismatch: %q", got)
-	}
-	redacted := fmt.Sprintf("%v", cfg)
-	for _, secret := range []string{env[EnvDatabaseURL], "correct horse battery staple", key} {
-		if strings.Contains(redacted, secret) {
-			t.Fatalf("configuration string leaked %q: %s", secret, redacted)
+
+	secret := strings.Repeat(rand.Text(), 4)
+	t.Run("service account bootstrap", func(t *testing.T) {
+		machine := maps.Clone(valid)
+		delete(machine, EnvBootstrapAdminEmail)
+		delete(machine, EnvBootstrapAdminPasswordFile)
+		machine[EnvBootstrapServiceAccountName] = " Automation "
+		machine[EnvBootstrapServiceAccountSecretFile] = write("client-secret", secret)
+		service, err := loadFrom(machine, readSecretFile)
+		if err != nil || service.Bootstrap.ServiceAccountName != "Automation" || len(service.BootstrapAdminPassword()) != 0 || string(service.BootstrapServiceAccountSecret()) != secret {
+			t.Fatal("failed to read the bootstrap service account", err)
 		}
-	}
-	for _, format := range []string{"%+v", "%#v", "%s", "%q"} {
-		formatted := fmt.Sprintf(format, cfg)
-		for _, secret := range []string{env[EnvDatabaseURL], "correct horse battery staple", key} {
-			if strings.Contains(formatted, secret) {
-				t.Fatalf("configuration format %q leaked %q: %s", format, secret, formatted)
+		checkRedaction(t, service, secret, machine[EnvBootstrapServiceAccountSecretFile])
+		machine[EnvBootstrapServiceAccountName] = strings.Repeat("ø", 128)
+		if _, err := loadFrom(machine, readSecretFile); err != nil {
+			t.Fatal("rejected a valid service-account name", err)
+		}
+		machine[EnvBootstrapServiceAccountName] += "x"
+		if _, err := loadFrom(machine, readSecretFile); !errors.Is(err, ErrInvalid) {
+			t.Fatal("overlong service-account name was accepted")
+		}
+		machine[EnvBootstrapServiceAccountName] = "Automation"
+		for _, invalid := range []string{rand.Text(), strings.Repeat("x", 257), secret + "\t", secret + "\x00"} {
+			machine[EnvBootstrapServiceAccountSecretFile] = write("invalid-secret", invalid)
+			if _, err := loadFrom(machine, readSecretFile); !errors.Is(err, ErrInvalid) {
+				t.Errorf("unexpected service account secret validation result: %v", err)
 			}
 		}
-	}
-	encoded, err := json.Marshal(cfg)
-	if err != nil {
-		t.Fatalf("json.Marshal() error = %v", err)
-	}
-	if strings.Contains(string(encoded), env[EnvDatabaseURL]) || strings.Contains(string(encoded), "correct horse battery staple") || strings.Contains(string(encoded), key) {
-		t.Fatalf("configuration JSON leaked a secret: %s", encoded)
-	}
-}
-
-func TestLoadRejectsRequiredAndUnsafeValues(t *testing.T) {
-	key := base64.StdEncoding.EncodeToString(make([]byte, 32))
-	base := map[string]string{
-		EnvDatabaseURL:       "postgres://example.test/izena",
-		EnvPublicURL:         "https://izena.example.test",
-		EnvEncryptionKeyFile: "/secrets/key",
-	}
-	files := func(path string) ([]byte, error) {
-		if path == "/secrets/key" {
-			return []byte(key), nil
-		}
-		return nil, errors.New("missing")
-	}
-	tests := []struct {
-		name   string
-		mutate func(map[string]string)
-		want   error
-	}{
-		{name: "missing database", mutate: func(values map[string]string) { delete(values, EnvDatabaseURL) }, want: ErrMissing},
-		{name: "HTTP public URL in production", mutate: func(values map[string]string) { values[EnvPublicURL] = "http://izena.example.test" }, want: ErrInvalid},
-		{name: "query in public URL", mutate: func(values map[string]string) { values[EnvPublicURL] = "https://izena.example.test/?x=1" }, want: ErrInvalid},
-		{name: "path in public URL", mutate: func(values map[string]string) { values[EnvPublicURL] = "https://izena.example.test/izena" }, want: ErrInvalid},
-		{name: "shutdown timeout below bound", mutate: func(values map[string]string) { values[EnvShutdownTimeout] = "1s" }, want: ErrInvalid},
-		{name: "bad encryption key", mutate: func(values map[string]string) { values[EnvEncryptionKeyFile] = "/secrets/bad" }, want: ErrInvalid},
-		{name: "single connection cannot run locked startup work", mutate: func(values map[string]string) { values[EnvDatabaseMaxConns] = "1"; values[EnvDatabaseMinConns] = "0" }, want: ErrInvalid},
-		{name: "minimum connections above maximum", mutate: func(values map[string]string) { values[EnvDatabaseMinConns] = "21" }, want: ErrConflict},
-		{name: "password maximum above bcrypt limit", mutate: func(values map[string]string) { values[EnvPasswordMaxLength] = "73" }, want: ErrInvalid},
-		{name: "idle session above absolute timeout", mutate: func(values map[string]string) { values[EnvSessionIdleTimeout] = "13h" }, want: ErrConflict},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			values := make(map[string]string, len(base))
-			for key, value := range base {
-				values[key] = value
-			}
-			test.mutate(values)
-			_, err := loadFrom(values, func(path string) ([]byte, error) {
-				if path == "/secrets/bad" {
-					return []byte("not-base64"), nil
-				}
-				return files(path)
-			})
-			if !errors.Is(err, test.want) {
-				t.Fatalf("loadFrom() error = %v, want errors.Is(..., %v)", err, test.want)
-			}
-		})
-	}
-}
-
-func TestLoadParsesDocumentedOverrides(t *testing.T) {
-	key := base64.StdEncoding.EncodeToString(make([]byte, 32))
-	env := map[string]string{
-		EnvDatabaseURL:                     "postgres://example.test/izena",
-		EnvPublicURL:                       "http://localhost:8080",
-		EnvEncryptionKeyFile:               "/key",
-		EnvDevMode:                         "true",
-		EnvHTTPAddr:                        "127.0.0.1:9090",
-		EnvShutdownTimeout:                 "45s",
-		EnvHTTPReadHeaderTimeout:           "2s",
-		EnvHTTPReadTimeout:                 "10s",
-		EnvHTTPWriteTimeout:                "90s",
-		EnvHTTPIdleTimeout:                 "30s",
-		EnvMaxRequestBodyBytes:             "2097152",
-		EnvDatabaseMaxConns:                "30",
-		EnvDatabaseMinConns:                "5",
-		EnvDatabaseConnMaxLifetime:         "1h",
-		EnvDatabaseConnMaxIdleTime:         "10m",
-		EnvDatabaseStartupTimeout:          "2m",
-		EnvDatabaseQueryTimeout:            "15s",
-		EnvSessionIdleTimeout:              "2h",
-		EnvSessionAbsoluteTimeout:          "24h",
-		EnvLoginStateTimeout:               "20m",
-		EnvPasswordMinLength:               "16",
-		EnvPasswordMaxLength:               "64",
-		EnvBootstrapAdminEmail:             "operator@example.test",
-		EnvBootstrapAdminPasswordFile:      "/password",
-		EnvBootstrapAdminDisplayName:       "Operator",
-		EnvBootstrapEnvironmentName:        "Operations",
-		EnvUpstreamHTTPTimeout:             "20s",
-		EnvDNSMutationTimeout:              "2m",
-		EnvDNSHealthTimeout:                "30s",
-		EnvUpstreamHTTPMaxIdleConns:        "40",
-		EnvUpstreamHTTPMaxIdleConnsPerHost: "4",
-		EnvLogLevel:                        "debug",
-		EnvLogFormat:                       "text",
-		EnvLogSource:                       "true",
-		EnvTrustedProxyCIDRs:               "10.0.0.1/32,2001:db8::1/128",
-		EnvOTELExporterOTLPProtocol:        "grpc",
-		EnvOTELExporterOTLPEndpoint:        "https://otel.example.test:4317",
-		EnvOTELTracesExporter:              "otlp",
-		EnvOTELMetricsExporter:             "otlp,prometheus",
-		EnvOTELExporterPrometheusHost:      "0.0.0.0",
-		EnvOTELTracesSampler:               "parentbased_traceidratio",
-		EnvOTELTracesSamplerArg:            "0.25",
-	}
-	cfg, err := loadFrom(env, func(string) ([]byte, error) { return []byte(key), nil })
-	if err != nil {
-		t.Fatalf("loadFrom() error = %v", err)
-	}
-	if !cfg.DevMode || cfg.PublicURL != env[EnvPublicURL] || cfg.HTTP.Addr != env[EnvHTTPAddr] {
-		t.Fatalf("overrides were not loaded: %+v", cfg)
-	}
-	if len(cfg.TrustedProxies) != 2 || cfg.TrustedProxies[0].String() != "10.0.0.1/32" || cfg.TrustedProxies[1].String() != "2001:db8::1/128" {
-		t.Fatal("trusted proxy configuration was not carried into the runtime")
-	}
-	if cfg.DNS.MutationTimeout != 2*time.Minute || cfg.DNS.HealthTimeout != 30*time.Second {
-		t.Fatal("DNS timeouts did not load independently of the upstream request timeout")
-	}
-	if cfg.Database.MaxConns != 30 || cfg.Database.MinConns != 5 || cfg.Session.PasswordMinLength != 16 || cfg.UpstreamHTTP.MaxIdleConnsPerHost != 4 {
-		t.Fatalf("numeric overrides were not loaded: %+v", cfg)
-	}
-	if !cfg.Logging.Source || cfg.Logging.Level != "debug" || cfg.Logging.Format != "text" {
-		t.Fatalf("boolean/enum overrides were not loaded: %+v", cfg)
-	}
-	grpc := SignalConfig{Enabled: true, Protocol: "grpc"}
-	prometheus := PrometheusConfig{Enabled: true, Address: "0.0.0.0:9464"}
-	if cfg.Telemetry != (TelemetryConfig{Traces: grpc, Metrics: grpc, Prometheus: prometheus}) {
-		t.Fatalf("telemetry overrides were not loaded: %+v", cfg.Telemetry)
-	}
-}
-
-func TestLoadCanonicalizesPublicURLTrailingSlash(t *testing.T) {
-	key := base64.StdEncoding.EncodeToString(make([]byte, 32))
-	cfg, err := loadFrom(map[string]string{
-		EnvDatabaseURL:       "postgres://example.test/izena",
-		EnvPublicURL:         "https://izena.example.test/",
-		EnvEncryptionKeyFile: "/key",
-	}, func(string) ([]byte, error) { return []byte(key), nil })
-	if err != nil {
-		t.Fatalf("loadFrom() error = %v", err)
-	}
-	if cfg.PublicURL != "https://izena.example.test" {
-		t.Fatalf("PublicURL = %q, want canonical origin", cfg.PublicURL)
-	}
-}
-
-func TestLoadRejectsPartialOrMalformedBootstrapPassword(t *testing.T) {
-	key := base64.StdEncoding.EncodeToString(make([]byte, 32))
-	base := map[string]string{
-		EnvDatabaseURL:       "postgres://example.test/izena",
-		EnvPublicURL:         "https://izena.example.test",
-		EnvEncryptionKeyFile: "/key",
-	}
-	read := func(path string) ([]byte, error) {
-		if path == "/key" {
-			return []byte(key), nil
-		}
-		return nil, errors.New("missing")
-	}
-	tests := []struct {
-		name   string
-		mutate func(map[string]string)
-	}{
-		{name: "email without password file", mutate: func(values map[string]string) { values[EnvBootstrapAdminEmail] = "admin@example.test" }},
-		{name: "password file without email", mutate: func(values map[string]string) { values[EnvBootstrapAdminPasswordFile] = "/password" }},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			values := make(map[string]string, len(base))
-			for key, value := range base {
-				values[key] = value
-			}
-			test.mutate(values)
-			_, err := loadFrom(values, read)
-			if !errors.Is(err, ErrConflict) {
-				t.Fatalf("loadFrom() error = %v, want bootstrap conflict", err)
-			}
-		})
-	}
-
-	values := make(map[string]string, len(base))
-	for key, value := range base {
-		values[key] = value
-	}
-	values[EnvBootstrapAdminEmail] = "admin@example.test"
-	values[EnvBootstrapAdminPasswordFile] = "/password"
-	_, err := loadFrom(values, func(path string) ([]byte, error) {
-		if path == "/key" {
-			return []byte(key), nil
-		}
-		return []byte{0xff, 0xfe, 0xfd, 0xfc, 0xfb, 0xfa, 0xf9, 0xf8, 0xf7, 0xf6, 0xf5, 0xf4}, nil
 	})
-	if !errors.Is(err, ErrInvalid) {
-		t.Fatalf("loadFrom() error = %v, want invalid UTF-8 password", err)
-	}
+
+	t.Run("invalid or conflicting values", func(t *testing.T) {
+		for _, test := range []struct {
+			key, value string
+			want       error
+		}{
+			{EnvDatabaseURL, "", ErrMissing},
+			{"PGHOSTADDR", "127.0.0.2", ErrConflict}, {"PGSERVICE", "other", ErrConflict},
+			{EnvBootstrapServiceAccountName, "Automation", ErrConflict},
+			{EnvBootstrapServiceAccountSecretFile, write("service-secret", secret), ErrConflict},
+			{EnvPublicURL, "http://127.0.0.1:8080", ErrInvalid}, {EnvPublicURL, "https://user@host", ErrInvalid},
+			{EnvPublicURL, "https://host/callback", ErrInvalid}, {EnvPublicURL, "https://host?bad", ErrInvalid},
+			{EnvDatabaseURL, "postgres://user@host/app?options=-csearch_path%3Dother", ErrInvalid},
+			{EnvDatabaseURL, "postgres://user@host/app?port=6543", ErrInvalid},
+			{EnvDatabaseURL, "postgres://user@host:65536/app", ErrInvalid},
+			{EnvDatabaseURL, "postgres://user@host/app?SEARCH_PATH=public", ErrInvalid},
+			{EnvDatabaseURL, "postgres://user@host/app?SSLMode=verify-full", ErrInvalid},
+			{EnvDatabaseURL, "postgres://user@host/app?ssl=true", ErrInvalid},
+			{EnvDatabaseURL, valid[EnvDatabaseURL] + "&sslmode=require", ErrInvalid},
+			{EnvDatabaseURL, valid[EnvDatabaseURL] + "&search_path=other", ErrInvalid},
+			{EnvDatabaseURL, valid[EnvDatabaseURL] + "&pool_health_check_period=0", ErrInvalid},
+			{EnvDatabaseURL, valid[EnvDatabaseURL] + "&pool_max_conns=12", ErrInvalid},
+			{EnvDatabaseURL, valid[EnvDatabaseURL] + "&host=other", ErrInvalid},
+			{EnvEncryptionKeyFile, write("invalid", rand.Text()), ErrInvalid},
+			{EnvBootstrapAdminPasswordFile, write("short", "abc"), ErrInvalid},
+			{EnvBootstrapAdminPasswordFile, write("long", strings.Repeat("x", 73)), ErrInvalid},
+			{EnvBootstrapAdminEmail, "Name <user@example.test>", ErrInvalid},
+			{EnvShutdownTimeout, "0s", ErrInvalid}, {EnvOTELExporterPrometheusPort, "99999", ErrInvalid},
+			{EnvHTTPAddr, "localhost:0", ErrInvalid}, {EnvHTTPWriteTimeout, "4s", ErrInvalid},
+			{EnvDatabaseMaxConns, "1", ErrInvalid}, {EnvDatabaseMinConns, "13", ErrConflict},
+			{EnvDatabaseStartupTimeout, "-1s", ErrInvalid}, {EnvDatabaseQueryTimeout, "1", ErrInvalid},
+			{EnvSessionIdleTimeout, "13h", ErrConflict}, {EnvSessionAbsoluteTimeout, "744h", ErrInvalid},
+			{EnvLoginStateTimeout, "0", ErrInvalid}, {EnvPasswordMinLength, "11", ErrInvalid},
+			{EnvPasswordMaxLength, "73", ErrInvalid}, {EnvLogLevel, "verbose", ErrInvalid},
+			{EnvLogFormat, "other", ErrInvalid}, {EnvLogSource, "sometimes", ErrInvalid},
+			{EnvBootstrapAdminEmail, strings.Repeat("a", 244) + "@example.test", ErrInvalid},
+			{EnvBootstrapAdminPasswordFile, write("control", rand.Text()+"\t"), ErrInvalid},
+			{EnvBootstrapAdminPasswordFile, write("multibyte", strings.Repeat("ö", 37)), ErrInvalid},
+			{EnvBootstrapAdminPasswordFile, write("malformed", password+"\xff"), ErrInvalid},
+			{EnvOTELTracesExporter, "unknown", ErrInvalid},
+		} {
+			env := maps.Clone(valid)
+			env[EnvOTELMetricsExporter] = "prometheus"
+			if test.value == "" {
+				delete(env, test.key)
+			} else {
+				env[test.key] = test.value
+			}
+			_, err := loadFrom(env, readSecretFile)
+			var problem *Error
+			if !errors.Is(err, test.want) || !errors.As(err, &problem) || problem.Key != test.key || strings.Contains(err.Error(), password) {
+				t.Errorf("%s returned %v, want a safe %v diagnostic", test.key, err, test.want)
+			}
+		}
+	})
+
+	t.Run("PostgreSQL connection settings", func(t *testing.T) {
+		for _, dsn := range []string{
+			"postgres://example.test/app",
+			"postgresql://app@db/app?sslmode=require&connect_timeout=5",
+			"postgres://user@host/app?sslmode=disable",
+			"postgres://user@host/app?sslmode=verify-full&sslrootcert=/certs/root+1.pem",
+		} {
+			env := maps.Clone(valid)
+			env[EnvDatabaseURL] = dsn
+			if loaded, err := loadFrom(env, readSecretFile); err != nil || loaded.DatabaseURL() != dsn {
+				t.Errorf("PostgreSQL connection settings changed: %v", err)
+			}
+		}
+	})
+
+	t.Run("documented overrides", func(t *testing.T) {
+		overrides := maps.Clone(valid)
+		maps.Copy(overrides, map[string]string{
+			EnvBootstrapEnvironmentName: "Operations",
+			EnvHTTPReadHeaderTimeout:    "2s", EnvHTTPReadTimeout: "10s", EnvHTTPIdleTimeout: "30s", EnvShutdownTimeout: "45s",
+			EnvDatabaseConnMaxLifetime: "1h", EnvDatabaseConnMaxIdleTime: "10m", EnvDatabaseStartupTimeout: "2m",
+			EnvPasswordMinLength: "16", EnvPasswordMaxLength: "64",
+			EnvOTELExporterOTLPProtocol: "grpc", EnvOTELExporterOTLPEndpoint: "https://otel.example.test:4317",
+			EnvOTELTracesExporter: "otlp", EnvOTELMetricsExporter: "otlp,prometheus", EnvOTELExporterPrometheusHost: "0.0.0.0",
+			EnvOTELTracesSampler: "parentbased_traceidratio", EnvOTELTracesSamplerArg: "0.25",
+			EnvTrustedProxyCIDRs: "10.0.0.1/32, 2001:db8::1/128",
+			EnvHTTPAddr:          "127.0.0.1:8082", EnvHTTPWriteTimeout: "15s", EnvMaxRequestBodyBytes: "8192",
+			EnvDatabaseMinConns: "0", EnvDatabaseMaxConns: "2", EnvDatabaseQueryTimeout: "2s",
+			EnvSessionIdleTimeout: "30m", EnvSessionAbsoluteTimeout: "45m", EnvLoginStateTimeout: "2m",
+			EnvLogFormat: "text", EnvLogSource: "true", EnvLogLevel: "warn", EnvBootstrapAdminDisplayName: "Operator",
+		})
+		other, err := loadFrom(overrides, readSecretFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if other.HTTP.ReadHeaderTimeout != 2*time.Second || other.HTTP.ReadTimeout != 10*time.Second ||
+			other.HTTP.IdleTimeout != 30*time.Second || other.HTTP.ShutdownTimeout != 45*time.Second ||
+			other.Database.ConnMaxLifetime != time.Hour || other.Database.ConnMaxIdleTime != 10*time.Minute ||
+			other.Database.StartupTimeout != 2*time.Minute || other.Session.PasswordMinLength != 16 || other.Session.PasswordMaxLength != 64 ||
+			other.HTTP.Addr != "127.0.0.1:8082" || other.HTTP.WriteTimeout != 15*time.Second ||
+			other.HTTP.MaxRequestBodyBytes != 8192 || other.Database.MinConns != 0 || other.Database.MaxConns != 2 ||
+			other.Database.QueryTimeout != 2*time.Second || other.Session.IdleTimeout != 30*time.Minute ||
+			other.Session.AbsoluteTimeout != 45*time.Minute || other.Session.LoginStateTimeout != 2*time.Minute ||
+			other.Bootstrap.EnvironmentName != "Operations" || other.Bootstrap.AdminDisplayName != "Operator" || other.Logging != (LoggingConfig{Level: "warn", Format: "text", Source: true}) {
+			t.Fatalf("configured server settings: %v, %v", other, err)
+		}
+		if len(other.TrustedProxies) != 2 || other.TrustedProxies[0].String() != "10.0.0.1/32" || other.TrustedProxies[1].String() != "2001:db8::1/128" {
+			t.Fatal("trusted proxy configuration was not carried into the runtime")
+		}
+		grpc := SignalConfig{Enabled: true, Protocol: "grpc"}
+		prometheus := PrometheusConfig{Enabled: true, Address: "0.0.0.0:9464"}
+		if other.Telemetry != (TelemetryConfig{Traces: grpc, Metrics: grpc, Prometheus: prometheus}) {
+			t.Fatalf("telemetry overrides were not loaded: %+v", other.Telemetry)
+		}
+	})
+
+	t.Run("administrator bootstrap and development origin", func(t *testing.T) {
+		valid := maps.Clone(valid)
+		valid[EnvBootstrapAdminPasswordFile] = write("boundary", strings.Repeat("ø", 36))
+		if _, err := loadFrom(valid, readSecretFile); err != nil {
+			t.Fatal("72-byte bootstrap password rejected", err)
+		}
+		delete(valid, EnvBootstrapAdminPasswordFile)
+		if _, err := loadFrom(valid, readSecretFile); !errors.Is(err, ErrConflict) {
+			t.Error("email without a password file was accepted")
+		}
+		valid[EnvBootstrapAdminPasswordFile] = "password"
+		delete(valid, EnvBootstrapAdminEmail)
+		if _, err := loadFrom(valid, readSecretFile); !errors.Is(err, ErrConflict) {
+			t.Error("expected bootstrap conflict")
+		}
+		delete(valid, EnvBootstrapAdminPasswordFile)
+		valid[EnvDevMode] = "true"
+		valid[EnvPublicURL] = "http://127.0.0.1:5173"
+		valid[EnvDatabaseURL] = "postgres://svc@127.0.0.1:6432/app?sslmode=disable"
+		if cfg, err := loadFrom(valid, readSecretFile); err != nil || !cfg.DevMode || cfg.PublicURL != valid[EnvPublicURL] {
+			t.Fatal("development origin was rejected", err)
+		}
+		valid[EnvPublicURL] = "http://public.example.test"
+		if _, err := loadFrom(valid, readSecretFile); !errors.Is(err, ErrInvalid) {
+			t.Error("expected invalid non-local HTTP origin")
+		}
+	})
 }
 
-func TestLoadBootstrapPasswordRespectsUTF8ByteLimit(t *testing.T) {
-	env := map[string]string{
-		EnvDatabaseURL:                "postgres://example.test/izena",
-		EnvPublicURL:                  "https://izena.example.test",
-		EnvEncryptionKeyFile:          "/key",
-		EnvBootstrapAdminEmail:        "admin@example.test",
-		EnvBootstrapAdminPasswordFile: "/password",
-	}
-	for _, test := range []struct {
-		name       string
-		characters int
-		wantErr    bool
-	}{
-		{name: "72 bytes", characters: 36},
-		{name: "74 bytes", characters: 37, wantErr: true},
+func TestPublicOriginMatchesBrowser(t *testing.T) {
+	for _, host := range []string{
+		"münich.example.test", "[::ffff:7f00:1]", "[fe80::1%25lo]", "[localhost]",
+		"127.1", "0127.0.0.1", "0x7f000001", "host:65536", "host:", "host:0",
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			_, err := loadFrom(env, func(path string) ([]byte, error) {
-				if path == "/key" {
-					return []byte(base64.StdEncoding.EncodeToString(make([]byte, 32))), nil
-				}
-				return []byte(strings.Repeat("é", test.characters) + "\n"), nil
-			})
-			if test.wantErr {
-				var configErr *Error
-				if !errors.Is(err, ErrInvalid) || !errors.As(err, &configErr) || configErr.Key != EnvBootstrapAdminPasswordFile {
-					t.Fatalf("loadFrom() error = %v, want invalid bootstrap password", err)
-				}
-			} else if err != nil {
-				t.Fatalf("loadFrom() error = %v, want accepted password", err)
-			}
-		})
-	}
-}
-
-func TestLoadSQLiteDatabaseURL(t *testing.T) {
-	location := url.URL{Scheme: "file", Path: t.TempDir()}
-	values := map[string]string{
-		EnvDatabaseURL:       location.String(),
-		EnvPublicURL:         "https://izena.example.test",
-		EnvEncryptionKeyFile: "/secrets/key",
-		EnvDatabaseMaxConns:  "1",
-	}
-	read := func(string) ([]byte, error) {
-		return []byte(base64.StdEncoding.EncodeToString(make([]byte, 32))), nil
-	}
-	cfg, err := loadFrom(values, read)
-	if err != nil || cfg.DatabaseURL() != location.String() {
-		t.Fatalf("SQLite configuration failed: %v", err)
-	}
-	for _, invalid := range []string{"file:relative", "file://remote/path", "file:///tmp/izena?mode=memory", "file:///tmp/izena#comment"} {
-		values[EnvDatabaseURL] = invalid
-		if _, err := loadFrom(values, read); !errors.Is(err, ErrInvalid) {
-			t.Errorf("database URL %q returned %v, want invalid configuration", invalid, err)
+		if _, err := publicOrigin("https://"+host, false); !errors.Is(err, ErrInvalid) {
+			t.Errorf("accepted ambiguous public hostname %q", host)
 		}
 	}
-}
-
-func TestProviderLimits(t *testing.T) {
-	read := func(value string) (DNSConfig, error) {
-		return loadDNS(func(key string) (string, bool) { return value, key == EnvDNSProviderLimits })
-	}
-	cfg, err := read(`{"*":{"rate":7,"burst":12},"https://dns.test":{"rate":2,"burst":8},"http://pdns_primary:8081":{"rate":1,"burst":1},"https://ns--prod.test":{"rate":1,"burst":1},"http://[fe80::1%25Local]:8081":{"rate":1,"burst":1}}`)
-	if err != nil || cfg.ProviderLimits.For("https://dns.test", nil).Rate != 2 || cfg.ProviderLimits.For("https://other.test", nil).Rate != 7 {
-		t.Fatalf("limits: %v %v", cfg.ProviderLimits, err)
-	}
-	for _, value := range []string{`null`, `{"http://test/path":{"rate":1,"burst":1}}`, `{"https://test:443":{"rate":1,"burst":1}}`, `{"*":{"rate":1}}`, `{"*":{"rate":0,"burst":1}}`, `{"*":{"rate":1,"burst":1,"unknown":2}}`} {
-		if _, err := read(value); err == nil {
-			t.Errorf("accepted %s", value)
+	for input, want := range map[string]string{
+		"https://xn--mnich-kva.example.test/": "https://xn--mnich-kva.example.test",
+		"https://App.example.test:0443/":      "https://app.example.test",
+		"https://app.example.test:08443":      "https://app.example.test:8443",
+		"http://localhost:80":                 "http://localhost",
+		"http://[0:0:0:0:0:0:0:1]:5173/":      "http://[::1]:5173",
+	} {
+		got, err := publicOrigin(input, true)
+		if err != nil || got != want {
+			t.Errorf("publicOrigin(%q) = %q, %v, want %q", input, got, err, want)
 		}
 	}
 }

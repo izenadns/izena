@@ -58,7 +58,7 @@ func (b *securityTestBrowser) CreateLoginState(_ context.Context, state db.Login
 	return nil
 }
 
-func (b *securityTestBrowser) LockDNSAdmission(ctx context.Context, apply func(context.Context) error) error {
+func (b *securityTestBrowser) LockAdmission(ctx context.Context, apply func(context.Context) error) error {
 	return b.Lock(ctx, apply)
 }
 

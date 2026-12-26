@@ -1,3 +1,4 @@
+// Command izena runs the control plane.
 package main
 
 import (
@@ -17,9 +18,9 @@ import (
 	"github.com/izenadns/izena/internal/config"
 	connectorhost "github.com/izenadns/izena/internal/connector"
 	"github.com/izenadns/izena/internal/db"
-
 	"github.com/izenadns/izena/internal/identity"
 	"github.com/izenadns/izena/internal/observability"
+	"github.com/izenadns/izena/internal/secrets"
 )
 
 func main() {
@@ -55,7 +56,7 @@ func run() int {
 	logger := observability.NewLogger(stderr, level, telemetry)
 	slog.SetDefault(logger)
 	if cfg.DevMode {
-		logger.Warn("development mode is enabled; do not use this configuration in production")
+		logger.Warn("development mode is enabled for local use only")
 	}
 	logger.Info("starting izena", "version", info.Version, "commit", info.Commit, "build_date", info.BuildDate, "addr", cfg.HTTP.Addr)
 	dependencies, err := newDependencies(cfg, ctx, telemetry, connectorhost.Bundled)
@@ -83,16 +84,16 @@ func startupCode(err error) observability.StartupCode {
 		return observability.StartupConfig
 	case errors.Is(err, db.ErrInvalidURL), errors.Is(err, db.ErrInvalidConfig), errors.Is(err, db.ErrStartup), errors.Is(err, db.ErrClosed), errors.Is(err, db.ErrQuery), errors.Is(err, db.ErrInvalidLock), errors.Is(err, db.ErrDirectoryInUse), errors.Is(err, db.ErrMigration), errors.Is(err, db.ErrFutureSchema):
 		return observability.StartupDatabase
-	case errors.Is(err, identity.ErrPasswordUnavailable), errors.Is(err, dex.ErrInvalidDatabaseURL), errors.Is(err, dex.ErrStorageStartup), errors.Is(err, dex.ErrStorageClosed), errors.Is(err, dex.ErrIssuerUnavailable), errors.Is(err, dex.ErrIssuerStartup):
+	case errors.Is(err, identity.ErrPasswordUnavailable), errors.Is(err, dex.ErrProviderConfiguration), errors.Is(err, dex.ErrInvalidDatabaseURL), errors.Is(err, dex.ErrStorageStartup), errors.Is(err, dex.ErrStorageClosed), errors.Is(err, dex.ErrIssuerUnavailable), errors.Is(err, dex.ErrIssuerStartup):
 		return observability.StartupDex
-	case errors.Is(err, authz.ErrInvalidDatabaseURL), errors.Is(err, authz.ErrMigration), errors.Is(err, authz.ErrUnavailable), errors.Is(err, authz.ErrBootstrap):
+	case errors.Is(err, authz.ErrUnavailable), errors.Is(err, authz.ErrAuthorizationStore), errors.Is(err, authz.ErrBootstrap), errors.Is(err, authz.ErrInvalidDatabaseURL), errors.Is(err, authz.ErrMigration):
 		return observability.StartupOpenFGA
-	case errors.Is(err, identity.ErrBootstrapRequired), errors.Is(err, identity.ErrBootstrapConflict):
+	case errors.Is(err, identity.ErrBootstrapRequired), errors.Is(err, identity.ErrBootstrapConflict), errors.Is(err, secrets.ErrInvalidKey):
 		return observability.StartupConflict
-	case errors.Is(err, identity.ErrBootstrapFailed):
-		return observability.StartupBootstrap
 	case errors.Is(err, identity.ErrBootstrapCompletion):
 		return observability.StartupCompletion
+	case errors.Is(err, identity.ErrBootstrapFailed):
+		return observability.StartupBootstrap
 	default:
 		return observability.StartupFailure
 	}

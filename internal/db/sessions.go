@@ -38,9 +38,8 @@ type SessionBinding struct {
 	BrowserFlowHash []byte
 }
 
-// LockSessionActivity serializes explicit idle renewals. Dex's serializable
-// updates can conflict even for distinct sessions. Queue locally first so
-// each replica holds at most one application connection while waiting.
+// LockSessionActivity serializes idle renewals with logout and other renewals
+// of the same session. Limit local waiters before checking out connections.
 func (p *Pool) LockSessionActivity(ctx context.Context, id string, renew func() error) error {
 	if p.engine == enginePostgres {
 		select {
@@ -51,22 +50,47 @@ func (p *Pool) LockSessionActivity(ctx context.Context, id string, renew func() 
 		}
 	}
 	return p.InTransaction(ctx, func(ctx context.Context) error {
-		// Sign-out may have won while activity was queued. Keep the binding
-		// stable through Dex's update. SQLite already holds the writer lock.
-		query := "select true from sessions where dex_session_id = $1 and expires_at > $2"
+		// Keep the binding stable until Dex returns, even if the request is
+		// canceled during its write. Check expiry after acquiring the row.
+		query := "select expires_at from sessions where dex_session_id = $1"
 		if p.engine == enginePostgres {
-			if err := p.execBound(ctx, "SELECT pg_advisory_xact_lock('sessions'::regclass::bigint)"); err != nil {
-				return queryError("lock session activity", err)
-			}
-			query += " for share"
+			query += " for update"
 		}
-		var live bool
-		err := p.scanBound(ctx, query, []any{id, p.dbTime(time.Now())}, &live)
+		var expiry time.Time
+		err := p.scanBound(ctx, query, []any{id}, &expiry)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrSessionNotFound
 		}
 		if err != nil {
 			return queryError("lock session binding", err)
+		}
+		if p.engine == enginePostgres {
+			// Dex uses serializable transactions even for unrelated sessions.
+			// Order normal writes. If the caller leaves or Dex exceeds the query
+			// budget, let other sessions through while keeping this row locked.
+			if err := p.execBound(ctx, "SAVEPOINT activity"); err != nil {
+				return queryError("save session binding", err)
+			}
+			if err := p.execBound(ctx, "SELECT pg_advisory_xact_lock('sessions'::regclass::bigint)"); err != nil {
+				return queryError("lock session activity", err)
+			}
+			limit, cancel := p.QueryContext(ctx)
+			defer cancel()
+			done := make(chan struct{})
+			stop := context.AfterFunc(limit, func() {
+				defer close(done)
+				_ = p.execBound(context.WithoutCancel(ctx), "ROLLBACK TO SAVEPOINT activity")
+			})
+			// The transaction cannot commit or roll back while the timeout
+			// callback is still using its connection.
+			defer func() {
+				if !stop() {
+					<-done
+				}
+			}()
+		}
+		if !expiry.After(time.Now()) {
+			return ErrSessionNotFound
 		}
 		return renew()
 	})

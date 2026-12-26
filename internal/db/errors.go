@@ -31,7 +31,7 @@ type Error struct {
 
 // NewError classifies a database failure while keeping its dependency cause private.
 func NewError(operation string, kind, cause error) *Error {
-	return &Error{Operation: operation, Kind: kind, cause: cause}
+	return &Error{Operation: operation, Kind: kind, cause: safeCause(cause)}
 }
 
 func (e *Error) Error() string {
@@ -39,7 +39,7 @@ func (e *Error) Error() string {
 }
 
 func (e *Error) Unwrap() error {
-	return errors.Join(e.Kind, safeCause(e.cause))
+	return errors.Join(e.Kind, e.cause)
 }
 
 func safeCause(err error) error {

@@ -8,16 +8,13 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
-	"github.com/riverqueue/river/riverdriver"
-	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
-	"github.com/riverqueue/river/riverdriver/riversqlite"
 	"github.com/riverqueue/river/rivermigrate"
 	"github.com/riverqueue/river/rivertype"
 )
 
 func (p *Pool) riverSchema() string {
 	if p.engine == enginePostgres {
-		return "izena"
+		return schemaName
 	}
 	return ""
 }
@@ -25,12 +22,7 @@ func (p *Pool) riverSchema() string {
 // River owns its migration history. Run under the same startup lock as Bun,
 // before any process starts consuming work from this schema.
 func (p *Pool) migrateRiver(ctx context.Context, database *sql.DB) error {
-	var driver riverdriver.Driver[*sql.Tx]
-	if p.engine == enginePostgres {
-		driver = riverdatabasesql.New(database)
-	} else {
-		driver = riversqlite.New(database)
-	}
+	driver := p.riverDriver(database, nil)
 	migrator, err := rivermigrate.New(driver, &rivermigrate.Config{
 		Schema: p.riverSchema(), Logger: slog.New(slog.DiscardHandler),
 	})
@@ -61,6 +53,7 @@ type JobQueue struct {
 	config        river.Config
 	client        *river.Client[*sql.Tx]
 	listener      *pgxpool.Pool
+	stopClient    context.CancelFunc
 	scheduled     context.Context
 	stopScheduled context.CancelFunc
 }
@@ -78,7 +71,6 @@ func (q *JobQueue) Start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	var driver riverdriver.Driver[*sql.Tx]
 	if q.pool.engine == enginePostgres {
 		cfg := q.pool.config.Copy()
 		cfg.MinConns, cfg.MinIdleConns, cfg.MaxConns = 0, 0, 1
@@ -86,18 +78,27 @@ func (q *JobQueue) Start(ctx context.Context) error {
 		if err != nil {
 			return NewError("open job listener", ErrStartup, err)
 		}
-		driver = riverdatabasesql.NewWithPgxListener(database.DB, q.listener)
-	} else {
-		driver = riversqlite.New(database.DB)
 	}
-	// A sweep can run as soon as Start launches the consumers and needs
-	// this same client to enqueue its work in the reservation transaction.
+	driver := q.pool.riverDriver(database.DB, q.listener)
+	// Set the client before starting consumers. A sweep can immediately
+	// enqueue more work in its transaction.
 	q.client, err = river.NewClient(driver, &q.config)
 	if err == nil {
-		q.scheduled, q.stopScheduled = context.WithCancel(ctx)
-		err = q.client.Start(ctx)
+		// Start pings SQL and then keeps its context for the consumer's
+		// lifetime. The startup budget must only bound the first part.
+		startup, cancel := q.pool.StartupContext(ctx)
+		defer cancel()
+		lifetime, stop := context.WithCancel(ctx)
+		q.stopClient = stop
+		q.scheduled, q.stopScheduled = context.WithCancel(lifetime)
+		expire := context.AfterFunc(startup, stop)
+		err = q.client.Start(lifetime)
+		expire()
+		if startup.Err() != nil {
+			err = startup.Err()
+		}
 		if err != nil {
-			q.stopScheduled()
+			stop()
 		}
 	}
 	if err != nil {
@@ -127,12 +128,20 @@ func (q *JobQueue) Close(ctx context.Context) error {
 	if err != nil {
 		_ = q.client.StopAndCancel(ctx)
 	}
-	if q.listener != nil {
+	if q.stopClient != nil {
+		q.stopClient()
+	}
+	if listener := q.listener; listener != nil {
 		// pgxpool.Close waits for outstanding connections without a deadline.
-		if ctx.Err() != nil {
-			go q.listener.Close()
-		} else {
-			q.listener.Close()
+		done := make(chan struct{})
+		go func() {
+			listener.Close()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return errors.Join(err, ctx.Err())
 		}
 	}
 	return err
@@ -141,7 +150,7 @@ func (q *JobQueue) Close(ctx context.Context) error {
 // Insert must run inside the same transaction that creates the work.
 func (q *JobQueue) Insert(ctx context.Context, args river.JobArgs, opts river.InsertOpts) (int64, error) {
 	tx := q.pool.transaction(ctx)
-	if tx == nil {
+	if tx == nil || q.client == nil {
 		return 0, ErrInvalidLock
 	}
 	ctx, cancel := q.pool.QueryContext(ctx)
@@ -153,11 +162,11 @@ func (q *JobQueue) Insert(ctx context.Context, args river.JobArgs, opts river.In
 	return inserted.Job.ID, nil
 }
 
-// Waiting only extends the reservation of an existing, unfetched job. A
-// missing job or a worker that died before claiming can be replaced.
+// Waiting reports whether a job is still queued for delivery. It uses the
+// caller's transaction so it can see jobs inserted before commit.
 func (q *JobQueue) Waiting(ctx context.Context, id int64) (bool, error) {
 	tx := q.pool.transaction(ctx)
-	if tx == nil {
+	if tx == nil || q.client == nil {
 		return false, ErrInvalidLock
 	}
 	ctx, cancel := q.pool.QueryContext(ctx)
@@ -178,7 +187,7 @@ func (q *JobQueue) Waiting(ctx context.Context, id int64) (bool, error) {
 }
 
 // Ready requires a running local consumer and, on PostgreSQL, a writable
-// primary. An empty inventory or a failed provider does not affect readiness.
+// primary.
 func (q *JobQueue) Ready(ctx context.Context) bool {
 	if q.client == nil {
 		return false
@@ -188,16 +197,5 @@ func (q *JobQueue) Ready(ctx context.Context) bool {
 		return false
 	default:
 	}
-	if q.pool.engine == engineSQLite {
-		return q.pool.Ping(ctx) == nil
-	}
-	database, err := q.pool.connection()
-	if err != nil {
-		return false
-	}
-	ctx, cancel := q.pool.QueryContext(ctx)
-	defer cancel()
-	var writable bool
-	err = database.QueryRowContext(ctx, "SELECT NOT pg_is_in_recovery() AND current_setting('transaction_read_only') = 'off'").Scan(&writable)
-	return err == nil && writable
+	return q.pool.Ping(ctx) == nil
 }

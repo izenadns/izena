@@ -64,13 +64,6 @@ func storageFor(databaseURL string, startupTimeout time.Duration, logger *slog.L
 }
 
 func postgresConfig(parsed *url.URL, startupTimeout time.Duration) (*dexsql.Postgres, error) {
-	if parsed.Hostname() == "" {
-		return nil, ErrInvalidDatabaseURL
-	}
-	database := strings.TrimPrefix(parsed.Path, "/")
-	if database == "" || strings.Contains(database, "/") {
-		return nil, ErrInvalidDatabaseURL
-	}
 	port, err := strconv.ParseUint(parsed.Port(), 10, 16)
 	if parsed.Port() != "" && (err != nil || port == 0) {
 		return nil, ErrInvalidDatabaseURL
@@ -80,7 +73,7 @@ func postgresConfig(parsed *url.URL, startupTimeout time.Duration) (*dexsql.Post
 	connectionTimeout := max(1, int((startupTimeout+time.Second-1)/time.Second))
 	return &dexsql.Postgres{
 		NetworkDB: dexsql.NetworkDB{
-			Database:          database,
+			Database:          strings.TrimPrefix(parsed.Path, "/"),
 			User:              parsed.User.Username(),
 			Password:          password,
 			Host:              parsed.Hostname(),
@@ -88,8 +81,10 @@ func postgresConfig(parsed *url.URL, startupTimeout time.Duration) (*dexsql.Post
 			ConnectionTimeout: connectionTimeout,
 		},
 		SSL: dexsql.SSL{
-			Mode:   settings.Get("sslmode"),
-			CAFile: settings.Get("sslrootcert"),
+			Mode:     settings.Get("sslmode"),
+			CAFile:   settings.Get("sslrootcert"),
+			CertFile: settings.Get("sslcert"),
+			KeyFile:  settings.Get("sslkey"),
 		},
 	}, nil
 }

@@ -58,7 +58,7 @@ func (r *Readiness) SetNotReady() {
 }
 
 func (r *Readiness) ReadyContext(ctx context.Context) bool {
-	if r == nil || !r.ready.Load() {
+	if r == nil || !r.ready.Load() || ctx.Err() != nil {
 		return false
 	}
 	if len(r.checks) == 0 {
@@ -71,7 +71,8 @@ func (r *Readiness) ReadyContext(ctx context.Context) bool {
 			return false
 		}
 	}
-	return true
+	// A dependency may have completed after shutdown or the probe deadline.
+	return r.ready.Load() && checkContext.Err() == nil
 }
 
 func (r *Readiness) Handler() http.Handler {

@@ -5,30 +5,11 @@ import (
 	"database/sql"
 	"errors"
 
-	"github.com/izenadns/izena/internal/db/connection"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/uptrace/bun"
-	"github.com/uptrace/bun/dialect/pgdialect"
-	"github.com/uptrace/bun/dialect/sqlitedialect"
-	"github.com/uptrace/bun/schema"
-	"modernc.org/sqlite"
-	sqlitelib "modernc.org/sqlite/lib"
 )
-
-const (
-	engineSQLite   = connection.SQLite
-	enginePostgres = connection.PostgreSQL
-)
-
-func dialectFor(engine connection.Engine) schema.Dialect {
-	if engine == enginePostgres {
-		return pgdialect.New()
-	}
-	return sqlitedialect.New()
-}
 
 func (p *Pool) bunDB(database *sql.DB) *bun.DB {
-	return bun.NewDB(database, dialectFor(p.engine)).WithQueryHook(queryDeadline{p})
+	return bun.NewDB(database, p.dialect()).WithQueryHook(queryDeadline{p})
 }
 
 func (p *Pool) queries(ctx context.Context) (bun.IDB, error) {
@@ -101,12 +82,8 @@ func (h queryDeadline) AfterQuery(_ context.Context, event *bun.QueryEvent) {
 }
 
 func queryError(operation string, err error) error {
-	var pg *pgconn.PgError
-	var lite *sqlite.Error
 	switch {
-	case errors.As(err, &pg) && pg.Code == "23505":
-		err = ErrUnique
-	case errors.As(err, &lite) && (lite.Code() == sqlitelib.SQLITE_CONSTRAINT_UNIQUE || lite.Code() == sqlitelib.SQLITE_CONSTRAINT_PRIMARYKEY):
+	case uniqueConstraint(err):
 		err = ErrUnique
 	case errors.Is(err, sql.ErrConnDone), errors.Is(err, ErrClosed):
 		return NewError(operation, ErrClosed, nil)

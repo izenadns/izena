@@ -25,7 +25,7 @@ func TestCleanupSurvivesCancellationWithoutExtendingResponseDeadline(t *testing.
 		defer cancelNested()
 		<-nested.Done()
 		if time.Since(started) != 4*time.Second {
-			t.Fatalf("cleanup lasted %v; want original response deadline", time.Since(started))
+			t.Fatalf("cleanup lasted %v, want original response deadline", time.Since(started))
 		}
 	})
 }
@@ -42,7 +42,7 @@ func TestBackgroundCleanupRetainsLocalLimit(t *testing.T) {
 		defer cancelNested()
 		<-nested.Done()
 		if time.Since(started) != 2*time.Second {
-			t.Fatalf("background cleanup lasted %v; want its local limit", time.Since(started))
+			t.Fatalf("background cleanup lasted %v, want its local limit", time.Since(started))
 		}
 	})
 }

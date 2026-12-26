@@ -7,79 +7,77 @@ import (
 	"errors"
 	"testing"
 	"time"
-
-	"github.com/izenadns/izena/internal/config"
 )
 
-func TestPoolAppliesDefaultQueryTimeout(t *testing.T) {
-	databaseURL := PostgreSQLTestURL(t)
-	for _, name := range []string{"pool", "transaction"} {
-		t.Run(name, func(t *testing.T) {
-			p, err := NewPool(databaseURL, config.DatabaseConfig{
-				MaxConns:        1,
-				MinConns:        1,
-				ConnMaxLifetime: time.Minute,
-				ConnMaxIdleTime: time.Minute,
-				StartupTimeout:  10 * time.Second,
-				QueryTimeout:    50 * time.Millisecond,
-			})
-			if err != nil {
-				t.Fatalf("NewPool() error = %v", err)
-			}
-			if err := p.Start(context.Background()); err != nil {
-				t.Fatalf("Start() error = %v", err)
-			}
-			t.Cleanup(func() { _ = p.Close(context.Background()) })
+func TestReadinessRequiresWritablePostgres(t *testing.T) {
+	t.Setenv("PGOPTIONS", "-c default_transaction_read_only=on")
+	p := postgresTestPool(t, 2, time.Second)
+	if err := p.Ping(t.Context()); !errors.Is(err, ErrQuery) {
+		t.Fatalf("read-only PostgreSQL session reported ready: %v", err)
+	}
+}
 
-			exec := p.Exec
-			if name == "transaction" {
-				tx, err := p.Begin(context.Background())
-				if err != nil {
-					t.Fatalf("Begin() error = %v", err)
-				}
-				defer func() { _ = tx.Rollback(context.Background()) }()
-				exec = tx.Exec
-			}
-			_, err = exec(context.Background(), "select pg_sleep(0.2)")
-			if !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("Exec() error = %v, want context deadline exceeded", err)
-			}
-		})
+func TestQueryDeadlineAndTransactionScope(t *testing.T) {
+	ctx := t.Context()
+	p := postgresTestPool(t, 2, 250*time.Millisecond)
+	test := func(ctx context.Context) {
+		t.Helper()
+		q, err := p.queries(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var n int
+		err = q.NewSelect().ColumnExpr("1 from pg_sleep(2)").Scan(ctx, &n)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Bun query timeout: %v", err)
+		}
+	}
+	test(ctx)
+	if err := p.execBound(ctx, "select pg_sleep(2)"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("bound timeout: %v", err)
+	}
+	tx, err := p.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	test(WithTransaction(ctx, tx))
+	if err := p.Ping(ctx); err != nil {
+		t.Fatal(err)
 	}
 }
 
 func TestPoolQueryCancellationInterruptsLongQuery(t *testing.T) {
-	databaseURL := PostgreSQLTestURL(t)
-	p, err := NewPool(databaseURL, config.DatabaseConfig{
-		MaxConns:        1,
-		MinConns:        1,
-		ConnMaxLifetime: time.Minute,
-		ConnMaxIdleTime: time.Minute,
-		StartupTimeout:  10 * time.Second,
-		QueryTimeout:    time.Minute,
-	})
-	if err != nil {
-		t.Fatalf("NewPool() error = %v", err)
-	}
-	if err := p.Start(context.Background()); err != nil {
-		t.Fatalf("Start() error = %v", err)
-	}
-	t.Cleanup(func() { _ = p.Close(context.Background()) })
-
-	ctx, cancel := context.WithCancel(context.Background())
+	p := postgresTestPool(t, 2, time.Minute)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	const query = "select pg_sleep(5) /* cancel active query */"
 	queryDone := make(chan error, 1)
-	go func() {
-		_, queryErr := p.Exec(ctx, "select pg_sleep(5)")
-		queryDone <- queryErr
-	}()
-	time.Sleep(25 * time.Millisecond)
+	go func() { queryDone <- p.execBound(ctx, query) }()
+	check, stop := context.WithTimeout(t.Context(), 3*time.Second)
+	defer stop()
+	for {
+		var sleeping bool
+		err := p.SQLDB(t).QueryRowContext(check, `SELECT EXISTS (SELECT FROM pg_stat_activity
+			WHERE datname = current_database() AND query = $1 AND wait_event = 'PgSleep')`, query).Scan(&sleeping)
+		if err != nil {
+			t.Fatal("waiting for active query", err)
+		}
+		if sleeping {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	cancel()
 	select {
 	case err := <-queryDone:
 		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("Exec() error = %v, want context canceled", err)
+			t.Fatalf("execBound() error = %v, want context canceled", err)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("Exec() did not stop after caller cancellation")
+		t.Fatal("execBound() did not stop after caller cancellation")
+	}
+	if err := p.Ping(t.Context()); err != nil {
+		t.Fatal("pool unusable after cancellation", err)
 	}
 }

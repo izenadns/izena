@@ -1,3 +1,4 @@
+// Package config validates process inputs once, before any listeners open.
 package config
 
 import (
@@ -7,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/mail"
 	"net/netip"
 	"net/url"
@@ -18,7 +20,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/izenadns/izena/internal/db/connection"
-	"github.com/izenadns/izena/internal/providerlimit"
 	"github.com/izenadns/izena/internal/secrets"
 )
 
@@ -45,15 +46,14 @@ func (e *Error) Unwrap() error {
 type Secret = secrets.Secret
 
 type Config struct {
-	DevMode           bool                    `json:"dev_mode"`
-	PublicURL         string                  `json:"public_url"`
-	HTTP              HTTPConfig              `json:"http"`
-	TrustedProxies    []netip.Prefix          `json:"trusted_proxies"`
-	Database          DatabaseConfig          `json:"database"`
+	DevMode        bool           `json:"dev_mode"`
+	PublicURL      string         `json:"public_url"`
+	HTTP           HTTPConfig     `json:"http"`
+	TrustedProxies []netip.Prefix `json:"trusted_proxies"`
+	Database       DatabaseConfig `json:"database"`
+	resourceConfig
 	Session           SessionConfig           `json:"session"`
 	Bootstrap         BootstrapConfig         `json:"bootstrap"`
-	DNS               DNSConfig               `json:"dns"`
-	UpstreamHTTP      UpstreamHTTPConfig      `json:"upstream_http"`
 	Logging           LoggingConfig           `json:"logging"`
 	Telemetry         TelemetryConfig         `json:"telemetry"`
 	IdentityProviders IdentityProvidersConfig `json:"identity_providers"`
@@ -83,7 +83,9 @@ func (c Config) DatabaseURL() string {
 }
 
 func (c Config) EncryptionMasterKey() (secrets.MasterKey, error) {
-	return secrets.NewMasterKey(c.encryptionKey.Bytes())
+	key := c.encryptionKey.Bytes()
+	defer clear(key)
+	return secrets.NewMasterKey(key)
 }
 
 func (c Config) BootstrapAdminPassword() []byte {
@@ -126,19 +128,7 @@ type BootstrapConfig struct {
 	AdminDisplayName         string `json:"admin_display_name"`
 	EnvironmentName          string `json:"environment_name"`
 	ServiceAccountName       string `json:"service_account_name"`
-	ServiceAccountSecretFile string `json:"service_account_secret_file"`
-}
-
-type DNSConfig struct {
-	ProviderLimits  providerlimit.Limits `json:"provider_limits,omitempty"`
-	HealthTimeout   time.Duration        `json:"health_timeout"`
-	MutationTimeout time.Duration        `json:"mutation_timeout"`
-}
-
-type UpstreamHTTPConfig struct {
-	Timeout             time.Duration `json:"timeout"`
-	MaxIdleConns        int           `json:"max_idle_conns"`
-	MaxIdleConnsPerHost int           `json:"max_idle_conns_per_host"`
+	ServiceAccountSecretFile string `json:"-"`
 }
 
 type LoggingConfig struct {
@@ -174,6 +164,18 @@ func load(get lookupEnv, read readFile) (*Config, error) {
 	if err != nil {
 		return nil, configError(EnvDatabaseURL, ErrInvalid)
 	}
+	if databaseLocation.Engine == connection.PostgreSQL {
+		// The native and application drivers resolve alternate endpoints
+		// differently. A single installation must share one database.
+		for _, key := range []string{"PGHOSTADDR", "PGSERVICE"} {
+			if value, _ := get(key); value != "" {
+				return nil, configError(key, ErrConflict)
+			}
+		}
+		if port := databaseLocation.PostgresURL.Port(); port != "" && !validPort(port) {
+			return nil, configError(EnvDatabaseURL, ErrInvalid)
+		}
+	}
 	publicURL, err := required(get, EnvPublicURL)
 	if err != nil {
 		return nil, err
@@ -199,9 +201,16 @@ func load(get lookupEnv, read readFile) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	databaseConfig, err := loadDatabase(get, databaseLocation.Engine)
+	database, err := loadDatabase(get, databaseLocation.Engine)
 	if err != nil {
 		return nil, err
+	}
+	var resources resourceConfig
+	if loadResources != nil {
+		resources, err = loadResources(get)
+		if err != nil {
+			return nil, err
+		}
 	}
 	sessionConfig, err := loadSession(get)
 	if err != nil {
@@ -218,14 +227,6 @@ func load(get lookupEnv, read readFile) (*Config, error) {
 			return nil, err
 		}
 	}
-	dnsConfig, err := loadDNS(get)
-	if err != nil {
-		return nil, err
-	}
-	upstreamHTTP, err := loadUpstreamHTTP(get)
-	if err != nil {
-		return nil, err
-	}
 	loggingConfig, err := loadLogging(get)
 	if err != nil {
 		return nil, err
@@ -239,7 +240,7 @@ func load(get lookupEnv, read readFile) (*Config, error) {
 		return nil, err
 	}
 
-	if databaseConfig.MinConns > databaseConfig.MaxConns {
+	if database.MinConns > database.MaxConns {
 		return nil, configError(EnvDatabaseMinConns, ErrConflict)
 	}
 	if sessionConfig.IdleTimeout > sessionConfig.AbsoluteTimeout {
@@ -250,11 +251,10 @@ func load(get lookupEnv, read readFile) (*Config, error) {
 		PublicURL:                     publicURL,
 		HTTP:                          httpConfig,
 		TrustedProxies:                trustedProxies,
-		Database:                      databaseConfig,
+		Database:                      database,
+		resourceConfig:                resources,
 		Session:                       sessionConfig,
 		Bootstrap:                     bootstrapConfig,
-		DNS:                           dnsConfig,
-		UpstreamHTTP:                  upstreamHTTP,
 		Logging:                       loggingConfig,
 		Telemetry:                     telemetryConfig,
 		IdentityProviders:             identityProviders,
@@ -269,6 +269,9 @@ func loadHTTP(get lookupEnv) (HTTPConfig, error) {
 	addr, err := optional(get, EnvHTTPAddr, ":8080")
 	if err != nil {
 		return HTTPConfig{}, err
+	}
+	if _, port, err := net.SplitHostPort(addr); err != nil || !validPort(port) {
+		return HTTPConfig{}, configError(EnvHTTPAddr, ErrInvalid)
 	}
 	shutdown, err := duration(get, EnvShutdownTimeout, 30*time.Second, 5*time.Second, 5*time.Minute)
 	if err != nil {
@@ -307,7 +310,7 @@ func loadDatabase(get lookupEnv, engine connection.Engine) (DatabaseConfig, erro
 		return DatabaseConfig{}, err
 	}
 	settings := DatabaseConfig{StartupTimeout: startup, QueryTimeout: query}
-	if engine == connection.SQLite {
+	if engine != connection.PostgreSQL {
 		return settings, nil
 	}
 	maxConns, err := integer(get, EnvDatabaseMaxConns, 12, 2, 1000)
@@ -367,7 +370,7 @@ func loadBootstrap(get lookupEnv, read readFile, passwordMin, passwordMax int) (
 	}
 	if email != "" {
 		parsed, parseErr := mail.ParseAddress(email)
-		if parseErr != nil || parsed.Address != email {
+		if parseErr != nil || parsed.Address != email || len(email) > 254 {
 			return BootstrapConfig{}, Secret{}, configError(EnvBootstrapAdminEmail, ErrInvalid)
 		}
 	}
@@ -376,7 +379,7 @@ func loadBootstrap(get lookupEnv, read readFile, passwordMin, passwordMax int) (
 		return BootstrapConfig{}, Secret{}, err
 	}
 	if displayName == "" && email != "" {
-		displayName = strings.Split(email, "@")[0]
+		displayName, _, _ = strings.Cut(email, "@")
 	}
 	passwordFile, err := optional(get, EnvBootstrapAdminPasswordFile, "")
 	if err != nil {
@@ -404,65 +407,20 @@ func loadBootstrap(get lookupEnv, read readFile, passwordMin, passwordMax int) (
 		return BootstrapConfig{}, Secret{}, err
 	}
 	accountName = strings.TrimSpace(accountName)
-	if !utf8.ValidString(accountName) || strings.IndexFunc(accountName, unicode.IsControl) >= 0 {
+	if utf8.RuneCountInString(accountName) > 128 || !utf8.ValidString(accountName) || strings.IndexFunc(accountName, unicode.IsControl) >= 0 {
 		return BootstrapConfig{}, Secret{}, configError(EnvBootstrapServiceAccountName, ErrInvalid)
 	}
 	accountSecretFile, err := optional(get, EnvBootstrapServiceAccountSecretFile, "")
 	if err != nil {
 		return BootstrapConfig{}, Secret{}, err
 	}
-	if (accountName == "") != (accountSecretFile == "") {
+	if accountName == "" && accountSecretFile != "" {
+		return BootstrapConfig{}, Secret{}, configError(EnvBootstrapServiceAccountSecretFile, ErrConflict)
+	}
+	if accountName != "" && accountSecretFile == "" {
 		return BootstrapConfig{}, Secret{}, configError(EnvBootstrapServiceAccountName, ErrConflict)
 	}
-	return BootstrapConfig{AdminEmail: email, AdminDisplayName: displayName, EnvironmentName: environmentName, ServiceAccountName: accountName, ServiceAccountSecretFile: accountSecretFile}, password, nil
-}
-
-func loadDNS(get lookupEnv) (DNSConfig, error) {
-	health, err := duration(get, EnvDNSHealthTimeout, 10*time.Second, time.Second, 10*time.Minute)
-	if err != nil {
-		return DNSConfig{}, err
-	}
-	mutation, err := duration(get, EnvDNSMutationTimeout, 60*time.Second, time.Second, 30*time.Minute)
-	if err != nil {
-		return DNSConfig{}, err
-	}
-	var limits providerlimit.Limits
-	if raw, present := get(EnvDNSProviderLimits); present {
-		decoder := json.NewDecoder(strings.NewReader(raw))
-		decoder.DisallowUnknownFields()
-		if decoder.Decode(&limits) != nil || limits == nil || decoder.Decode(new(any)) != io.EOF {
-			return DNSConfig{}, configError(EnvDNSProviderLimits, ErrInvalid)
-		}
-		for key, limit := range limits {
-			if !limit.Valid() {
-				return DNSConfig{}, configError(EnvDNSProviderLimits, ErrInvalid)
-			}
-			if key == "*" {
-				continue
-			}
-			u, e := url.Parse(key)
-			if e != nil || u.Scheme != "https" && u.Scheme != "http" || providerlimit.Origin(u) != key {
-				return DNSConfig{}, configError(EnvDNSProviderLimits, ErrInvalid)
-			}
-		}
-	}
-	return DNSConfig{HealthTimeout: health, MutationTimeout: mutation, ProviderLimits: limits}, nil
-}
-
-func loadUpstreamHTTP(get lookupEnv) (UpstreamHTTPConfig, error) {
-	timeout, err := duration(get, EnvUpstreamHTTPTimeout, 10*time.Second, time.Second, 10*time.Minute)
-	if err != nil {
-		return UpstreamHTTPConfig{}, err
-	}
-	idle, err := integer(get, EnvUpstreamHTTPMaxIdleConns, 100, 0, 10000)
-	if err != nil {
-		return UpstreamHTTPConfig{}, err
-	}
-	idlePerHost, err := integer(get, EnvUpstreamHTTPMaxIdleConnsPerHost, 10, 0, 1000)
-	if err != nil {
-		return UpstreamHTTPConfig{}, err
-	}
-	return UpstreamHTTPConfig{Timeout: timeout, MaxIdleConns: int(idle), MaxIdleConnsPerHost: int(idlePerHost)}, nil
+	return BootstrapConfig{AdminEmail: strings.ToLower(email), AdminDisplayName: displayName, EnvironmentName: environmentName, ServiceAccountName: accountName, ServiceAccountSecretFile: accountSecretFile}, password, nil
 }
 
 func loadLogging(get lookupEnv) (LoggingConfig, error) {
@@ -557,6 +515,7 @@ func readEncryptionKey(path string, read readFile) (Secret, error) {
 	if err != nil || len(decoded) != 32 {
 		return Secret{}, configError(EnvEncryptionKeyFile, ErrInvalid)
 	}
+	defer clear(decoded)
 	return secrets.NewSecret(decoded), nil
 }
 
@@ -575,7 +534,7 @@ func readCredential(path, key string, read readFile, min, max int) (Secret, erro
 	if key == EnvBootstrapAdminPasswordFile && len(data) > 72 {
 		return Secret{}, configError(key, ErrInvalid)
 	}
-	if key == EnvBootstrapServiceAccountSecretFile && bytes.ContainsFunc(data, unicode.IsControl) {
+	if bytes.ContainsFunc(data, unicode.IsControl) {
 		return Secret{}, configError(key, ErrInvalid)
 	}
 	if !utf8.Valid(data) {
@@ -607,17 +566,55 @@ func readSecretFile(path string) ([]byte, error) {
 	return data, nil
 }
 
-// publicOrigin validates and canonicalizes the issuer's root URL.
-func publicOrigin(value string, allowHTTP bool) (string, error) {
-	u, err := url.Parse(strings.TrimSpace(value))
-	if err != nil || u.Hostname() == "" || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || u.RawPath != "" || (u.Path != "" && u.Path != "/") {
+func validPort(raw string) bool {
+	port, err := strconv.ParseUint(raw, 10, 16)
+	return err == nil && port != 0
+}
+
+func publicOrigin(value string, dev bool) (string, error) {
+	u, err := url.Parse(value)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.ForceQuery || u.RawQuery != "" ||
+		strings.Contains(value, "#") || u.RawPath != "" || (u.Path != "" && u.Path != "/") ||
+		strings.HasSuffix(u.Host, ":") || (u.Port() != "" && !validPort(u.Port())) {
 		return "", configError(EnvPublicURL, ErrInvalid)
 	}
-	if u.Scheme != "https" && (!allowHTTP || u.Scheme != "http") {
+	ip, _ := netip.ParseAddr(u.Hostname())
+	if ip.Is4In6() || ip.Zone() != "" || strings.HasPrefix(u.Host, "[") != ip.Is6() ||
+		!ip.IsValid() && !publicHostname(u.Hostname()) {
 		return "", configError(EnvPublicURL, ErrInvalid)
 	}
-	u.Path = ""
+	localHTTP := dev && u.Scheme == "http" && (ip.IsLoopback() || strings.EqualFold(u.Hostname(), "localhost"))
+	if u.Scheme != "https" && !localHTTP {
+		return "", configError(EnvPublicURL, ErrInvalid)
+	}
+	// Use the browser's spelling for the OIDC issuer, callback and Origin
+	// comparison, including compressed IPv6 and canonical decimal ports.
+	host := strings.ToLower(u.Hostname())
+	if ip.Is6() {
+		host = "[" + ip.String() + "]"
+	}
+	port := strings.TrimLeft(u.Port(), "0")
+	defaultPort := u.Scheme == "https" && port == "443" || u.Scheme == "http" && port == "80"
+	if port != "" && !defaultPort {
+		host += ":" + port
+	}
+	u.Path, u.Host = "", host
 	return u.String(), nil
+}
+
+// Use the ASCII spelling of international names. Browsers interpret a final
+// numeric label as an IPv4 address, including abbreviated and hex spellings.
+// Only canonical IPv4 literals parsed by netip above are unambiguous.
+func publicHostname(host string) bool {
+	for _, r := range host {
+		if r > unicode.MaxASCII || r == '%' {
+			return false
+		}
+	}
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	last := host[strings.LastIndexByte(host, '.')+1:]
+	return strings.Trim(last, "0123456789") != "" &&
+		(!strings.HasPrefix(last, "0x") || strings.Trim(last[2:], "0123456789abcdef") != "")
 }
 
 func configError(key string, kind error) error {

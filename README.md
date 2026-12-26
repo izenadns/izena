@@ -35,6 +35,22 @@ Published artifacts:
 
 The HTTP contract is [`api/openapi.yaml`](api/openapi.yaml).
 
+Build from source with the [development toolchains](#develop).
+
+```sh
+make bootstrap
+make build
+bin/izena -version
+```
+
+Configure the database, the public origin and the [first administrator](#bootstrap),
+then run `bin/izena`. Forward the entire public origin, including the browser
+assets and authentication routes, to the HTTP listener. Terminate TLS at the
+proxy and preserve the public host.
+
+Route traffic using `/health/ready` and check process liveness at `/health/live`.
+Allow more than `IZENA_SHUTDOWN_TIMEOUT` (default 30s) for graceful shutdown.
+
 ### Container
 
 For SQLite, give the container user (UID 65532) a private, writable
@@ -42,8 +58,15 @@ For SQLite, give the container user (UID 65532) a private, writable
 password in separate files under `/etc/izena` readable by that user.
 Set `IZENA_VERSION` to a published image tag.
 
+`make image` builds `izena:dev` for Linux amd64. Set
+`IMAGE_PLATFORMS=linux/arm64` for ARM. Use `izena:dev` in place of the
+published image below.
+
+The example assumes the reverse proxy runs on the Docker host. If you increase
+`IZENA_SHUTDOWN_TIMEOUT`, increase Docker’s `--stop-timeout` accordingly.
+
 ```sh
-docker run --name izena --rm -p 8080:8080 \
+docker run --name izena --rm --stop-timeout 35 -p 127.0.0.1:8080:8080 \
   -e IZENA_DATABASE_URL=file:///var/lib/izena \
   -e IZENA_PUBLIC_URL=https://dns.example.test \
   -e IZENA_ENCRYPTION_KEY_FILE=/run/izena/encryption-key \
@@ -55,39 +78,66 @@ docker run --name izena --rm -p 8080:8080 \
   "ghcr.io/izenadns/izena:${IZENA_VERSION:?set a release tag}"
 ```
 
-For PostgreSQL, set `IZENA_DATABASE_URL` to a `postgres://` or `postgresql://`
-URL and omit the SQLite data volume.
-On Kubernetes, prefer the Helm chart for values and secret wiring.
+For PostgreSQL, omit the SQLite data volume. On Kubernetes, prefer the Helm
+chart for values and secret wiring.
 
 ### PostgreSQL replicas
 
-Use the same database, release, public URL, encryption key and identity
-settings on every replica. Each replica needs access to all DNS providers.
+Use a dedicated database with a single writable primary, including during
+failover. Give the application role permission to create schemas and tables
+and use `public` as its default schema. Izena runs migrations at startup.
+Bun and River use `izena_app`, OpenFGA uses `openfga` and Dex uses `public`.
 
-- Use direct or session-pooled connections. Budget 26 connections per replica
-  by default (12 for Izena, 8 for OpenFGA, 5 for Dex and 1 listener).
-  `IZENA_DATABASE_MAX_CONNS` changes the Izena pool only.
-- Drain all old replicas before starting a new release. Finish outstanding DNS
+Each application revision commits with its Bun history row. If a revision
+fails, startup stops. The next startup retries the pending revision.
+
+- Use direct or session-pooled connections for advisory locks and River's
+  listener. By default, budget 26 connections per replica (12 for Izena,
+  8 for OpenFGA, 5 for Dex and 1 listener). Leave room for startup probes
+  and migrations. `IZENA_DATABASE_MAX_CONNS` changes the Izena pool only.
+- Set role-level statement and lock timeouts. Some native database operations
+  can outlive a request. Allow time for migrations during startup.
+- Use the same build, database, public URL, encryption key and session settings
+  on every replica. Configure the same identity providers in the same order.
+  Requests can move between replicas without sticky sessions. Replicas share
+  sign-in limits through PostgreSQL.
+- Drain old replicas before changing builds.
+- Give each replica access to all DNS providers. Finish outstanding DNS
   work or let its deadlines expire before configuring shared storage.
-- Keep a single writable primary during failover.
 - Allow up to `IZENA_DNS_HEALTH_TIMEOUT` per shared registration when
   sizing startup probes. Izena checks these routes before serving traffic.
 - Disable automatic retries for DNS writes in clients and proxies.
 
 ## Configuration
 
-Required:
+Set these environment variables before starting the process.
 
-- `IZENA_DATABASE_URL` — PostgreSQL (`postgres://` / `postgresql://`) or SQLite
-  (`file:///var/lib/izena` for a private writable directory)
-- `IZENA_PUBLIC_URL` — browser origin (HTTPS outside development)
-- `IZENA_ENCRYPTION_KEY_FILE` — path to a file with a base64-encoded 32-byte key
-  (`openssl rand -base64 32`)
+- `IZENA_DATABASE_URL` — a PostgreSQL URL or a SQLite directory URL.
+  For SQLite, use a private, writable directory such as `file:///var/lib/izena`.
+  For PostgreSQL, use `postgres://` or `postgresql://` with a single host and
+  database name. Specify `sslmode=verify-full` for a remote database.
+  Put credentials and the server address in the URL authority.
+  Use lowercase TLS options once each. Encode spaces as `%20` in certificate
+  paths. PostgreSQL reads `+` literally. Leave `PGHOSTADDR` and `PGSERVICE` unset.
+  Omit `service`, `search_path`, `options` and `pool_*` query parameters.
+  Izena manages the schemas and pool settings.
+  A shorter positive `connect_timeout` limits individual connection attempts
+  in the application and OpenFGA pools.
+- `IZENA_PUBLIC_URL` — the browser origin, for example
+  `https://izena.example.test`. Use HTTPS. With `IZENA_DEV_MODE=true`,
+  HTTP is allowed for `localhost` and loopback addresses only.
+- `IZENA_ENCRYPTION_KEY_FILE` — a file containing a base64-encoded 32-byte
+  key (`openssl rand -base64 32`). Reuse it across restarts. Back up the key
+  securely and restore it with a consistent backup of the database.
+  Backups can contain encrypted zone names, identifiers and transfer addresses
+  from the 30-minute inventory cache and records from the ten-second detail cache.
 
-Back up the encryption key with the database and reuse it on restart.
-Backups can contain encrypted zone names, identifiers and transfer addresses
-from the 30-minute inventory cache and records from the ten-second detail cache.
-`IZENA_HTTP_ADDR` defaults to `:8080`.
+`IZENA_HTTP_ADDR` defaults to `:8080`. Set `IZENA_TRUSTED_PROXY_CIDRS` to a
+comma-separated list of CIDR ranges. Include only proxies that control
+`X-Forwarded-For`. Sign-in limits use the peer address unless the peer is
+trusted. Only trusted peers can supply a parent trace through `traceparent`.
+Requests from other peers start a new trace with a link to any valid incoming
+trace.
 
 ### Bootstrap
 

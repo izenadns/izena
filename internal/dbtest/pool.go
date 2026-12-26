@@ -9,15 +9,21 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
+
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/db/connection"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/stdlib"
 )
 
 // Start leaves schema initialization to migration tests.
 func Start(t *testing.T, url string, maxConns int) *db.Pool {
+	t.Helper()
+	return start(t, url, maxConns)
+}
+
+func start(t *testing.T, url string, maxConns int) *db.Pool {
 	t.Helper()
 	pool, err := db.NewPool(url, config.DatabaseConfig{
 		MaxConns: maxConns, MinConns: 1, ConnMaxLifetime: time.Minute, ConnMaxIdleTime: time.Minute,
@@ -41,7 +47,12 @@ func Start(t *testing.T, url string, maxConns int) *db.Pool {
 
 func Open(t *testing.T, url string, maxConns int) *db.Pool {
 	t.Helper()
-	pool := Start(t, url, maxConns)
+	return open(t, url, maxConns)
+}
+
+func open(t *testing.T, url string, maxConns int) *db.Pool {
+	t.Helper()
+	pool := start(t, url, maxConns)
 	if err := pool.Migrate(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -56,20 +67,17 @@ func OpenSQL(t *testing.T, url string) *sql.DB {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var database *sql.DB
-	if location.Engine == connection.SQLite {
-		database, err = connection.Open(t.Context(), location.Directory, connection.ApplicationFile)
-		if err != nil {
-			t.Fatal("open SQLite application database")
-		}
-	} else {
-		cfg, err := pgx.ParseConfig(url)
-		if err != nil {
-			t.Fatal("configure PostgreSQL application database")
-		}
-		cfg.RuntimeParams["search_path"] = "izena"
-		database = stdlib.OpenDB(*cfg)
-	}
+	database := openSQL(t, location)
 	t.Cleanup(func() { _ = database.Close() })
 	return database
+}
+
+func openPostgres(t *testing.T, url string) *sql.DB {
+	t.Helper()
+	cfg, err := pgx.ParseConfig(url)
+	if err != nil {
+		t.Fatal("configure PostgreSQL application database")
+	}
+	cfg.RuntimeParams["search_path"] = "izena_app"
+	return stdlib.OpenDB(*cfg)
 }

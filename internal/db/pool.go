@@ -1,3 +1,4 @@
+// Package db owns application persistence and PostgreSQL coordination.
 package db
 
 import (
@@ -8,90 +9,100 @@ import (
 	"sync"
 	"time"
 
-	"github.com/izenadns/izena/internal/db/connection"
-
-	"github.com/izenadns/izena/internal/config"
-	"github.com/uptrace/bun"
-
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/uptrace/bun"
 	"go.opentelemetry.io/otel/trace"
+
+	"github.com/izenadns/izena/internal/config"
+	"github.com/izenadns/izena/internal/db/connection"
 )
 
-var ErrDirectoryInUse = connection.ErrDirectoryInUse
+// A role named izena commonly has "$user",public as its default search
+// path. Keep application tables out of the default schema inherited by Dex.
+const schemaName = "izena_app"
+
+const enginePostgres = connection.PostgreSQL
 
 type PoolStats struct{ Acquired, Idle int }
 
 type Pool struct {
-	engine                       connection.Engine
-	directory                    string
+	engine connection.Engine
+	databaseDriver
+	resourceCatalog
 	config                       *pgxpool.Config
 	startupTimeout, queryTimeout time.Duration
 
 	mu               sync.Mutex
 	database         *bun.DB
 	postgres         *pgxpool.Pool
-	releaseDirectory func()
+	closeStorage     func(context.Context, chan struct{})
 	closing          chan struct{}
 	tracer           trace.Tracer
 	transactions     map[*Transaction]struct{}
 	sessions         map[*bun.Conn]struct{}
-	sqliteLock       chan struct{}
-	sqliteCallbacks  sync.WaitGroup
-	dnsWriters       chan struct{}
-	cacheWriter      chan struct{}
+	mutationWriter   chan struct{}
 	activityWriter   chan struct{}
+	admissionWriters chan struct{}
 }
 
 func NewPool(databaseURL string, cfg config.DatabaseConfig) (*Pool, error) {
 	location, err := connection.ParseURL(databaseURL)
 	if err != nil {
-		return nil, err
+		return nil, NewError("configure", ErrInvalidURL, nil)
 	}
 	p := &Pool{
-		engine: connection.SQLite, directory: location.Directory,
+		engine:         location.Engine,
+		mutationWriter: make(chan struct{}, 1),
 		startupTimeout: cfg.StartupTimeout, queryTimeout: cfg.QueryTimeout,
 		transactions: make(map[*Transaction]struct{}), sessions: make(map[*bun.Conn]struct{}),
 	}
-	if location.Engine == connection.PostgreSQL {
-		settings, err := pgxpool.ParseConfig(databaseURL)
-		if err != nil {
-			return nil, NewError("configure", ErrInvalidURL, nil)
-		}
-		if cfg.MaxConns < 1 || cfg.MaxConns > 1<<31-1 || cfg.MinConns < 0 || cfg.MinConns > cfg.MaxConns ||
-			cfg.ConnMaxLifetime <= 0 || cfg.ConnMaxIdleTime <= 0 {
-			return nil, ErrInvalidConfig
-		}
-		settings.ConnConfig.RuntimeParams["search_path"] = "izena"
-		settings.ConnConfig.RuntimeParams["standard_conforming_strings"] = "on"
-		// Sensitive queries need server-side parameter binding even with a simple-protocol DSN.
-		if settings.ConnConfig.DefaultQueryExecMode == pgx.QueryExecModeSimpleProtocol {
-			settings.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeExec
-		}
-		settings.AfterConnect = func(_ context.Context, conn *pgx.Conn) error {
-			if conn.PgConn().ParameterStatus("standard_conforming_strings") != "on" {
-				return errors.New("PostgreSQL requires standard_conforming_strings=on")
-			}
-			return nil
-		}
-		settings.MaxConns = int32(cfg.MaxConns) //nolint:gosec // checked above
-		settings.MinConns = int32(cfg.MinConns) //nolint:gosec // checked above
-		settings.MaxConnLifetime = cfg.ConnMaxLifetime
-		settings.MaxConnIdleTime = cfg.ConnMaxIdleTime
-		p.engine, p.config = connection.PostgreSQL, settings
-		// Bound cache contention before checkout. Keep most sessions
-		// available for authorization and writes.
-		p.cacheWriter = make(chan struct{}, min(4, max(1, cfg.MaxConns/3)))
-		p.activityWriter = make(chan struct{}, 1)
-		p.dnsWriters = make(chan struct{}, max(1, cfg.MaxConns-1))
-	} else {
-		p.sqliteLock = make(chan struct{}, 1)
+	if err := p.configure(location, cfg); err != nil {
+		return nil, err
 	}
 	if cfg.StartupTimeout <= 0 || cfg.QueryTimeout <= 0 {
 		return nil, ErrInvalidConfig
 	}
 	return p, nil
+}
+
+func (p *Pool) configurePostgres(location connection.Location, cfg config.DatabaseConfig) error {
+	settings, err := pgxpool.ParseConfig(location.PostgresURL.String())
+	if err != nil {
+		return NewError("configure", ErrInvalidURL, nil)
+	}
+	if cfg.MaxConns < 1 || cfg.MaxConns > 1<<31-1 || cfg.MinConns < 0 || cfg.MinConns > cfg.MaxConns ||
+		cfg.ConnMaxLifetime <= 0 || cfg.ConnMaxIdleTime <= 0 {
+		return ErrInvalidConfig
+	}
+	settings.ConnConfig.RuntimeParams["search_path"] = schemaName
+	settings.ConnConfig.RuntimeParams["standard_conforming_strings"] = "on"
+	// Sensitive queries need server-side parameter binding even with a simple-protocol DSN.
+	if settings.ConnConfig.DefaultQueryExecMode == pgx.QueryExecModeSimpleProtocol {
+		settings.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeExec
+	}
+	settings.AfterConnect = func(_ context.Context, conn *pgx.Conn) error {
+		if conn.PgConn().ParameterStatus("standard_conforming_strings") != "on" {
+			return errors.New("PostgreSQL requires standard_conforming_strings=on")
+		}
+		return nil
+	}
+	settings.AfterRelease = reusableSession
+	// pgx can establish minimum connections outside the startup context.
+	limit := min(cfg.StartupTimeout, cfg.QueryTimeout)
+	if d := settings.ConnConfig.ConnectTimeout; d <= 0 || d > limit {
+		settings.ConnConfig.ConnectTimeout = limit
+	}
+	settings.MaxConns = int32(cfg.MaxConns) //nolint:gosec // checked above
+	settings.MinConns = int32(cfg.MinConns) //nolint:gosec // checked above
+	settings.MaxConnLifetime = cfg.ConnMaxLifetime
+	settings.MaxConnIdleTime = cfg.ConnMaxIdleTime
+	p.config = settings
+	p.databaseDriver = postgresDriver{}
+	p.activityWriter = make(chan struct{}, min(2, max(1, cfg.MaxConns/2)))
+	p.admissionWriters = make(chan struct{}, min(4, max(1, cfg.MaxConns/2)))
+	return nil
 }
 
 func (p *Pool) StartupContext(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -109,36 +120,28 @@ func (p *Pool) Start(ctx context.Context) error {
 	}
 	ctx, cancel := p.StartupContext(ctx)
 	defer cancel()
-	if p.engine == connection.SQLite {
-		lock, err := connection.LockDirectory(p.directory)
-		if err != nil {
-			kind := ErrStartup
-			if errors.Is(err, ErrDirectoryInUse) {
-				kind = ErrDirectoryInUse
-			}
-			return NewError("lock SQLite directory", kind, err)
-		}
-		database, err := connection.Open(ctx, p.directory, connection.ApplicationFile)
-		if err != nil {
-			lock()
-			return NewError("open SQLite", ErrStartup, err)
-		}
-		p.database, p.releaseDirectory = p.bunDB(database), lock
-		return nil
-	}
+	return p.start(ctx, p)
+}
+
+func (postgresDriver) start(ctx context.Context, p *Pool) error {
 	pool, err := pgxpool.NewWithConfig(ctx, p.config.Copy())
 	if err != nil {
 		return NewError("start PostgreSQL", ErrStartup, err)
 	}
-	database := stdlib.OpenDBFromPool(pool)
+	database := p.bunDB(stdlib.OpenDBFromPool(pool))
+	p.closeStorage = func(context.Context, chan struct{}) {
+		_ = database.Close()
+		pool.Close()
+	}
 	for backoff := 50 * time.Millisecond; ; backoff = min(2*backoff, time.Second) {
 		if err := database.PingContext(ctx); err == nil {
-			p.database, p.postgres = p.bunDB(database), pool
+			p.database, p.postgres = database, pool
 			return nil
 		}
 		if err := wait(ctx, backoff); err != nil {
-			_ = database.Close()
-			pool.Close()
+			// A background dial can still be in progress. Join cleanup in Close.
+			p.closing = make(chan struct{})
+			go p.closeDatabase(context.WithoutCancel(ctx), p.closing)
 			return NewError("start PostgreSQL", ErrStartup, err)
 		}
 	}
@@ -148,11 +151,10 @@ func (p *Pool) Close(ctx context.Context) error {
 	p.mu.Lock()
 	done := p.closing
 	if p.database != nil {
-		database, postgres, release := p.database, p.postgres, p.releaseDirectory
-		p.database, p.postgres, p.releaseDirectory = nil, nil, nil
+		p.database, p.postgres = nil, nil
 		done = make(chan struct{})
 		p.closing = done
-		go p.closeDatabase(context.WithoutCancel(ctx), database, postgres, release, done)
+		go p.closeDatabase(context.WithoutCancel(ctx), done)
 	}
 	p.mu.Unlock()
 	if done == nil {
@@ -167,19 +169,10 @@ func (p *Pool) Close(ctx context.Context) error {
 	}
 }
 
-func (p *Pool) closeDatabase(ctx context.Context, database *bun.DB, postgres *pgxpool.Pool, release func(), done chan struct{}) {
-	if postgres == nil {
-		p.closeSessions(ctx, done)
-	}
-	_ = database.Close()
-	if postgres != nil {
-		postgres.Close()
-	}
-	if release != nil {
-		p.sqliteCallbacks.Wait()
-		release()
-	}
+func (p *Pool) closeDatabase(ctx context.Context, done chan struct{}) {
+	p.closeStorage(ctx, done)
 	p.mu.Lock()
+	p.closeStorage = nil
 	p.closing = nil
 	close(done)
 	p.mu.Unlock()
@@ -217,6 +210,7 @@ func (p *Pool) connection() (*bun.DB, error) {
 	return p.database, nil
 }
 
+// Ping checks connectivity and, on PostgreSQL, write readiness in one round trip.
 func (p *Pool) Ping(ctx context.Context) error {
 	database, err := p.connection()
 	if err != nil {
@@ -232,7 +226,18 @@ func (p *Pool) Ping(ctx context.Context) error {
 	}
 	ctx, cancel := p.QueryContext(ctx)
 	defer cancel()
-	return queryError("ping", database.PingContext(ctx))
+	if p.engine != enginePostgres {
+		return queryError("ping", database.PingContext(ctx))
+	}
+	var writable bool
+	err = database.QueryRowContext(ctx, "SELECT NOT pg_is_in_recovery() AND current_setting('transaction_read_only') = 'off'").Scan(&writable)
+	if err != nil {
+		return queryError("ping", err)
+	}
+	if !writable {
+		return NewError("check writable primary", ErrQuery, nil)
+	}
+	return nil
 }
 
 func (p *Pool) SetTracer(tracer trace.Tracer) {

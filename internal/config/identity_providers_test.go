@@ -15,8 +15,8 @@ func TestIdentityProviderManifestRejectsUnsafeMechanisms(t *testing.T) {
 	for _, manifest := range []string{
 		`{"saml":{}}`,
 		`{"oidc":{"id":"corporate"}}`,
-		`{"oidc":{"issuer":"http://id.example.test","client_id":"izena","client_secret_file":"/secret"}}`,
-		`{"oidc":{"issuer":"https://id.example.test","client_id":"izena","client_secret_file":"/secret","scopes":["offline_access"]}}`,
+		`{"oidc":{"issuer":"http://id.example.test","client_id":"app","client_secret_file":"/secret"}}`,
+		`{"oidc":{"issuer":"https://id.example.test","client_id":"app","client_secret_file":"/secret","scopes":["offline_access"]}}`,
 		`{"ldap":{"host":"ldap.example.test:389","insecure_no_ssl":true}}`,
 		`{"oidc":[{},{}]}`,
 		`{"ldap":[{},{}]}`,
@@ -25,8 +25,8 @@ func TestIdentityProviderManifestRejectsUnsafeMechanisms(t *testing.T) {
 	} {
 		t.Run(manifest, func(t *testing.T) {
 			_, err := loadFrom(map[string]string{
-				EnvDatabaseURL: "postgres://example.test/izena", EnvPublicURL: "https://izena.example.test",
-				EnvEncryptionKeyFile: "/key", "IZENA_IDENTITY_PROVIDERS_FILE": "/providers",
+				EnvDatabaseURL: "postgres://example.test/app", EnvPublicURL: "https://app.example.test",
+				EnvEncryptionKeyFile: "/key", EnvIdentityProvidersFile: "/providers",
 			}, func(path string) ([]byte, error) {
 				if path == "/key" {
 					return []byte(base64.StdEncoding.EncodeToString(make([]byte, 32))), nil
@@ -46,11 +46,11 @@ func TestIdentityProviderManifestRejectsUnsafeMechanisms(t *testing.T) {
 func TestIdentityProviderManifestLoadsTypedSecretSafeConfiguration(t *testing.T) {
 	credential := uuid.NewString()
 	manifest := `{
-		"oidc":{"issuer":"https://id.example.test/tenant","client_id":"izena","client_secret_file":"/provider-secret","scopes":["profile","email"],"groups_claim":"directory_groups"},
-		"ldap":{"host":"ldap.example.test:636","bind_dn":"cn=izena,dc=example,dc=test","bind_password_file":"/provider-secret","user_search":{"base_dn":"ou=people,dc=example,dc=test","id_attr":"entryUUID","email_attr":"mail","name_attr":"cn"},"group_search":{"base_dn":"ou=groups,dc=example,dc=test","name_attr":"cn","user_matchers":[{"user_attr":"DN","group_attr":"member"}]}}
+		"oidc":{"issuer":"https://id.example.test/tenant","client_id":"app","client_secret_file":"/provider-secret","scopes":["profile","email"],"groups_claim":"directory_groups"},
+		"ldap":{"host":"ldap.example.test:636","bind_dn":"cn=app,dc=example,dc=test","bind_password_file":"/provider-secret","user_search":{"base_dn":"ou=people,dc=example,dc=test","id_attr":"entryUUID","email_attr":"mail","name_attr":"cn"},"group_search":{"base_dn":"ou=groups,dc=example,dc=test","name_attr":"cn","user_matchers":[{"user_attr":"DN","group_attr":"member"}]}}
 	}`
 	files := map[string][]byte{"/key": []byte(base64.StdEncoding.EncodeToString(make([]byte, 32))), "/providers": []byte(manifest), "/provider-secret": []byte(credential + "\n")}
-	cfg, err := loadFrom(map[string]string{EnvDatabaseURL: "postgres://example.test/izena", EnvPublicURL: "https://izena.example.test", EnvEncryptionKeyFile: "/key", EnvIdentityProvidersFile: "/providers"}, func(path string) ([]byte, error) { return files[path], nil })
+	cfg, err := loadFrom(map[string]string{EnvDatabaseURL: "postgres://example.test/app", EnvPublicURL: "https://app.example.test", EnvEncryptionKeyFile: "/key", EnvIdentityProvidersFile: "/providers"}, func(path string) ([]byte, error) { return files[path], nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +87,7 @@ func TestExcludedLDAPDoesNotReadItsBindPassword(t *testing.T) {
 			t.Fatalf("read a credential for disabled LDAP: %s", path)
 		}
 		return []byte(`{"ldap":{
-			"host":"ldap.example.test:636","bind_dn":"cn=izena,dc=example,dc=test","bind_password_file":"/unmounted",
+			"host":"ldap.example.test:636","bind_dn":"cn=app,dc=example,dc=test","bind_password_file":"/unmounted",
 			"user_search":{"base_dn":"dc=example,dc=test","id_attr":"uid","email_attr":"mail","name_attr":"cn"}
 		}}`), nil
 	}, false)
