@@ -19,7 +19,7 @@ var (
 	ErrMemberConflict  = errors.New("DNS member edit overlaps another change")
 )
 
-// Edit versions are computed on the authorized live read and on the worker
+// Edit versions are computed on the authorized read and rechecked
 // under the target lock. The binding is independent of other records.
 type EditableZone struct {
 	Zone
@@ -67,6 +67,7 @@ func typeIdentity(t string) string {
 func ownerIdentity(name string) string { return strings.ToLower(strings.TrimSuffix(name, ".")) + "." }
 
 func (s *Service) rrsetVersion(binding string, set RRset) (string, error) {
+	set.ZoneName = ""
 	set.Name, set.Type = ownerIdentity(set.Name), typeIdentity(set.Type)
 	// Presentation order is not member identity. Retain duplicates, flags
 	// and options. JSON marshaling sorts option keys.
@@ -96,6 +97,9 @@ func (s *Service) recordVersion(binding string, record connector.IndividualRecor
 
 func (s *Service) editable(zone Zone) (EditableZone, error) {
 	out := EditableZone{Zone: zone}
+	if zone.EditPending {
+		return out, nil
+	}
 	for _, set := range zone.RRsets {
 		v, err := s.rrsetVersion(zone.ZoneContext, set)
 		if err != nil {
@@ -132,25 +136,24 @@ func comparisonError(err error) error {
 	return mapReaderError(err)
 }
 
-func (s *execution) checkRecord(ctx context.Context, client connector.IndividualRecordOperations) error {
-	id := s.intent.ResourceID
+func (s *execution) checkRecord(ctx context.Context, client connector.IndividualRecordOperations, id string) error {
 	if err := condition(s.expected, id == ""); err != nil {
 		return err
 	}
 	if id == "" {
-		if s.expected != "create."+s.binding {
+		if s.expected != "create."+s.target.Binding {
 			return ErrVersionMismatch
 		}
 		return nil
 	}
-	record, err := client.GetRecord(ctx, s.intent.ZoneID, id)
+	record, err := client.GetRecord(ctx, s.zoneID, id)
 	if err != nil {
 		return comparisonError(err)
 	}
 	if record.ID != id {
 		return ErrZoneMalformed
 	}
-	current, err := s.recordVersion(s.binding, record)
+	current, err := s.recordVersion(s.target.Binding, record)
 	if err != nil {
 		return err
 	}
@@ -165,7 +168,7 @@ func sameSet(set RRset, name, kind string) bool {
 }
 
 func (s *execution) checkSetVersion(set RRset) error {
-	version, err := s.rrsetVersion(s.binding, set)
+	version, err := s.rrsetVersion(s.target.Binding, set)
 	if err != nil {
 		return err
 	}
@@ -175,8 +178,7 @@ func (s *execution) checkSetVersion(set RRset) error {
 	return nil
 }
 
-func (s *execution) checkSet(ctx context.Context, client connector.ZoneReader, create bool, patch *MemberPatch) (RRsetReplaceInput, error) {
-	name, kind := s.intent.RRsetName, s.intent.RRsetType
+func (s *execution) checkSet(ctx context.Context, client connector.ZoneReader, name, kind string, create bool, patch *MemberPatch) (RRsetReplaceInput, error) {
 	var empty RRsetReplaceInput
 	if err := condition(s.expected, create); err != nil {
 		return empty, err
@@ -185,23 +187,24 @@ func (s *execution) checkSet(ctx context.Context, client connector.ZoneReader, c
 		if patch != nil {
 			return empty, ErrZoneInput
 		}
-		if s.expected != "create."+s.binding {
+		if s.expected != "create."+s.target.Binding {
 			return empty, ErrVersionMismatch
 		}
 		// A filtered not-found can also mean a missing zone. Only a complete
 		// inventory positively establishes absence on the current interface.
-		zone, err := client.GetZone(ctx, s.intent.ZoneID)
+		zone, err := client.GetZone(ctx, s.zoneID)
 		if err != nil {
 			return empty, comparisonError(err)
 		}
-		if zone.ID != s.intent.ZoneID || zone.RRsets == nil || zone.RecordInventoryIncomplete || zone.Capabilities == nil || zone.Capabilities.RecordModel != connector.RecordModelRRsets {
+		if zone.ID != s.zoneID || zone.RRsets == nil || zone.RecordInventoryIncomplete || zone.Capabilities == nil || zone.Capabilities.RecordModel != connector.RecordModelRRsets {
 			return empty, ErrZoneMalformed
 		}
+		s.cacheApex = zone.CacheApex
 		caps := zone.Capabilities
 		if kind == "SOA" && !caps.EditSOA || kind != "SOA" && !caps.WriteRRsets {
 			// A readable zone can omit writes when capability discovery fails.
 			// Only metadata distinguishes that failure from a read-only zone.
-			metadata, err := client.GetZoneMetadata(ctx, s.intent.ZoneID)
+			metadata, err := client.GetZoneMetadata(ctx, s.zoneID)
 			if err != nil {
 				return empty, comparisonError(err)
 			}
@@ -222,13 +225,14 @@ func (s *execution) checkSet(ctx context.Context, client connector.ZoneReader, c
 			return empty, err
 		}
 	}
-	current, err := client.GetRRset(ctx, s.intent.ZoneID, name, kind)
+	current, err := client.GetRRset(ctx, s.zoneID, name, kind)
 	if err != nil {
 		return empty, comparisonError(err)
 	}
 	if !sameSet(current, name, kind) || current.ID != "" {
 		return empty, ErrZoneMalformed
 	}
+	s.cacheApex, current.ZoneName = current.ZoneName, ""
 	if patch != nil {
 		return patch.merge(current)
 	}

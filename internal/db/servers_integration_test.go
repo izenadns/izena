@@ -25,47 +25,7 @@ func TestServerPersistenceRejectsStaleWritesAndPaginatesHealth(t *testing.T) {
 	if _, err := p.CreateEnvironment(ctx, db.EnvironmentRecord{ID: environmentID, Name: "Server integration", CreatedAt: environmentCreatedAt, UpdatedAt: environmentCreatedAt}); err != nil {
 		t.Fatalf("CreateEnvironment() error = %v", err)
 	}
-	t.Run("environment pages filter before count and offset", func(t *testing.T) {
-		first, second := uuid.New(), uuid.New()
-		createdAt := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
-		updatedAt := time.Date(2021, 2, 3, 4, 5, 6, 0, time.UTC)
-		for _, id := range []uuid.UUID{first, second} {
-			created, err := p.CreateEnvironment(ctx, db.EnvironmentRecord{ID: id, Name: "literal_%" + id.String(), CreatedAt: createdAt, UpdatedAt: updatedAt})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !created.CreatedAt.Equal(createdAt) || !created.UpdatedAt.Equal(updatedAt) {
-				t.Fatalf("created environment timestamps = %s / %s, want supplied %s / %s", created.CreatedAt, created.UpdatedAt, createdAt, updatedAt)
-			}
-			t.Cleanup(func() { _ = p.DeleteEnvironment(ctx, id) })
-		}
-		items, total, err := p.ListEnvironments(ctx, "literal_%", []uuid.UUID{first, second}, nil, 1, 1)
-		if err != nil || len(items) != 1 || total != 2 {
-			t.Fatalf("filtered environment page = %v, %d, %v", items, total, err)
-		}
-		items, total, err = p.ListEnvironments(ctx, "", []uuid.UUID{}, nil, 100, 0)
-		if err != nil || len(items) != 0 || total != 0 {
-			t.Fatalf("empty visibility = %v, %d, %v", items, total, err)
-		}
-		items, total, err = p.ListEnvironments(ctx, first.String(), nil, nil, 100, 0)
-		if err != nil || len(items) != 1 || total != 1 || items[0].ID != first {
-			t.Fatalf("unrestricted search = %v, %d, %v", items, total, err)
-		}
-		updatedAt = updatedAt.Add(time.Hour)
-		updated, err := p.UpdateEnvironment(ctx, db.EnvironmentRecord{ID: first, Name: "Renamed", UpdatedAt: updatedAt})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !updated.CreatedAt.Equal(createdAt) || !updated.UpdatedAt.Equal(updatedAt) {
-			t.Fatalf("updated environment timestamps = %s / %s, want preserved creation and supplied update", updated.CreatedAt, updated.UpdatedAt)
-		}
-	})
-
 	t.Cleanup(func() { _ = p.DeleteEnvironment(ctx, environmentID) })
-
-	if err := p.DeleteEnvironment(ctx, uuid.New()); !errors.Is(err, db.ErrEnvironmentNotFound) {
-		t.Fatalf("delete missing environment = %v, want not found", err)
-	}
 
 	serverID := uuid.New()
 	// Exercise the database round trip with sub-microsecond input.
@@ -273,8 +233,12 @@ func TestServerPersistenceRejectsStaleWritesAndPaginatesHealth(t *testing.T) {
 	if err := p.DeleteServer(ctx, environmentID, serverID); err != nil {
 		t.Fatalf("DeleteServer() error = %v", err)
 	}
-	if _, err := p.ServerByID(ctx, serverID); err != db.ErrServerNotFound {
+	if _, err := p.ServerByID(ctx, serverID); !errors.Is(err, db.ErrServerNotFound) {
 		t.Fatalf("ServerByID(after delete) error = %v, want not found", err)
+	}
+	var jobs int
+	if err := p.QueryRow(ctx, "SELECT COUNT(*) FROM server_work WHERE server_id = ?", serverID).Scan(&jobs); err != nil || jobs != 0 {
+		t.Fatalf("detached registration retained %d scheduled jobs: %v", jobs, err)
 	}
 	events, err := p.ListAuditEvents(ctx, db.AuditEventFilter{ActorID: &actorID, Limit: 1})
 	if err != nil || len(events) != 1 {

@@ -1,4 +1,4 @@
-import { isApiError } from '@/lib/api/errors'
+import { isReadDenied } from '@/lib/api/errors'
 import * as generated from '@/lib/api/openapi.gen'
 import { queryKeys } from '@/lib/query/query-keys'
 import {
@@ -20,36 +20,27 @@ export function useEnvironmentAudit(
   filters: AuditFilters = {},
   options?: { refetchInterval?: number | false },
 ) {
-  return generated.useListAuditEvents(
-    environmentId,
-    auditQueryParams(filters, undefined, true),
-    {
-      query: {
-        queryKey: queryKeys.audit.environment(
-          environmentId,
-          auditQueryParams(filters, undefined, true),
-        ),
-        enabled: Boolean(environmentId),
-        staleTime: 5_000,
-        ...(options?.refetchInterval !== undefined
-          ? {
-              refetchInterval: (query) => {
-                if (
-                  query.state.status === 'error' &&
-                  isApiError(query.state.error) &&
-                  (query.state.error.status === 401 ||
-                    query.state.error.status === 403 ||
-                    query.state.error.status === 404)
-                ) {
-                  return false
-                }
-                return options.refetchInterval ?? false
-              },
-            }
-          : {}),
+  const params = auditQueryParams(filters, undefined, true)
+  return generated.useListAuditEvents(environmentId, params, {
+    query: {
+      queryKey: queryKeys.audit.environment(environmentId, params),
+      meta: {
+        discardOnDenied: true,
+        overviewEnvironment:
+          filters.serverId || filters.zoneId ? undefined : environmentId,
       },
+      enabled: Boolean(environmentId),
+      staleTime: 5_000,
+      ...(options?.refetchInterval !== undefined
+        ? {
+            refetchInterval: (query) =>
+              isReadDenied(query.state.error)
+                ? false
+                : (options.refetchInterval ?? false),
+          }
+        : {}),
     },
-  )
+  })
 }
 
 export const environmentAuditTrailQueryOptions = (
@@ -87,22 +78,15 @@ export function useServerAudit(
   serverId: string,
   filters: AuditFilters = {},
 ) {
-  return generated.useListServerAuditEvents(
-    environmentId,
-    serverId,
-    auditQueryParams(filters),
-    {
-      query: {
-        queryKey: queryKeys.audit.server(
-          environmentId,
-          serverId,
-          auditQueryParams(filters),
-        ),
-        enabled: Boolean(environmentId && serverId),
-        staleTime: 5_000,
-      },
+  const params = auditQueryParams(filters)
+  return generated.useListServerAuditEvents(environmentId, serverId, params, {
+    query: {
+      queryKey: queryKeys.audit.server(environmentId, serverId, params),
+      meta: { discardOnDenied: true },
+      enabled: Boolean(environmentId && serverId),
+      staleTime: 5_000,
     },
-  )
+  })
 }
 
 /** Invalidate event lists and choice catalogs without evicting other resources. */

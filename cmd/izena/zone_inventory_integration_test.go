@@ -74,6 +74,7 @@ func TestZoneInventoryThroughWasm(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = provider.Close(context.WithoutCancel(t.Context())) })
 	app := newEnvironmentHTTPFixture(t, provider)
+
 	expect := func(response *httptest.ResponseRecorder, status int) []byte {
 		t.Helper()
 		if response.Code != status {
@@ -113,7 +114,11 @@ func TestZoneInventoryThroughWasm(t *testing.T) {
 	if len(scoped.Items) != 1 || scoped.Items[0].Id != signed.ID || scoped.Items[0].Dnssec == nil || !*scoped.Items[0].Dnssec || scoped.NextCursor != nil {
 		t.Fatalf("selected-zone inventory = %+v", scoped)
 	}
-	expect(app.doAs(member, http.MethodGet, nextPath, ""), http.StatusBadRequest)
+	expect(app.doAs(member, http.MethodGet, zonesPath+"?cursor=malformed", ""), http.StatusBadRequest)
+	conflict := decodeResponse[api.Problem](t, expect(app.doAs(member, http.MethodGet, nextPath, ""), http.StatusConflict))
+	if conflict.Code != "zone_traversal_changed" {
+		t.Fatal("cursor from a different scope did not require a restart")
+	}
 	metadata := decodeResponse[api.ZoneSummary](t, expect(app.doAs(member, http.MethodGet, zonesPath+"/"+signed.ID+"/metadata", ""), http.StatusOK))
 	if metadata.Id != signed.ID || metadata.Name != signed.Name || string(metadata.Role) != string(authz.RelationViewer) || metadata.Dnssec == nil || !*metadata.Dnssec {
 		t.Fatalf("authorized metadata = %+v", metadata)

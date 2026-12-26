@@ -6,11 +6,8 @@ import type {
   Server,
   Zone,
 } from '../src/lib/api/openapi.gen'
-import {
-  environmentId,
-  mockApplicationReads,
-  session,
-} from './helpers/application'
+import { environmentId, mockApplicationReads } from './helpers/application'
+import { directoryPage, zoneDirectory } from './helpers/dns'
 import { mockEnvironmentCatalog } from './helpers/environment-catalog'
 
 test('creates duplicate owners and edits and deletes individual records by ID', async ({
@@ -93,9 +90,6 @@ test('creates duplicate owners and edits and deletes individual records by ID', 
   await mockEnvironmentCatalog(page, [
     { id: environmentId, name: 'Alpha', role: 'owner' },
   ])
-  await page.route('**/api/v1/session', (route) =>
-    route.fulfill({ json: session }),
-  )
   await page.route(
     (url) => url.pathname === serverPath,
     (route) =>
@@ -108,6 +102,9 @@ test('creates duplicate owners and edits and deletes individual records by ID', 
   )
   await page.route(`**${zonePath}`, (route) =>
     route.fulfill({ json: { items: [zone] } }),
+  )
+  await page.route(zoneDirectory, (route) =>
+    route.fulfill({ json: directoryPage(serverId, [zone]) }),
   )
   await page.route(`**${detailPath}`, (route) =>
     route.fulfill({
@@ -132,6 +129,11 @@ test('creates duplicate owners and edits and deletes individual records by ID', 
         },
         published_rrsets: [
           { name: zone.name, type: 'DNSKEY', records: ['257 3 13 EXAMPLE'] },
+          {
+            name: zone.name,
+            type: 'NS',
+            records: ['ns1.provider.test.', 'ns2.provider.test.'],
+          },
           {
             name: zone.name,
             type: 'SOA',
@@ -216,6 +218,12 @@ test('creates duplicate owners and edits and deletes individual records by ID', 
     page.getByRole('button', { name: 'View DNSSEC details' }),
   ).toBeVisible()
   await expect(row('257 3 13 EXAMPLE')).toBeVisible()
+  await expect(row('ns1.provider.test.')).toBeVisible()
+  await expect(row('ns2.provider.test.')).toBeVisible()
+  await expect(
+    page.getByText('Records', { exact: true }).locator('..'),
+  ).toHaveText('Records6')
+  await expect(page.getByText('Showing 1–6 of 6 entries')).toBeVisible()
   await expect(row('1 13 4 EXAMPLE')).toHaveCount(0)
   await expect(page.getByText('SOA parameters', { exact: true })).toBeVisible()
   await expect(

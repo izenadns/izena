@@ -34,15 +34,18 @@ type reactor struct {
 }
 
 type invocation struct {
-	request   abi.Request
-	transport *httpConnection
-	input     []byte
-	output    []byte
-	response  []byte
-	httpCalls int
-	wrote     bool
-	waited    time.Duration
-	deferred  *providerlimit.Deferred
+	request       abi.Request
+	transport     *httpConnection
+	endpoint      *pooledTransport
+	featureStart  time.Time
+	input         []byte
+	output        []byte
+	response      []byte
+	httpCalls     int
+	wrote         bool
+	waited        time.Duration
+	deferred      *providerlimit.Deferred
+	transportLoss error
 }
 
 type callKey struct{}
@@ -115,13 +118,6 @@ func (r *reactor) run(ctx context.Context, transport *httpConnection, request ab
 		ctx, cancel = context.WithTimeout(ctx, r.timeout)
 		defer cancel()
 	}
-	if transport != nil {
-		request.Settings = transport.settings
-	}
-	raw, err := abi.Marshal(request)
-	if err != nil || len(raw) > abi.MaxMessageBytes {
-		return nil, connector.ErrValidation
-	}
 	// Operations holding the shared mutation lock must be able to enter while
 	// grant validation, reads and health probes occupy the other slots.
 	slots := r.slots
@@ -144,7 +140,6 @@ func (r *reactor) run(ctx context.Context, transport *httpConnection, request ab
 		ctx, cancel = context.WithTimeout(ctx, callTimeout)
 		defer cancel()
 	}
-	call.input = raw
 	module, err := r.engine.InstantiateModule(ctx, r.compiled, wazero.NewModuleConfig().
 		WithName("").WithRandSource(rand.Reader).WithStartFunctions("_initialize"))
 	if err != nil {
@@ -162,6 +157,23 @@ func (r *reactor) run(ctx context.Context, transport *httpConnection, request ab
 	if len(values) != 1 || values[0] != abi.Version {
 		return call, connector.ErrUnsupported
 	}
+	if transport != nil {
+		call.request.Settings = transport.settings
+	}
+	// A hint can expire while waiting for credit or a Wasm slot.
+	if request.Operation == abi.GetZone && transport != nil {
+		revision := requestcontext.ZoneFeaturesRevision(ctx)
+		if endpoint, ok := transport.client.Transport.(*pooledTransport); ok && revision != "" {
+			call.endpoint = endpoint
+			call.featureStart = time.Now()
+			call.request.Input = endpoint.features(revision, call.featureStart)
+		}
+	}
+	raw, err := abi.Marshal(call.request)
+	if err != nil || len(raw) > abi.MaxMessageBytes {
+		return call, connector.ErrValidation
+	}
+	call.input = raw
 	values, err = run.Call(ctx, uint64(len(raw)))
 	if err != nil {
 		return call, interrupted(ctx)
@@ -174,7 +186,7 @@ func (r *reactor) run(ctx context.Context, transport *httpConnection, request ab
 
 func interrupted(ctx context.Context) error {
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return &connector.Error{Kind: connector.ErrTimeout, Code: "timeout", Cause: ctx.Err()}
+		return &connector.Error{Kind: connector.ErrTimeout, Code: "connector_interrupted", Cause: ctx.Err()}
 	}
 	return &connector.Error{Kind: connector.ErrUnavailable, Code: "connector_interrupted", Cause: ctx.Err()}
 }

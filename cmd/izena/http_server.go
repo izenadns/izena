@@ -15,6 +15,7 @@ import (
 	"github.com/izenadns/izena/internal/auth/admission"
 	"github.com/izenadns/izena/internal/auth/session"
 	"github.com/izenadns/izena/internal/authz"
+	"github.com/izenadns/izena/internal/census"
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/dns"
 	"github.com/izenadns/izena/internal/group"
@@ -41,7 +42,7 @@ type httpDependencies struct {
 	Sessions         *session.Service
 	Users            *identity.UserService
 	Environments     environmentService
-	Census           environmentCensusService
+	Census           *census.Service
 	Servers          *server.Service
 	Zones            *dns.Service
 	Audits           *audit.Service

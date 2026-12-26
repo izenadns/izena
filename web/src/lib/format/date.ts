@@ -41,6 +41,10 @@ export function formatUTCActivityDate(value: string): string {
   return utcActivityDateFormatter.format(date)
 }
 
+export function formatShortUTCDate(isoDay: string): string {
+  return formatUTCActivityDate(`${isoDay}T00:00:00Z`) || isoDay
+}
+
 export function formatUTCTimestamp(value: string): string {
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return 'Unknown time'

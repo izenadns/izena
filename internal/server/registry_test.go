@@ -59,7 +59,7 @@ func TestConnectionDispatchesToItsStoredProvider(t *testing.T) {
 	if created.Settings["account"] != "sample-account" || len(created.Settings) != 1 || !created.CredentialConfigured {
 		t.Fatal("connection response did not project the provider's public settings")
 	}
-	result, err := service.Test(ctx, actor, environment, created.ID)
+	result, err := service.Test(ctx, actor, environment, created.ID, nil)
 	if err != nil || result.Status != "passed" || result.Version == nil || *result.Version != "test-v1" ||
 		alternate.calls != 2 || primaryClient.calls != 0 {
 		t.Fatalf("connection did not use the stored provider for both probes: %v", err)

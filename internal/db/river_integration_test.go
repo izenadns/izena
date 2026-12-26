@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -41,44 +40,6 @@ func TestAuditIndexesMatchFilters(t *testing.T) {
 		}
 		if !strings.HasSuffix(strings.ToLower(definition), columns) {
 			t.Errorf("unexpected definition for %s: %s", name, definition)
-		}
-	}
-}
-
-func TestCoordinationMigrationCanResumeAfterSchemaCommit(t *testing.T) {
-	ctx := t.Context()
-	dsn := os.Getenv("IZENA_TEST_DATABASE_URL")
-	pool := dbtest.Open(t, dsn, 4)
-	location, err := connection.ParseURL(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := "sqlite"
-	if location.Engine == connection.PostgreSQL {
-		dir = "postgresql"
-	}
-	revision, err := os.ReadFile(filepath.Join("migrations", dir, "0009_dns_coordination.tx.up.sql"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	row := registerForWork(t, pool, "upgrade", uuid.NewString())
-	tx, err := pool.SQLDB(t).BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = tx.Rollback() }()
-	// A pre-upgrade registration has no work records. Bun can commit the
-	// script and then lose the acknowledgement before marking it applied.
-	if _, err := tx.ExecContext(ctx, "DELETE FROM server_work WHERE server_id = $1", row.ID); err != nil {
-		t.Fatal(err)
-	}
-	for range 2 {
-		if _, err := tx.ExecContext(ctx, string(revision)); err != nil {
-			t.Fatal(err)
-		}
-		var count int
-		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM server_work WHERE server_id = $1 AND due_at = 0 AND generation = 1", row.ID).Scan(&count); err != nil || count != 2 {
-			t.Fatalf("backfilled %d schedules: %v", count, err)
 		}
 	}
 }

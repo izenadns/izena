@@ -3,86 +3,43 @@ import { describe, expect, it } from 'vite-plus/test'
 import {
   deriveServerIssue,
   formatMetricsFreshness,
-  formatProviderLabel,
-  formatShortUTCDate,
   formatZoneKindLabel,
   groupRecordTypes,
 } from './census-summary'
 
 describe('census-summary helpers', () => {
-  it('formats known and custom DNS provider labels cleanly', () => {
-    expect(formatProviderLabel('powerdns-authoritative')).toBe('PowerDNS')
-    expect(formatProviderLabel('cloudflare')).toBe('Cloudflare')
-    expect(formatProviderLabel('unknown')).toBe('Unknown')
-    expect(formatProviderLabel('  ')).toBe('Unknown')
-    expect(formatProviderLabel('route-53')).toBe('Route 53')
-  })
-
   it('classifies connection failures and incomplete reads without exposing internal census jargon', () => {
-    expect(
-      deriveServerIssue({
-        id: 's1',
-        name: 'Healthy primary',
-        provider: 'powerdns-authoritative',
-        test_status: 'passed',
-        test_code: 'ok',
-        zones_read: true,
-        incomplete: false,
-        zone_count: 5,
-        record_count: 20,
-      }),
-    ).toBeNull()
-
-    const unreachable = deriveServerIssue({
-      id: 's2',
-      name: 'Frankfurt secondary',
-      provider: 'powerdns-authoritative',
-      test_status: 'failed',
-      test_code: 'timeout',
-      zones_read: false,
-      incomplete: false,
-      zone_count: null,
-      record_count: null,
-    })
-    expect(unreachable).toEqual({ label: 'Unreachable', tone: 'error' })
-
-    const incomplete = deriveServerIssue({
-      id: 's3',
-      name: 'Gasteiz edge',
-      provider: 'cloudflare',
+    const server = {
+      id: 's1',
+      name: 'Primary',
+      provider: 'fixture',
+      provider_name: 'Fixture DNS',
       test_status: 'passed',
       test_code: 'ok',
       zones_read: true,
-      incomplete: true,
-      zone_count: 2,
-      record_count: null,
-    })
-    expect(incomplete).toEqual({
-      label: 'Record count incomplete',
-      tone: 'warning',
-    })
-
-    // Readable untested connections display their zone/record counts cleanly without an issue badge.
+      incomplete: false,
+      zone_count: 5,
+      record_count: 20,
+    } as const
+    expect(deriveServerIssue(server)).toBeNull()
     expect(
       deriveServerIssue({
-        id: 's4',
-        name: 'Untested readable',
-        provider: 'powerdns-authoritative',
-        test_status: 'untested',
-        zones_read: true,
-        incomplete: false,
-        zone_count: 3,
-        record_count: 12,
+        ...server,
+        test_status: 'failed',
+        test_code: 'timeout',
+        zones_read: false,
+        zone_count: null,
+        record_count: null,
       }),
-    ).toBeNull()
-
-    // Unreadable untested connections whose inventory read failed surface Zone list unavailable.
+    ).toEqual({ label: 'Unreachable', tone: 'error' })
+    expect(
+      deriveServerIssue({ ...server, incomplete: true, record_count: null }),
+    ).toEqual({ label: 'Record count incomplete', tone: 'warning' })
+    const untested = { ...server, test_status: 'untested' as const }
+    expect(deriveServerIssue(untested)).toBeNull()
     expect(
       deriveServerIssue({
-        id: 's5',
-        name: 'Untested failed inventory',
-        provider: 'powerdns-authoritative',
-        test_status: 'untested',
+        ...untested,
         zones_read: false,
         incomplete: true,
         zone_count: null,
@@ -105,7 +62,6 @@ describe('census-summary helpers', () => {
     expect(grouped.rows[7]).toEqual({
       type: 'OTHER',
       count: 6,
-      isAggregate: true,
       hiddenTypeCount: 3,
     })
 
@@ -118,7 +74,7 @@ describe('census-summary helpers', () => {
     ).toEqual({ rows: [], observedTotal: 0 })
   })
 
-  it('formats metrics freshness in plain language and formats short UTC dates', () => {
+  it('formats metrics freshness in plain language', () => {
     const now = Date.parse('2026-12-07T19:05:00Z')
     expect(formatMetricsFreshness(null, now, true)).toMatchObject({
       statusLabel: 'Collecting metrics…',
@@ -141,7 +97,6 @@ describe('census-summary helpers', () => {
     ).toMatchObject({
       tone: 'warning',
     })
-    expect(formatShortUTCDate('2026-12-07')).toBe('Dec 7')
     expect(formatZoneKindLabel('native')).toBe('Native')
     expect(formatZoneKindLabel('custom')).toBe('Custom')
   })

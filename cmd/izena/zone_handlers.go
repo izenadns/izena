@@ -11,6 +11,7 @@ import (
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/dns"
 	"github.com/izenadns/izena/internal/httpserver"
+	"github.com/izenadns/izena/internal/server"
 )
 
 func (h apiHandler) ListZones(ctx context.Context, request api.ListZonesRequestObject) (api.ListZonesResponseObject, error) {
@@ -35,12 +36,8 @@ func (h apiHandler) ListZones(ctx context.Context, request api.ListZonesRequestO
 	items := make([]api.Zone, 0, len(page.Items))
 	for _, value := range page.Items {
 		item := zoneResponse(value)
-		if counts := value.ObservedCounts; counts != nil {
-			item.ObservedCounts = &api.ObservedZoneCounts{
-				ObservedAt: counts.ObservedAt, ExpiresAt: counts.ExpiresAt,
-				RecordCount: counts.RecordCount, RrsetCount: counts.RRsetCount,
-			}
-		}
+
+		item.ObservedCounts = zoneCountsResponse(value.ObservedCounts)
 		items = append(items, item)
 	}
 	return api.ListZones200JSONResponse{Items: items, NextCursor: optionalStringPointer(page.NextCursor)}, nil
@@ -72,8 +69,7 @@ func (h apiHandler) GetZone(ctx context.Context, request api.GetZoneRequestObjec
 		return nil, getZoneError(err)
 	}
 	response := zoneResponse(value.Zone)
-	response.ZoneContext = &value.ZoneContext
-	response.CacheTtlMs = new(int(value.CacheTTL.Milliseconds()))
+	response.ZoneContext = optionalStringPointer(value.ZoneContext)
 	for i, v := range value.RRsetVersions {
 		response.Rrsets[i].ResourceVersion = &v
 	}
@@ -104,7 +100,7 @@ func (h apiHandler) UpdateZone(ctx context.Context, request api.UpdateZoneReques
 	if request.Body == nil {
 		return nil, problemError(400, "invalid_zone", "The zone request is invalid")
 	}
-	value, err := h.zones.UpdateZone(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, dns.ZoneUpdateInput{
+	value, err := h.zones.UpdateZone(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, request.Params.IzenaExpectedVersion, dns.ZoneUpdateInput{
 		Kind: request.Body.Kind,
 	})
 	if err != nil {
@@ -115,7 +111,7 @@ func (h apiHandler) UpdateZone(ctx context.Context, request api.UpdateZoneReques
 
 func (h apiHandler) DeleteZone(ctx context.Context, request api.DeleteZoneRequestObject) (api.DeleteZoneResponseObject, error) {
 	principal, _ := requestPrincipal(ctx)
-	if err := h.zones.DeleteZone(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId); err != nil {
+	if err := h.zones.DeleteZone(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, request.Params.IzenaExpectedVersion); err != nil {
 		failure := deleteZoneError(err)
 		var problem *httpserver.ProblemError
 		if errors.Is(err, dns.ErrZoneGrantsRemoved) && errors.As(failure, &problem) {
@@ -175,6 +171,8 @@ func providerRejectionDetail(err error, fallback string) string {
 
 func listZonesError(err error) error {
 	switch {
+	case errors.Is(err, server.ErrServerChanged):
+		return problemError(409, "zone_traversal_changed", "Restart the zone list from the first page")
 	case errors.Is(err, dns.ErrZoneInput):
 		return problemError(400, "invalid_zone", "The zone request is invalid")
 	case errors.Is(err, authz.ErrForbidden):
@@ -224,9 +222,9 @@ func getZoneError(err error) error {
 func dispatchProblem(err error, operation string) error {
 	switch {
 	case errors.Is(err, dns.ErrVersionRequired):
-		return problemError(428, "dns_version_required", "Supply the original DNS record version or creation condition")
+		return problemError(428, "dns_version_required", "Supply the original zone or record edit condition")
 	case errors.Is(err, dns.ErrVersionMismatch):
-		return problemError(412, "dns_version_mismatch", "The record or connection changed. Review the current data before saving again.")
+		return problemError(412, "dns_version_mismatch", "The zone, record or connection changed. Review the current data before saving again.")
 	case errors.Is(err, dns.ErrMemberConflict):
 		return problemError(409, "dns_member_conflict", "The changes overlap another edit. Review the current RRset before saving again.")
 	case errors.Is(err, dns.ErrNotDispatched):

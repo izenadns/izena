@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/izenadns/izena-connector-interface/abi"
 	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/api"
@@ -23,6 +25,17 @@ import (
 	"github.com/izenadns/izena/internal/connectortest"
 	"github.com/izenadns/izena/internal/providerlimit"
 )
+
+func seedConnectorBinding(t *testing.T, database *sql.DB, id uuid.UUID, key, endpoint string) {
+	t.Helper()
+	settings, err := json.Marshal(map[string]string{"endpoint": endpoint})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.ExecContext(t.Context(), "UPDATE servers SET target_key = $1, settings = $2, invalid_binding = FALSE WHERE id = $3", key, string(settings), id); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func fixtureConnectors(t *testing.T) connectorLoader {
 	return func(options connectorhost.HTTPOptions) ([]*connectorhost.Provider, error) {
@@ -33,7 +46,10 @@ func fixtureConnectors(t *testing.T) connectorLoader {
 type connectorFixture struct {
 	url              string
 	calls            atomic.Int32
+	featureUses      atomic.Int32
+	incomplete       atomic.Bool
 	failDelete       atomic.Bool
+	failCreateReply  atomic.Bool
 	throttleReadback atomic.Bool
 	replacements     atomic.Int32
 	wantToken        atomic.Pointer[string]
@@ -90,6 +106,7 @@ func newConnectorFixture(t *testing.T) *connectorFixture {
 		case "get_zone_metadata":
 			result = metadata(zone)
 		case "get_zone":
+			zone.RecordInventoryIncomplete = f.incomplete.Load()
 			zone.Capabilities = &connector.ZoneCapabilities{
 				RecordModel: connector.RecordModelRRsets, ViewSOA: true, DeleteZone: true, WriteRRsets: true,
 				RecordTypes: []string{"A", "TXT"}, CustomRecordTypes: true,
@@ -99,7 +116,11 @@ func newConnectorFixture(t *testing.T) *connectorFixture {
 				zone.DNSSECDetails = &connector.DNSSEC{Enabled: true}
 				zone.PublishedRRsets = []connector.PublishedRRset{{Name: zone.Name, Type: "DNSKEY", Records: []string{"257 3 13 fixture"}}}
 			}
-			result = zone
+			const flags = `{"enabled":true}`
+			if r.URL.Query().Get("features") == flags {
+				f.featureUses.Add(1)
+			}
+			result = abi.ZoneDetail{Zone: zone, BackendFeatures: json.RawMessage(flags)}
 		case "set_dnssec":
 			if err := json.NewDecoder(r.Body).Decode(&zone.DNSSEC); err != nil {
 				t.Error(err)
@@ -107,7 +128,7 @@ func newConnectorFixture(t *testing.T) *connectorFixture {
 			}
 			zones[id] = zone
 		case "get_dnssec":
-			result = connector.DNSSEC{Enabled: *zone.DNSSEC}
+			result = connector.DNSSEC{Enabled: *zone.DNSSEC, Active: new(false)}
 		case "create_zone":
 			var input connector.ZoneCreateInput
 			if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
@@ -123,6 +144,10 @@ func newConnectorFixture(t *testing.T) *connectorFixture {
 			}
 			created := connector.Zone{ID: "created", Name: input.Name, Kind: input.Kind, DNSSEC: new(false), RRsets: []connector.RRset{}}
 			zones[created.ID] = created
+			if f.failCreateReply.Swap(false) {
+				fail(connector.ErrUnavailable)
+				return
+			}
 			result = created
 		case "update_zone":
 			var input connector.ZoneUpdateInput
@@ -197,9 +222,9 @@ func newConnectorFixture(t *testing.T) *connectorFixture {
 	return f
 }
 
-func routedConnector(t *testing.T) (*environmentHTTPFixture, *connectorFixture, api.Environment, *connectorhost.Provider) {
+func connectorHTTPFixture(t *testing.T) (*environmentHTTPFixture, *connectorFixture, api.Environment, *connectorhost.Provider) {
 	t.Helper()
-	return routedConnectorWithBudget(t, nil)
+	return connectorHTTPFixtureWithBudget(t, nil)
 }
 
 // Allow metadata to consume the first credit. Refuse either the check before
@@ -223,7 +248,7 @@ func (b *fixtureBudget) AdmitProvider(ctx context.Context, key string, interval 
 	return b.Store.AdmitProvider(ctx, key, interval, burst)
 }
 
-func routedConnectorWithBudget(t *testing.T, budget *fixtureBudget) (*environmentHTTPFixture, *connectorFixture, api.Environment, *connectorhost.Provider) {
+func connectorHTTPFixtureWithBudget(t *testing.T, budget *fixtureBudget) (*environmentHTTPFixture, *connectorFixture, api.Environment, *connectorhost.Provider) {
 	t.Helper()
 	upstream := newConnectorFixture(t)
 	options := connectorhost.HTTPOptions{}
@@ -240,9 +265,10 @@ func routedConnectorWithBudget(t *testing.T, budget *fixtureBudget) (*environmen
 	if budget != nil {
 		budget.Store = f.pool
 	}
-	env := decodeResponse[api.Environment](t, connectorResponse(t, f.do(http.MethodPost, "/api/v1/environments", `{"name":"Connector access"}`), http.StatusCreated))
+
+	env := decodeResponse[api.Environment](t, apiResponse(t, f.do(http.MethodPost, "/api/v1/environments", `{"name":"Connector access"}`), http.StatusCreated))
 	t.Cleanup(func() {
-		connectorResponse(t, f.do(http.MethodDelete, "/api/v1/environments/"+env.Id.String(), ""), http.StatusNoContent)
+		apiResponse(t, f.do(http.MethodDelete, "/api/v1/environments/"+env.Id.String(), ""), http.StatusNoContent)
 	})
 	return f, upstream, env, provider
 }
@@ -250,21 +276,22 @@ func routedConnectorWithBudget(t *testing.T, budget *fixtureBudget) (*environmen
 func registerConnector(t *testing.T, f *environmentHTTPFixture, servers, name, endpoint string) api.Server {
 	t.Helper()
 	response := f.do(http.MethodPost, servers, registrationBody(name, endpoint, rand.Text()))
-	registered := decodeResponse[api.Server](t, connectorResponse(t, response, http.StatusCreated))
+	registered := decodeResponse[api.Server](t, apiResponse(t, response, http.StatusCreated))
 	t.Cleanup(func() {
-		connectorResponse(t, f.do(http.MethodDelete, servers+"/"+registered.Id.String(), ""), http.StatusNoContent)
+		apiResponse(t, f.do(http.MethodDelete, servers+"/"+registered.Id.String(), ""), http.StatusNoContent)
 	})
 	return registered
 }
 
-func connectorResponse(t *testing.T, res *httptest.ResponseRecorder, status int) []byte {
-	t.Helper()
-	if res.Code != status {
-		t.Fatalf("HTTP %d, want %d", res.Code, status)
-	}
-	return res.Body.Bytes()
-}
-
 func registrationBody(name, endpoint, token string) string {
 	return fmt.Sprintf(`{"name":%q,"connection":{"provider":"fixture","settings":{"endpoint":%q},"secrets":{"token":%q}}}`, name, endpoint, token)
+}
+
+func zoneEditCondition(t *testing.T, f *environmentHTTPFixture, path string) string {
+	t.Helper()
+	detail := decodeResponse[api.Zone](t, apiResponse(t, f.do(http.MethodGet, path, ""), http.StatusOK))
+	if detail.ZoneContext == nil || *detail.ZoneContext == "" {
+		t.Fatal("missing zone edit condition")
+	}
+	return *detail.ZoneContext
 }

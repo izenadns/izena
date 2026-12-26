@@ -10,27 +10,17 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena-connector-interface/connector"
-	"github.com/izenadns/izena/internal/audit"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/locking"
 	"github.com/izenadns/izena/internal/server"
 )
 
 type fakeServerReader struct {
-	reader interface {
-		connector.ZoneReader
-		connector.DNSSECReader
-	}
+	zone          server.Zone
 	mutator       connector.ZoneMutator
 	err           error
-	ownerErr      error
+	shared        bool
 	mutationCalls *int
-	roles         map[string]authz.Relation
-	roleErr       error
-	roleCalls     *int
-	listedZones   []server.Zone
-	listErr       error
 }
 
 type fakeZoneGrantCleaner struct {
@@ -53,25 +43,27 @@ func (f *fakeZoneGrantCleaner) DeleteResourceGrants(_ context.Context, resources
 	return len(f.grants) < count, nil
 }
 
-func (f fakeServerReader) PrepareZoneLifecycle(_ context.Context, _ authz.Principal, environmentID, serverID uuid.UUID, deleting bool) (server.ZoneLifecycle, error) {
-	if f.ownerErr != nil {
-		return server.ZoneLifecycle{}, f.ownerErr
+func (f fakeServerReader) WithZoneWrite(ctx context.Context, _ authz.Principal, env, id uuid.UUID, zone string, _ authz.Relation, run func(context.Context, server.WriteTarget) error) error {
+	row := db.ServerRecord{ID: id, EnvironmentID: env, ProviderID: "fixture"}
+	if f.shared {
+		row.StorageConfirmed = true
+		row.Members = []db.ServerEndpoint{{ID: id, LastTestStatus: new("passed")}, {ID: uuid.New(), LastTestStatus: new("passed")}}
 	}
-	client, err := f.mutationClient()
-	result := server.ZoneLifecycle{Client: client}
-	if err == nil && deleting {
-		result.Registrations = []db.ServerRegistration{{EnvironmentID: environmentID, ID: serverID}}
-		result.InvalidateGrantValidation = func(context.Context) error { return nil }
-	}
-	return result, err
+	return run(ctx, server.WriteTarget{Record: row, ZoneKey: zone, Binding: testZoneContext,
+		Client: func(db.ServerEndpoint) (connector.ZoneMutator, error) {
+			if f.mutationCalls != nil {
+				*f.mutationCalls++
+			}
+			return f.mutator, f.err
+		},
+		Registrations: []db.ServerRegistration{{EnvironmentID: env, ID: id}}, InvalidateGrantValidation: func(context.Context) error { return nil },
+	})
 }
 
-func (f fakeServerReader) mutationClient() (connector.ZoneMutator, error) {
-	if f.mutationCalls != nil {
-		*f.mutationCalls++
-	}
-	return f.mutator, f.err
+func (fakeServerReader) MarkTransportLoss(context.Context, db.ServerRecord, uuid.UUID) error {
+	return nil
 }
+func (fakeServerReader) InvalidateZoneReads(context.Context, uuid.UUID, string) {}
 
 type fakeZoneReader struct {
 	zone connector.Zone
@@ -99,15 +91,6 @@ func (f fakeZoneReader) GetRRset(_ context.Context, _ string, name, rrType strin
 	return connector.RRset{}, &connector.Error{Kind: connector.ErrNotFound, StatusCode: 404, Code: "rrset_not_found"}
 }
 
-type fakeDNSSECReader struct {
-	fakeZoneReader
-	status connector.DNSSEC
-}
-
-func (f fakeDNSSECReader) GetDNSSEC(context.Context, string) (connector.DNSSEC, error) {
-	return f.status, f.err
-}
-
 type fakeDNSSECMutator struct {
 	*fakeZoneMutator
 	status    connector.DNSSEC
@@ -119,38 +102,28 @@ type fakeDNSSECMutator struct {
 
 type fakeActionMutator struct {
 	*fakeZoneMutator
-	rectifyCalls int
-	notifyCalls  int
-	axfrCalls    int
-	actionErr    error
-	blockAction  bool
+	calls       []connector.ZoneAction
+	actionErr   error
+	blockAction bool
 }
 
 func (f *fakeActionMutator) RectifyZone(ctx context.Context, _ string) error {
-	f.rectifyCalls++
+	f.calls = append(f.calls, connector.ActionRectify)
 	if f.blockAction {
 		<-ctx.Done()
 		return &connector.Error{Kind: connector.ErrTimeout}
 	}
+	return nil
+}
+
+func (f *fakeActionMutator) NotifyZone(context.Context, string) error {
+	f.calls = append(f.calls, connector.ActionNotify)
 	return f.actionErr
 }
 
-func (f *fakeActionMutator) NotifyZone(ctx context.Context, _ string) error {
-	f.notifyCalls++
-	if f.blockAction {
-		<-ctx.Done()
-		return &connector.Error{Kind: connector.ErrTimeout}
-	}
-	return f.actionErr
-}
-
-func (f *fakeActionMutator) AxfrZone(ctx context.Context, _ string) error {
-	f.axfrCalls++
-	if f.blockAction {
-		<-ctx.Done()
-		return &connector.Error{Kind: connector.ErrTimeout}
-	}
-	return f.actionErr
+func (f *fakeActionMutator) AxfrZone(context.Context, string) error {
+	f.calls = append(f.calls, connector.ActionAXFR)
+	return nil
 }
 
 func (f *fakeDNSSECMutator) SetDNSSEC(ctx context.Context, _ string, enabled bool) error {
@@ -264,85 +237,18 @@ func (f *fakeZoneMutator) DeleteZone(context.Context, string) error {
 	return f.deleteErr
 }
 
-func TestGetZoneMapsCurrentRRsets(t *testing.T) {
-	enabled := true
-	service, err := newTestService(fakeServerReader{reader: fakeZoneReader{zone: connector.Zone{
-		ID: "example.org.", Name: "example.org.", Kind: "primary",
-		DNSSEC: &enabled,
-		RRsets: []connector.RRset{{Name: "www.example.org.", Type: "A", TTL: 300, Records: []connector.Record{{Content: "192.0.2.1"}}}},
-	}}, roles: map[string]authz.Relation{"example.org.": authz.RelationAdmin}}, Options{})
-	if err != nil {
-		t.Fatalf("NewService() error = %v", err)
-	}
-	zone, err := service.GetZone(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", false)
-	if err != nil {
-		t.Fatalf("GetZone() error = %v", err)
-	}
-	if len(zone.RRsets) != 1 || len(zone.RRsets[0].Records) != 1 || zone.RRsets[0].Records[0].Content != "192.0.2.1" {
-		t.Fatalf("zone = %+v", zone)
-	}
-	if zone.DNSSEC == nil || !*zone.DNSSEC {
-		t.Fatal("zone lost upstream signing configuration")
-	}
-	if zone.Role != authz.RelationAdmin {
-		t.Fatalf("zone role = %q; want admin", zone.Role)
-	}
-}
-
-func TestGetDNSSECMapsCurrentStatus(t *testing.T) {
-	active := true
-	service, err := newTestService(fakeServerReader{reader: fakeDNSSECReader{status: connector.DNSSEC{Enabled: true, Active: &active}}}, Options{})
-	if err != nil {
-		t.Fatalf("NewService() error = %v", err)
-	}
-	status, err := service.GetDNSSEC(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.")
-	if err != nil || !status.Enabled || status.Active == nil || !*status.Active {
-		t.Fatalf("GetDNSSEC() = %+v, %v", status, err)
-	}
-}
-
 func TestGetDNSSECMapsUnsupportedProviderBehavior(t *testing.T) {
-	service, err := newTestService(fakeServerReader{reader: fakeZoneReader{err: &connector.Error{Kind: connector.ErrUnsupported}}}, Options{})
-	if err != nil {
-		t.Fatalf("NewService() error = %v", err)
-	}
-	_, err = service.GetDNSSEC(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.")
+	service := newTestService(t, fakeServerReader{err: &connector.Error{Kind: connector.ErrUnsupported}}, Options{})
+	_, err := service.GetDNSSEC(t.Context(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.")
 	if !errors.Is(err, ErrZoneUnsupported) {
 		t.Fatalf("error = %v, want unsupported", err)
 	}
 }
 
-func TestUpdateDNSSECReturnsReadbackStatus(t *testing.T) {
-	mutator := &fakeDNSSECMutator{fakeZoneMutator: &fakeZoneMutator{}, status: connector.DNSSEC{Enabled: true}}
-	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{})
-	if err != nil {
-		t.Fatalf("NewService() error = %v", err)
-	}
-	status, err := service.UpdateDNSSEC(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", true)
-	if err != nil || !status.Enabled || mutator.setCalls != 1 || !mutator.lastValue {
-		t.Fatalf("UpdateDNSSEC() = %+v, %v; mutator=%+v", status, err, mutator)
-	}
-}
-
-func TestUpdateDNSSECRejectsMismatchedReadback(t *testing.T) {
-	mutator := &fakeDNSSECMutator{fakeZoneMutator: &fakeZoneMutator{}, status: connector.DNSSEC{Enabled: false}}
-	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{})
-	if err != nil {
-		t.Fatalf("NewService() error = %v", err)
-	}
-	_, err = service.UpdateDNSSEC(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", true)
-	if !errors.Is(err, ErrZoneMutationUncertain) {
-		t.Fatalf("error = %v, want mutation uncertainty", err)
-	}
-}
-
 func TestUpdateDNSSECHonorsOverallOperationTimeout(t *testing.T) {
 	mutator := &fakeDNSSECMutator{fakeZoneMutator: &fakeZoneMutator{}, blockSet: true}
-	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{ActionTimeout: 10 * time.Millisecond})
-	if err != nil {
-		t.Fatalf("NewService() error = %v", err)
-	}
-	_, err = service.UpdateDNSSEC(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", true)
+	service := newTestService(t, fakeServerReader{mutator: mutator}, Options{ActionTimeout: 10 * time.Millisecond})
+	_, err := service.UpdateDNSSEC(t.Context(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", testZoneContext, true)
 	if !errors.Is(err, ErrZoneMutationUncertain) || !errors.Is(err, ErrZoneTimeout) {
 		t.Fatalf("error = %v, want uncertain timeout", err)
 	}
@@ -350,11 +256,8 @@ func TestUpdateDNSSECHonorsOverallOperationTimeout(t *testing.T) {
 
 func TestUpdateDNSSECMapsUnsupportedProviderBehavior(t *testing.T) {
 	mutator := &fakeDNSSECMutator{fakeZoneMutator: &fakeZoneMutator{}, setErr: &connector.Error{Kind: connector.ErrUnsupported}}
-	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{})
-	if err != nil {
-		t.Fatalf("NewService() error = %v", err)
-	}
-	_, err = service.UpdateDNSSEC(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", true)
+	service := newTestService(t, fakeServerReader{mutator: mutator}, Options{})
+	_, err := service.UpdateDNSSEC(t.Context(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", testZoneContext, true)
 	if !errors.Is(err, ErrZoneUnsupported) {
 		t.Fatalf("error = %v, want unsupported", err)
 	}
@@ -368,276 +271,77 @@ func TestZoneActionHonorsOverallActionTimeout(t *testing.T) {
 		fakeZoneMutator: &fakeZoneMutator{fakeZoneReader: fakeZoneReader{zone: connector.Zone{ID: "example.org.", Name: "example.org.", Kind: "hosted"}}, metadataActions: []connector.ZoneAction{connector.ActionRectify}},
 		blockAction:     true,
 	}
-	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{ActionTimeout: 10 * time.Millisecond})
-	if err != nil {
-		t.Fatalf("NewService() error = %v", err)
-	}
-	_, err = service.RectifyZone(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.")
+	service := newTestService(t, fakeServerReader{mutator: mutator}, Options{ActionTimeout: 10 * time.Millisecond})
+	_, err := service.RunZoneAction(t.Context(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", testZoneContext, nil, connector.ActionRectify)
 	if !errors.Is(err, ErrZoneMutationUncertain) || !errors.Is(err, ErrZoneTimeout) {
 		t.Fatalf("error = %v, want uncertain timeout", err)
 	}
 }
 
-func TestZoneActionsValidateApplicabilityAndInvokeOnce(t *testing.T) {
-	tests := []struct {
-		name       string
-		kind       string
-		action     connector.ZoneAction
-		invoke     func(*Service, *fakeActionMutator) (ActionResult, error)
-		wantCalls  func(*fakeActionMutator) int
-		wantResult bool
+func TestServerFailuresBlockZoneDataAndDispatch(t *testing.T) {
+	actor, env, id := authz.User(uuid.New()), uuid.New(), uuid.New()
+	for _, tc := range []struct {
+		cause, want error
 	}{
-		{name: "rectify hosted", kind: "hosted", action: connector.ActionRectify, invoke: func(s *Service, _ *fakeActionMutator) (ActionResult, error) {
-			return s.RectifyZone(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.")
-		}, wantCalls: func(f *fakeActionMutator) int { return f.rectifyCalls }, wantResult: true},
-		{name: "notify hosted", kind: "hosted", action: connector.ActionNotify, invoke: func(s *Service, _ *fakeActionMutator) (ActionResult, error) {
-			return s.NotifyZone(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.")
-		}, wantCalls: func(f *fakeActionMutator) int { return f.notifyCalls }, wantResult: true},
-		{name: "axfr transfer", kind: "transfer", action: connector.ActionAXFR, invoke: func(s *Service, _ *fakeActionMutator) (ActionResult, error) {
-			return s.AxfrZone(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.")
-		}, wantCalls: func(f *fakeActionMutator) int { return f.axfrCalls }, wantResult: true},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			zone := connector.Zone{ID: "example.org.", Name: "example.org.", Kind: test.kind, Capabilities: &connector.ZoneCapabilities{Actions: []connector.ZoneAction{test.action}}}
-			mutator := &fakeActionMutator{fakeZoneMutator: &fakeZoneMutator{fakeZoneReader: fakeZoneReader{zone: zone}, metadataActions: []connector.ZoneAction{test.action}}}
-			service, err := newTestService(fakeServerReader{mutator: mutator}, Options{})
-			if err != nil {
-				t.Fatalf("NewService() error = %v", err)
-			}
-			result, err := test.invoke(service, mutator)
-			wantStatus := "completed"
-			if strings.HasPrefix(test.name, "axfr") {
-				wantStatus = "accepted"
-			}
-			if err != nil || !test.wantResult || result.Status != wantStatus || test.wantCalls(mutator) != 1 {
-				t.Fatalf("action = %+v, error = %v, calls = %d", result, err, test.wantCalls(mutator))
-			}
-		})
-	}
-}
-
-func TestAxfrZoneRejectsPrimaryBeforeOutboundAction(t *testing.T) {
-	mutator := &fakeActionMutator{fakeZoneMutator: &fakeZoneMutator{fakeZoneReader: fakeZoneReader{zone: connector.Zone{ID: "example.org.", Name: "example.org.", Kind: "primary"}}}}
-	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{})
-	if err != nil {
-		t.Fatalf("NewService() error = %v", err)
-	}
-	_, err = service.AxfrZone(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.")
-	if !errors.Is(err, ErrZoneUnsupported) {
-		t.Fatalf("error = %v, want unsupported", err)
-	}
-	if mutator.axfrCalls != 0 {
-		t.Fatalf("axfr calls = %d, want zero", mutator.axfrCalls)
-	}
-}
-
-func TestNotifyRejectsNativeBeforeOutboundAction(t *testing.T) {
-	mutator := &fakeActionMutator{fakeZoneMutator: &fakeZoneMutator{fakeZoneReader: fakeZoneReader{zone: connector.Zone{ID: "example.org.", Name: "example.org.", Kind: "native"}}}}
-	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{})
-	if err != nil {
-		t.Fatalf("NewService() error = %v", err)
-	}
-	_, err = service.NotifyZone(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.")
-	if !errors.Is(err, ErrZoneUnsupported) {
-		t.Fatalf("error = %v, want unsupported", err)
-	}
-	if mutator.notifyCalls != 0 {
-		t.Fatalf("notify calls = %d, want zero", mutator.notifyCalls)
-	}
-}
-
-func TestNotifyRejectsSecondaryBeforeOutboundAction(t *testing.T) {
-	mutator := &fakeActionMutator{fakeZoneMutator: &fakeZoneMutator{fakeZoneReader: fakeZoneReader{zone: connector.Zone{ID: "example.org.", Name: "example.org.", Kind: "secondary"}}}}
-	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{})
-	if err != nil {
-		t.Fatalf("NewService() error = %v", err)
-	}
-	_, err = service.NotifyZone(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.")
-	if !errors.Is(err, ErrZoneUnsupported) {
-		t.Fatalf("error = %v, want unsupported", err)
-	}
-	if mutator.notifyCalls != 0 {
-		t.Fatalf("notify calls = %d, want zero", mutator.notifyCalls)
-	}
-}
-
-func TestListZonesMapsServerValues(t *testing.T) {
-	environmentID, serverID := uuid.New(), uuid.New()
-	roleCalls := 0
-	service, err := newTestService(fakeServerReader{
-		listedZones: []server.Zone{{Zone: connector.Zone{ID: "example.org.", Name: "example.org.", Kind: "native"}, Role: authz.RelationOperator}},
-		roleCalls:   &roleCalls,
-	}, Options{})
-	if err != nil {
-		t.Fatalf("NewService() error = %v", err)
-	}
-	values, err := service.ListZones(context.Background(), authz.User(uuid.New()), environmentID, serverID, connector.PageInput{})
-	if err != nil {
-		t.Fatalf("ListZones() error = %v", err)
-	}
-	if len(values.Items) != 1 || values.Items[0].ID != "example.org." || values.Items[0].Role != authz.RelationOperator || roleCalls != 0 {
-		t.Fatalf("values = %+v, separate role reads = %d; want listed roles without another read", values, roleCalls)
-	}
-}
-
-func TestListZonesPreservesResolvedRoles(t *testing.T) {
-	roleCalls := 0
-	service, err := newTestService(fakeServerReader{
-		listedZones: []server.Zone{{Zone: connector.Zone{ID: "selected.example.", Name: "selected.example.", Kind: "native"}, Role: authz.RelationViewer}},
-		roleErr:     authz.ErrAuthorizationStore, roleCalls: &roleCalls,
-	}, Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	values, err := service.ListZones(t.Context(), authz.User(uuid.New()), uuid.New(), uuid.New(), connector.PageInput{})
-	if err != nil || len(values.Items) != 1 || values.Items[0].ID != "selected.example." || values.Items[0].Role != authz.RelationViewer || roleCalls != 0 {
-		t.Fatalf("ListZones() = %+v, %v, separate role reads=%d", values, err, roleCalls)
-	}
-}
-
-func TestZoneReadsFailClosedWhenRoleProjectionIsUnavailable(t *testing.T) {
-	service, err := newTestService(fakeServerReader{
-		reader:  fakeZoneReader{zone: connector.Zone{ID: "selected.example."}},
-		listErr: authz.ErrAuthorizationStore, roleErr: authz.ErrAuthorizationStore,
-	}, Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	actor, environmentID, serverID := authz.User(uuid.New()), uuid.New(), uuid.New()
-	if zones, err := service.ListZones(t.Context(), actor, environmentID, serverID, connector.PageInput{}); !errors.Is(err, ErrZoneDependency) || zones.Items != nil {
-		t.Fatalf("ListZones() = %+v, %v; want dependency failure without data", zones, err)
-	}
-	if zone, err := service.GetZone(t.Context(), actor, environmentID, serverID, "selected.example.", false); !errors.Is(err, ErrZoneDependency) || zone.ID != "" {
-		t.Fatalf("GetZone() = %+v, %v; want dependency failure without data", zone, err)
-	}
-}
-
-func TestListZonesMapsServerAuthorizationFailure(t *testing.T) {
-	service, err := newTestService(fakeServerReader{listErr: authz.ErrNotFound}, Options{})
-	if err != nil {
-		t.Fatalf("NewService() error = %v", err)
-	}
-	_, err = service.ListZones(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), connector.PageInput{})
-	if !errors.Is(err, ErrServerNotFound) {
-		t.Fatalf("error = %v, want server not found", err)
-	}
-}
-
-func TestListZonesMapsUpstreamFailures(t *testing.T) {
-	for _, test := range []struct {
-		name string
-		kind error
-		want error
-	}{
-		{name: "timeout", kind: connector.ErrTimeout, want: ErrZoneTimeout},
-		{name: "authentication", kind: connector.ErrAuthentication, want: ErrZoneAuthentication},
-		{name: "malformed", kind: connector.ErrMalformed, want: ErrZoneMalformed},
-		{name: "validation", kind: connector.ErrValidation, want: ErrZoneValidation},
+		{authz.ErrForbidden, authz.ErrForbidden},
+		{authz.ErrNotFound, ErrServerNotFound},
+		{server.ErrServerNotFound, ErrServerNotFound},
+		{server.ErrServerCredential, ErrZoneDependency},
+		{authz.ErrAuthorizationStore, ErrZoneDependency},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			upstream := &connector.Error{Kind: test.kind}
-			if errors.Is(test.kind, connector.ErrValidation) {
-				upstream.Detail = "Provider rejected the zone query"
-			}
-			service, err := newTestService(fakeServerReader{listErr: upstream}, Options{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			values, err := service.ListZones(t.Context(), authz.User(uuid.New()), uuid.New(), uuid.New(), connector.PageInput{})
-			if !errors.Is(err, test.want) || values.Items != nil {
-				t.Fatalf("ListZones() = %+v, %v; want %v without data", values, err, test.want)
-			}
-			if diagnostic := ErrorDetail(err); diagnostic != upstream.Detail {
-				t.Fatalf("diagnostic = %q, want %q", diagnostic, upstream.Detail)
-			}
-		})
-	}
-}
-
-func TestListZonesPreservesAuthorizationAndServerFailures(t *testing.T) {
-	for _, test := range []struct {
-		name string
-		err  error
-		want error
-	}{
-		{name: "forbidden", err: authz.ErrForbidden, want: authz.ErrForbidden},
-		{name: "hidden", err: authz.ErrNotFound, want: ErrServerNotFound},
-		{name: "missing server", err: server.ErrServerNotFound, want: ErrServerNotFound},
-		{name: "credential", err: server.ErrServerCredential, want: ErrZoneDependency},
-		{name: "authorization unavailable", err: authz.ErrAuthorizationStore, want: ErrZoneDependency},
-		{name: "upstream timeout", err: &connector.Error{Kind: connector.ErrTimeout}, want: ErrZoneTimeout},
-		{name: "malformed upstream", err: &connector.Error{Kind: connector.ErrMalformed}, want: ErrZoneMalformed},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			service, err := newTestService(fakeServerReader{listErr: test.err}, Options{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			values, err := service.ListZones(t.Context(), authz.User(uuid.New()), uuid.New(), uuid.New(), connector.PageInput{})
-			if !errors.Is(err, test.want) || values.Items != nil {
-				t.Fatalf("ListZones() = %+v, %v; want %v without data", values, err, test.want)
-			}
-		})
-	}
-}
-
-func TestZoneMutationsPreserveAuthorizationAndServerFailures(t *testing.T) {
-	for _, test := range []struct {
-		name string
-		err  error
-		want error
-	}{
-		{name: "forbidden", err: authz.ErrForbidden, want: authz.ErrForbidden},
-		{name: "hidden", err: authz.ErrNotFound, want: ErrServerNotFound},
-		{name: "missing server", err: server.ErrServerNotFound, want: ErrServerNotFound},
-		{name: "credential", err: server.ErrServerCredential, want: ErrZoneDependency},
-		{name: "authorization unavailable", err: authz.ErrAuthorizationStore, want: ErrZoneDependency},
-	} {
-		for _, administration := range []bool{false, true} {
-			operation := "delete rrset"
-			if administration {
-				operation = "update dnssec"
-			}
-			t.Run(test.name+"/"+operation, func(t *testing.T) {
-				service, err := newTestService(fakeServerReader{err: test.err}, Options{})
-				if err != nil {
-					t.Fatal(err)
-				}
-				actor, environmentID, serverID := authz.User(uuid.New()), uuid.New(), uuid.New()
-				if administration {
-					_, err = service.UpdateDNSSEC(t.Context(), actor, environmentID, serverID, "example.org.", true)
-				} else {
-					err = service.DeleteRRset(t.Context(), actor, environmentID, serverID, "example.org.", "www.example.org.", "A", setVersion(t, testSet()))
-				}
-				if !errors.Is(err, test.want) {
-					t.Fatalf("%s error = %v, want %v", operation, err, test.want)
-				}
-			})
+		dispatch := &dispatchRecorder{}
+		svc := newTestService(t, fakeServerReader{
+			zone: server.Zone{Zone: connector.Zone{ID: "private"}, Role: authz.RelationAdmin}, err: tc.cause,
+		}, Options{Dispatches: dispatch})
+		if page, err := svc.ListZones(t.Context(), actor, env, id, connector.PageInput{}); !errors.Is(err, tc.want) || page.Items != nil {
+			t.Fatalf("list after %v: got %+v, %v, want %v without data", tc.cause, page, err, tc.want)
+		}
+		if z, err := svc.GetZone(t.Context(), actor, env, id, "private", false); !errors.Is(err, tc.want) || z.ID != "" {
+			t.Fatalf("detail after %v: %+v, %v", tc.cause, z, err)
+		}
+		err := svc.DeleteRRset(t.Context(), actor, env, id, "example.org.", "www.example.org.", "A", setVersion(t, testSet()))
+		if !errors.Is(err, tc.want) || len(dispatch.effects) != 0 {
+			t.Fatalf("edit after %v: got %v, dispatches %v", tc.cause, err, dispatch.effects)
 		}
 	}
 }
 
-func TestCreateUpdateAndDeleteZoneUseMutationBoundary(t *testing.T) {
-	mutator := &fakeZoneMutator{created: connector.Zone{ID: "example.org.", Name: "example.org.", Kind: "hosted"}, fakeZoneReader: fakeZoneReader{zone: connector.Zone{ID: "example.org.", Name: "example.org.", Kind: "managed"}}}
-	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{})
-	if err != nil {
-		t.Fatalf("NewService() error = %v", err)
+func TestListZonesMapsUpstreamFailures(t *testing.T) {
+	for _, tc := range []struct {
+		kind, want error
+		detail     string
+	}{
+		{connector.ErrTimeout, ErrZoneTimeout, ""},
+		{connector.ErrAuthentication, ErrZoneAuthentication, ""},
+		{connector.ErrMalformed, ErrZoneMalformed, ""},
+		{connector.ErrValidation, ErrZoneValidation, "Provider rejected the zone query"},
+	} {
+		svc := newTestService(t, fakeServerReader{err: &connector.Error{Kind: tc.kind, Detail: tc.detail}}, Options{})
+		page, err := svc.ListZones(t.Context(), authz.User(uuid.New()), uuid.New(), uuid.New(), connector.PageInput{})
+		if !errors.Is(err, tc.want) || page.Items != nil || ErrorDetail(err) != tc.detail {
+			t.Fatalf("list after %v: got %+v, %v, detail %q", tc.kind, page, err, ErrorDetail(err))
+		}
 	}
-	created, err := service.CreateZone(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), ZoneCreateInput{Name: "example.org", Kind: "hosted", Settings: map[string][]string{"regions": {"eu"}}})
-	if err != nil || created.Name != "example.org." || mutator.lastCreate.Name != "example.org." || !slices.Equal(mutator.lastCreate.Settings["regions"], []string{"eu"}) {
-		t.Fatalf("CreateZone() = %+v, %v", created, err)
-	}
-	kind := "managed"
-	updated, err := service.UpdateZone(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", ZoneUpdateInput{Kind: kind})
-	if err != nil || updated.Kind != "managed" || mutator.updates != 1 {
-		t.Fatalf("UpdateZone() = %+v, %v; calls=%d", updated, err, mutator.updates)
-	}
-	if mutator.lastUpdate.Kind != "managed" {
-		t.Fatalf("update input = %+v, want only kind", mutator.lastUpdate)
-	}
-	if err := service.DeleteZone(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org."); err != nil || mutator.deletes != 1 {
-		t.Fatalf("DeleteZone() error = %v; calls=%d", err, mutator.deletes)
+}
+
+func TestZoneKindChangeInvalidatesOnlyAttemptedWrites(t *testing.T) {
+	for _, tc := range []struct {
+		attempt bool
+		readErr error
+		want    string
+	}{
+		{false, nil, ""}, {true, nil, "current.test."}, {true, connector.ErrTimeout, "previous.test."},
+	} {
+		mutator := &fakeZoneMutator{
+			fakeZoneReader: fakeZoneReader{zone: connector.Zone{Kind: "native", CacheApex: "current.test."}, err: tc.readErr},
+			updateResult:   &connector.ZoneUpdateResult{Attempted: tc.attempt, Previous: &connector.ZoneMetadata{CacheApex: "previous.test."}},
+		}
+		var apex string
+		svc := newTestService(t, fakeServerReader{mutator: mutator, shared: true}, Options{Flush: func(_ context.Context, _ string, _ uuid.UUID, _ int64, value string, _ time.Time) { apex = value }})
+		_, err := svc.UpdateZone(t.Context(), authz.User(uuid.New()), uuid.New(), uuid.New(), "opaque", testZoneContext, ZoneUpdateInput{Kind: "native"})
+		if apex != tc.want || errors.Is(err, ErrZoneMutationUncertain) != (tc.readErr != nil) || tc.readErr == nil && err != nil {
+			t.Fatalf("attempt %t, read %v: apex %q, err %v", tc.attempt, tc.readErr, apex, err)
+		}
 	}
 }
 
@@ -654,12 +358,9 @@ func TestUpdateZoneReportsUncertainOutcomeWhenReadbackFails(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			mutator := &fakeZoneMutator{fakeZoneReader: fakeZoneReader{err: &connector.Error{Kind: test.err}}}
-			service, err := newTestService(fakeServerReader{mutator: mutator}, Options{})
-			if err != nil {
-				t.Fatalf("NewService() error = %v", err)
-			}
+			service := newTestService(t, fakeServerReader{mutator: mutator}, Options{})
 			kind := "native"
-			_, err = service.UpdateZone(t.Context(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", ZoneUpdateInput{Kind: kind})
+			_, err := service.UpdateZone(t.Context(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", testZoneContext, ZoneUpdateInput{Kind: kind})
 			if !errors.Is(err, ErrZoneMutationUncertain) || !errors.Is(err, test.want) {
 				t.Fatalf("error = %v, want uncertain %v", err, test.want)
 			}
@@ -669,13 +370,11 @@ func TestUpdateZoneReportsUncertainOutcomeWhenReadbackFails(t *testing.T) {
 		})
 	}
 }
+
 func TestCreateZoneMapsUpstreamConflict(t *testing.T) {
 	mutator := &fakeZoneMutator{createErr: &connector.Error{Kind: connector.ErrConflict}}
-	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{})
-	if err != nil {
-		t.Fatalf("NewService() error = %v", err)
-	}
-	_, err = service.CreateZone(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), ZoneCreateInput{Name: "example.org.", Kind: "native"})
+	service := newTestService(t, fakeServerReader{mutator: mutator}, Options{})
+	_, err := service.CreateZone(t.Context(), authz.User(uuid.New()), uuid.New(), uuid.New(), ZoneCreateInput{Name: "example.org.", Kind: "native"})
 	if !errors.Is(err, ErrZoneConflict) {
 		t.Fatalf("error = %v, want zone conflict", err)
 	}
@@ -683,11 +382,8 @@ func TestCreateZoneMapsUpstreamConflict(t *testing.T) {
 
 func TestDeleteZoneDoesNotCallMutationWhenServerIsUnauthorized(t *testing.T) {
 	mutator := &fakeZoneMutator{}
-	service, err := newTestService(fakeServerReader{mutator: mutator, err: authz.ErrNotFound}, Options{})
-	if err != nil {
-		t.Fatalf("NewService() error = %v", err)
-	}
-	err = service.DeleteZone(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.")
+	service := newTestService(t, fakeServerReader{mutator: mutator, err: authz.ErrNotFound}, Options{})
+	err := service.DeleteZone(t.Context(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", testZoneContext)
 	if !errors.Is(err, ErrServerNotFound) {
 		t.Fatalf("error = %v, want server not found", err)
 	}
@@ -695,13 +391,11 @@ func TestDeleteZoneDoesNotCallMutationWhenServerIsUnauthorized(t *testing.T) {
 		t.Fatalf("delete calls = %d, want zero", mutator.deletes)
 	}
 }
+
 func TestDeleteZoneReportsUncertainOutcomeOnTimeout(t *testing.T) {
 	mutator := &fakeZoneMutator{deleteErr: &connector.Error{Kind: connector.ErrTimeout}}
-	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{})
-	if err != nil {
-		t.Fatalf("NewService() error = %v", err)
-	}
-	err = service.DeleteZone(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.")
+	service := newTestService(t, fakeServerReader{mutator: mutator}, Options{})
+	err := service.DeleteZone(t.Context(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", testZoneContext)
 	if !errors.Is(err, ErrZoneMutationUncertain) || !errors.Is(err, ErrZoneTimeout) {
 		t.Fatalf("error = %v, want uncertain timeout", err)
 	}
@@ -716,11 +410,8 @@ func TestRejectedZoneDeleteLeavesOnlyUnrelatedGrants(t *testing.T) {
 	other.Resource.ServerID = uuid.New()
 	cleaner := &fakeZoneGrantCleaner{grants: []authz.Relationship{selected, operator, other}}
 	mutator := &fakeZoneMutator{deleteErr: &connector.Error{Kind: connector.ErrAuthentication, StatusCode: 403}}
-	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{ZoneGrantCleaner: cleaner})
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = service.DeleteZone(context.Background(), authz.User(uuid.New()), environmentID, serverID, selected.Resource.ZoneID)
+	service := newTestService(t, fakeServerReader{mutator: mutator}, Options{ZoneGrantCleaner: cleaner})
+	err := service.DeleteZone(t.Context(), authz.User(uuid.New()), environmentID, serverID, selected.Resource.ZoneID, testZoneContext)
 	if !errors.Is(err, ErrZoneAuthentication) || !errors.Is(err, ErrZoneGrantsRemoved) || len(cleaner.grants) != 1 || cleaner.grants[0] != other || mutator.deletes != 1 {
 		t.Fatalf("failed deletion restored grants: err=%v grants=%+v deletes=%d", err, cleaner.grants, mutator.deletes)
 	}
@@ -731,12 +422,9 @@ func TestStoppedDeletionReportsOnlyActualGrantRemovals(t *testing.T) {
 	resource := authz.Zone(env, authz.ZoneTarget{ServerID: server, ZoneID: "example.org."})
 	cleaner := &fakeZoneGrantCleaner{grants: []authz.Relationship{{Resource: resource}}}
 	mutator := &fakeZoneMutator{}
-	s, err := newTestService(fakeServerReader{mutator: mutator}, Options{ZoneGrantCleaner: cleaner, Dispatches: &dnsCensusRecorder{sendErr: context.DeadlineExceeded}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := newTestService(t, fakeServerReader{mutator: mutator}, Options{ZoneGrantCleaner: cleaner, Dispatches: &dispatchRecorder{sendErr: context.DeadlineExceeded}})
 	for _, removed := range []bool{true, false} {
-		err = s.DeleteZone(t.Context(), authz.User(uuid.New()), env, server, "example.org.")
+		err := s.DeleteZone(t.Context(), authz.User(uuid.New()), env, server, "example.org.", testZoneContext)
 		if !errors.Is(err, ErrNotDispatched) || errors.Is(err, ErrZoneGrantsRemoved) != removed || mutator.deletes != 0 {
 			t.Fatalf("removed=%t, result=%v, sends=%d", removed, err, mutator.deletes)
 		}
@@ -747,11 +435,8 @@ func TestDeleteZoneRevokesSelectedZoneGrants(t *testing.T) {
 	mutator := &fakeZoneMutator{}
 	cleaner := &fakeZoneGrantCleaner{}
 	environmentID, serverID := uuid.New(), uuid.New()
-	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{ZoneGrantCleaner: cleaner})
-	if err != nil {
-		t.Fatalf("NewService() error = %v", err)
-	}
-	if err := service.DeleteZone(context.Background(), authz.User(uuid.New()), environmentID, serverID, "example.org."); err != nil {
+	service := newTestService(t, fakeServerReader{mutator: mutator}, Options{ZoneGrantCleaner: cleaner})
+	if err := service.DeleteZone(t.Context(), authz.User(uuid.New()), environmentID, serverID, "example.org.", testZoneContext); err != nil {
 		t.Fatalf("DeleteZone() error = %v", err)
 	}
 	want := authz.Zone(environmentID, authz.ZoneTarget{ServerID: serverID, ZoneID: "example.org."})
@@ -772,11 +457,8 @@ func TestDeleteZoneWithoutCapabilityPreservesGrants(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			mutator := &fakeZoneMutator{deleteUnsupported: true, capabilitiesUnread: test.unreadable}
 			cleaner := &fakeZoneGrantCleaner{}
-			service, err := newTestService(fakeServerReader{mutator: mutator}, Options{ZoneGrantCleaner: cleaner})
-			if err != nil {
-				t.Fatal(err)
-			}
-			err = service.DeleteZone(t.Context(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.")
+			service := newTestService(t, fakeServerReader{mutator: mutator}, Options{ZoneGrantCleaner: cleaner})
+			err := service.DeleteZone(t.Context(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", testZoneContext)
 			if !errors.Is(err, test.want) || cleaner.calls != 0 || mutator.deletes != 0 {
 				t.Fatalf("DeleteZone() = %v, grant cleanup = %d, writes = %d", err, cleaner.calls, mutator.deletes)
 			}
@@ -788,19 +470,16 @@ func TestDeleteZoneRetryCleansGrantsAfterCleanupFailure(t *testing.T) {
 	mutator := &fakeZoneMutator{deleteErrs: []error{nil, &connector.Error{Kind: connector.ErrNotFound}}}
 	cleaner := &fakeZoneGrantCleaner{err: errors.New("temporary authorization failure")}
 	environmentID, serverID := uuid.New(), uuid.New()
-	census := &dnsCensusRecorder{}
-	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{ZoneGrantCleaner: cleaner, Dispatches: census})
-	if err != nil {
-		t.Fatalf("NewService() error = %v", err)
-	}
-	if err := service.DeleteZone(context.Background(), authz.User(uuid.New()), environmentID, serverID, "example.org."); !errors.Is(err, ErrZoneDependency) {
+	census := &dispatchRecorder{}
+	service := newTestService(t, fakeServerReader{mutator: mutator}, Options{ZoneGrantCleaner: cleaner, Dispatches: census})
+	if err := service.DeleteZone(t.Context(), authz.User(uuid.New()), environmentID, serverID, "example.org.", testZoneContext); !errors.Is(err, ErrZoneDependency) {
 		t.Fatalf("first DeleteZone() error = %v, want dependency error", err)
 	}
-	if mutator.deletes != 0 || len(census.dnsCalls) != 0 {
-		t.Fatal("grant cleanup failure triggered a delete or an inventory refresh")
+	if mutator.deletes != 0 {
+		t.Fatal("grant cleanup failure triggered a delete")
 	}
 	cleaner.err = nil
-	if err := service.DeleteZone(context.Background(), authz.User(uuid.New()), environmentID, serverID, "example.org."); err != nil {
+	if err := service.DeleteZone(t.Context(), authz.User(uuid.New()), environmentID, serverID, "example.org.", testZoneContext); err != nil {
 		t.Fatalf("retry DeleteZone() error = %v, want nil", err)
 	}
 	if cleaner.calls != 2 {
@@ -812,11 +491,8 @@ func TestDeleteZoneNotFoundStillCleansGrants(t *testing.T) {
 	mutator := &fakeZoneMutator{fakeZoneReader: fakeZoneReader{err: &connector.Error{Kind: connector.ErrNotFound}}, deleteErrs: []error{&connector.Error{Kind: connector.ErrNotFound}}}
 	cleaner := &fakeZoneGrantCleaner{}
 	environmentID, serverID := uuid.New(), uuid.New()
-	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{ZoneGrantCleaner: cleaner})
-	if err != nil {
-		t.Fatalf("NewService() error = %v", err)
-	}
-	if err := service.DeleteZone(context.Background(), authz.User(uuid.New()), environmentID, serverID, "example.org."); err != nil {
+	service := newTestService(t, fakeServerReader{mutator: mutator}, Options{ZoneGrantCleaner: cleaner})
+	if err := service.DeleteZone(t.Context(), authz.User(uuid.New()), environmentID, serverID, "example.org.", testZoneContext); err != nil {
 		t.Fatalf("DeleteZone() error = %v, want nil for already absent zone", err)
 	}
 	if cleaner.calls != 1 {
@@ -826,11 +502,8 @@ func TestDeleteZoneNotFoundStillCleansGrants(t *testing.T) {
 
 func TestReplaceRRsetValidatesBeforeServerMutation(t *testing.T) {
 	calls := 0
-	service, err := newTestService(fakeServerReader{mutationCalls: &calls}, Options{})
-	if err != nil {
-		t.Fatalf("NewService() error = %v", err)
-	}
-	_, err = service.ReplaceRRset(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", setVersion(t, testSet()), RRsetReplaceInput{
+	service := newTestService(t, fakeServerReader{mutationCalls: &calls}, Options{})
+	_, err := service.ReplaceRRset(t.Context(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", setVersion(t, testSet()), RRsetReplaceInput{
 		Name: "www.example.org.", Type: "A", TTL: 300, Records: []Record{{Content: "not-an-ip"}},
 	})
 	if !errors.Is(err, ErrZoneInput) {
@@ -845,11 +518,8 @@ func TestReplaceRRsetUsesCompleteInputAndReadsBackCurrentState(t *testing.T) {
 	mutator := &fakeRRsetMutator{fakeZoneMutator: &fakeZoneMutator{fakeZoneReader: fakeZoneReader{zone: connector.Zone{
 		RRsets: []connector.RRset{{Name: "WWW.EXAMPLE.ORG.", Type: "A", TTL: 60, Records: []connector.Record{{Content: "192.0.2.2"}}}},
 	}}}}
-	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{})
-	if err != nil {
-		t.Fatalf("NewService() error = %v", err)
-	}
-	value, err := service.ReplaceRRset(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", setVersion(t, mutator.zone.RRsets[0]), RRsetReplaceInput{
+	service := newTestService(t, fakeServerReader{mutator: mutator}, Options{})
+	value, err := service.ReplaceRRset(t.Context(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", setVersion(t, mutator.zone.RRsets[0]), RRsetReplaceInput{
 		Name: "www.example.org", Type: "a", TTL: 300, Records: []Record{{Content: "192.0.2.1"}},
 	})
 	if err != nil {
@@ -865,11 +535,8 @@ func TestReplaceRRsetUsesCompleteInputAndReadsBackCurrentState(t *testing.T) {
 
 func TestReplaceRRsetReportsUncertainOutcomeWhenReadbackFails(t *testing.T) {
 	mutator := &fakeRRsetMutator{fakeZoneMutator: testZoneMutator(), readbackErr: connector.ErrTimeout}
-	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{})
-	if err != nil {
-		t.Fatalf("NewService() error = %v", err)
-	}
-	_, err = service.ReplaceRRset(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", setVersion(t, testSet()), RRsetReplaceInput{
+	service := newTestService(t, fakeServerReader{mutator: mutator}, Options{})
+	_, err := service.ReplaceRRset(t.Context(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", setVersion(t, testSet()), RRsetReplaceInput{
 		Name: "www.example.org.", Type: "A", TTL: 300, Records: []Record{{Content: "192.0.2.1"}},
 	})
 	if !errors.Is(err, ErrZoneMutationUncertain) || !errors.Is(err, ErrZoneTimeout) {
@@ -879,11 +546,8 @@ func TestReplaceRRsetReportsUncertainOutcomeWhenReadbackFails(t *testing.T) {
 
 func TestDeleteRRsetValidatesBeforeServerMutation(t *testing.T) {
 	calls := 0
-	service, err := newTestService(fakeServerReader{mutationCalls: &calls}, Options{})
-	if err != nil {
-		t.Fatalf("NewService() error = %v", err)
-	}
-	err = service.DeleteRRset(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", "", "A", setVersion(t, testSet()))
+	service := newTestService(t, fakeServerReader{mutationCalls: &calls}, Options{})
+	err := service.DeleteRRset(t.Context(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", "", "A", setVersion(t, testSet()))
 	if !errors.Is(err, ErrZoneInput) {
 		t.Fatalf("DeleteRRset() error = %v, want ErrZoneInput", err)
 	}
@@ -894,11 +558,8 @@ func TestDeleteRRsetValidatesBeforeServerMutation(t *testing.T) {
 
 func TestDeleteRRsetUsesCanonicalIdentity(t *testing.T) {
 	mutator := &fakeRRsetMutator{fakeZoneMutator: testZoneMutator()}
-	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{})
-	if err != nil {
-		t.Fatalf("NewService() error = %v", err)
-	}
-	if err := service.DeleteRRset(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", "www.example.org", "a", setVersion(t, testSet())); err != nil {
+	service := newTestService(t, fakeServerReader{mutator: mutator}, Options{})
+	if err := service.DeleteRRset(t.Context(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", "www.example.org", "a", setVersion(t, testSet())); err != nil {
 		t.Fatalf("DeleteRRset() error = %v", err)
 	}
 	if mutator.deleteName != "www.example.org." || mutator.deleteType != "A" {
@@ -908,11 +569,8 @@ func TestDeleteRRsetUsesCanonicalIdentity(t *testing.T) {
 
 func TestDeleteRRsetReportsUncertainOutcomeOnTimeout(t *testing.T) {
 	mutator := &fakeRRsetMutator{fakeZoneMutator: testZoneMutator(), deleteErr: &connector.Error{Kind: connector.ErrTimeout}}
-	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{})
-	if err != nil {
-		t.Fatalf("NewService() error = %v", err)
-	}
-	err = service.DeleteRRset(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", "www.example.org.", "A", setVersion(t, testSet()))
+	service := newTestService(t, fakeServerReader{mutator: mutator}, Options{})
+	err := service.DeleteRRset(t.Context(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", "www.example.org.", "A", setVersion(t, testSet()))
 	if !errors.Is(err, ErrZoneMutationUncertain) || !errors.Is(err, ErrZoneTimeout) {
 		t.Fatalf("DeleteRRset() error = %v, want uncertain timeout", err)
 	}
@@ -922,52 +580,35 @@ func (fakeServerReader) GetZoneSettings(context.Context, authz.Principal, uuid.U
 	return connector.ZoneSettings{}, connector.ErrUnsupported
 }
 
-func (f fakeServerReader) GetDNSSEC(ctx context.Context, _ authz.Principal, _, _ uuid.UUID, zoneID string) (connector.DNSSEC, error) {
-	if f.err != nil {
-		return connector.DNSSEC{}, f.err
-	}
-	return f.reader.GetDNSSEC(ctx, zoneID)
-}
-func (f fakeServerReader) ClientForZoneMutation(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (connector.ZoneMutator, error) {
-	return f.mutationClient()
-}
-func (f fakeServerReader) ClientForZoneAdministration(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (connector.ZoneMutator, error) {
-	return f.mutationClient()
+func (f fakeServerReader) GetDNSSEC(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (connector.DNSSEC, error) {
+	return connector.DNSSEC{}, f.err
 }
 func (f fakeServerReader) ListZones(context.Context, authz.Principal, uuid.UUID, uuid.UUID, connector.PageInput) (server.ZonePage, error) {
-	return server.ZonePage{Items: f.listedZones}, f.listErr
+	return server.ZonePage{Items: []server.Zone{f.zone}}, f.err
+}
+func (f fakeServerReader) GetZoneMetadata(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (server.Zone, error) {
+	return f.zone, f.err
+}
+func (f fakeServerReader) GetZone(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string, bool) (server.Zone, error) {
+	return f.zone, f.err
 }
 
-func (f fakeServerReader) GetZoneMetadata(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (server.Zone, error) {
-	return f.GetZone(ctx, actor, environmentID, serverID, zoneID, false)
-}
-
-func (f fakeServerReader) GetZone(ctx context.Context, _ authz.Principal, _, _ uuid.UUID, zoneID string, _ bool) (server.Zone, error) {
-	if f.roleCalls != nil {
-		*f.roleCalls++
-	}
-	if err := errors.Join(f.err, f.roleErr); err != nil {
-		return server.Zone{}, err
-	}
-	zone, err := f.reader.GetZone(ctx, zoneID)
-	return server.Zone{Zone: zone, Role: f.roles[zoneID]}, err
-}
-
-func newTestService(servers serverClientProvider, opts Options) (*Service, error) {
+func newTestService(t *testing.T, servers serverClientProvider, opts Options) *Service {
+	t.Helper()
 	if opts.Dispatches == nil {
-		opts.Dispatches = &dnsCensusRecorder{}
+		opts.Dispatches = &dispatchRecorder{}
 	}
 	if opts.Audit == nil {
-		writer, err := audit.NewWriter(&auditMemoryStore{})
-		if err != nil {
-			return nil, err
-		}
-		opts.Audit = writer
+		opts.Audit = (&auditMemoryStore{}).writer(t)
 	}
 	if opts.ZoneGrantCleaner == nil {
 		opts.ZoneGrantCleaner = &fakeZoneGrantCleaner{}
 	}
-	return NewService(servers, opts)
+	service, err := NewService(servers, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return service
 }
 
 const testZoneContext = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
@@ -998,11 +639,6 @@ func recordVersion(t *testing.T, id string) string {
 	return v
 }
 
-func (fakeServerReader) WithZoneWrite(ctx context.Context, _ authz.Principal, _, _ uuid.UUID, _ string, _ authz.Relation, run func(context.Context, server.WriteTarget) error) error {
-	return run(locking.WithMutationLock(ctx), server.WriteTarget{Binding: testZoneContext})
-}
-func (fakeServerReader) InvalidateZoneReads(context.Context, uuid.UUID, string) {}
-
 func (f fakeZoneReader) GetDNSSEC(context.Context, string) (connector.DNSSEC, error) {
 	return connector.DNSSEC{}, f.err
 }
@@ -1015,34 +651,25 @@ func (*fakeZoneMutator) RectifyZone(context.Context, string) error              
 func (*fakeZoneMutator) NotifyZone(context.Context, string) error                  { return nil }
 func (*fakeZoneMutator) AxfrZone(context.Context, string) error                    { return nil }
 
-type dnsCensusRecorder struct {
-	sendErr       error
-	metadataCalls int
-	maintenance   bool
-	dnsCalls      []uuid.UUID
-	lastServer    uuid.UUID
+type dispatchRecorder struct {
+	sendErr   error
+	effects   []db.DispatchEffect
+	uncertain bool
 }
 
-func (r *dnsCensusRecorder) BeginDNSDispatch(_ context.Context, _, serverID uuid.UUID, kind db.DispatchKind, _ string) error {
-	r.lastServer = serverID
-	r.maintenance = kind == db.MaintenanceDispatch
+func (*dispatchRecorder) CheckDNSDispatch(context.Context, uuid.UUID, string) error { return nil }
+func (r *dispatchRecorder) BeginDNSDispatch(_ context.Context, d *db.DNSDispatch) error {
+	r.effects = append(r.effects, d.Effect)
 	return nil
 }
-
-func (r *dnsCensusRecorder) SendDNSDeletion(context.Context, uuid.UUID) error { return r.sendErr }
-
-func (r *dnsCensusRecorder) FinishDNSDispatch(ctx context.Context, _ uuid.UUID, outcome db.DispatchOutcome, finalize func(context.Context) error) error {
-	if r.maintenance || outcome == db.DispatchRejected {
-		r.metadataCalls++
-	} else {
-		r.dnsCalls = append(r.dnsCalls, r.lastServer)
-	}
-	return finalize(ctx)
+func (r *dispatchRecorder) SendDNSDeletion(context.Context, db.DNSDispatch) error { return r.sendErr }
+func (r *dispatchRecorder) FinishDNSDispatch(ctx context.Context, _ db.DNSDispatch, uncertain bool, _ string, finalize func(context.Context) error) (time.Time, error) {
+	r.uncertain = uncertain
+	return time.Now(), finalize(ctx)
 }
 
 type fakeIndividualAndSettingsMutator struct {
 	*fakeRRsetMutator
-	settings connector.ZoneSettings
 }
 
 func (f *fakeIndividualAndSettingsMutator) PatchZoneSettings(context.Context, string, connector.ZoneSettingsPatch) error {
@@ -1050,7 +677,7 @@ func (f *fakeIndividualAndSettingsMutator) PatchZoneSettings(context.Context, st
 }
 
 func (f *fakeIndividualAndSettingsMutator) GetZoneSettings(context.Context, string) (connector.ZoneSettings, error) {
-	return f.settings, nil
+	return connector.ZoneSettings{}, nil
 }
 
 func (f *fakeIndividualAndSettingsMutator) ListRecords(context.Context, string) ([]connector.IndividualRecord, error) {
@@ -1073,7 +700,7 @@ func (f *fakeIndividualAndSettingsMutator) DeleteRecord(context.Context, string,
 	return nil
 }
 
-func TestDNSMutationsInvalidateCensusOnWriteAndUncertainOutcome(t *testing.T) {
+func TestDNSMutationEffects(t *testing.T) {
 	actor, envID, serverID := authz.User(uuid.New()), uuid.New(), uuid.New()
 	baseZone := connector.Zone{
 		ID:   "example.test.",
@@ -1084,29 +711,27 @@ func TestDNSMutationsInvalidateCensusOnWriteAndUncertainOutcome(t *testing.T) {
 		},
 	}
 	baseMutator := &fakeZoneMutator{
-		fakeZoneReader:  fakeZoneReader{zone: baseZone},
-		created:         baseZone,
-		metadataActions: []connector.ZoneAction{connector.ActionRectify, connector.ActionNotify, connector.ActionAXFR},
+		fakeZoneReader: fakeZoneReader{zone: baseZone},
+		created:        baseZone,
 	}
 	mutator := &fakeIndividualAndSettingsMutator{fakeRRsetMutator: &fakeRRsetMutator{fakeZoneMutator: baseMutator}}
-	census := &dnsCensusRecorder{}
-	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{Dispatches: census})
-	if err != nil {
-		t.Fatal(err)
-	}
+	census := &dispatchRecorder{}
+	service := newTestService(t, fakeServerReader{mutator: mutator}, Options{Dispatches: census})
 
 	// Rejected input does not invalidate census.
-	if _, err := service.CreateZone(t.Context(), actor, envID, serverID, ZoneCreateInput{Name: "", Kind: "Native"}); !errors.Is(err, ErrZoneInput) || len(census.dnsCalls) != 0 {
-		t.Fatalf("invalid CreateZone() err = %v, calls = %v", err, census.dnsCalls)
+	if _, err := service.CreateZone(t.Context(), actor, envID, serverID, ZoneCreateInput{Name: "", Kind: "Native"}); !errors.Is(err, ErrZoneInput) || len(census.effects) != 0 {
+		t.Fatalf("invalid CreateZone() err = %v, calls = %v", err, census.effects)
 	}
 
-	if _, err := service.CreateZone(t.Context(), actor, envID, serverID, ZoneCreateInput{Name: "example.test.", Kind: "Native"}); err != nil {
-		t.Fatal(err)
+	created, err := service.CreateZone(t.Context(), actor, envID, serverID, ZoneCreateInput{Name: "example.test", Kind: "hosted", Settings: map[string][]string{"regions": {"eu"}}})
+	if err != nil || created.Name != "example.test." || mutator.lastCreate.Name != "example.test." || !slices.Equal(mutator.lastCreate.Settings["regions"], []string{"eu"}) {
+		t.Fatalf("create: %+v, %v", created, err)
 	}
-	if _, err := service.UpdateZone(t.Context(), actor, envID, serverID, "example.test.", ZoneUpdateInput{Kind: "Native"}); err != nil {
-		t.Fatal(err)
+	updated, err := service.UpdateZone(t.Context(), actor, envID, serverID, "example.test.", testZoneContext, ZoneUpdateInput{Kind: "Native"})
+	if err != nil || updated.Kind != "Native" || mutator.updates != 1 || mutator.lastUpdate.Kind != "Native" {
+		t.Fatalf("update: %+v, %v, %d calls", updated, err, mutator.updates)
 	}
-	if _, err := service.PatchZoneSettings(t.Context(), actor, envID, serverID, "example.test.", connector.ZoneSettingsPatch{Reset: []string{"soa_edit_api"}}); err != nil {
+	if _, err := service.PatchZoneSettings(t.Context(), actor, envID, serverID, "example.test.", testZoneContext, connector.ZoneSettingsPatch{Reset: []string{"soa_edit_api"}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := service.ReplaceRRset(t.Context(), actor, envID, serverID, "example.test.", setVersion(t, baseZone.RRsets[0]), RRsetReplaceInput{
@@ -1130,44 +755,29 @@ func TestDNSMutationsInvalidateCensusOnWriteAndUncertainOutcome(t *testing.T) {
 	if err := service.DeleteRecord(t.Context(), actor, envID, serverID, "example.test.", "rec-1", recordVersion(t, "rec-1")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.AxfrZone(t.Context(), actor, envID, serverID, "example.test."); err != nil {
-		t.Fatal(err)
+	if err := service.DeleteZone(t.Context(), actor, envID, serverID, "example.test.", testZoneContext); err != nil || mutator.deletes != 1 {
+		t.Fatalf("delete: %v, %d calls", err, mutator.deletes)
 	}
-	if err := service.DeleteZone(t.Context(), actor, envID, serverID, "example.test."); err != nil {
-		t.Fatal(err)
-	}
-	if len(census.dnsCalls) != 10 {
-		t.Fatalf("dnsCalls len = %d, want 10", len(census.dnsCalls))
-	}
-
-	// Rectify and Notify only touch audit metadata, not DNS inventory.
-	if _, err := service.RectifyZone(t.Context(), actor, envID, serverID, "example.test."); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := service.NotifyZone(t.Context(), actor, envID, serverID, "example.test."); err != nil {
-		t.Fatal(err)
-	}
-	if census.metadataCalls != 2 || len(census.dnsCalls) != 10 {
-		t.Fatalf("after actions: metadataCalls=%d dnsCalls=%d", census.metadataCalls, len(census.dnsCalls))
-	}
-
 	// DNSSEC update (and uncertain post-mutation readback) also invalidates DNS inventory.
 	dnssecMutator := &fakeDNSSECMutator{fakeZoneMutator: baseMutator, status: connector.DNSSEC{Enabled: true}}
-	dnssecService, err := newTestService(fakeServerReader{mutator: dnssecMutator}, Options{Dispatches: census})
-	if err != nil {
-		t.Fatal(err)
+	dnssecService := newTestService(t, fakeServerReader{mutator: dnssecMutator}, Options{Dispatches: census})
+	if status, err := dnssecService.UpdateDNSSEC(t.Context(), actor, envID, serverID, "example.test.", testZoneContext, true); err != nil || !status.Enabled || dnssecMutator.setCalls != 1 || !dnssecMutator.lastValue {
+		t.Fatalf("signing update: %+v, %v, calls=%d", status, err, dnssecMutator.setCalls)
 	}
-	if _, err := dnssecService.UpdateDNSSEC(t.Context(), actor, envID, serverID, "example.test.", true); err != nil || len(census.dnsCalls) != 11 {
-		t.Fatalf("UpdateDNSSEC() err = %v, dnsCalls = %d", err, len(census.dnsCalls))
+	want := []db.DispatchEffect{
+		db.CreateDispatch, db.MembershipDispatch, db.MembershipDispatch,
+		db.CountDispatch, db.CountDispatch, db.CountDispatch, db.CountDispatch, db.CountDispatch,
+		db.DeleteDispatch, db.SigningDispatch,
+	}
+	if !slices.Equal(census.effects, want) {
+		t.Fatalf("dispatch effects %v, want %v", census.effects, want)
 	}
 	dnssecMutator.status = connector.DNSSEC{Enabled: false}
-	if _, err := dnssecService.UpdateDNSSEC(t.Context(), actor, envID, serverID, "example.test.", true); !errors.Is(err, ErrZoneMutationUncertain) || len(census.dnsCalls) != 12 {
-		t.Fatalf("uncertain UpdateDNSSEC() err = %v, dnsCalls = %d, want 12", err, len(census.dnsCalls))
+	if _, err := dnssecService.UpdateDNSSEC(t.Context(), actor, envID, serverID, "example.test.", testZoneContext, true); !errors.Is(err, ErrZoneMutationUncertain) || !census.uncertain {
+		t.Fatalf("mismatched readback lost uncertainty: %v", err)
 	}
-
-	// Rejected upstream write persists a failed audit event and invalidates metadata without querying DNS inventory.
-	dnssecMutator.setErr = &connector.Error{Kind: connector.ErrValidation, StatusCode: 422, Detail: "invalid DNSSEC configuration"}
-	if _, err := dnssecService.UpdateDNSSEC(t.Context(), actor, envID, serverID, "example.test.", true); !errors.Is(err, ErrZoneValidation) || census.metadataCalls != 3 || len(census.dnsCalls) != 12 {
-		t.Fatalf("rejected UpdateDNSSEC() err = %v, metadataCalls = %d (want 3), dnsCalls = %d (want 12)", err, census.metadataCalls, len(census.dnsCalls))
+	dnssecMutator.setErr = &connector.Error{Kind: connector.ErrValidation, StatusCode: 422}
+	if _, err := dnssecService.UpdateDNSSEC(t.Context(), actor, envID, serverID, "example.test.", testZoneContext, true); !errors.Is(err, ErrZoneValidation) || census.uncertain {
+		t.Fatalf("provider rejection treated as uncertain: %v", err)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -75,12 +76,13 @@ func auditMutationMiddleware(next http.Handler, writer *audit.Writer, sessions *
 		input.Actor = actor
 		input.RequestID = auditRequestID(ctx, response)
 		if status == audit.StatusFailed {
+			input.ApplyRequestTarget(ctx)
 			input.Details = auditErrorDetails(input.Details, audit.RequestErrorDetail(ctx))
 		}
 		persistContext, cancel := auditPersistenceContextWithTimeout(ctx)
 		defer cancel()
 		if _, err := writer.Record(persistContext, input, status, errorCode); err != nil {
-			slog.Default().Error("audit mutation record failed", "request_id", input.RequestID, "action", input.Action)
+			slog.ErrorContext(ctx, "audit mutation record failed", "action", input.Action)
 		}
 	})
 }
@@ -99,13 +101,22 @@ func strictAuditMiddleware(writer *audit.Writer) api.StrictMiddlewareFunc {
 	return func(next api.StrictHandlerFunc, _ string) api.StrictHandlerFunc {
 		return func(ctx context.Context, response http.ResponseWriter, request *http.Request, value any) (any, error) {
 			marker, _ := ctx.Value(auditMiddlewareMarkerKey{}).(*auditMiddlewareMarker)
-			if marker == nil || marker.input.Action == "" || marker.policy.DomainOwned {
+			if marker == nil || marker.input.Action == "" {
+				return next(ctx, response, request, value)
+			}
+			if marker.policy.DomainOwned {
+				if req, ok := value.(api.SetStorageConfirmationRequestObject); ok && req.Body != nil {
+					marker.input.Details["storage_confirmed"] = strconv.FormatBool(req.Body.Confirmed)
+				}
 				return next(ctx, response, request, value)
 			}
 			policy := marker.policy
 			input := marker.input
 			input.Actor = marker.actor
 			input.RequestID = auditRequestID(ctx, response)
+			if test, ok := value.(api.TestServerRequestObject); ok && test.Params.EndpointId != nil {
+				input.Details = audit.Details{"operation": "testServer", "endpoint_id": test.Params.EndpointId.String()}
+			}
 			if request, ok := value.(api.CreateEnvironmentGrantRequestObject); ok && request.Body != nil && request.Body.PrincipalId != uuid.Nil {
 				input.ResourceID = request.Body.PrincipalId.String()
 				input.Details = map[string]string{"principal_kind": string(request.Body.PrincipalKind)}
@@ -115,51 +126,9 @@ func strictAuditMiddleware(writer *audit.Writer) api.StrictMiddlewareFunc {
 			if !policy.Transactional {
 				return strictAuditStandalone(writer, next, ctx, response, request, value, input)
 			}
-			tx, err := writer.BeginLockedTransaction(ctx)
-			if err != nil {
-				recordAuditFailure(ctx, writer, input, "audit_unavailable")
-				return nil, err
-			}
-			transactionDone := false
-			defer func() {
-				if !transactionDone {
-					_ = rollbackAuditTransaction(ctx, tx)
-				}
-			}()
-			txContext := db.WithTransaction(ctx, tx)
-			handle, err := writer.Start(txContext, input)
-			if err != nil {
-				_ = rollbackAuditTransaction(ctx, tx)
-				transactionDone = true
-				recordAuditFailure(ctx, writer, input, "audit_unavailable")
-				return nil, err
-			}
-			result, callErr := next(txContext, response, request, value)
-			status, errorCode, errorDetail := strictAuditOutcome(result, callErr)
-			if status == audit.StatusFailed {
-				_ = rollbackAuditTransaction(ctx, tx)
-				transactionDone = true
-				input.Details = auditErrorDetails(input.Details, errorDetail)
-				recordAuditFailure(ctx, writer, input, errorCode)
-				return result, callErr
-			}
-			finalizeContext, cancel := auditPersistenceContextWithTimeout(txContext)
-			defer cancel()
-			if finalizeErr := writer.Finalize(finalizeContext, handle, audit.StatusSucceeded, "", auditCompletion(input.Action, result, input.Actor)); finalizeErr != nil {
-				_ = rollbackAuditTransaction(ctx, tx)
-				transactionDone = true
-				writer.NoteFinalizationFailure()
-				recordAuditFailure(ctx, writer, input, "audit_unavailable")
-				return nil, audit.ErrAuditUnavailable
-			}
-			if commitErr := tx.Commit(finalizeContext); commitErr != nil {
-				transactionDone = true
-				writer.NoteFinalizationFailure()
-				slog.Default().Error("audit transaction commit outcome unknown", "request_id", input.RequestID, "action", input.Action)
-				return nil, audit.ErrAuditUnavailable
-			}
-			transactionDone = true
-			return result, callErr
+			return auditTransaction(ctx, writer, input, func(ctx context.Context) (any, error) {
+				return next(ctx, response, request.WithContext(ctx), value)
+			})
 		}
 	}
 }
@@ -178,7 +147,7 @@ func strictAuditStandalone(writer *audit.Writer, next api.StrictHandlerFunc, ctx
 	defer cancel()
 	if finalizeErr := writer.Finalize(finalizeContext, handle, status, errorCode, completion); finalizeErr != nil {
 		writer.NoteFinalizationFailure()
-		slog.Default().Error("audit event finalization failed", "request_id", input.RequestID, "action", input.Action)
+		slog.ErrorContext(ctx, "audit event finalization failed", "action", input.Action)
 	}
 	return result, callErr
 }
@@ -216,7 +185,7 @@ func recordAuditFailure(ctx context.Context, writer *audit.Writer, input audit.I
 	persistContext, cancel := auditPersistenceContextWithTimeout(ctx)
 	defer cancel()
 	if _, err := writer.Record(persistContext, input, audit.StatusFailed, errorCode); err != nil {
-		slog.Default().Error("audit failure record failed", "request_id", input.RequestID, "action", input.Action)
+		slog.ErrorContext(ctx, "audit failure record failed", "action", input.Action)
 	}
 }
 
@@ -368,6 +337,13 @@ func setRequestOperation(ctx context.Context, route *routers.Route, params map[s
 		marker.route = route
 		marker.policy = policy
 		marker.input = auditInputForOperation(policy, params)
+		switch op := route.Operation.OperationID; op {
+		case "attachServerMember", "updateServerMember", "removeServerMember", "replaceTransferListeners", "setStorageConfirmation":
+			marker.input.Details = audit.Details{"operation": op}
+			if endpoint := auditPathID(params["endpoint_id"]); endpoint != nil {
+				marker.input.Details["endpoint_id"] = endpoint.String()
+			}
+		}
 	}
 }
 
@@ -392,9 +368,6 @@ func auditInputForOperation(policy auditMutationPolicy, params map[string]string
 			switch kind := authz.PrincipalKind(params["principal_kind"]); kind {
 			case authz.PrincipalUser, authz.PrincipalGroup, authz.PrincipalServiceAccount:
 				input.Details = map[string]string{"principal_kind": string(kind)}
-				if policy.ResourceType == "global_administrator" {
-					input.Details["principal_id"] = input.ResourceID
-				}
 			}
 		}
 	case "service_account_token":
@@ -411,4 +384,75 @@ func auditPathID(value string) *uuid.UUID {
 		return nil
 	}
 	return &id
+}
+
+// Validate the member before acquiring the transaction lock.
+// Only the local change and its audit commit together.
+func (h apiHandler) applyMemberChange(ctx context.Context, endpoint uuid.UUID, apply func(context.Context) error) error {
+	marker, _ := ctx.Value(auditMiddlewareMarkerKey{}).(*auditMiddlewareMarker)
+	if marker == nil || h.audits == nil {
+		return audit.ErrAuditUnavailable
+	}
+	input := marker.input
+	input.Actor = marker.actor
+	input.RequestID = observability.RequestIDFromContext(ctx)
+	if input.RequestID == "" {
+		input.RequestID = uuid.NewString()
+	}
+	if endpoint != uuid.Nil {
+		input.Details["endpoint_id"] = endpoint.String()
+	}
+	audit.MarkRequestRecorded(ctx)
+	_, err := auditTransaction(ctx, h.audits.Writer(), input, func(ctx context.Context) (any, error) {
+		return nil, relationshipError(apply(ctx))
+	})
+	return err
+}
+
+func auditTransaction(ctx context.Context, writer *audit.Writer, input audit.Input, apply func(context.Context) (any, error)) (any, error) {
+	tx, err := writer.BeginLockedTransaction(ctx)
+	if err != nil {
+		recordAuditFailure(ctx, writer, input, "audit_unavailable")
+		return nil, err
+	}
+	transactionDone := false
+	defer func() {
+		if !transactionDone {
+			_ = rollbackAuditTransaction(ctx, tx)
+		}
+	}()
+	txContext := db.WithTransaction(ctx, tx)
+	handle, err := writer.Start(txContext, input)
+	if err != nil {
+		_ = rollbackAuditTransaction(ctx, tx)
+		transactionDone = true
+		recordAuditFailure(ctx, writer, input, "audit_unavailable")
+		return nil, err
+	}
+	result, callErr := apply(txContext)
+	status, errorCode, errorDetail := strictAuditOutcome(result, callErr)
+	if status == audit.StatusFailed {
+		_ = rollbackAuditTransaction(ctx, tx)
+		transactionDone = true
+		input.Details = auditErrorDetails(input.Details, errorDetail)
+		recordAuditFailure(ctx, writer, input, errorCode)
+		return result, callErr
+	}
+	finalizeContext, cancel := auditPersistenceContextWithTimeout(txContext)
+	defer cancel()
+	if finalizeErr := writer.Finalize(finalizeContext, handle, audit.StatusSucceeded, "", auditCompletion(input.Action, result, input.Actor)); finalizeErr != nil {
+		_ = rollbackAuditTransaction(ctx, tx)
+		transactionDone = true
+		writer.NoteFinalizationFailure()
+		recordAuditFailure(ctx, writer, input, "audit_unavailable")
+		return nil, audit.ErrAuditUnavailable
+	}
+	if commitErr := tx.Commit(finalizeContext); commitErr != nil {
+		transactionDone = true
+		writer.NoteFinalizationFailure()
+		slog.ErrorContext(ctx, "audit transaction commit outcome unknown", "action", input.Action)
+		return nil, audit.ErrAuditUnavailable
+	}
+	transactionDone = true
+	return result, callErr
 }

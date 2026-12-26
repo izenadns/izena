@@ -1,11 +1,32 @@
 package db
 
 import (
+	"context"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/uptrace/bun"
 )
+
+func (p *Pool) clockMicros() bun.Safe {
+	if p.engine == engineSQLite {
+		return sqliteAdmissionClock
+	}
+	return "CAST(EXTRACT(EPOCH FROM " + p.statementTime() + ") * 1000000 AS bigint)"
+}
+
+func (p *Pool) DatabaseTime(ctx context.Context) (time.Time, error) {
+	queries, err := p.queries(ctx)
+	if err != nil {
+		return time.Time{}, err
+	}
+	var now int64
+	if err := queries.NewSelect().ColumnExpr("?", p.clockMicros()).Scan(ctx, &now); err != nil {
+		return time.Time{}, queryError("read database clock", err)
+	}
+	return time.UnixMicro(now).UTC(), nil
+}
 
 func (p *Pool) binaryCollation() bun.Ident {
 	if p.engine == enginePostgres {

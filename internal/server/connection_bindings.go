@@ -17,8 +17,7 @@ type bindingStore interface {
 	UpdateServerBindings(context.Context, map[uuid.UUID]db.ServerBinding) error
 }
 
-// RefreshBindings applies the current connector settings and identities to rows
-// stored by earlier builds before serving requests.
+// RefreshBindings revalidates persisted endpoints without changing storage identities.
 func (r *Registry) RefreshBindings(ctx context.Context, store bindingStore) error {
 	const batchSize = 128
 	return store.Lock(ctx, func(ctx context.Context) error {
@@ -34,18 +33,41 @@ func (r *Registry) RefreshBindings(ctx context.Context, store bindingStore) erro
 				if provider == nil {
 					continue
 				}
+				if len(record.Members) > 0 {
+					changed := false
+					for i, m := range record.Members {
+						prepared, err := provider.PrepareSettings(ctx, m.Settings)
+						if m.InvalidBinding {
+							continue
+						}
+						if err != nil || !provider.Describe().SharedStorage || m.TargetKey != prepared.TargetKey || !maps.Equal(m.Settings, prepared.Settings) {
+							record.Members[i].InvalidBinding = true
+							record.Members[i].LastTestCode = stringPointer("invalid_server")
+							record.Members[i].LastTestStatus = stringPointer("failed")
+							changed = true
+						}
+					}
+					if changed {
+						updated[record.ID] = db.ServerBinding{ExpectedTargetKey: record.TargetKey, Members: record.Members}
+					}
+					continue
+				}
+				if record.InvalidBinding {
+					continue
+				}
 				prepared, err := provider.PrepareSettings(ctx, record.Settings)
-				if errors.Is(err, connector.ErrInvalidServerURL) {
+				// Never move permissions and transfer listeners to a new store on startup.
+				if errors.Is(err, connector.ErrInvalidServerURL) || err == nil && record.TargetKey != prepared.TargetKey {
 					if record.TargetKey != "" {
-						updated[record.ID] = db.ServerBinding{Settings: record.Settings}
+						updated[record.ID] = db.ServerBinding{ExpectedTargetKey: record.TargetKey, Invalid: true}
 					}
 					continue
 				}
 				if err != nil || prepared.TargetKey == "" || prepared.Settings == nil {
 					return ErrServerInput
 				}
-				if record.TargetKey != prepared.TargetKey || !maps.Equal(record.Settings, prepared.Settings) {
-					updated[record.ID] = db.ServerBinding{TargetKey: prepared.TargetKey, Settings: prepared.Settings}
+				if !maps.Equal(record.Settings, prepared.Settings) {
+					updated[record.ID] = db.ServerBinding{ExpectedTargetKey: record.TargetKey, Settings: prepared.Settings}
 				}
 			}
 			if len(records) < batchSize {

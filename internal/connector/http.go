@@ -3,7 +3,10 @@ package connector
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+
+	"github.com/izenadns/izena/internal/requestcontext"
 
 	"github.com/izenadns/izena-connector-interface/abi"
 	"github.com/izenadns/izena-connector-interface/connector"
@@ -25,12 +28,17 @@ func exchangeHTTP(ctx context.Context, module api.Module, offset, size uint32) u
 		return 0
 	}
 	var response abi.HTTPResponse
-	if !allowedRequest(call, request) {
+	switch {
+	case call.transportLoss != nil:
+		// An optional lookup can fail before the guest requests a write.
+		// Never send the next request over that lost route.
+		response.Error = abi.EncodeFailure(call.transportLoss)
+	case !allowedRequest(call, request):
 		response.Error = abi.EncodeFailure(&connector.Error{Kind: connector.ErrValidation, Code: "connector_http_scope"})
-	} else {
+	default:
 		call.httpCalls++
 		result, err := call.transport.exchange(ctx, call.request.Operation, request)
-		call.deferRequest(err, !readMethod(request.Method))
+		call.observeHTTP(ctx, err, !readMethod(request.Method))
 		response = result
 		response.Error = abi.EncodeFailure(err)
 	}
@@ -42,8 +50,23 @@ func exchangeHTTP(ctx context.Context, module api.Module, offset, size uint32) u
 	return uint32(len(encoded)) //nolint:gosec // checked against MaxMessageBytes above
 }
 
+func (call *invocation) observeHTTP(ctx context.Context, err error, write bool) {
+	if err == nil {
+		return
+	}
+	call.deferRequest(err, write)
+	var failure *connector.Error
+	if requestcontext.IsSharedRoute(ctx) && errors.As(err, &failure) && failure.StatusCode == 0 && (failure.Code == "timeout" || failure.Code == "unavailable") {
+		call.transportLoss = failure
+		requestcontext.MarkSharedRouteLost(ctx)
+	}
+}
+
 func allowedRequest(call *invocation, request abi.HTTPRequest) bool {
 	if len(request.Body) > maxHTTPBody || request.Limit < 1 || request.Limit > maxHTTPBody {
+		return false
+	}
+	if call.request.Operation == abi.InvalidateZoneCache && (!request.Action || readMethod(request.Method) || call.httpCalls != 0) {
 		return false
 	}
 	if readMethod(request.Method) {
@@ -68,7 +91,7 @@ func canMutate(op abi.Operation) bool {
 	switch op {
 	case abi.CreateZone, abi.UpdateZone, abi.DeleteZone, abi.SetDNSSEC, abi.ReplaceRRset,
 		abi.DeleteRRset, abi.CreateRecord, abi.UpdateRecord, abi.DeleteRecord,
-		abi.PatchZoneSettings, abi.RectifyZone, abi.NotifyZone, abi.AxfrZone:
+		abi.PatchZoneSettings, abi.RectifyZone, abi.NotifyZone, abi.AxfrZone, abi.InvalidateZoneCache:
 		return true
 	default:
 		return false

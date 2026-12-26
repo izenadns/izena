@@ -15,6 +15,7 @@ export function ServerConnectionSection({
   const status = serverConnectionStatus(
     server.last_test_status,
     server.last_test_code,
+    server.degraded,
   )
 
   return (
@@ -43,7 +44,12 @@ export function ServerConnectionSection({
               value: server.discovered_version ?? 'Not discovered',
               technical: true,
             },
-            ...Object.entries(server.settings).map(([key, value]) => ({
+            ...(server.endpoints?.length
+              ? [{ label: 'Endpoints', value: String(server.endpoints.length) }]
+              : []),
+            ...Object.entries(
+              server.endpoints?.length ? {} : server.settings,
+            ).map(([key, value]) => ({
               label: key[0]?.toUpperCase() + key.slice(1).replaceAll('_', ' '),
               value,
               technical: true,

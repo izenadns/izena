@@ -4,10 +4,10 @@ import {
   environmentId,
   mockApplicationReads,
   mockSystemCapabilities,
-  mockDNSReads,
   problem,
   session,
 } from './helpers/application'
+import { directoryPage, zoneDirectory, mockDNSReads } from './helpers/dns'
 import { mockEnvironmentCatalog } from './helpers/environment-catalog'
 
 for (const { workflow, failure } of [
@@ -183,8 +183,8 @@ test('browser Back pauses an RRset draft when session revalidation fails and pre
     dnssec: false,
     rrsets: [],
   }))
-  await page.route(`**${zonePath}`, (route) =>
-    route.fulfill({ json: { items: zones } }),
+  await page.route(zoneDirectory, (route) =>
+    route.fulfill({ json: directoryPage(serverId, zones) }),
   )
   for (const zone of zones)
     await page.route(`**${zonePath}/${zone.id}`, (route) =>

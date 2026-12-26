@@ -83,6 +83,9 @@ func dispatch(request abi.Request) abi.Result {
 		}
 	case abi.GetZone, abi.GetZoneInventory:
 		query = url.Values{"id": {request.ZoneID}}
+		if len(request.Input) > 0 {
+			query.Set("features", string(request.Input))
+		}
 	case abi.UpdateZone:
 		method, parts, body = "PATCH", append(parts, request.ZoneID), request.Input
 	case abi.ReplaceRRset:
@@ -104,6 +107,11 @@ func dispatch(request abi.Request) abi.Result {
 	case abi.PatchZoneSettings:
 		method, body = "PATCH", request.Input
 	case abi.AxfrZone:
+		method, parts = "POST", append(parts, request.ZoneID)
+	case abi.NotifyZone:
+		// Simulate a connector that tolerates an optional configuration
+		// lookup failing before it sends the action.
+		_ = dispatch(abi.Request{Operation: abi.GetZoneSettings})
 		method, parts = "POST", append(parts, request.ZoneID)
 	case abi.CreateRecord:
 		method, parts, body = "POST", append(parts, request.ZoneID), request.Input
@@ -141,6 +149,10 @@ func dispatch(request abi.Request) abi.Result {
 		return abi.Result{Error: abi.EncodeFailure(&connector.Error{
 			Kind: connector.ErrMalformed, StatusCode: response.Status,
 		})}
+	}
+	if request.Operation == abi.GetZoneInventory && request.ZoneID == "throttled" {
+		// Keep the metadata already read when the first record page is deferred.
+		_ = dispatch(abi.Request{Operation: abi.ListRecordsPage, ZoneID: request.ZoneID, Input: []byte("{}")})
 	}
 	return result
 }

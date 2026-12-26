@@ -1,12 +1,9 @@
 import { InspectorSection } from '@/components/layout/inspector-section'
 import { MetadataList } from '@/components/data-display/metadata-list'
-import { RecentActivityEntry } from '@/components/data-display/recent-activity-entry'
-import { RecentActivityPanel } from '@/components/data-display/recent-activity-panel'
 import { StatusMark } from '@/components/feedback/status-mark'
 import { Button } from '@/components/ui/button'
-import type { AuditEvent } from '@/features/audit/api'
-import { AuditTrailLink } from '@/features/audit/components/audit-trail-link'
-import { auditResourceLabel, auditStatusTone } from '@/features/audit/display'
+import type { useEnvironmentAudit } from '@/features/audit/queries'
+import { RecentAuditActivity } from '@/features/audit/components/recent-audit-activity'
 import { type useUpdateDNSSEC } from '@/features/dnssec/queries'
 import { ServerConnectionSection } from '@/features/servers/components/server-connection-section'
 import { type ZoneEntry } from '../hooks/use-environment-zone-workspace'
@@ -15,6 +12,7 @@ import type { ProjectedRRset } from '../rrset-projection'
 export function ZoneInspector({
   environmentId,
   entry,
+  copies,
   canManage,
   canDelete,
   onRetryDNSSEC,
@@ -24,14 +22,12 @@ export function ZoneInspector({
   soa,
   soaValues,
   onEditSOA,
-  auditItems,
-  auditLoading,
-  auditError,
-  onRetryActivity,
+  auditQuery,
   onDeleteZone,
 }: {
   environmentId: string
   entry: ZoneEntry
+  copies: React.ReactNode
   canManage: boolean
   canDelete: boolean
   onRetryDNSSEC: () => void
@@ -41,10 +37,7 @@ export function ZoneInspector({
   soa: ProjectedRRset | undefined
   soaValues: Record<string, string>
   onEditSOA: (() => void) | undefined
-  auditItems: AuditEvent[]
-  auditLoading: boolean
-  auditError: boolean
-  onRetryActivity: () => void
+  auditQuery: ReturnType<typeof useEnvironmentAudit>
   onDeleteZone: () => void
 }) {
   const { server, zone } = entry
@@ -52,6 +45,26 @@ export function ZoneInspector({
   return (
     <div>
       <ServerConnectionSection server={server} />
+      {zone.role || entry.transfer_role || entry.unresolved ? (
+        <InspectorSection title="Zone role">
+          <MetadataList
+            items={[
+              { label: 'Role', value: entry.transfer_role ?? zone.kind },
+              ...(zone.role
+                ? [{ label: 'Your access', value: zone.role }]
+                : []),
+              ...(entry.view ? [{ label: 'View', value: entry.view }] : []),
+              ...(entry.suppliers?.length
+                ? [{ label: 'Source', value: entry.suppliers.join(', ') }]
+                : []),
+              ...(entry.unresolved
+                ? [{ label: 'Relationship', value: 'Unresolved' }]
+                : []),
+            ]}
+          />
+        </InspectorSection>
+      ) : null}
+      {copies}
       {zone.capabilities?.view_soa ? (
         <InspectorSection title="SOA parameters">
           {soa ? (
@@ -171,35 +184,13 @@ export function ZoneInspector({
           )}
         </InspectorSection>
       ) : null}
-      <RecentActivityPanel
-        action={
-          <AuditTrailLink
-            environmentId={environmentId}
-            serverId={server.id}
-            zoneId={zone.id}
-            size="compact"
-            variant="outline"
-          />
-        }
-        isLoading={auditLoading}
-        isError={auditError}
-        onRetry={onRetryActivity}
+      <RecentAuditActivity
+        query={auditQuery}
+        environmentId={environmentId}
+        serverId={server.id}
+        zoneId={zone.id}
         empty="No recent changes on this zone."
-      >
-        {auditItems.length > 0 ? (
-          <div>
-            {auditItems.slice(0, 4).map((item) => (
-              <RecentActivityEntry
-                key={item.id}
-                timestamp={item.created_at}
-                action={item.action}
-                resource={auditResourceLabel(item)}
-                tone={auditStatusTone(item.status)}
-              />
-            ))}
-          </div>
-        ) : null}
-      </RecentActivityPanel>
+      />
       {canDelete ? (
         <InspectorSection title="Delete zone">
           <p className="text-text-faint text-[11px] leading-relaxed">

@@ -67,7 +67,7 @@ describe('authorized zone choices', () => {
 
   it('includes full-environment zones when the owner has no explicit scoped tuples', async () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(((path: string) => {
-      path = new URL(path, 'https://izena.test').pathname
+      path = new URL(path, 'https://app.test').pathname
 
       if (/^\/api\/v1\/environments\/[^/]+\/servers$/.test(path))
         return Promise.resolve(ok({ items: [server], total: 1 }))
@@ -89,7 +89,7 @@ describe('authorized zone choices', () => {
   it('uses the same filtered server and zone collections for selected-zone access', async () => {
     const scopedZone = { ...zone, role: 'viewer' }
     vi.spyOn(globalThis, 'fetch').mockImplementation(((path: string) => {
-      path = new URL(path, 'https://izena.test').pathname
+      path = new URL(path, 'https://app.test').pathname
 
       if (/^\/api\/v1\/environments\/[^/]+\/servers$/.test(path))
         return Promise.resolve(ok({ items: [server], total: 1 }))
@@ -106,7 +106,45 @@ describe('authorized zone choices', () => {
       { server_id: server.id, server_name: server.name, zone: scopedZone },
     ])
     expect(result.current.isError).toBe(false)
+    expect(result.current.partial).toBe(false)
+    expect(result.current.servers).toEqual([server])
   })
+
+  it.each([false, true])(
+    'skips failed connections and reports partial choices (other server available: %s)',
+    async (available) => {
+      const failed = { ...server, id: 'offline', last_test_status: 'failed' }
+      const items = available ? [failed, server] : [failed]
+      const reads: string[] = []
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const path = new URL(
+          input instanceof Request ? input.url : input,
+          'https://app.test',
+        ).pathname
+        if (path.endsWith('/servers')) return ok({ items, total: items.length })
+        reads.push(path)
+        return ok({ items: [zone] })
+      })
+      const { result } = renderHook(
+        () => useAuthorizedZoneCatalog(environmentId),
+        { wrapper },
+      )
+      await waitFor(() => expect(result.current.isPending).toBe(false))
+      expect(result.current.partial).toBe(true)
+      expect(result.current.isError).toBe(false)
+      expect(result.current.servers).toEqual(items)
+      expect(result.current.items).toEqual(
+        available
+          ? [{ server_id: server.id, server_name: server.name, zone }]
+          : [],
+      )
+      expect(reads).toEqual(
+        available
+          ? [`/api/v1/environments/${environmentId}/servers/${server.id}/zones`]
+          : [],
+      )
+    },
+  )
 
   it('does not enumerate inventory while a zone picker is not requested', () => {
     const read = vi.spyOn(globalThis, 'fetch')

@@ -93,9 +93,9 @@ export function zoneCapabilities(
     record_model: 'rrsets',
     delete_zone: true,
     ttl: { automatic: false, minimum: 0, maximum: 2147483647 },
-    write_rrsets: true,
+    write_rrsets: kind !== 'secondary',
     view_soa: true,
-    edit_soa: true,
+    edit_soa: kind !== 'secondary',
     record_comments: true,
     record_options: [
       {

@@ -40,20 +40,24 @@ type HTTPOptions struct {
 }
 
 type httpConnection struct {
-	bucket   string
-	interval time.Duration
-	burst    int
-	provider string
-	settings map[string]string
-	base     url.URL
-	headers  http.Header
-	secrets  []string
-	options  HTTPOptions
-	client   *http.Client
+	zoneCache bool
+	bucket    string
+	interval  time.Duration
+	burst     int
+	provider  string
+	settings  map[string]string
+	base      url.URL
+	headers   http.Header
+	secrets   []string
+	options   HTTPOptions
+	client    *http.Client
 }
 
 func validateManifest(manifest abi.Manifest) error {
 	if manifest.Description.ID == "" || manifest.Description.Name == "" {
+		return connector.ErrMalformed
+	}
+	if limit := manifest.HTTP.DefaultRateLimit; limit != nil && !providerlimit.Limit(*limit).Valid() {
 		return connector.ErrMalformed
 	}
 	fields := make(map[string]connector.ConnectionField)
@@ -161,9 +165,10 @@ func (p *transportPool) bind(manifest abi.Manifest, config connector.ConnectionC
 	if origin == "" {
 		return nil, connector.ErrInvalidServerURL
 	}
-	limit := p.options.Limits.For(origin)
+	limit := p.options.Limits.For(origin, (*providerlimit.Limit)(binding.DefaultRateLimit))
 	return &httpConnection{
-		bucket: manifest.Description.ID + " " + origin, interval: time.Duration((1000000+limit.Rate-1)/limit.Rate) * time.Microsecond, burst: limit.Burst,
+		zoneCache: manifest.ZoneCache && manifest.Description.SharedStorage && config.ConnectionID != "",
+		bucket:    manifest.Description.ID + " " + origin, interval: time.Duration((1000000+limit.Rate-1)/limit.Rate) * time.Microsecond, burst: limit.Burst,
 		provider: manifest.Description.ID, settings: publicSettings(manifest.Description, config.Settings), base: *base,
 		headers: headers, secrets: secrets, options: p.options,
 		client: &http.Client{Transport: transport, CheckRedirect: rejectRedirect},
@@ -305,6 +310,11 @@ func (c *httpConnection) exchange(ctx context.Context, op abi.Operation, request
 	content, err := io.ReadAll(io.LimitReader(response.Body, int64(request.Limit)+1))
 	if err != nil {
 		failure := upstreamFailure(ctx, err)
+		// Once the upstream has refused the request, losing its diagnostic
+		// body must not turn it into a transport-only failure eligible for rerouting.
+		if status/100 != 2 {
+			failure.StatusCode = status
+		}
 		errorType = failure.Code
 		return abi.HTTPResponse{}, failure
 	}
@@ -348,6 +358,9 @@ func (c *httpConnection) containsCredential(body []byte) bool {
 func upstreamFailure(ctx context.Context, err error) *connector.Error {
 	var timeout net.Error
 	switch {
+	case errors.Is(err, connector.ErrUnavailable):
+		// Host-side admission or pool closure. No network request was made.
+		return &connector.Error{Kind: connector.ErrUnavailable, Code: "local_unavailable"}
 	case errors.Is(ctx.Err(), context.DeadlineExceeded), errors.Is(err, context.DeadlineExceeded):
 		return &connector.Error{Kind: connector.ErrTimeout, Code: "timeout", Cause: context.DeadlineExceeded}
 	case errors.Is(ctx.Err(), context.Canceled), errors.Is(err, context.Canceled):

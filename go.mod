@@ -12,7 +12,7 @@ require (
 	github.com/go-logr/logr v1.4.4
 	github.com/gofrs/flock v0.13.1
 	github.com/google/uuid v1.6.0
-	github.com/izenadns/izena-connector-interface v0.2.0
+	github.com/izenadns/izena-connector-interface v0.4.0
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/oapi-codegen/runtime v1.9.0
 	github.com/openfga/api/proto v0.0.0-20260928071936-c0650ce2169b

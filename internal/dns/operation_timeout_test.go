@@ -22,12 +22,9 @@ func (deadlineRRsetMutator) DeleteRRset(ctx context.Context, _, _, _ string) err
 
 func TestRRsetDeletionHonorsActionTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		service, err := newTestService(fakeServerReader{mutator: deadlineRRsetMutator{testZoneMutator()}}, Options{ActionTimeout: time.Second})
-		if err != nil {
-			t.Fatal(err)
-		}
+		service := newTestService(t, fakeServerReader{mutator: deadlineRRsetMutator{testZoneMutator()}}, Options{ActionTimeout: time.Second})
 		started := time.Now()
-		err = service.DeleteRRset(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", "www.example.org.", "A", setVersion(t, testSet()))
+		err := service.DeleteRRset(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", "www.example.org.", "A", setVersion(t, testSet()))
 		if !errors.Is(err, ErrZoneTimeout) || time.Since(started) != time.Second {
 			t.Fatalf("RRset deletion = %v after %v; want action deadline", err, time.Since(started))
 		}
@@ -54,7 +51,7 @@ func TestMutationReadbackSharesOverallOperationTimeout(t *testing.T) {
 			name: "update zone", kind: "primary", wantWrites: 1,
 			invoke: func(service *Service) error {
 				kind := "primary"
-				_, err := service.UpdateZone(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", ZoneUpdateInput{Kind: kind})
+				_, err := service.UpdateZone(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", testZoneContext, ZoneUpdateInput{Kind: kind})
 				return err
 			},
 		},
@@ -62,7 +59,7 @@ func TestMutationReadbackSharesOverallOperationTimeout(t *testing.T) {
 			name: "secondary no-op", kind: "secondary",
 			invoke: func(service *Service) error {
 				kind := "secondary"
-				_, err := service.UpdateZone(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", ZoneUpdateInput{Kind: kind})
+				_, err := service.UpdateZone(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", testZoneContext, ZoneUpdateInput{Kind: kind})
 				return err
 			},
 		},
@@ -70,18 +67,12 @@ func TestMutationReadbackSharesOverallOperationTimeout(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				store := &auditMemoryStore{}
-				writer, err := audit.NewWriter(store)
-				if err != nil {
-					t.Fatal(err)
-				}
+				writer := store.writer(t)
 				mutator := &twoRequestMutator{fakeZoneMutator: &fakeZoneMutator{}, kind: test.kind}
 				const timeout = 10 * time.Second
-				service, err := newTestService(fakeServerReader{mutator: mutator}, Options{ActionTimeout: timeout, Audit: writer})
-				if err != nil {
-					t.Fatal(err)
-				}
+				service := newTestService(t, fakeServerReader{mutator: mutator}, Options{ActionTimeout: timeout, Audit: writer})
 				started := time.Now()
-				err = test.invoke(service)
+				err := test.invoke(service)
 				if !errors.Is(err, ErrZoneTimeout) || errors.Is(err, ErrZoneMutationUncertain) != (test.wantWrites > 0) {
 					t.Fatalf("operation error = %v, want timeout with mutation uncertainty %t", err, test.wantWrites > 0)
 				}

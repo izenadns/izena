@@ -4,12 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/izenadns/izena-connector-interface/connector"
+	"github.com/izenadns/izena/internal/providerlimit"
 )
 
 type inventoryClient struct {
@@ -21,6 +26,7 @@ type inventoryClient struct {
 	records      map[string][]connector.IndividualRecord
 	recordErrs   map[string]error
 	page         int
+	visits       int
 }
 
 func (c *inventoryClient) Capabilities(context.Context) (connector.ServerCapabilities, error) {
@@ -40,6 +46,7 @@ func (c *inventoryClient) ListZonesPage(_ context.Context, input connector.PageI
 }
 
 func (c *inventoryClient) GetZone(_ context.Context, id string) (connector.Zone, error) {
+	c.visits++
 	if err, ok := c.zoneErrs[id]; ok {
 		return connector.Zone{}, err
 	}
@@ -51,6 +58,18 @@ func (c *inventoryClient) ListRecords(_ context.Context, zoneID string) ([]conne
 		return nil, err
 	}
 	return c.records[zoneID], nil
+}
+
+func allDetails(t *testing.T) InventoryProgress {
+	return InventoryProgress{
+		Checkpoint: func(list *ServerInventory) (context.Context, error) {
+			for i := range list.Zones {
+				list.DetailOrder = append(list.DetailOrder, i)
+			}
+			return t.Context(), nil
+		},
+		SerialChanged: func(id string) error { return fmt.Errorf("unexpected serial change for %s", id) },
+	}
 }
 
 func TestReadServerInventoryCountsZonesRRsetsAndRecords(t *testing.T) {
@@ -79,29 +98,14 @@ func TestReadServerInventoryCountsZonesRRsetsAndRecords(t *testing.T) {
 		},
 	}
 
-	inventory, err := readServerInventory(context.Background(), client)
+	inventory, err := readServerInventory(t.Context(), client, allDetails(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !inventory.Incomplete || len(inventory.Zones) != 2 || len(inventory.Records) != 6 {
-		t.Fatalf("inventory = %+v", inventory)
-	}
-	if inventory.Zones[0] != (InventoryZone{ID: "one", Name: "one.example.", Kind: "Native", DNSSEC: DNSSECSigned}) ||
-		inventory.Zones[1] != (InventoryZone{ID: "two", Name: "two.example.", Kind: "Native", DNSSEC: DNSSECUnknown, RecordsIncomplete: true}) {
-		t.Fatalf("zones = %+v", inventory.Zones)
-	}
-	wantRecords := []InventoryRecord{
-		{ZoneID: "one", ZoneName: "one.example.", Model: "records", Type: "A", Count: 2},
-		{ZoneID: "one", ZoneName: "one.example.", Model: "records", Type: "AAAA", Count: 1},
-		{ZoneID: "one", ZoneName: "one.example.", Model: "rrsets", Type: "A", Count: 1},
-		{ZoneID: "one", ZoneName: "one.example.", Model: "rrsets", Type: "AAAA", Count: 1},
-		{ZoneID: "two", ZoneName: "two.example.", Model: "records", Type: "A", Count: 1},
-		{ZoneID: "two", ZoneName: "two.example.", Model: "rrsets", Type: "A", Count: 1},
-	}
-	for index, want := range wantRecords {
-		if inventory.Records[index] != want {
-			t.Fatalf("records[%d] = %+v, want %+v (all = %+v)", index, inventory.Records[index], want, inventory.Records)
-		}
+	want := &ZoneCounts{RecordsByType: map[string]int64{"A": 2, "AAAA": 1}, RRsetsByType: map[string]int64{"A": 1, "AAAA": 1}}
+	if len(inventory.Zones) != 2 || inventory.Zones[0].DNSSEC != DNSSECSigned || !reflect.DeepEqual(inventory.Zones[0].Counts, want) ||
+		inventory.Zones[1].ID != "two" || inventory.Zones[1].Counts != nil {
+		t.Fatalf("partial zone included or complete zone lost: %+v", inventory.Zones)
 	}
 }
 
@@ -125,32 +129,23 @@ func TestReadServerInventoryCountsIndividualRecordsAndPublishedRRsets(t *testing
 		},
 	}
 
-	inventory, err := readServerInventory(context.Background(), client)
+	inventory, err := readServerInventory(t.Context(), client, allDetails(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []InventoryRecord{
-		{ZoneID: "one", ZoneName: "one.example.", Model: "records", Type: "NS", Count: 2},
-		{ZoneID: "one", ZoneName: "one.example.", Model: "records", Type: "SOA", Count: 1},
-		{ZoneID: "one", ZoneName: "one.example.", Model: "records", Type: "TXT", Count: 2},
-	}
-	if inventory.Incomplete || len(inventory.Records) != len(want) {
-		t.Fatalf("inventory = %+v, want %+v", inventory, want)
-	}
-	for i := range want {
-		if inventory.Records[i] != want[i] {
-			t.Fatalf("records[%d] = %+v, want %+v", i, inventory.Records[i], want[i])
-		}
+	want := &ZoneCounts{RecordsByType: map[string]int64{"NS": 2, "SOA": 1, "TXT": 2}}
+	if len(inventory.Zones) != 1 || !reflect.DeepEqual(inventory.Zones[0].Counts, want) {
+		t.Fatalf("expected only individual records, including published values: %+v", inventory)
 	}
 }
 
-func TestReadServerInventorySkipsDeletedZoneAndIsolatesMalformedZone(t *testing.T) {
+func TestReadServerInventoryRejectsDeletedZoneAndIsolatesMalformedZone(t *testing.T) {
 	client := &inventoryClient{
 		capabilities: connector.ServerCapabilities{RecordModel: connector.RecordModelRRsets},
 		pages: []connector.Page[connector.ZoneMetadata]{{
 			Items: []connector.ZoneMetadata{
 				{ID: "deleted", Name: "deleted.example.", Kind: "Native"},
-				{ID: "broken", Name: "broken.example.", Kind: "Native"},
+				{ID: "broken", Name: "broken.example.", Kind: "Native", DNSSECDeferred: true},
 				{ID: "healthy", Name: "healthy.example.", Kind: "Native"},
 			},
 		}},
@@ -165,26 +160,40 @@ func TestReadServerInventorySkipsDeletedZoneAndIsolatesMalformedZone(t *testing.
 		},
 	}
 
-	inventory, err := readServerInventory(context.Background(), client)
+	var conflict *InventoryConflict
+	if _, err := readServerInventory(t.Context(), client, allDetails(t)); !errors.As(err, &conflict) || conflict.ID != "deleted" || conflict.CountsOnly {
+		t.Fatalf("lost the disputed zone after a confirmed absence: %v", err)
+	}
+	client.page = 0
+	client.pages[0].Items = client.pages[0].Items[1:]
+	inventory, err := readServerInventory(t.Context(), client, allDetails(t))
 	if err != nil {
 		t.Fatalf("readServerInventory() error = %v", err)
 	}
-	if !inventory.Incomplete || len(inventory.Zones) != 2 {
-		t.Fatalf("inventory = %+v, want Incomplete=true and 2 surviving zones", inventory)
-	}
-	if inventory.Zones[0] != (InventoryZone{ID: "broken", Name: "broken.example.", Kind: "Native", DNSSEC: DNSSECUnknown, RecordsIncomplete: true}) ||
-		inventory.Zones[1] != (InventoryZone{ID: "healthy", Name: "healthy.example.", Kind: "Native", DNSSEC: DNSSECUnknown, RecordsIncomplete: false}) {
-		t.Fatalf("zones = %+v", inventory.Zones)
-	}
-	if len(inventory.Records) != 2 {
-		t.Fatalf("records = %+v, want healthy zone A rrset+record counts", inventory.Records)
+	if len(inventory.Zones) != 2 || inventory.Zones[0].DNSSEC != DNSSECUnavailable || inventory.Zones[0].Counts != nil ||
+		inventory.Zones[1].ID != "healthy" || !reflect.DeepEqual(inventory.Zones[1].Counts, &ZoneCounts{RecordsByType: map[string]int64{"A": 1}, RRsetsByType: map[string]int64{"A": 1}}) {
+		t.Fatalf("failed to isolate malformed zone: %+v", inventory.Zones)
 	}
 
-	// Server-wide authentication or availability errors still abort immediately.
+	// Endpoint loss during detail leaves the complete catalog intact.
 	client.page = 0
 	client.zoneErrs["broken"] = connector.ErrUnavailable
-	if _, err := readServerInventory(context.Background(), client); !errors.Is(err, connector.ErrUnavailable) {
-		t.Fatalf("readServerInventory() error = %v, want ErrUnavailable", err)
+	partial, err := readServerInventory(t.Context(), client, allDetails(t))
+	if err != nil || !partial.transportLost || len(partial.Zones) != 2 || partial.Zones[0].Counts != nil || partial.Zones[1].Counts != nil {
+		t.Fatalf("detail loss discarded the catalog or retained counts: %+v, %v", partial, err)
+	}
+}
+
+func TestInventoryIdentifiesChangedTransferAfterCheckpoint(t *testing.T) {
+	listed := connector.ZoneMetadata{ID: "one", Name: "old.test.", Transfer: &connector.Transfer{Role: connector.RolePrimary}}
+	client := &inventoryClient{
+		pages: []connector.Page[connector.ZoneMetadata]{{Items: []connector.ZoneMetadata{listed}}},
+		zones: map[string]connector.Zone{"one": {ID: "one", Name: "new.test.", Transfer: &connector.Transfer{Role: connector.RoleSecondary}}},
+	}
+	_, err := readServerInventory(t.Context(), client, allDetails(t))
+	var conflict *InventoryConflict
+	if !errors.As(err, &conflict) || conflict.ID != "one" || conflict.Name != "new.test." || conflict.CountsOnly {
+		t.Fatalf("lost the changed transfer and competing apex: %v", err)
 	}
 }
 
@@ -210,11 +219,11 @@ func TestProjectZoneCountsMatchesSharedVectors(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.Name, func(t *testing.T) {
 			got := ProjectZoneCounts(tc.RecordModel, tc.RRsets, tc.Records, tc.PublishedRRsets)
-			if got.RecordCount != tc.WantRecordCount {
-				t.Fatalf("RecordCount = %d, want %d", got.RecordCount, tc.WantRecordCount)
+			if got.RecordCount() != tc.WantRecordCount {
+				t.Fatalf("RecordCount = %d, want %d", got.RecordCount(), tc.WantRecordCount)
 			}
-			if (got.RRsetCount == nil) != (tc.WantRRsetCount == nil) || (got.RRsetCount != nil && *got.RRsetCount != *tc.WantRRsetCount) {
-				t.Fatalf("RRsetCount = %v, want %v", got.RRsetCount, tc.WantRRsetCount)
+			if (got.RRsetCount() == nil) != (tc.WantRRsetCount == nil) || (got.RRsetCount() != nil && *got.RRsetCount() != *tc.WantRRsetCount) {
+				t.Fatalf("RRsetCount = %v, want %v", got.RRsetCount(), tc.WantRRsetCount)
 			}
 			if !maps.Equal(got.RecordsByType, tc.WantRecordsByType) {
 				t.Fatalf("RecordsByType = %v, want %v", got.RecordsByType, tc.WantRecordsByType)
@@ -248,16 +257,139 @@ func (censusReader) GetZoneInventory(_ context.Context, id string) (connector.Zo
 }
 
 func TestCensusUsesDetailSigningAndRejectsMissingRecordPages(t *testing.T) {
-	inv, err := readServerInventory(t.Context(), censusReader{})
+	inv, err := readServerInventory(t.Context(), censusReader{}, allDetails(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(inv.Zones) != 3 || len(inv.Records) != 1 || inv.Records[0].ZoneID != "complete" || inv.Records[0].Count != 1 {
+	if len(inv.Zones) != 3 || inv.Zones[1].Counts == nil || inv.Zones[1].Counts.RecordCount() != 1 || inv.Zones[1].Counts.RecordsByType["NS"] != 1 || inv.Zones[1].Counts.RRsetsByType != nil {
 		t.Fatalf("incomplete or overlapping records counted: %+v", inv)
 	}
 	for _, z := range inv.Zones {
-		if z.DNSSEC != DNSSECSigned || z.RecordsIncomplete != (z.ID != "complete") {
+		if z.DNSSEC != DNSSECSigned || (z.Counts != nil) != (z.ID == "complete") {
 			t.Fatalf("zone: %+v", z)
 		}
+	}
+}
+
+func TestDeferredRecordsKeepSigningOnlyForTheListedVersion(t *testing.T) {
+	for serial, signing := range map[int64]string{1: DNSSECSigned, 2: DNSSECDeferred} {
+		client := &inventoryClient{
+			capabilities: connector.ServerCapabilities{RecordModel: connector.RecordModelIndividual},
+			pages: []connector.Page[connector.ZoneMetadata]{{Items: []connector.ZoneMetadata{
+				{ID: "one", Serial: new(int64(1)), DNSSECDeferred: true},
+			}}},
+			zones:      map[string]connector.Zone{"one": {ID: "one", Serial: &serial, DNSSEC: new(true)}},
+			recordErrs: map[string]error{"one": &providerlimit.Deferred{RetryAfter: time.Minute}},
+		}
+		var disputed string
+		progress := allDetails(t)
+		progress.SerialChanged = func(id string) error { disputed = id; return nil }
+		inv, err := readServerInventory(t.Context(), client, progress)
+		if err != nil || inv.RetryAfter != time.Minute || inv.Zones[0].Counts != nil || inv.Zones[0].DNSSEC != signing {
+			t.Fatalf("deferred serial %d: %+v, %v", serial, inv, err)
+		}
+		if serial == 1 && disputed != "" || serial == 2 && disputed != "one" {
+			t.Fatalf("deferred serial %d invalidated %q", serial, disputed)
+		}
+	}
+}
+
+func TestCatalogProgressWithoutDetailCapacity(t *testing.T) {
+	client := &inventoryClient{zones: map[string]connector.Zone{}}
+	for i := range 100 {
+		page := connector.Page[connector.ZoneMetadata]{}
+		for j := range maxZonePageSize {
+			name := fmt.Sprintf("zone-%02d-%02d.example.", i, j)
+			transfer := &connector.Transfer{Role: connector.RolePrimary}
+			page.Items = append(page.Items, connector.ZoneMetadata{ID: name, Name: name, Transfer: transfer})
+			client.zones[name] = connector.Zone{ID: name, Name: name, Transfer: transfer}
+		}
+		if i < 99 {
+			page.NextCursor = fmt.Sprint(i + 1)
+		}
+		client.pages = append(client.pages, page)
+	}
+	result, err := readServerInventory(t.Context(), client, InventoryProgress{Checkpoint: func(list *ServerInventory) (context.Context, error) {
+		list.DetailOrder = []int{1}
+		if client.page != len(client.pages) || client.visits != 0 {
+			t.Fatal("detail started before listing finished")
+		}
+		counts, cancel := context.WithCancel(t.Context())
+		cancel()
+		return counts, nil
+	}})
+	if err != nil || len(result.Zones) != 5000 || client.visits != 0 {
+		t.Fatalf("catalog=%d details=%d, %v", len(result.Zones), client.visits, err)
+	}
+	for _, z := range result.Zones {
+		if z.Transfer == nil || z.Counts != nil {
+			t.Fatal("skipped count reported as measured or lost role")
+		}
+	}
+	client.page = 0
+	client.zoneErrs = map[string]error{"zone-00-01.example.": &providerlimit.Deferred{RetryAfter: time.Minute}}
+	result, err = readServerInventory(t.Context(), client, allDetails(t))
+	if err != nil || result.RetryAfter != time.Minute || client.visits != 2 || result.Zones[0].Counts == nil || result.Zones[1].Counts != nil {
+		t.Fatalf("throttled detail: visits=%d delay=%s %v", client.visits, result.RetryAfter, err)
+	}
+	client.page, client.visits, client.zoneErrs = 0, 0, nil
+	result, err = readServerInventory(t.Context(), client, allDetails(t))
+	if err != nil || client.visits != 5000 || slices.ContainsFunc(result.Zones, func(z InventoryZone) bool { return z.Counts == nil }) {
+		t.Fatalf("quiet recovery: visits=%d, %v", client.visits, err)
+	}
+}
+
+func TestCatalogRejectsContradictoryOrUnfinishedListings(t *testing.T) {
+	for _, last := range []connector.Page[connector.ZoneMetadata]{
+		{Items: []connector.ZoneMetadata{{ID: "opaque", Name: "two.example."}}},
+		{Items: []connector.ZoneMetadata{{ID: "opaque", Name: "one.example.", Transfer: &connector.Transfer{Role: connector.RoleSecondary}}}},
+		{NextCursor: "more"},
+	} {
+		client := &inventoryClient{pages: []connector.Page[connector.ZoneMetadata]{
+			{Items: []connector.ZoneMetadata{{ID: "opaque", Name: "one.example."}}, NextCursor: "more"}, last,
+		}}
+		_, err := readServerInventory(t.Context(), client, InventoryProgress{Checkpoint: func(*ServerInventory) (context.Context, error) {
+			t.Fatal("counted an incomplete catalog")
+			return t.Context(), nil
+		}})
+		if err == nil {
+			t.Fatal("inconsistent listing published")
+		}
+	}
+}
+
+func TestInventoryKeepsCountingPastAChangedSerial(t *testing.T) {
+	client := &inventoryClient{
+		pages: []connector.Page[connector.ZoneMetadata]{{Items: []connector.ZoneMetadata{
+			{ID: "blue", Serial: new(int64(1))}, {ID: "red", Serial: new(int64(1))},
+		}}},
+		zones: map[string]connector.Zone{
+			"blue": {ID: "blue", Serial: new(int64(2))},
+			"red":  {ID: "red", RRsets: []connector.RRset{{Type: "A", Records: []connector.Record{{Content: "192.0.2.1"}}}}},
+		},
+	}
+	progress := allDetails(t)
+	retired := 0
+	progress.SerialChanged = func(id string) error {
+		if id != "blue" || client.visits != 1 {
+			t.Fatal("disputed sample still visible when the next detail read began")
+		}
+		retired++
+		return nil
+	}
+	inv, err := readServerInventory(t.Context(), client, progress)
+	if err != nil || retired != 1 {
+		t.Fatalf("changed serial lost the pass: %+v %v", inv, err)
+	}
+	if client.visits != 2 || inv.Zones[0].Counts != nil || inv.Zones[1].ID != "red" || !reflect.DeepEqual(inv.Zones[1].Counts, &ZoneCounts{RecordsByType: map[string]int64{"A": 1}, RRsetsByType: map[string]int64{"A": 1}}) {
+		t.Fatalf("unrelated detail not counted: %+v", inv)
+	}
+
+	client.page, client.visits = 0, 0
+	client.zoneErrs = map[string]error{"red": connector.ErrNotFound}
+	inv, err = readServerInventory(t.Context(), client, progress)
+	var conflict *InventoryConflict
+	if !errors.As(err, &conflict) || conflict.ID != "red" || retired != 2 {
+		t.Fatalf("later removal lost a serial change: %+v %v", inv, err)
 	}
 }

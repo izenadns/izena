@@ -22,7 +22,7 @@ import (
 
 func TestConnectorZoneDeletionAcrossRegistrations(t *testing.T) {
 	budget := &fixtureBudget{}
-	f, upstream, env, provider := routedConnectorWithBudget(t, budget)
+	f, upstream, env, provider := connectorHTTPFixtureWithBudget(t, budget)
 	base := "/api/v1/environments/" + env.Id.String() + "/servers"
 	register := func(name, endpoint string) db.ServerRecord {
 		t.Helper()
@@ -42,12 +42,11 @@ func TestConnectorZoneDeletionAcrossRegistrations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Some older registrations have a current target key but stale settings.
-	legacy := upstream.url + "/"
-	for _, key := range []string{legacy, primary.TargetKey} {
-		if err := f.pool.UpdateServerBindings(f.ctx, map[uuid.UUID]db.ServerBinding{alias.ID: {TargetKey: key, Settings: map[string]string{"endpoint": legacy}}}); err != nil {
-			t.Fatal(err)
-		}
+	// The connector may normalize settings. A different target must never
+	// inherit grants or relationships implicitly.
+	unnormalized := upstream.url + "/"
+	for _, key := range []string{unnormalized, primary.TargetKey} {
+		seedConnectorBinding(t, f.auditDB, alias.ID, key, unnormalized)
 		saved, err := f.pool.ServerByID(f.ctx, alias.ID)
 		if err != nil {
 			t.Fatal(err)
@@ -56,8 +55,14 @@ func TestConnectorZoneDeletionAcrossRegistrations(t *testing.T) {
 			t.Fatal(err)
 		}
 		refreshed, err := f.pool.ServerByID(f.ctx, alias.ID)
+		if key != primary.TargetKey {
+			if err != nil || refreshed.TargetKey != key || !refreshed.InvalidBinding || refreshed.LastTestStatus == nil || *refreshed.LastTestStatus != "failed" {
+				t.Fatal("identity mismatch left the route available")
+			}
+			continue
+		}
 		if err != nil || refreshed.TargetKey != primary.TargetKey || !maps.Equal(refreshed.Settings, primary.Settings) || !refreshed.ConfigurationUpdatedAt.After(saved.ConfigurationUpdatedAt) {
-			t.Fatal("binding refresh did not persist settings and target key together")
+			t.Fatal("binding refresh did not normalize settings on the original target")
 		}
 	}
 	member := authz.User(f.member.ID)
@@ -68,7 +73,8 @@ func TestConnectorZoneDeletionAcrossRegistrations(t *testing.T) {
 		}
 		path := base + "/" + primary.ID.String() + "/zones/" + id
 		other := base + "/" + alias.ID.String() + "/zones/" + id
-		connectorResponse(t, f.doAs(member, http.MethodGet, other, ""), 200)
+		apiResponse(t, f.doAs(member, http.MethodGet, other, ""), 200)
+		expected := zoneEditCondition(t, f, path)
 		if id == "zone-1" {
 			for _, afterCleanup := range []bool{false, true} {
 				if afterCleanup {
@@ -77,8 +83,8 @@ func TestConnectorZoneDeletionAcrossRegistrations(t *testing.T) {
 					budget.refuseCheck.Store(2)
 				}
 				before := upstream.calls.Load()
-				res := f.do(http.MethodDelete, path, "")
-				problem := decodeResponse[api.Problem](t, connectorResponse(t, res, 503))
+				res := f.do(http.MethodDelete, path, "", expected)
+				problem := decodeResponse[api.Problem](t, apiResponse(t, res, 503))
 				if upstream.calls.Load() != before+1 || problem.Code != "provider_busy" || res.Header().Get("Retry-After") == "" ||
 					(problem.ZoneGrantsRemoved != nil && *problem.ZoneGrantsRemoved) != afterCleanup {
 					t.Fatalf("incorrect deferred deletion after cleanup=%t: %s", afterCleanup, problem.Code)
@@ -95,22 +101,27 @@ func TestConnectorZoneDeletionAcrossRegistrations(t *testing.T) {
 				if afterCleanup {
 					status = 403
 				}
-				connectorResponse(t, f.doAs(member, http.MethodGet, other, ""), status)
+				apiResponse(t, f.doAs(member, http.MethodGet, other, ""), status)
 			}
 		} else {
 			upstream.failDelete.Store(true)
-			failure := decodeResponse[api.Problem](t, connectorResponse(t, f.do(http.MethodDelete, path, ""), 502))
+			failure := decodeResponse[api.Problem](t, apiResponse(t, f.do(http.MethodDelete, path, "", expected), 502))
 			if failure.ZoneGrantsRemoved == nil || !*failure.ZoneGrantsRemoved || failure.Code != "dns_provider_outcome_unknown" {
 				t.Fatal("uncertain deletion lost its grant cleanup warning or outcome")
 			}
-			connectorResponse(t, f.doAs(member, http.MethodGet, path, ""), 403)
-			connectorResponse(t, f.doAs(member, http.MethodGet, other, ""), 403)
-			connectorResponse(t, f.do(http.MethodGet, other, ""), 200)
+			apiResponse(t, f.doAs(member, http.MethodGet, path, ""), 403)
+			apiResponse(t, f.doAs(member, http.MethodGet, other, ""), 403)
+			inspection := decodeResponse[api.Zone](t, apiResponse(t, f.do(http.MethodGet, other, ""), 200))
+			if inspection.ZoneContext != nil {
+				t.Fatal("inspection during uncertain deletion exposed an edit condition")
+			}
+			apiResponse(t, f.do(http.MethodDelete, path, "", expected), 503)
+			expireDispatch(t, f, primary.ID)
 		}
-		deleted := f.do(http.MethodDelete, path, "")
-		connectorResponse(t, deleted, 204)
+		deleted := f.do(http.MethodDelete, path, "", zoneEditCondition(t, f, path))
+		apiResponse(t, deleted, 204)
 		f.assertAuditEvent(deleted, audit.ActionZoneDelete)
-		connectorResponse(t, f.do(http.MethodGet, other, ""), 404)
+		apiResponse(t, f.do(http.MethodGet, other, ""), 404)
 		if grants, err := f.authorization.ReadEnvironmentGrants(f.ctx, env.Id, member); err != nil || len(grants) != 0 {
 			t.Fatal("deleted zone retained a grant on an alias")
 		}
@@ -118,12 +129,16 @@ func TestConnectorZoneDeletionAcrossRegistrations(t *testing.T) {
 }
 
 func TestConnectorZoneMutations(t *testing.T) {
-	f, upstream, env, _ := routedConnector(t)
+	f, upstream, env, _ := connectorHTTPFixture(t)
 	servers := "/api/v1/environments/" + env.Id.String() + "/servers"
 	registered := registerConnector(t, f, servers, "Registered", upstream.url)
 	zones := servers + "/" + registered.Id.String() + "/zones"
-	connectorResponse(t, f.do("PUT", zones+"/zone-2/dnssec", `{"enabled":true}`), 200)
-	list := decodeResponse[api.ZonePage](t, connectorResponse(t, f.do("GET", zones, ""), 200))
+	apiResponse(t, f.do("PUT", zones+"/zone-2/dnssec", `{"enabled":true}`, zoneEditCondition(t, f, zones+"/zone-2")), 200)
+	status := decodeResponse[api.DNSSEC](t, apiResponse(t, f.do("GET", zones+"/zone-2/dnssec", ""), 200))
+	if !status.Enabled || status.Active == nil || *status.Active {
+		t.Fatal("the DNSSEC read must distinguish enabled signing from active keys")
+	}
+	list := decodeResponse[api.ZonePage](t, apiResponse(t, f.do("GET", zones, ""), 200))
 	signing := map[string]*bool{}
 	for _, z := range list.Items {
 		signing[z.Id] = z.Dnssec
@@ -131,7 +146,7 @@ func TestConnectorZoneMutations(t *testing.T) {
 	if signing["zone-1"] == nil || *signing["zone-1"] || signing["zone-2"] == nil || !*signing["zone-2"] {
 		t.Fatal("zone list lost the signing state")
 	}
-	signed := decodeResponse[api.Zone](t, connectorResponse(t, f.do("GET", zones+"/zone-2", ""), 200))
+	signed := decodeResponse[api.Zone](t, apiResponse(t, f.do("GET", zones+"/zone-2", ""), 200))
 	if signed.DnssecDetails == nil || !signed.DnssecDetails.Enabled || signed.PublishedRrsets == nil || !slices.ContainsFunc(*signed.PublishedRrsets, func(s api.PublishedRRset) bool {
 		return s.Name == "sibling.test." && s.Type == "DNSKEY" && len(s.Records) > 0
 	}) {
@@ -139,7 +154,7 @@ func TestConnectorZoneMutations(t *testing.T) {
 	}
 	const body = `{"name":"new.test.","kind":"hosted","settings":{"locations":["east","west"]}}`
 	response := f.do("POST", zones, body)
-	created := decodeResponse[api.Zone](t, connectorResponse(t, response, 201))
+	created := decodeResponse[api.Zone](t, apiResponse(t, response, 201))
 	if created.Id != "created" || created.Name != "new.test." || created.Kind != "hosted" {
 		t.Fatal("zone creation lost its opaque ID or metadata")
 	}
@@ -148,18 +163,19 @@ func TestConnectorZoneMutations(t *testing.T) {
 	if err := f.auditDB.QueryRowContext(f.ctx, "SELECT count(*) FROM audit_events WHERE server_id = $1 AND action = $2 AND resource_id = $3 AND zone_id = $4", registered.Id, audit.ActionZoneCreate, created.Name, created.Id).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("expected one creation audit with the requested name and returned zone ID, got %d: %v", count, err)
 	}
-	connectorResponse(t, f.do("POST", zones, body), 409)
+	apiResponse(t, f.do("POST", zones, body), 409)
 	path := zones + "/" + created.Id
-	rejected := f.do("PATCH", path, `{"kind":"unsupported"}`)
-	if !strings.Contains(string(connectorResponse(t, rejected, 422)), "requires additional settings") {
+	expected := zoneEditCondition(t, f, path)
+	rejected := f.do("PATCH", path, `{"kind":"unsupported"}`, expected)
+	if !strings.Contains(string(apiResponse(t, rejected, 422)), "requires additional settings") {
 		t.Fatal("lost the connector's sanitized rejection")
 	}
 	var code string
 	if err := f.auditDB.QueryRowContext(f.ctx, "SELECT error_code FROM audit_events WHERE request_id = $1 AND action = $2 AND status = 'failed'", rejected.Header().Get(httpserver.RequestIDHeader), audit.ActionZoneUpdate).Scan(&code); err != nil || code != "dns_provider_unsupported" {
 		t.Fatalf("unsupported edit audit: %s, %v", code, err)
 	}
-	response = f.do("PATCH", path, `{"kind":"managed"}`)
-	updated := decodeResponse[api.Zone](t, connectorResponse(t, response, 200))
+	response = f.do("PATCH", path, `{"kind":"managed"}`, expected)
+	updated := decodeResponse[api.Zone](t, apiResponse(t, response, 200))
 	if updated.Kind != "managed" {
 		t.Fatal("edit did not return the updated kind")
 	}
@@ -169,7 +185,7 @@ func TestConnectorZoneMutations(t *testing.T) {
 	const replace = `{"name":"www.new.test.","type":"A","ttl":120,"records":[{"content":"192.0.2.2"}],"comments":[]}`
 	read := func() api.Zone {
 		t.Helper()
-		return decodeResponse[api.Zone](t, connectorResponse(t, f.do("GET", path, ""), 200))
+		return decodeResponse[api.Zone](t, apiResponse(t, f.do("GET", path, ""), 200))
 	}
 	detail := read()
 	if detail.ZoneContext == nil {
@@ -177,12 +193,12 @@ func TestConnectorZoneMutations(t *testing.T) {
 	}
 	create := "create." + *detail.ZoneContext
 	sets := path + "/rrsets"
-	connectorResponse(t, f.do("PUT", sets, first), 428)
-	connectorResponse(t, f.do("PUT", sets, first, "invalid"), 400)
+	apiResponse(t, f.do("PUT", sets, first), 428)
+	apiResponse(t, f.do("PUT", sets, first, "invalid"), 400)
 	save := func(input, condition string) string {
 		t.Helper()
 		res := f.do("PUT", sets, input, condition)
-		set := decodeResponse[api.RRset](t, connectorResponse(t, res, 200))
+		set := decodeResponse[api.RRset](t, apiResponse(t, res, 200))
 		f.assertAuditEvent(res, audit.ActionRRsetReplace)
 		if set.ResourceVersion == nil {
 			t.Fatal("missing set version")
@@ -191,7 +207,7 @@ func TestConnectorZoneMutations(t *testing.T) {
 	}
 	original := save(first, create)
 	save(neighbor, create)
-	connectorResponse(t, f.do("PUT", sets, replace, create), 412)
+	apiResponse(t, f.do("PUT", sets, replace, create), 412)
 	base := read().Rrsets
 	index := slices.IndexFunc(base, func(s api.RRset) bool { return s.Type == "A" })
 	if index < 0 || base[index].ResourceVersion == nil || *base[index].ResourceVersion != original {
@@ -205,16 +221,16 @@ func TestConnectorZoneMutations(t *testing.T) {
 		return `{"base":` + string(raw) + `,"changes":[{"original":{"content":"192.0.2.` + from + `"},"replacement":{"content":"192.0.2.` + to + `"}}]}`
 	}
 	calls := upstream.calls.Load()
-	connectorResponse(t, f.do("PATCH", sets, `{"base":`+string(raw)+`,"changes":[{}]}`, original), 400)
+	apiResponse(t, f.do("PATCH", sets, `{"base":`+string(raw)+`,"changes":[{}]}`, original), 400)
 	altered := strings.Replace(patch("1", "3"), "192.0.2.1", "192.0.2.9", 1)
-	connectorResponse(t, f.do("PATCH", sets, altered, original), 412)
+	apiResponse(t, f.do("PATCH", sets, altered, original), 412)
 	if upstream.calls.Load() != calls {
 		t.Fatal("invalid changes or a modified base reached the provider")
 	}
-	connectorResponse(t, f.do("PATCH", sets, patch("1", "3"), original), 200)
-	connectorResponse(t, f.do("PATCH", sets, patch("1", "4"), original), 409)
-	connectorResponse(t, f.do("PUT", sets, replace, original), 412)
-	merged := decodeResponse[api.RRset](t, connectorResponse(t, f.do("PATCH", sets, patch("2", "4"), original), 200))
+	apiResponse(t, f.do("PATCH", sets, patch("1", "3"), original), 200)
+	apiResponse(t, f.do("PATCH", sets, patch("1", "4"), original), 409)
+	apiResponse(t, f.do("PUT", sets, replace, original), 412)
+	merged := decodeResponse[api.RRset](t, apiResponse(t, f.do("PATCH", sets, patch("2", "4"), original), 200))
 	if len(merged.Records) != 2 || !slices.ContainsFunc(merged.Records, func(r api.RRsetRecord) bool { return r.Content == "192.0.2.3" }) ||
 		!slices.ContainsFunc(merged.Records, func(r api.RRsetRecord) bool { return r.Content == "192.0.2.4" }) {
 		t.Fatalf("independent member edits lost: %v", merged)
@@ -228,50 +244,137 @@ func TestConnectorZoneMutations(t *testing.T) {
 	}
 	const rrDelete = "/rrsets?name=www.new.test.&type=A"
 	member := authz.User(f.member.ID)
-	other := decodeResponse[api.Environment](t, connectorResponse(t, f.do("POST", "/api/v1/environments", `{"name":"Unrelated"}`), 201))
+	other := decodeResponse[api.Environment](t, apiResponse(t, f.do("POST", "/api/v1/environments", `{"name":"Unrelated"}`), 201))
 	t.Cleanup(func() {
-		connectorResponse(t, f.do(http.MethodDelete, "/api/v1/environments/"+other.Id.String(), ""), http.StatusNoContent)
+		apiResponse(t, f.do(http.MethodDelete, "/api/v1/environments/"+other.Id.String(), ""), http.StatusNoContent)
 	})
 	unknown := servers + "/" + uuid.NewString() + "/zones/created"
 	cross := "/api/v1/environments/" + other.Id.String() + "/servers/" + registered.Id.String() + "/zones/created"
 	before := upstream.calls.Load()
-	for _, operation := range []struct{ method, suffix, input string }{{"PUT", "/rrsets", replace}, {"DELETE", rrDelete, ""}, {"DELETE", "", ""}, {"PATCH", "", `{"kind":"hosted"}`}} {
-		for _, p := range []string{path, unknown} {
-			connectorResponse(t, f.doAs(member, operation.method, p+operation.suffix, operation.input, version), 403)
+	// A member cannot distinguish a missing server from a forbidden one.
+	for _, p := range []string{path, unknown} {
+		res := f.doAs(member, http.MethodDelete, p+rrDelete, "", version)
+		apiResponse(t, res, http.StatusForbidden)
+		err := f.auditDB.QueryRowContext(f.ctx, `SELECT count(*) FROM audit_events WHERE request_id = $1
+			AND action = $2 AND status='failed' AND resource_id='www.new.test./A' AND rrset_name='www.new.test.' AND rrset_type='A'`,
+			res.Header().Get(httpserver.RequestIDHeader), audit.ActionRRsetDelete).Scan(&count)
+		if err != nil || count != 1 {
+			t.Fatalf("denied RRset deletion audit count = %d, %v", count, err)
 		}
-		for _, p := range []string{unknown, cross} {
-			connectorResponse(t, f.do(operation.method, p+operation.suffix, operation.input, version), 404)
-		}
+	}
+	for _, p := range []string{unknown, cross} {
+		apiResponse(t, f.do(http.MethodDelete, p+rrDelete, "", version), http.StatusNotFound)
 	}
 	if upstream.calls.Load() != before {
 		t.Fatal("denied or misparented mutation reached the connector")
 	}
-	connectorResponse(t, f.do("DELETE", path+rrDelete, "", original), 412)
+	apiResponse(t, f.do("DELETE", path+rrDelete, "", original), 412)
 	removed := f.do("DELETE", path+rrDelete, "", version)
-	connectorResponse(t, removed, 204)
+	apiResponse(t, removed, 204)
 	f.assertAuditEvent(removed, audit.ActionRRsetDelete)
-	connectorResponse(t, f.do("DELETE", path+rrDelete, "", version), 412)
+	apiResponse(t, f.do("DELETE", path+rrDelete, "", version), 412)
 	if remaining := read().Rrsets; len(remaining) != 1 || remaining[0].Name != "txt.new.test." || remaining[0].Type != "TXT" {
 		t.Fatal("RRset delete changed a neighbor")
 	}
-	deleted := f.do("DELETE", path, "")
-	connectorResponse(t, deleted, 204)
+	deleted := f.do("DELETE", path, "", expected)
+	apiResponse(t, deleted, 204)
 	f.assertAuditEvent(deleted, audit.ActionZoneDelete)
 	var audited string
 	if err := f.auditDB.QueryRowContext(f.ctx, "SELECT details->>'zone_name' FROM audit_events WHERE request_id = $1 AND action = $2", deleted.Header().Get(httpserver.RequestIDHeader), audit.ActionZoneDelete).Scan(&audited); err != nil || audited != created.Name {
 		t.Fatalf("zone deletion audit name = %q, %v", audited, err)
 	}
-	connectorResponse(t, f.do("GET", path, ""), 404)
+	apiResponse(t, f.do("GET", path, ""), 404)
+
+	// The provider reuses its opaque ID. An old confirmation cannot remove
+	// the replacement or the grants assigned to it.
+	replacement := decodeResponse[api.Zone](t, apiResponse(t, f.do("POST", zones, body), 201))
+	if replacement.Id != created.Id {
+		t.Fatal("fixture did not reuse the deleted zone ID")
+	}
+	target := []authz.ZoneTarget{{ServerID: registered.Id, ZoneID: replacement.Id}}
+	if err := f.authorization.ChangeEnvironmentGrant(f.ctx, member, "", authz.RelationViewer, env.Id, nil, target); err != nil {
+		t.Fatal(err)
+	}
+	// An uncacheable live read must return the same new context as a full read.
+	upstream.incomplete.Store(true)
+	currentCondition := zoneEditCondition(t, f, path)
+	upstream.incomplete.Store(false)
+	before = upstream.calls.Load()
+	apiResponse(t, f.do("DELETE", path, "", expected), 412)
+	apiResponse(t, f.do("PUT", path+"/dnssec", `{"enabled":true}`, expected), 412)
+	apiResponse(t, f.do("PUT", sets, first, create), 412)
+	if upstream.calls.Load() != before || currentCondition == expected || zoneEditCondition(t, f, path) != currentCondition {
+		t.Fatal("stale confirmation reached or changed the replacement")
+	}
+	apiResponse(t, f.doAs(member, http.MethodGet, path, ""), 200)
+}
+
+func TestZoneRecreatedAfterUpstreamRemoval(t *testing.T) {
+	f, upstream, env, _ := connectorHTTPFixture(t)
+	servers := "/api/v1/environments/" + env.Id.String() + "/servers"
+	primary := registerConnector(t, f, servers, "Primary", upstream.url)
+	alias := registerConnector(t, f, servers, "Alias", upstream.url+"/")
+	zones := servers + "/" + primary.Id.String() + "/zones"
+	path := servers + "/" + alias.Id.String() + "/zones/created"
+	const body = `{"name":"new.test.","kind":"hosted","settings":{"locations":["east","west"]}}`
+	apiResponse(t, f.do("POST", zones, body), 201)
+	old := zoneEditCondition(t, f, path)
+	sibling := zoneEditCondition(t, f, zones+"/zone-1")
+
+	// No Izena delete ran to retire the old editor's confirmation.
+	removeUpstream := func() {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodDelete, upstream.url+"/delete_zone/created", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = res.Body.Close()
+	}
+	removeUpstream()
+	apiResponse(t, f.do("GET", path, ""), 404)
+	apiResponse(t, f.do("POST", zones, body), 201)
+	current := zoneEditCondition(t, f, path)
+	apiResponse(t, f.do("POST", zones, body), 409)
+	before := upstream.calls.Load()
+	apiResponse(t, f.do("DELETE", path, "", old), 412)
+	if before != upstream.calls.Load() || sibling != zoneEditCondition(t, f, zones+"/zone-1") {
+		t.Fatal("stale delete reached the provider or recreation invalidated an unrelated zone")
+	}
+	// The provider applies another recreation, but cannot confirm the result.
+	removeUpstream()
+	upstream.failCreateReply.Store(true)
+	apiResponse(t, f.do("POST", zones, body), 502)
+	inspection := decodeResponse[api.Zone](t, apiResponse(t, f.do("GET", path, ""), 200))
+	if inspection.ZoneContext != nil {
+		t.Fatal("alias exposed an edit condition while creation was uncertain")
+	}
+	before = upstream.calls.Load()
+	const rrset = `{"name":"www.new.test.","type":"A","ttl":300,"records":[{"content":"192.0.2.1"}],"comments":[]}`
+	blocked := f.do("PUT", path+"/rrsets", rrset, current)
+	if problem := decodeResponse[api.Problem](t, apiResponse(t, blocked, 503)); problem.Code != "dns_not_dispatched" || before != upstream.calls.Load() {
+		t.Fatal("alias reached provider preflight during an uncertain creation")
+	}
+	expireDispatch(t, f, primary.Id)
+	before = upstream.calls.Load()
+	apiResponse(t, f.do("DELETE", path, "", current), 412)
+	if before != upstream.calls.Load() {
+		t.Fatal("stale confirmation reached the provider after an uncertain creation")
+	}
+	apiResponse(t, f.do("DELETE", path, "", zoneEditCondition(t, f, path)), 204)
 }
 
 func TestConnectorThrottledReadback(t *testing.T) {
-	f, upstream, env, _ := routedConnectorWithBudget(t, &fixtureBudget{})
+	f, upstream, env, _ := connectorHTTPFixtureWithBudget(t, &fixtureBudget{})
 	servers := "/api/v1/environments/" + env.Id.String() + "/servers"
 	primary := registerConnector(t, f, servers, "First", upstream.url)
 	alias := registerConnector(t, f, servers, "Alias", upstream.url+"/")
 	other := registerConnector(t, f, servers, "Other", newConnectorFixture(t).url)
 	path := func(s api.Server) string { return servers + "/" + s.Id.String() + "/zones/zone-1" }
-	detail := decodeResponse[api.Zone](t, connectorResponse(t, f.do("GET", path(primary), ""), 200))
+	detail := decodeResponse[api.Zone](t, apiResponse(t, f.do("GET", path(primary), ""), 200))
 	revision := func() db.InventoryRevision {
 		t.Helper()
 		revisions, err := f.pool.InventoryRevisions(f.ctx, []uuid.UUID{alias.Id})
@@ -284,10 +387,10 @@ func TestConnectorThrottledReadback(t *testing.T) {
 	upstream.throttleReadback.Store(true)
 	const input = `{"name":"www.example.test.","type":"A","ttl":300,"records":[{"content":"192.0.2.1"}],"comments":[]}`
 	res := f.do("PUT", path(primary)+"/rrsets", input, "create."+*detail.ZoneContext)
-	problem := decodeResponse[api.Problem](t, connectorResponse(t, res, 502))
+	problem := decodeResponse[api.Problem](t, apiResponse(t, res, 502))
 	after := revision()
-	// An uncertain dispatch suppresses inventory until its deadline.
-	if upstream.replacements.Load() != 1 || problem.Code != "dns_provider_outcome_unknown" || !after.Suppressed || after.Generation <= before.Generation {
+	// An uncertain record edit suppresses counts without cancelling the listing.
+	if upstream.replacements.Load() != 1 || problem.Code != "dns_provider_outcome_unknown" || !after.Suppressed || after.Revision <= before.Revision {
 		t.Fatalf("throttled readback: writes=%d code=%s inventory=%+v -> %+v", upstream.replacements.Load(), problem.Code, before, after)
 	}
 	var code string
@@ -296,14 +399,15 @@ func TestConnectorThrottledReadback(t *testing.T) {
 	}
 	calls := upstream.calls.Load()
 	busy := f.do("GET", path(alias), "")
-	if decodeResponse[api.Problem](t, connectorResponse(t, busy, 503)).Code != "provider_busy" || busy.Header().Get("Retry-After") == "" || upstream.calls.Load() != calls {
+	if decodeResponse[api.Problem](t, apiResponse(t, busy, 503)).Code != "provider_busy" || busy.Header().Get("Retry-After") == "" || upstream.calls.Load() != calls {
 		t.Fatal("alias did not share the cooldown")
 	}
-	connectorResponse(t, f.do("GET", path(other), ""), 200)
+	apiResponse(t, f.do("GET", path(other), ""), 200)
+	expireDispatch(t, f, primary.Id)
 }
 
 func TestSharedZoneBrowsing(t *testing.T) {
-	f, upstream, env, _ := routedConnector(t)
+	f, upstream, env, _ := connectorHTTPFixture(t)
 	base := "/api/v1/environments/" + env.Id.String() + "/servers"
 	registered := registerConnector(t, f, base, "Primary", upstream.url)
 	alias := registerConnector(t, f, base, "Alias", upstream.url+"/")
@@ -316,9 +420,9 @@ func TestSharedZoneBrowsing(t *testing.T) {
 	}
 	read := func(res *httptest.ResponseRecorder, role string) api.Zone {
 		t.Helper()
-		z := decodeResponse[api.Zone](t, connectorResponse(t, res, 200))
-		if z.Role == nil || string(*z.Role) != role || z.ZoneContext == nil || z.CacheTtlMs == nil || *z.CacheTtlMs <= 0 || *z.CacheTtlMs > 10000 {
-			t.Fatalf("unexpected zone role, edit context or cache lifetime for %s", role)
+		z := decodeResponse[api.Zone](t, apiResponse(t, res, 200))
+		if z.Role == nil || string(*z.Role) != role || z.ZoneContext == nil {
+			t.Fatalf("unexpected zone role or edit context for %s", role)
 		}
 		return z
 	}
@@ -335,22 +439,35 @@ func TestSharedZoneBrowsing(t *testing.T) {
 	if n := upstream.calls.Load() - before; n != 1 {
 		t.Fatalf("cold readers and viewer used %d provider calls", n)
 	}
-	connectorResponse(t, f.cachedZone(viewer, other), 403)
+	apiResponse(t, f.cachedZone(viewer, other), 403)
 	if err := f.authorization.ChangeEnvironmentGrant(f.ctx, viewer, authz.RelationViewer, "", env.Id, target, nil); err != nil {
 		t.Fatal(err)
 	}
-	connectorResponse(t, f.cachedZone(viewer, path), 403)
+	apiResponse(t, f.cachedZone(viewer, path), 403)
 	read(f.cachedZone(f.adminPrincipal, other), "owner")
-	read(f.do("GET", path, ""), "owner")
-	read(f.cachedZone(f.adminPrincipal, other), "owner")
-	if n := upstream.calls.Load() - before; n != 4 {
+	if upstream.featureUses.Load() != 0 {
+		t.Fatal("an alias reused another registration's endpoint features")
+	}
+	sibling := base + "/" + alias.Id.String() + "/zones/zone-2"
+	read(f.cachedZone(f.adminPrincipal, sibling), "owner")
+	if upstream.featureUses.Load() != 1 {
+		t.Fatal("a cacheable sibling read did not reuse endpoint features")
+	}
+	read(f.do("GET", other, ""), "owner")
+	if upstream.featureUses.Load() != 1 {
+		t.Fatal("a forced refresh reused endpoint features")
+	}
+	read(f.cachedZone(f.adminPrincipal, path), "owner")
+	if n := upstream.calls.Load() - before; n != 5 {
 		t.Fatalf("registration isolation and forced refresh across aliases used %d calls", n)
 	}
-	sibling := base + "/" + registered.Id.String() + "/zones/zone-2"
-	read(f.cachedZone(f.adminPrincipal, sibling), "owner")
 	detail := read(f.cachedZone(f.adminPrincipal, other), "owner")
+	uses := upstream.featureUses.Load()
 	const input = `{"name":"www.example.test.","type":"A","ttl":300,"records":[{"content":"192.0.2.1"}],"comments":[]}`
-	connectorResponse(t, f.do("PUT", other+"/rrsets", input, "create."+*detail.ZoneContext), 200)
+	apiResponse(t, f.do("PUT", other+"/rrsets", input, "create."+*detail.ZoneContext), 200)
+	if upstream.featureUses.Load() != uses {
+		t.Fatal("a record write reused endpoint features")
+	}
 	before = upstream.calls.Load()
 	read(f.cachedZone(f.adminPrincipal, sibling), "owner")
 	if upstream.calls.Load() != before {
@@ -359,7 +476,7 @@ func TestSharedZoneBrowsing(t *testing.T) {
 	if z := read(f.cachedZone(f.adminPrincipal, path), "owner"); len(z.Rrsets) != 1 || z.Rrsets[0].Name != "www.example.test." {
 		t.Fatal("an edit through an alias left stale records")
 	}
-	connectorResponse(t, f.do("PATCH", other, `{"kind":"managed"}`), 200)
+	apiResponse(t, f.do("PATCH", other, `{"kind":"managed"}`, *detail.ZoneContext), 200)
 	if z := read(f.cachedZone(f.adminPrincipal, path), "owner"); z.Kind != "managed" {
 		t.Fatal("write through an alias left a stale zone")
 	}

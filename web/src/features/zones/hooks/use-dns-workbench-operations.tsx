@@ -1,3 +1,4 @@
+import { isReadDenied } from '@/lib/api/errors'
 import { useCallback, useLayoutEffect, useRef, useState } from 'react'
 
 import { ConfirmDialog } from '@/components/feedback/confirm-dialog'
@@ -6,12 +7,13 @@ import { useUpdateDNSSEC } from '@/features/dnssec/queries'
 import type { Server } from '@/features/servers/api'
 import { dnsMutationError, dnsNotDispatched } from '../mutation-error'
 import type { DNSAction } from '@/lib/api/openapi.gen'
-import { zoneActionConfirmLabels } from '../zone-actions'
+import { zoneActionConfirmLabels, zonePermissions } from '../zone-actions'
 import type { RecordRow, Zone } from '../api'
 import type { DnsSearch } from '../search'
 import { isManagedRRType } from '../record-types'
 import { CentralZoneFormSheet } from '../components/central-zone-form-sheet'
 import { RRsetEditorSheet } from '../components/rrset-editor-sheet'
+import { ZoneConfigurationSheet } from '../components/zone-configuration-sheet'
 import { useDnsFormSubmission } from './use-dns-form-submission'
 import {
   useDeleteRecord,
@@ -19,20 +21,20 @@ import {
   useDeleteZone,
   useZoneAction,
   useZone,
-  zoneReadUnavailable,
 } from '../queries'
 
 type ZoneTarget = { environmentId: string; server: Server; zone: Zone }
-type Editor = RecordRow | 'new' | 'soa-new'
+type Editor = RecordRow | 'new' | 'soa-new' | 'settings' | 'view-settings'
 type Confirmation = ZoneTarget &
   (
     | { kind: 'rrset-delete'; rrset: RecordRow }
     | { kind: 'record-delete'; record: RecordRow; recordId: string }
     | { kind: 'zone-delete' }
-    | { kind: 'action'; action: DNSAction }
+    | { kind: 'action'; action: DNSAction; endpointId?: string }
     | { kind: 'dnssec'; enabled: boolean }
   )
 type View = {
+  ownsEnvironment: boolean
   servers: ReadonlyMap<string, Server>
   environmentId: string
   search: DnsSearch
@@ -78,7 +80,7 @@ export function useDnsWorkbenchOperations(
     | null
   >(null)
   const changed = editor && change(editor.target.server)
-  if (changed === 'scope') setEditor(null)
+  const editorServer = editor && view.servers.get(editor.target.server.id)
   const dnssecMutation = useUpdateDNSSEC()
   const actionMutation = useZoneAction()
   const deleteZoneMutation = useDeleteZone()
@@ -104,12 +106,6 @@ export function useDnsWorkbenchOperations(
             : deleteZoneMutation
   const pending = mutation.isPending
   const stale = target && change(target.server)
-  // An unsubmitted confirmation expires. Keep observing a submitted mutation
-  // even when we must discard its original target and provider detail.
-  if (target && stale) {
-    if (mutation.isIdle) setConfirmation(null)
-    else if (stale === 'scope') setConfirmation({ submitted: target.kind })
-  }
   const current = stale ? undefined : target
   // Keep the original target active across browser navigation. A refetch
   // updates access and conflict details, never the draft's edit condition.
@@ -120,19 +116,51 @@ export function useDnsWorkbenchOperations(
     observed?.zone.id ?? '',
     observed && (view.servers.get(observed.server.id) ?? observed.server),
   )
-  if (
-    editor &&
-    observed === editor.target &&
-    zoneReadUnavailable(boundZone.error)
+  const unavailable = isReadDenied(boundZone.error)
+  const awaitingAccess = Boolean(observed && !boundZone.data)
+  // An unsubmitted confirmation expires. Keep observing a submitted mutation
+  // even when we must discard its original target and provider detail.
+  if (target && (stale || unavailable || awaitingAccess)) {
+    if (mutation.isIdle) setConfirmation(null)
+    else if (stale === 'scope' || unavailable || awaitingAccess)
+      setConfirmation({ submitted: target.kind })
+  }
+  // One revision covers every grant on the server. Keep the form mounted
+  // without showing the old data until this exact zone is authorized again.
+  const rechecking = Boolean(
+    editor && (changed === 'scope' || awaitingAccess) && !boundZone.isSuccess,
   )
-    setEditor(null)
+  const { canManage, canOperate, canDelete } = zonePermissions(
+    boundZone.data,
+    view.ownsEnvironment,
+  )
+  if (editor && observed === editor.target) {
+    const permitted =
+      editor.value === 'view-settings' ||
+      canManage ||
+      (editor.value !== 'settings' && canOperate)
+    if (
+      unavailable ||
+      (boundZone.isSuccess && !permitted) ||
+      (changed === 'scope' && !editorServer)
+    ) {
+      setEditor(null)
+    } else if (changed === 'scope' && editorServer && boundZone.isSuccess) {
+      setEditor({
+        ...editor,
+        target: { ...editor.target, server: editorServer },
+      })
+    }
+  }
   const capabilities = boundZone.data?.capabilities
   const canConfirm =
     Boolean(current) &&
+    Boolean(target?.zone.zone_context) &&
+    target?.zone.zone_context === boundZone.data?.zone_context &&
     (!mutation.isError || dnsNotDispatched(mutation.error)) &&
     boundZone.isSuccess &&
-    boundZone.data.role !== 'viewer' &&
-    (target?.kind !== 'zone-delete' || capabilities?.delete_zone === true) &&
+    canOperate &&
+    (target?.kind !== 'zone-delete' || canDelete) &&
     (target?.kind !== 'rrset-delete' ||
       (Boolean(target.rrset.resource_version) &&
         capabilities?.write_rrsets === true &&
@@ -148,9 +176,14 @@ export function useDnsWorkbenchOperations(
           capabilities.managed_record_types,
         ))) &&
     (target?.kind !== 'action' ||
-      capabilities?.actions.includes(target.action) === true) &&
+      (capabilities?.actions.includes(target.action) === true &&
+        (!target.server.endpoints?.length ||
+          target.server.endpoints.some(
+            (endpoint) => endpoint.id === target.endpointId,
+          )))) &&
     (target?.kind !== 'dnssec' ||
       Boolean(
+        canManage &&
         capabilities?.dnssec.inspect &&
         capabilities.dnssec.signing === 'supported',
       ))
@@ -168,6 +201,7 @@ export function useDnsWorkbenchOperations(
       environmentId: target.environmentId,
       serverId: target.server.id,
       zoneId: target.zone.id,
+      headers: { 'Izena-Expected-Version': target.zone.zone_context! },
     }
     const request = async () => {
       switch (target.kind) {
@@ -180,6 +214,7 @@ export function useDnsWorkbenchOperations(
           return actionMutation.mutateAsync({
             ...identity,
             action: target.action,
+            ...(target.endpointId ? { endpointId: target.endpointId } : {}),
           })
         case 'rrset-delete':
           return deleteRRsetMutation.mutateAsync({
@@ -302,13 +337,47 @@ export function useDnsWorkbenchOperations(
     confirm: openConfirmation,
     overlays: (
       <>
-        {editor ? (
-          <RRsetEditorSheet
+        {rechecking ? (
+          <ConfirmDialog
+            open
+            variant="default"
+            title="Checking zone access"
+            content="Your draft is hidden until access is confirmed."
+            pending={boundZone.isFetching}
+            pendingLabel="Checking…"
+            confirmLabel="Try again"
+            onConfirm={() => void boundZone.refetch()}
+            onOpenChange={(open) => {
+              if (!open) setEditor(null)
+            }}
+          />
+        ) : null}
+        {editor &&
+        (editor.value === 'settings' || editor.value === 'view-settings') ? (
+          <ZoneConfigurationSheet
+            rechecking={rechecking}
             inventoryChanged={changed === 'inventory'}
             environmentId={editor.target.environmentId}
-            server={
-              view.servers.get(editor.target.server.id) ?? editor.target.server
+            server={editorServer ?? editor.target.server}
+            zoneId={editor.target.zone.id}
+            context={editor.target.zone.zone_context}
+            zoneName={editor.target.zone.name}
+            fields={editor.target.zone.capabilities?.settings ?? []}
+            canManage={
+              editor.value === 'settings' &&
+              canManage &&
+              boundZone.isSuccess &&
+              Boolean(boundZone.data.zone_context) &&
+              boundZone.data.zone_context === editor.target.zone.zone_context
             }
+            onClose={() => setEditor(null)}
+          />
+        ) : editor ? (
+          <RRsetEditorSheet
+            rechecking={rechecking}
+            inventoryChanged={changed === 'inventory'}
+            environmentId={editor.target.environmentId}
+            server={editorServer ?? editor.target.server}
             zone={editor.target.zone}
             liveZone={boundZone.isSuccess ? boundZone.data : undefined}
             {...(typeof editor.value === 'object'
@@ -347,7 +416,47 @@ export function useDnsWorkbenchOperations(
             if (!open) closeConfirmation()
           }}
           title={target ? title : 'DNS request'}
-          content={target ? content : 'Access to the original target changed.'}
+          content={
+            target ? (
+              <>
+                {content}
+                {target.kind === 'action' && target.server.endpoints?.length ? (
+                  <span
+                    className="mt-3 grid gap-2"
+                    role="radiogroup"
+                    aria-label="Target endpoint"
+                  >
+                    Choose one endpoint for this request.
+                    {target.server.endpoints.map((endpoint) => (
+                      <label
+                        key={endpoint.id}
+                        className="flex items-center gap-2 [overflow-wrap:anywhere]"
+                      >
+                        <input
+                          type="radio"
+                          name="endpoint"
+                          value={endpoint.id}
+                          className="accent-primary-deep"
+                          disabled={pending}
+                          checked={target.endpointId === endpoint.id}
+                          onChange={() => {
+                            if (confirmation && 'target' in confirmation)
+                              setConfirmation({
+                                ...confirmation,
+                                target: { ...target, endpointId: endpoint.id },
+                              })
+                          }}
+                        />
+                        {endpoint.name}
+                      </label>
+                    ))}
+                  </span>
+                ) : null}
+              </>
+            ) : (
+              'Access to the original target changed.'
+            )
+          }
           confirmLabel={target ? label : 'Submitted'}
           pendingLabel={
             kind === 'action'

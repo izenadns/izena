@@ -118,15 +118,12 @@ type AuditEventCount struct {
 	Count         int64      `bun:"count"`
 }
 
-// DailyAuditEventCount groups stored administrative events by scope, resource type, UTC day, and status.
+// DailyAuditEventCount is aggregated only after applying the caller's scope.
 type DailyAuditEventCount struct {
-	EnvironmentID *uuid.UUID `bun:"environment_id"`
-	ServerID      *uuid.UUID `bun:"server_id"`
-	ZoneID        *string    `bun:"zone_id"`
-	ResourceType  string     `bun:"resource_type"`
-	Day           string     `bun:"day"`
-	Status        string     `bun:"status"`
-	Count         int64      `bun:"count"`
+	ResourceType string `bun:"resource_type"`
+	Day          string `bun:"day"`
+	Status       string `bun:"status"`
+	Count        int64  `bun:"count"`
 }
 
 // CountAuditEvents groups the audit log. The census publishes these counts;
@@ -148,7 +145,7 @@ func (p *Pool) CountAuditEvents(ctx context.Context) ([]AuditEventCount, error) 
 	return rows, nil
 }
 
-func (p *Pool) dailyAuditEvents(ctx context.Context, since time.Time, environmentID uuid.UUID) ([]DailyAuditEventCount, error) {
+func (p *Pool) dailyAuditEvents(ctx context.Context, environmentID uuid.UUID, scope EnvironmentTargets, since, until time.Time) ([]DailyAuditEventCount, error) {
 	rows := make([]DailyAuditEventCount, 0)
 	dbConn, err := p.queries(ctx)
 	if err != nil {
@@ -158,15 +155,13 @@ func (p *Pool) dailyAuditEvents(ctx context.Context, since time.Time, environmen
 	if p.engine == engineSQLite {
 		dayExpr = "strftime('%Y-%m-%d', created_at / 1000000, 'unixepoch')"
 	}
-	query := dbConn.NewSelect().Model((*AuditEventRecord)(nil)).
-		Column("environment_id", "server_id", "zone_id", "resource_type", "status").
-		ColumnExpr(dayExpr+" AS day").
+	query := p.auditQuery(dbConn, AuditEventFilter{EnvironmentID: &environmentID, Scope: scope, CreatedAfter: &since, CreatedBefore: &until}).
+		Column("resource_type", "status").
+		ColumnExpr(dayExpr + " AS day").
 		ColumnExpr("COUNT(*) AS count").
-		Where("environment_id = ?", environmentID).
 		Where("environment_id IN (SELECT id FROM environments)").
 		Where("action <> 'server.test'").
-		Where("created_at >= ?", p.dbTime(since)).
-		GroupExpr("environment_id, server_id, zone_id, resource_type, " + dayExpr + ", status")
+		GroupExpr("resource_type, " + dayExpr + ", status")
 	if err := query.Scan(ctx, &rows); err != nil {
 		return nil, queryError("count daily audit events", err)
 	}

@@ -3,17 +3,23 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/izenadns/izena/internal/api"
+
+	"github.com/google/uuid"
 	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/access"
 	"github.com/izenadns/izena/internal/audit"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/census"
 	"github.com/izenadns/izena/internal/config"
+	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/dns"
 	"github.com/izenadns/izena/internal/environment"
 	"github.com/izenadns/izena/internal/httpserver"
@@ -22,23 +28,26 @@ import (
 )
 
 // Interrupt a request immediately after a real authorization check.
-type fixtureAccess struct {
+type fixtureDNSAccess struct {
 	browserMutationLocker
-	before func(context.Context) error
+	after func(context.Context) error
 }
 
-func (a *fixtureAccess) WithDNSAccess(ctx context.Context, actor authz.Principal, check func(context.Context) error) error {
-	if a.before != nil {
-		if err := a.before(ctx); err != nil {
-			return err
-		}
+func (a *fixtureDNSAccess) WithDNSAccess(ctx context.Context, actor authz.Principal, check func(context.Context) error) error {
+	if err := a.browserMutationLocker.WithDNSAccess(ctx, actor, check); err != nil {
+		return err
 	}
-	return a.browserMutationLocker.WithDNSAccess(ctx, actor, check)
+	if a.after != nil {
+		return a.after(ctx)
+	}
+	return nil
 }
 
 type environmentHTTPFixture struct {
-	dnsAccess *fixtureAccess
-	reports   *census.Reports
+	dnsAccess   *fixtureDNSAccess
+	zoneOptions dns.Options
+	workKey     secrets.MasterKey
+	reports     *census.Reports
 	*identityHTTPFixture
 	serverService      *server.Service
 	environmentService *environment.EnvironmentService
@@ -60,9 +69,15 @@ func newEnvironmentHTTPFixture(t *testing.T, providers ...connector.Provider) *e
 	if err != nil {
 		t.Fatal(err)
 	}
-	reports := census.NewReports(pool, masterKey, true)
-	dnsAccess := &fixtureAccess{browserMutationLocker: mutationLocker}
-	serverService, err := server.NewService(pool, requestAuthorizer, authorization, dnsAccess, masterKey, masterKey, registry, reports)
+	// All fixture replicas need the same work key without bootstrapping
+	// the shared database used by the installation tests.
+	workKey, err := secrets.NewMasterKey(bytes.Repeat([]byte{1}, secrets.MasterKeySize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reports := census.NewReports(pool, workKey)
+	dnsAccess := &fixtureDNSAccess{browserMutationLocker: mutationLocker}
+	serverService, err := server.NewService(pool, requestAuthorizer, authorization, dnsAccess, masterKey, workKey, registry, reports)
 	if err != nil {
 		t.Fatalf("server.NewService() error = %v", err)
 	}
@@ -70,15 +85,12 @@ func newEnvironmentHTTPFixture(t *testing.T, providers ...connector.Provider) *e
 	if err != nil {
 		t.Fatalf("environment.NewEnvironmentService() error = %v", err)
 	}
-	zoneService, err := dns.NewService(serverService, dns.Options{EditKey: masterKey,
+	zoneOptions := dns.Options{EditKey: masterKey, WorkKey: workKey,
 		Dispatches:       pool,
 		Audit:            identityFixture.dependencies.Audits.Writer(),
 		ZoneGrantCleaner: authorization,
-	})
-	if err != nil {
-		t.Fatal(err)
 	}
-	censusService, err := census.NewService(reports, pool, censusAccess{requestAuthorizer, sessions}, authorization)
+	censusService, err := census.NewService(reports, pool, censusAccess{requestAuthorizer, sessions}, authorization.ListEnvironmentPaths, mutationLocker)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,15 +100,14 @@ func newEnvironmentHTTPFixture(t *testing.T, providers ...connector.Provider) *e
 	}
 	fixture := &environmentHTTPFixture{
 		identityHTTPFixture: identityFixture,
-		dnsAccess:           dnsAccess, reports: reports,
+		dnsAccess:           dnsAccess, zoneOptions: zoneOptions, workKey: workKey, reports: reports,
 		serverService: serverService, environmentService: environmentService,
 	}
 	fixture.dependencies.Environments = environmentService
 	fixture.dependencies.Servers = serverService
 	fixture.dependencies.Census = censusService
 	fixture.dependencies.Access = accessService
-	fixture.dependencies.Zones = zoneService
-	fixture.serve()
+	fixture.serve(t)
 	fixture.assertAuditEvent = func(response *httptest.ResponseRecorder, action audit.Action) {
 		t.Helper()
 		requestID := response.Header().Get(httpserver.RequestIDHeader)
@@ -122,6 +133,52 @@ func newEnvironmentHTTPFixture(t *testing.T, providers ...connector.Provider) *e
 	return fixture
 }
 
-func (f *environmentHTTPFixture) serve() {
+func (f *environmentHTTPFixture) serve(t *testing.T) {
+	t.Helper()
+	var err error
+	f.dependencies.Zones, err = dns.NewService(f.serverService, f.zoneOptions)
+	if err != nil {
+		t.Fatal(err)
+	}
 	f.httpServer = newHTTPServer(&config.Config{PublicURL: identityHTTPOrigin, HTTP: config.HTTPConfig{WriteTimeout: time.Minute}}, f.ctx, f.dependencies)
+}
+
+// Only token authentication is stubbed. Authorization reloads the grant from the database.
+func (f *environmentHTTPFixture) scopedAdmin(t *testing.T, grant db.CredentialGrant) authz.Principal {
+	t.Helper()
+	actor := f.adminPrincipal
+	actor.CredentialID = uuid.New()
+	if err := f.pool.CreateAPIToken(f.ctx, db.APITokenRecord{
+		Status: db.APITokenActive, ID: actor.CredentialID, UserID: actor.ID, Name: "scoped", CreatedAt: time.Now(),
+		Grants: []db.CredentialGrant{grant},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.pool.DeleteAPIToken(f.ctx, actor.CredentialID) })
+	f.dependencies.Bearer = &testBearer{principal: actor}
+	f.serve(t)
+	return actor
+}
+
+func (f *environmentHTTPFixture) assertGrantPrincipal(t *testing.T, res *httptest.ResponseRecorder, action audit.Action) {
+	t.Helper()
+	f.assertAuditEvent(res, action)
+	var name string
+	err := f.auditDB.QueryRowContext(f.ctx, "SELECT details->>'user_name' FROM audit_events WHERE request_id = $1 AND action = $2", res.Header().Get(httpserver.RequestIDHeader), action).Scan(&name)
+	if err != nil || name != f.member.DisplayName {
+		t.Fatalf("missing principal name in %s audit: %v", action, err)
+	}
+}
+
+func (f *environmentHTTPFixture) assertMemberEnvironment(t *testing.T, id uuid.UUID) {
+	t.Helper()
+	get := func(path string) []byte {
+		return apiResponse(t, f.doAs(authz.User(f.member.ID), http.MethodGet, path, ""), http.StatusOK)
+	}
+	const environments = "/api/v1/environments"
+	get(environments + "/" + id.String())
+	envs := decodeResponse[api.EnvironmentPage](t, get(environments+"?limit=1"))
+	if envs.Total != 1 || len(envs.Items) != 1 || envs.Items[0].Id != id {
+		t.Fatal("grant did not restrict discovery to the parent environment")
+	}
 }

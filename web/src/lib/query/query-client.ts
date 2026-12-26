@@ -24,6 +24,23 @@ export function createAppQueryClient() {
       if (directory && isApiError(error) && error.status !== 404) {
         void client.invalidateQueries({ queryKey: queryKeys.auth.all })
       }
+
+      // Both overview reads depend on the same environment access. A peer
+      // request started before the denial cannot restore that view.
+      const environment = query.meta.overviewEnvironment
+      if (!environment) return
+      for (const peer of queryCache.getAll()) {
+        if (peer === query || peer.meta?.overviewEnvironment !== environment)
+          continue
+        void peer.cancel({ silent: true })
+        peer.setState({
+          data: undefined,
+          dataUpdatedAt: 0,
+          fetchStatus: 'idle',
+          status: 'error',
+          error,
+        })
+      }
     },
   })
   const client = new QueryClient({

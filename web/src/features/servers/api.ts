@@ -7,3 +7,5 @@ export type ServerProvider = api.ServerProvider
 export type ServerConnectionConfiguration = api.ServerConnectionConfiguration
 
 export type ServerPatch = api.ServerPatch
+
+export type ServerMember = api.ServerMember

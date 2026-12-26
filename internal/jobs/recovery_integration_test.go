@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/census"
 	"github.com/izenadns/izena/internal/db"
+	"github.com/izenadns/izena/internal/dbtest"
 	"github.com/izenadns/izena/internal/server"
 )
 
@@ -20,7 +21,7 @@ type interruptedInventory struct {
 	*testProvider
 }
 
-func (interruptedInventory) ReadServerInventory(context.Context, db.ServerRecord) (server.ServerInventory, error) {
+func (interruptedInventory) ReadServerInventory(context.Context, db.ServerRecord, server.InventoryProgress) (server.ServerInventory, error) {
 	// Leave a claimed River job, an unexpired work lease and no report.
 	// An orderly shutdown would exercise a different recovery path.
 	os.Exit(23)
@@ -33,7 +34,7 @@ func TestScheduledWorkAfterWorkerExit(t *testing.T) {
 	defer cancel()
 	if value := os.Getenv(child); value != "" {
 		id := uuid.MustParse(value)
-		pool := startPool(t)
+		pool := dbtest.Open(t, db.TestDatabaseURL(t), 2)
 		now, err := pool.DatabaseTime(ctx)
 		if err != nil {
 			t.Fatal(err)
@@ -47,7 +48,7 @@ func TestScheduledWorkAfterWorkerExit(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		queue := New(pool, interruptedInventory{&testProvider{t: t}}, census.NewReports(pool, jobKey(t), false), Config{Providers: []string{record.ProviderID}, HealthTimeout: time.Second})
+		queue := New(pool, interruptedInventory{&testProvider{t: t}}, census.NewReports(pool, jobKey(t)), Config{Providers: []string{record.ProviderID}, HealthTimeout: time.Second})
 		if err := queue.Start(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -60,7 +61,7 @@ func TestScheduledWorkAfterWorkerExit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	command := exec.CommandContext(ctx, executable, "-test.run=^TestScheduledWorkAfterWorkerExit$")
+	command := exec.CommandContext(ctx, executable, "-test.run=^TestScheduledWorkAfterWorkerExit$") //nolint:gosec // Re-exec only this test binary with a literal test name.
 	command.Env = append(os.Environ(), child+"="+id.String())
 	var exit *exec.ExitError
 	if err := command.Run(); !errors.As(err, &exit) || exit.ExitCode() != 23 {
@@ -69,7 +70,7 @@ func TestScheduledWorkAfterWorkerExit(t *testing.T) {
 
 	// Reopen only after exit. Even this failure test runs one process per
 	// SQLite directory. On PostgreSQL the new client must also win election.
-	pool := startPool(t)
+	pool := dbtest.Open(t, db.TestDatabaseURL(t), 2)
 	record, err := pool.ServerByID(ctx, id)
 	if err != nil {
 		t.Fatal(err)
@@ -81,7 +82,7 @@ func TestScheduledWorkAfterWorkerExit(t *testing.T) {
 		t.Fatalf("unexpected publication after worker exit: %v", err)
 	}
 	service := &testProvider{t: t}
-	queue := New(pool, service, census.NewReports(pool, jobKey(t), false), Config{Providers: []string{record.ProviderID}, HealthTimeout: time.Second})
+	queue := New(pool, service, census.NewReports(pool, jobKey(t)), Config{Providers: []string{record.ProviderID}, HealthTimeout: time.Second})
 	if err := queue.Start(ctx); err != nil {
 		t.Fatal(err)
 	}

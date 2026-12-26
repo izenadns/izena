@@ -25,12 +25,15 @@ func (l Limit) Valid() bool {
 
 type Limits map[string]Limit
 
-func (l Limits) For(origin string) Limit {
+func (l Limits) For(origin string, suggested *Limit) Limit {
 	if v, ok := l[origin]; ok {
 		return v
 	}
 	if v, ok := l["*"]; ok {
 		return v
+	}
+	if suggested != nil {
+		return *suggested
 	}
 	return Limit{Rate: 100, Burst: 20}
 }

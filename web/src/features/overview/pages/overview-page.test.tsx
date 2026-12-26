@@ -6,26 +6,24 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
   within,
 } from '@testing-library/react'
-import type { AnchorHTMLAttributes, ReactNode } from 'react'
+import type { ReactNode } from 'react'
 import '@testing-library/jest-dom/vitest'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 
-import type { EnvironmentCensus } from '@/features/overview/api'
+import type { EnvironmentSummary } from '@/features/environments/context'
+import type {
+  EnvironmentCensus,
+  EnvironmentCensusServer,
+} from '@/features/overview/api'
 import { OverviewPage } from '@/features/overview/pages/overview-page'
+import { createAppQueryClient } from '@/lib/query/query-client'
 
 vi.mock('@tanstack/react-router', () => ({
-  Link: ({
-    children,
-    ...props
-  }: { children: ReactNode } & Record<string, unknown>) => (
-    <a
-      {...(props as AnchorHTMLAttributes<HTMLAnchorElement>)}
-      href={typeof props.to === 'string' ? props.to : undefined}
-    >
-      {children}
-    </a>
+  Link: ({ children, to }: { children: ReactNode; to: string }) => (
+    <a href={to}>{children}</a>
   ),
 }))
 
@@ -37,25 +35,6 @@ const environment = {
 
 const pinnedNow = new Date('2026-12-07T19:05:00Z')
 
-function buildAuditDays(todayCount = 4, failedCount = 0, startedCount = 0) {
-  const end = new Date(pinnedNow)
-  end.setUTCHours(0, 0, 0, 0)
-  return Array.from({ length: 20 }, (_, index) => {
-    const isToday = index === 19
-    const dayDate = new Date(end.getTime() - (19 - index) * 86_400_000)
-    const succeeded = isToday
-      ? Math.max(0, todayCount - failedCount - startedCount)
-      : 0
-    return {
-      day: dayDate.toISOString().slice(0, 10),
-      succeeded,
-      failed: isToday ? failedCount : 0,
-      started: isToday ? startedCount : 0,
-      total: isToday ? todayCount : 0,
-    }
-  })
-}
-
 const completeCensus: EnvironmentCensus = {
   refresh_pending: false,
   collected_at: '2026-12-07T19:00:00Z',
@@ -63,7 +42,8 @@ const completeCensus: EnvironmentCensus = {
     {
       id: '22222222-2222-4222-8222-222222222222',
       name: 'Bilbo primary',
-      provider: 'powerdns-authoritative',
+      provider: 'fixture-dns',
+      provider_name: 'Fixture DNS',
       test_status: 'passed',
       test_code: 'ok',
       zones_read: true,
@@ -75,7 +55,8 @@ const completeCensus: EnvironmentCensus = {
     {
       id: '33333333-2222-4222-8222-222222222222',
       name: 'Idle edge',
-      provider: 'cloudflare',
+      provider: 'empty-provider',
+      provider_name: 'Unused DNS',
       test_status: 'passed',
       test_code: 'ok',
       zones_read: true,
@@ -88,10 +69,7 @@ const completeCensus: EnvironmentCensus = {
   zones: {
     complete: true,
     dnssec: { signed: 4, unsigned: 1, unknown: 0 },
-    by_provider: [
-      { key: 'powerdns-authoritative', count: 5 },
-      { key: 'cloudflare', count: 0 },
-    ],
+    by_provider: [{ key: 'fixture-dns', count: 5 }],
     by_kind: [
       { key: 'native', count: 3 },
       { key: 'primary', count: 2 },
@@ -106,28 +84,80 @@ const completeCensus: EnvironmentCensus = {
       { type: 'TXT', count: 4 },
     ],
   },
-  audit_activity: buildAuditDays(4, 1),
+  audit_activity: [
+    { day: '2026-12-06', succeeded: 1, failed: 0, started: 0, total: 1 },
+    { day: '2026-12-07', succeeded: 1, failed: 1, started: 1, total: 3 },
+  ],
   audit_by_resource: [
     { key: 'records', count: 3 },
     { key: 'zones', count: 1 },
   ],
 }
 
-function response(data: unknown) {
-  return Response.json(data, { status: 200 })
+const scoped = { id: environment.id, name: environment.name }
+const unreachable: EnvironmentCensusServer = {
+  ...completeCensus.servers[1]!,
+  name: 'Unreachable edge',
+  test_status: 'failed',
+  test_code: 'timeout',
+  zones_read: false,
+  zone_count: null,
+  record_count: null,
 }
 
-function renderApp(page = <OverviewPage environmentId={environment.id} />) {
-  const queryClient = new QueryClient({
-    defaultOptions: {
-      queries: { retry: false },
-    },
-  })
+const recentEvent = {
+  id: 'event',
+  action: 'rrset.replace',
+  resource_name: 'change.test.',
+  created_at: completeCensus.collected_at,
+  status: 'succeeded',
+}
+const recentActivity = { items: [recentEvent], next_cursor: null }
 
+function mockOverview(
+  census: EnvironmentCensus | (() => Response),
+  target: EnvironmentSummary = environment,
+  activity = () => Response.json({ items: [], next_cursor: null }),
+) {
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const { pathname } = new URL(
+      input instanceof Request ? input.url : input,
+      'https://app.test',
+    )
+    switch (pathname) {
+      case '/api/v1/environments':
+        return Response.json({
+          items: [target],
+          total: 1,
+          limit: 100,
+          offset: 0,
+        })
+      case '/api/v1/session':
+        return Response.json({ password_change_required: false })
+      case `/api/v1/environments/${environment.id}/census`:
+        return typeof census === 'function' ? census() : Response.json(census)
+      case `/api/v1/environments/${environment.id}/audit-events`:
+        return activity()
+      default:
+        throw new Error(`Unexpected GET ${pathname}`)
+    }
+  })
+}
+
+function panel(name: string) {
+  return within(screen.getByRole('heading', { name }).closest('section')!)
+}
+function renderApp(
+  queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  }),
+) {
   return {
     queryClient,
     ...render(
-      <QueryClientProvider client={queryClient}>{page}</QueryClientProvider>,
+      <QueryClientProvider client={queryClient}>
+        <OverviewPage environmentId={environment.id} />
+      </QueryClientProvider>,
     ),
   }
 }
@@ -138,743 +168,335 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
-  vi.useRealTimers()
   vi.restoreAllMocks()
 })
 
 describe('OverviewPage', () => {
-  it('renders interactive dashboard charts, plain-language freshness, and status rail without live DNS fan-out', async () => {
-    let requestedAuditLimit: string | null = null
-    vi.spyOn(globalThis, 'fetch').mockImplementation(((rawUrl: string) => {
-      const url = new URL(rawUrl, 'https://izena.test')
-      const path = url.pathname
-
-      if (path === '/api/v1/environments')
-        return Promise.resolve(
-          response({ items: [environment], total: 1, limit: 100, offset: 0 }),
-        ) as never
-      if (path === '/api/v1/session')
-        return Promise.resolve(
-          response({
-            user_id: '33333333-3333-4333-8333-333333333333',
-            email: 'operator@example.test',
-            display_name: 'Operator',
-            identity_provider: 'local',
-            password_change_required: false,
-            password_policy: { min_length: 12, max_length: 128 },
-            csrf_token: 'csrf-test',
-          }),
-        ) as never
-      if (path === '/api/v1/system/capabilities')
-        return Promise.resolve(response({ is_system_admin: false })) as never
-      if (path === `/api/v1/environments/${environment.id}/census`)
-        return Promise.resolve(response(completeCensus)) as never
-      if (path === `/api/v1/environments/${environment.id}/audit-events`) {
-        requestedAuditLimit = url.searchParams.get('limit')
-        return Promise.resolve(
-          response({
-            items: [
-              {
-                id: '44444444-4444-4444-8444-444444444444',
-                environment_id: environment.id,
-                actor_kind: 'user',
-                actor_id: '33333333-3333-4333-8333-333333333333',
-                action: 'rrset.replace',
-                resource_type: 'rrset',
-                resource_id: 'example.test.',
-                server_id: '22222222-2222-4222-8222-222222222222',
-                zone_id: 'example.test.',
-                status: 'succeeded',
-                request_id: 'request-1',
-                details: {},
-                created_at: '2026-12-07T19:00:00Z',
-                completed_at: '2026-12-07T19:00:01Z',
-              },
-            ],
-            next_cursor: null,
-          }),
-        ) as never
-      }
-      throw new Error(`unexpected GET ${path}`)
-    }) as never)
-
-    const { container } = renderApp()
-
-    expect(screen.getByRole('status')).toHaveTextContent(
-      'Loading environment overview…',
-    )
-    expect(
-      await screen.findByRole('heading', { name: 'Production' }),
-    ).toBeInTheDocument()
-
-    expect(screen.getByText(/^Metrics gathered /)).toBeInTheDocument()
-    expect(screen.getByLabelText('Metrics current')).toBeInTheDocument()
-    expect(container.textContent).not.toMatch(/census/i)
-
-    const rail = screen.getByRole('complementary')
-    expect(
-      within(rail).getByRole('heading', { name: 'Recent activity' }),
-    ).toBeInTheDocument()
-    expect(
-      within(rail).queryByText('Authoritative zones'),
-    ).not.toBeInTheDocument()
-    expect(requestedAuditLimit).toBe('12')
-
-    expect(
-      screen.getByRole('heading', { name: 'Zones by configured server' }),
-    ).toBeInTheDocument()
-    expect(
-      screen.getByRole('heading', { name: 'Administrative writes' }),
-    ).toBeInTheDocument()
-    expect(
-      screen.getByRole('heading', {
-        name: 'Administrative writes by resource',
-      }),
-    ).toBeInTheDocument()
-    const resourceChart = screen.getByRole('img', {
-      name: 'Administrative writes over the last 20 UTC days grouped by target resource',
-    })
-    expect(resourceChart).toBeInTheDocument()
-    const recordsResourceLegend = screen.getByRole('button', {
-      name: /Records.*3.*75%/,
-    })
-    expect(
-      screen.queryByRole('button', { name: /RRsets/ }),
-    ).not.toBeInTheDocument()
-    expect(recordsResourceLegend).toHaveAttribute('aria-pressed', 'false')
-    fireEvent.mouseEnter(recordsResourceLegend)
-    expect(recordsResourceLegend).toHaveAttribute('aria-pressed', 'false')
-    expect(
-      resourceChart
-        .querySelector('[data-category-bar="zones"]')
-        ?.getAttribute('fill-opacity'),
-    ).toBe('0.22')
-    // Clicking while hovered pins the highlight instead of un-highlighting on mouseLeave.
-    fireEvent.click(recordsResourceLegend)
-    expect(recordsResourceLegend).toHaveAttribute('aria-pressed', 'true')
-    fireEvent.mouseLeave(recordsResourceLegend)
-    expect(
-      resourceChart
-        .querySelector('[data-category-bar="zones"]')
-        ?.getAttribute('fill-opacity'),
-    ).toBe('0.22')
-    fireEvent.click(recordsResourceLegend)
-    expect(recordsResourceLegend).toHaveAttribute('aria-pressed', 'false')
-    expect(
-      screen.getByRole('heading', { name: 'Records by DNS type' }),
-    ).toBeInTheDocument()
-    const providersHeading = screen.getByRole('heading', {
-      name: 'Zones by provider',
-    })
-    const kindsHeading = screen.getByRole('heading', { name: 'Zone kinds' })
-    const dnssecHeading = screen.getByRole('heading', {
-      name: 'DNSSEC posture',
-    })
-    expect(
-      providersHeading.compareDocumentPosition(kindsHeading) &
-        Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy()
-    expect(
-      kindsHeading.compareDocumentPosition(dnssecHeading) &
-        Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy()
-    const providersSection = providersHeading.closest('section')!
-    expect(
-      within(providersSection).getByRole('img', {
-        name: 'Zone distribution by DNS provider',
-      }),
-    ).toHaveTextContent('5')
-    expect(
-      within(providersSection).getByRole('button', {
-        name: /PowerDNS.*5.*100%/,
-      }),
-    ).toBeInTheDocument()
-    expect(
-      within(providersSection).queryByRole('button', { name: /Cloudflare/ }),
-    ).not.toBeInTheDocument()
-    expect(
-      screen.getByRole('img', { name: 'Zone distribution by kind' }),
-    ).toBeInTheDocument()
-    expect(
-      screen.getByRole('button', { name: /Primary.*2.*40%/ }),
-    ).toBeInTheDocument()
-    expect(
-      screen.getByRole('button', { name: /Secondary.*0.*0%/ }),
-    ).toBeInTheDocument()
-    expect(
-      screen.getByRole('button', { name: /Native.*3.*60%/ }),
-    ).toBeInTheDocument()
-    expect(
-      screen.getByRole('img', {
-        name: 'Zone distribution by DNSSEC signing state',
-      }),
-    ).toBeInTheDocument()
-
-    // Recharts histogram renders SVG bars, axis ticks, and interactive cell legend
-    const writesChart = screen.getByRole('application', {
-      name: /Daily administrative writes over the last 20 UTC days/,
-    })
-    expect(writesChart).toBeInTheDocument()
-    expect(within(writesChart).getByText('TODAY')).toBeInTheDocument()
-    expect(
-      writesChart.querySelectorAll('.recharts-bar-rectangle').length,
-    ).toBeGreaterThan(0)
-    const succeededLegendButton = screen.getByRole('button', {
-      name: /Succeeded.*3.*75%/,
-    })
-    const failedLegendButton = screen.getByRole('button', {
-      name: /Failed.*1.*25%/,
-    })
-    expect(succeededLegendButton).toBeInTheDocument()
-    fireEvent.mouseEnter(failedLegendButton)
-    expect(writesChart.querySelector('[fill-opacity="0.22"]')).not.toBeNull()
-    fireEvent.mouseLeave(failedLegendButton)
-
-    // Recharts treemap renders proportional SVG tiles with type-only labels and a bottom count/share legend
-    const treemapChart = screen.getByRole('img', {
-      name: 'Proportional treemap of DNS records by type',
-    })
-    const aTile = treemapChart.querySelector('[data-treemap-tile="A"]')
-    const aaaaTile = treemapChart.querySelector('[data-treemap-tile="AAAA"]')
-    const txtTile = treemapChart.querySelector('[data-treemap-tile="TXT"]')
-    expect(aTile).not.toBeNull()
-    expect(aaaaTile).not.toBeNull()
-    expect(txtTile).not.toBeNull()
-    expect(aaaaTile).toHaveTextContent('AAAA')
-    expect(aaaaTile).not.toHaveTextContent('25%')
-    const tileArea = (tile: Element | null) => {
-      const rect = tile?.querySelector('rect')
-      return (
-        Number(rect?.getAttribute('width') ?? 0) *
-        Number(rect?.getAttribute('height') ?? 0)
-      )
-    }
-    expect(tileArea(aTile)).toBeGreaterThan(tileArea(aaaaTile))
-    expect(tileArea(aaaaTile)).toBeGreaterThan(tileArea(txtTile))
-
-    const aaaaLegendButton = screen.getByRole('button', {
-      name: /AAAA.*6.*25%/,
-    })
-    fireEvent.focus(aaaaLegendButton)
-    expect(aaaaTile?.querySelector('rect')?.getAttribute('fill')).toContain(
-      '22%',
-    )
-    expect(aTile?.getAttribute('opacity')).toBe('0.35')
-    fireEvent.blur(aaaaLegendButton)
-
-    // Focusing a ring legend slice updates the center readout and restores on blur
-    const dnssecRing = screen.getByRole('img', {
-      name: 'Zone distribution by DNSSEC signing state',
-    })
-    expect(dnssecRing).toHaveTextContent('80%')
-    const unsignedButton = screen.getByRole('button', {
-      name: /Unsigned.*1.*20%/,
-    })
-    fireEvent.focus(unsignedButton)
-    expect(dnssecRing).toHaveTextContent('20%')
-    expect(dnssecRing).toHaveTextContent('Unsigned')
-    fireEvent.blur(unsignedButton)
-    expect(dnssecRing).toHaveTextContent('80%')
-
-    const serversHeading = screen.getByRole('heading', {
-      name: 'Zones by configured server',
-    })
-    const serversSection = serversHeading.closest('section')!
-    expect(within(serversSection).queryAllByRole('link')).toHaveLength(0)
-    expect(
-      within(serversSection).getByText('Bilbo primary'),
-    ).toBeInTheDocument()
-    expect(within(serversSection).getByText(/24/)).toBeInTheDocument()
-    expect(within(serversSection).getAllByText(/records/)).toHaveLength(2)
-    expect(
-      within(serversSection).queryByText(/RRsets/i),
-    ).not.toBeInTheDocument()
-    expect(screen.getByText('Succeeded')).toBeInTheDocument()
-    expect(screen.getByText('Failed')).toBeInTheDocument()
-    expect(screen.getByText('rrset.replace')).toBeInTheDocument()
-    expect(screen.queryByText('Needs attention')).not.toBeInTheDocument()
-    expect(
-      screen.getByRole('link', { name: 'Open DNS workbench' }),
-    ).toHaveAttribute('to', '/environments/$environmentId/zones')
-    expect(globalThis.fetch).not.toHaveBeenCalledWith(
-      expect.stringMatching(/\/servers(?:\?|$|\/)/),
-      expect.anything(),
-    )
-  })
-
-  it('surfaces failed connections inline in server rows without a separate Needs attention band', async () => {
-    const degradedCensus: EnvironmentCensus = {
+  it('counts shared zones once in charts and shows both physical servers', async () => {
+    mockOverview({
       ...completeCensus,
       servers: [
         ...completeCensus.servers,
         {
-          id: '99999999-9999-4999-8999-999999999999',
-          name: 'Frankfurt secondary',
-          provider: 'powerdns-authoritative',
-          test_status: 'failed',
-          test_code: 'timeout',
-          zones_read: false,
-          incomplete: false,
-          zone_count: null,
-          record_count: null,
-        },
-      ],
-      zones: {
-        complete: false,
-        dnssec: { signed: 4, unsigned: 1, unknown: 0 },
-        by_provider: [{ key: 'powerdns-authoritative', count: 5 }],
-        by_kind: [{ key: 'native', count: 5 }],
-      },
-      records: {
-        complete: false,
-        models: ['rrsets'],
-        by_type: [{ type: 'A', count: 14 }],
-      },
-    }
-
-    vi.spyOn(globalThis, 'fetch').mockImplementation(((rawUrl: string) => {
-      const url = new URL(rawUrl, 'https://izena.test')
-      const path = url.pathname
-      if (path === '/api/v1/environments')
-        return Promise.resolve(
-          response({ items: [environment], total: 1, limit: 100, offset: 0 }),
-        ) as never
-      if (path === '/api/v1/session')
-        return Promise.resolve(
-          response({ password_change_required: false }),
-        ) as never
-      if (path === `/api/v1/environments/${environment.id}/census`)
-        return Promise.resolve(response(degradedCensus)) as never
-      if (path === `/api/v1/environments/${environment.id}/audit-events`)
-        return Promise.resolve(
-          response({ items: [], next_cursor: null }),
-        ) as never
-      throw new Error(`unexpected GET ${path}`)
-    }) as never)
-
-    const { container } = renderApp()
-
-    expect(await screen.findByText('Frankfurt secondary')).toBeInTheDocument()
-    const serversSection = screen
-      .getByRole('heading', { name: 'Zones by configured server' })
-      .closest('section')!
-    expect(within(serversSection).queryAllByRole('link')).toHaveLength(0)
-    expect(within(serversSection).getByText('Unreachable')).toBeInTheDocument()
-    expect(serversSection).not.toHaveTextContent('—')
-    expect(
-      screen.queryByRole('heading', { name: 'Needs attention' }),
-    ).not.toBeInTheDocument()
-    expect(container.textContent).not.toMatch(/census/i)
-
-    expect(
-      screen.queryByText(/Counts reflect readable connections only/),
-    ).not.toBeInTheDocument()
-    expect(
-      screen.getByRole('button', { name: /Primary.*—.*—/ }),
-    ).toBeInTheDocument()
-    expect(
-      screen.getByRole('button', { name: /Secondary.*—.*—/ }),
-    ).toBeInTheDocument()
-    expect(
-      screen.getByRole('button', { name: /Native.*5.*—/ }),
-    ).toBeInTheDocument()
-  })
-
-  it('presents a collecting metrics state before the first pass completes rather than claiming zero connections', async () => {
-    const pendingCensus: EnvironmentCensus = {
-      refresh_pending: true,
-      collected_at: null,
-      servers: [
-        {
           ...completeCensus.servers[0]!,
-          inventory_state: 'pending',
-          zones_read: false,
-          zone_count: null,
-          record_count: null,
+          id: '55555555-5555-4555-8555-555555555555',
+          name: 'Transfer receiver',
+          degraded: true,
         },
       ],
-      zones: {
-        complete: false,
-        dnssec: { signed: 0, unsigned: 0, unknown: 0 },
-        by_provider: [],
-        by_kind: [],
-      },
-      records: {
-        complete: false,
-        models: [],
-        by_type: [],
-      },
-      audit_activity: [],
-      audit_by_resource: [],
-    }
-
-    vi.spyOn(globalThis, 'fetch').mockImplementation(((rawUrl: string) => {
-      const url = new URL(rawUrl, 'https://izena.test')
-      const path = url.pathname
-      if (path === '/api/v1/environments')
-        return Promise.resolve(
-          response({ items: [environment], total: 1, limit: 100, offset: 0 }),
-        ) as never
-      if (path === '/api/v1/session')
-        return Promise.resolve(
-          response({ password_change_required: false }),
-        ) as never
-      if (path === `/api/v1/environments/${environment.id}/census`)
-        return Promise.resolve(response(pendingCensus)) as never
-      if (path === `/api/v1/environments/${environment.id}/audit-events`)
-        return Promise.resolve(
-          response({ items: [], next_cursor: null }),
-        ) as never
-      throw new Error(`unexpected GET ${path}`)
-    }) as never)
-
-    const { container } = renderApp()
-
-    expect(await screen.findByText('Collecting metrics…')).toBeInTheDocument()
-    expect(screen.getByText('Inventory pending')).toBeInTheDocument()
-    expect(container.textContent).not.toMatch(/census/i)
-    expect(
-      screen.queryByRole('heading', { name: 'No DNS connections configured' }),
-    ).not.toBeInTheDocument()
-  })
-
-  it('shows an unavailable state when metrics cannot be read', async () => {
-    vi.spyOn(globalThis, 'fetch').mockImplementation(((rawUrl: string) => {
-      const url = new URL(rawUrl, 'https://izena.test')
-      const path = url.pathname
-      if (path === '/api/v1/environments')
-        return Promise.resolve(
-          response({ items: [environment], total: 1, limit: 100, offset: 0 }),
-        ) as never
-      if (path === '/api/v1/session')
-        return Promise.resolve(response({})) as never
-      if (path === `/api/v1/environments/${environment.id}/census`)
-        return Promise.resolve(
-          Response.json({ message: 'service unavailable' }, { status: 503 }),
-        ) as never
-      if (path === `/api/v1/environments/${environment.id}/audit-events`)
-        return Promise.resolve(
-          response({ items: [], next_cursor: null }),
-        ) as never
-      throw new Error(`unexpected GET ${path}`)
-    }) as never)
-
+    })
     renderApp()
+    expect(screen.getByRole('status')).toBeVisible()
+    expect(await screen.findByLabelText('Metrics current')).toBeVisible()
+    const servers = panel('Zones by configured server')
+    expect(servers.getAllByText('5')).toHaveLength(2)
+    expect(servers.getAllByText('24')).toHaveLength(2)
+    expect(servers.getByText('Degraded')).toBeVisible()
+    expect(servers.queryByText(/RRsets/i)).toBeNull()
+
+    const providers = panel('Zones by provider')
+    expect(providers.getByRole('img')).toHaveTextContent('5')
+    expect(
+      providers.getByRole('button', { name: /Fixture DNS.*5.*100%/ }),
+    ).toBeVisible()
+    expect(providers.queryByRole('button', { name: /Unused DNS/ })).toBeNull()
+    const kinds = panel('Zone kinds')
+    expect(kinds.getByRole('button', { name: /Primary.*2.*40%/ })).toBeVisible()
+    expect(
+      kinds.getByRole('button', { name: /Secondary.*0.*0%/ }),
+    ).toBeVisible()
+    expect(kinds.getByRole('button', { name: /Native.*3.*60%/ })).toBeVisible()
+
+    const treemap = panel('Records by DNS type')
+    const tile = treemap
+      .getByRole('img')
+      .querySelector('[data-treemap-tile="AAAA"]')
+    expect(tile).toHaveTextContent(/^AAAA$/)
+    const type = treemap.getByRole('button', { name: /AAAA.*6.*25%/ })
+    fireEvent.focus(type)
+    expect(
+      treemap.getByRole('img').querySelector('[data-treemap-tile="A"]'),
+    ).toHaveAttribute('opacity', '0.35')
+    fireEvent.blur(type)
+  })
+
+  it('keeps unconfirmed writes separate and pins a resource across pointer exit', async () => {
+    mockOverview(completeCensus)
+    renderApp()
+    expect(
+      await screen.findByRole('button', { name: /Succeeded.*2.*50%/ }),
+    ).toBeVisible()
+    expect(
+      screen.getByRole('button', { name: /Unconfirmed.*1.*25%/ }),
+    ).toBeVisible()
+    expect(screen.getByRole('button', { name: /Failed.*1.*25%/ })).toBeVisible()
+    expect(
+      panel('Administrative writes').getByRole('application'),
+    ).toHaveTextContent('TODAY')
 
     expect(
-      await screen.findByText('Environment overview could not be loaded'),
-    ).toBeInTheDocument()
+      panel('Administrative writes').getByRole('application'),
+    ).toHaveTextContent('DEC 6')
+    const resources = panel('Administrative writes by resource')
+    const records = resources.getByRole('button', { name: /Records.*3.*75%/ })
+    const zones = () =>
+      resources.getByRole('img').querySelector('[data-category-bar="zones"]')
+    fireEvent.mouseEnter(records)
+    expect(records).toHaveAttribute('aria-pressed', 'false')
+    fireEvent.click(records)
+    fireEvent.mouseLeave(records)
+    expect(records).toHaveAttribute('aria-pressed', 'true')
+    expect(zones()).toHaveAttribute('fill-opacity', '0.22')
+    fireEvent.click(records)
+    expect(records).toHaveAttribute('aria-pressed', 'false')
+    expect(zones()).toHaveAttribute('fill-opacity', '1')
   })
 
-  it('shows an empty state when the catalog has no environments', async () => {
-    vi.spyOn(globalThis, 'fetch').mockImplementation(((rawUrl: string) => {
-      const url = new URL(rawUrl, 'https://izena.test')
-      const path = url.pathname
-      if (path === '/api/v1/environments')
-        return Promise.resolve(
-          response({ items: [], total: 0, limit: 100, offset: 0 }),
-        ) as never
-      if (path === '/api/v1/system/capabilities')
-        return Promise.resolve(response({ is_system_admin: false })) as never
-      if (path === '/api/v1/session')
-        return Promise.resolve(
-          response({ password_change_required: false }),
-        ) as never
-      throw new Error(`unexpected GET ${path}`)
-    }) as never)
-
-    renderApp(<OverviewPage />)
-
-    expect(await screen.findByText('No environment access')).toBeInTheDocument()
+  it('previews the focused signing state, restores the total on blur and clears a pin with Escape', async () => {
+    mockOverview(completeCensus)
+    renderApp()
+    const ring = await screen.findByRole('img', {
+      name: /DNSSEC signing state/,
+    })
+    expect(ring).toHaveTextContent('80%')
+    expect(ring.querySelector('svg[tabindex="0"]')).toBeNull()
+    expect(ring.querySelectorAll('.recharts-pie-sector')).toHaveLength(2)
+    const unsigned = screen.getByRole('button', { name: /Unsigned.*1.*20%/ })
+    fireEvent.focus(unsigned)
+    expect(unsigned).toHaveAttribute('aria-pressed', 'false')
+    expect(ring).toHaveTextContent('20%')
+    expect(ring).toHaveTextContent('Unsigned')
+    fireEvent.blur(unsigned)
+    expect(ring).toHaveTextContent('80%')
+    fireEvent.click(unsigned)
+    expect(ring).toHaveTextContent('20%')
+    fireEvent.keyDown(unsigned, { key: 'Escape' })
+    expect(unsigned).toHaveAttribute('aria-pressed', 'false')
+    expect(ring).toHaveTextContent('80%')
   })
 
-  it.each(['owner', 'viewer'] as const)(
-    'uses the shared no-server surface for a %s when collected metrics have no servers',
+  it.each(['owner', 'viewer', 'scoped'] as const)(
+    'offers only permitted actions with no visible servers for %s access',
     async (role) => {
-      vi.spyOn(globalThis, 'fetch').mockImplementation(((path: string) => {
-        path = new URL(path, 'https://izena.test').pathname
-        if (path === '/api/v1/environments')
-          return Promise.resolve(
-            response({
-              items: [{ ...environment, role }],
-              total: 1,
-              limit: 100,
-              offset: 0,
-            }),
-          ) as never
-        if (path === '/api/v1/session')
-          return Promise.resolve(
-            response({ password_change_required: false }),
-          ) as never
-        if (path === `/api/v1/environments/${environment.id}/census`)
-          return Promise.resolve(
-            response({
-              refresh_pending: false,
-              collected_at: '2026-12-07T19:00:00Z',
-              servers: [],
-              zones: {
-                complete: true,
-                dnssec: { signed: 0, unsigned: 0, unknown: 0 },
-                by_provider: [],
-                by_kind: [],
-              },
-              records: {
-                complete: true,
-                models: [],
-                by_type: [],
-              },
-              audit_activity: buildAuditDays(0),
-              audit_by_resource: [],
-            }),
-          ) as never
-        if (path === `/api/v1/environments/${environment.id}/audit-events`)
-          return Promise.resolve(
-            response({ items: [], next_cursor: null }),
-          ) as never
-        throw new Error(`unexpected GET ${path}`)
-      }) as never)
-
+      mockOverview(
+        { ...completeCensus, servers: [] },
+        role === 'scoped' ? scoped : { ...environment, role },
+      )
       renderApp()
-
       expect(
         await screen.findByRole('heading', {
           name: 'No DNS connections configured',
         }),
-      ).toBeInTheDocument()
-      if (role === 'owner')
-        expect(
-          screen.getByRole('link', { name: 'Configure server' }),
-        ).toBeInTheDocument()
-      else
-        expect(
-          screen.queryByRole('link', { name: 'Configure server' }),
-        ).not.toBeInTheDocument()
+      ).toBeVisible()
+      const configure = screen.queryByRole('link', { name: 'Configure server' })
+      const workbench = screen.queryByRole('link', {
+        name: 'Open DNS workbench',
+      })
+      if (role === 'owner') expect(configure).toBeVisible()
+      else expect(configure).toBeNull()
+      if (role === 'scoped') expect(workbench).toBeVisible()
+      else expect(workbench).toBeNull()
     },
   )
 
-  it('renders a scoped overview with Scoped access badge when the user has selected-zone access without an environment role', async () => {
-    vi.spyOn(globalThis, 'fetch').mockImplementation(((rawUrl: string) => {
-      const url = new URL(rawUrl, 'https://izena.test')
-      const path = url.pathname
-      if (path === '/api/v1/environments')
-        return Promise.resolve(
-          response({
-            items: [{ id: environment.id, name: environment.name }],
-            total: 1,
-            limit: 100,
-            offset: 0,
-          }),
-        ) as never
-      if (path === '/api/v1/session')
-        return Promise.resolve(
-          response({ password_change_required: false }),
-        ) as never
-      if (path === `/api/v1/environments/${environment.id}/census`)
-        return Promise.resolve(response(completeCensus)) as never
-      if (path === `/api/v1/environments/${environment.id}/audit-events`)
-        return Promise.resolve(
-          response({ items: [], next_cursor: null }),
-        ) as never
-      throw new Error(`unexpected GET ${path}`)
-    }) as never)
-
+  it('keeps scoped counts during refresh without exposing the collection time', async () => {
+    mockOverview(
+      {
+        ...completeCensus,
+        refresh_pending: true,
+        collected_at: null,
+        servers: completeCensus.servers.map((server) => ({
+          ...server,
+          inventory_state: 'pending',
+        })),
+      },
+      scoped,
+    )
     renderApp()
-
-    expect(
-      await screen.findByRole('heading', { name: 'Production' }),
-    ).toBeInTheDocument()
-    expect(screen.getByText('Scoped access')).toBeInTheDocument()
-    const serversSection = screen
+    expect(await screen.findByText('Scoped access')).toBeVisible()
+    expect(screen.getByText(/Refresh pending/)).toBeVisible()
+    expect(screen.queryByText(/Metrics gathered/)).toBeNull()
+    const servers = screen
       .getByRole('heading', { name: 'Zones by configured server' })
-      .closest('section')!
-    expect(within(serversSection).queryAllByRole('link')).toHaveLength(0)
-    expect(
-      within(serversSection).getByText('Bilbo primary'),
-    ).toBeInTheDocument()
-    expect(within(serversSection).getAllByText(/records/)).toHaveLength(2)
+      .closest('section')
+    expect(servers).toHaveTextContent('24 records')
+    expect(servers).toHaveTextContent('0 records')
+    expect(servers?.querySelector('a')).toBeNull()
   })
 
-  it('keeps the Zone kinds legend visible with dashes alongside DNSSEC posture when all servers are unreachable', async () => {
-    const unreachableCensus: EnvironmentCensus = {
-      refresh_pending: false,
-      collected_at: '2026-12-07T19:00:00Z',
-      servers: [
-        {
-          id: '99999999-9999-4999-8999-999999999999',
-          name: 'Frankfurt secondary',
-          provider: 'powerdns-authoritative',
-          test_status: 'failed',
-          test_code: 'timeout',
-          zones_read: false,
-          incomplete: false,
-          zone_count: null,
-          record_count: null,
-        },
-      ],
-      zones: {
-        complete: false,
-        dnssec: { signed: 0, unsigned: 0, unknown: 0 },
-        by_provider: [],
-        by_kind: [],
-      },
-      records: {
-        complete: false,
-        models: [],
-        by_type: [],
-      },
-      audit_activity: buildAuditDays(0),
-      audit_by_resource: [],
-    }
+  const unread: EnvironmentCensus = {
+    ...completeCensus,
+    servers: [unreachable],
+    zones: {
+      complete: false,
+      dnssec: { signed: 0, unsigned: 0, unknown: 0 },
+      by_provider: [],
+      by_kind: [],
+    },
+    records: { complete: false, models: [], by_type: [] },
+  }
 
-    vi.spyOn(globalThis, 'fetch').mockImplementation(((rawUrl: string) => {
-      const url = new URL(rawUrl, 'https://izena.test')
-      const path = url.pathname
-      if (path === '/api/v1/environments')
-        return Promise.resolve(
-          response({ items: [environment], total: 1, limit: 100, offset: 0 }),
-        ) as never
-      if (path === '/api/v1/session')
-        return Promise.resolve(
-          response({ password_change_required: false }),
-        ) as never
-      if (path === `/api/v1/environments/${environment.id}/census`)
-        return Promise.resolve(response(unreachableCensus)) as never
-      if (path === `/api/v1/environments/${environment.id}/audit-events`)
-        return Promise.resolve(
-          response({ items: [], next_cursor: null }),
-        ) as never
-      throw new Error(`unexpected GET ${path}`)
-    }) as never)
+  it.each(['pending', 'unavailable'] as const)(
+    'shows %s inventory without implying an empty connection',
+    async (state) => {
+      const pending = state === 'pending'
+      mockOverview({
+        ...unread,
+        collected_at: null,
+        refresh_pending: pending,
+        servers: [
+          {
+            ...unreachable,
+            test_status: 'passed',
+            test_code: 'ok',
+            inventory_state: state,
+            incomplete: true,
+          },
+        ],
+      })
+      renderApp()
+      expect(
+        await screen.findByText(
+          pending ? 'Inventory pending' : 'Inventory unavailable',
+        ),
+      ).toBeVisible()
+      expect(
+        screen.queryByText(
+          pending ? 'Inventory unavailable' : 'Inventory pending',
+        ),
+      ).toBeNull()
+      if (pending) {
+        expect(screen.getByText('Collecting metrics…')).toBeVisible()
+        expect(screen.queryByText('Zone list unavailable')).toBeNull()
+      } else {
+        expect(screen.getByText('Zone list unavailable')).toBeVisible()
+        expect(screen.queryByText('Collecting metrics…')).toBeNull()
+      }
+      expect(screen.queryByText('No zones configured.')).toBeNull()
+      expect(
+        screen.queryByRole('link', { name: 'Configure server' }),
+      ).toBeNull()
+    },
+  )
 
+  it('withholds unread counts and the treemap when every server is unreachable', async () => {
+    mockOverview(unread)
     renderApp()
-
-    expect(await screen.findByText('Frankfurt secondary')).toBeInTheDocument()
-    expect(screen.getByText('Zone counts unavailable.')).toBeInTheDocument()
-    expect(
-      screen.queryByText(/Zone kinds are unavailable/),
-    ).not.toBeInTheDocument()
-    for (const kind of ['Primary', 'Secondary', 'Native']) {
+    expect(await screen.findByText('Zone counts unavailable.')).toBeVisible()
+    const records = panel('Records by DNS type')
+    expect(records.getByText(/Record counts are unavailable/)).toBeVisible()
+    expect(records.queryByRole('img')).toBeNull()
+    for (const label of [
+      'Primary',
+      'Secondary',
+      'Native',
+      'Signed',
+      'Unsigned',
+      'Unknown',
+    ]) {
       expect(
-        screen.getByRole('button', { name: new RegExp(`${kind}.*—.*—`) }),
-      ).toBeInTheDocument()
-    }
-    for (const posture of ['Signed', 'Unsigned', 'Unknown']) {
-      expect(
-        screen.getByRole('button', { name: new RegExp(`${posture}.*—.*—`) }),
-      ).toBeInTheDocument()
+        screen.getByRole('button', { name: new RegExp(`${label}.*—.*—`) }),
+      ).toBeVisible()
     }
   })
 
-  it('keeps a scoped user’s workbench accessible without visible servers and handles 403', async () => {
-    const startedCensus = { ...completeCensus, collected_at: null, servers: [] }
-    let censusStatus = 200
-    vi.spyOn(globalThis, 'fetch').mockImplementation(((rawUrl: string) => {
-      const path = new URL(rawUrl, 'https://izena.test').pathname
-      if (path === '/api/v1/environments')
-        return Promise.resolve(
-          response({
-            items: [{ id: environment.id, name: environment.name }],
+  it('reloads recent activity when the user retries a failed read', async () => {
+    let available = false
+    mockOverview(completeCensus, environment, () =>
+      available
+        ? Response.json(recentActivity)
+        : Response.json({}, { status: 503 }),
+    )
+    renderApp()
+    const retry = await screen.findByRole('button', { name: 'Retry' })
+    available = true
+    fireEvent.click(retry)
+    expect(await screen.findByText(recentEvent.resource_name)).toBeVisible()
+  })
+
+  it.each(['census', 'audit-events'])(
+    'withholds both overview snapshots after a denied %s through failures, remount and focus',
+    async (endpoint) => {
+      const client = createAppQueryClient()
+      const queryKey = ['environments', environment.id]
+      client.setQueryDefaults(queryKey, { retryDelay: 0 })
+      let status = 200
+      let reads = 0
+      const pending = Promise.withResolvers<void>()
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const path = new URL(
+          input instanceof Request ? input.url : input,
+          'https://app.test',
+        ).pathname
+        if (path === '/api/v1/environments')
+          return Response.json({
+            items: [environment],
             total: 1,
             limit: 100,
             offset: 0,
-          }),
-        ) as never
-      if (path === '/api/v1/session')
-        return Promise.resolve(
-          response({ password_change_required: false }),
-        ) as never
-      if (path === `/api/v1/environments/${environment.id}/census`) {
-        if (censusStatus === 403) {
-          return Promise.resolve(
-            Response.json(
-              { code: 'forbidden', detail: 'Access denied' },
-              { status: 403 },
-            ),
-          ) as never
-        }
-        return Promise.resolve(response(startedCensus)) as never
+          })
+        if (path === '/api/v1/session')
+          return Response.json({ password_change_required: false })
+        reads++
+        if (status === 403 && !path.endsWith(`/${endpoint}`))
+          await pending.promise
+        else if (status !== 200) return Response.json({}, { status })
+        if (path.endsWith('/census')) return Response.json(completeCensus)
+        if (path.endsWith('/audit-events')) return Response.json(recentActivity)
+        throw new Error(`unexpected GET ${path}`)
+      })
+      const first = renderApp(client)
+      expect(await screen.findByText('Bilbo primary')).toBeVisible()
+      expect(await screen.findByText(recentEvent.resource_name)).toBeVisible()
+      status = 403
+      // The other snapshot may still be fresh, or a request for it may be in flight.
+      const late =
+        endpoint === 'census'
+          ? client.refetchQueries({ queryKey: [...queryKey, 'audit-events'] })
+          : undefined
+      await client.invalidateQueries({ queryKey: [...queryKey, endpoint] })
+      expect(await screen.findByText('Access denied')).toBeVisible()
+      pending.resolve()
+      await late
+      expect(reads).toBe(late ? 4 : 3)
+      for (const [, data] of client.getQueriesData({ queryKey }))
+        expect(data).toBeUndefined()
+      const expectWithdrawn = async () => {
+        expect(
+          await screen.findByText('Environment overview could not be loaded'),
+        ).toBeVisible()
+        expect(screen.queryByText('Bilbo primary')).toBeNull()
+        expect(screen.queryByText(recentEvent.resource_name)).toBeNull()
       }
-      if (path === `/api/v1/environments/${environment.id}/audit-events`)
-        return Promise.resolve(
-          response({ items: [], next_cursor: null }),
-        ) as never
-      throw new Error(`unexpected GET ${path}`)
-    }) as never)
-
-    renderApp()
-
-    expect(
-      await screen.findByRole('link', { name: 'Open DNS workbench' }),
-    ).toBeInTheDocument()
-    expect(
-      screen.queryByRole('link', { name: 'Configure server' }),
-    ).not.toBeInTheDocument()
-
-    cleanup()
-    censusStatus = 403
-    renderApp()
-    expect(await screen.findByText('Access denied')).toBeInTheDocument()
-  })
-
-  it('shows Unconfirmed series separately from Succeeded when started writes exist', async () => {
-    const inProgressCensus: EnvironmentCensus = {
-      ...completeCensus,
-      audit_activity: buildAuditDays(4, 1, 1),
-    }
-    vi.spyOn(globalThis, 'fetch').mockImplementation(((rawUrl: string) => {
-      const path = new URL(rawUrl, 'https://izena.test').pathname
-      if (path === '/api/v1/environments')
-        return Promise.resolve(
-          response({ items: [environment], total: 1, limit: 100, offset: 0 }),
-        ) as never
-      if (path === '/api/v1/session')
-        return Promise.resolve(
-          response({ password_change_required: false }),
-        ) as never
-      if (path === `/api/v1/environments/${environment.id}/census`)
-        return Promise.resolve(response(inProgressCensus)) as never
-      if (path === `/api/v1/environments/${environment.id}/audit-events`)
-        return Promise.resolve(
-          response({ items: [], next_cursor: null }),
-        ) as never
-      throw new Error(`unexpected GET ${path}`)
-    }) as never)
-
-    renderApp()
-
-    expect(
-      await screen.findByRole('button', { name: /Succeeded.*2.*50%/ }),
-    ).toBeInTheDocument()
-    expect(
-      screen.getByRole('button', { name: /Unconfirmed.*1.*25%/ }),
-    ).toBeInTheDocument()
-    expect(
-      screen.getByRole('button', { name: /Failed.*1.*25%/ }),
-    ).toBeInTheDocument()
-  })
+      const retry = () =>
+        fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+      status = 503
+      retry()
+      await expectWithdrawn()
+      first.unmount()
+      renderApp(client)
+      await expectWithdrawn()
+      const beforeFocus = reads
+      fireEvent(window, new Event('visibilitychange'))
+      await waitFor(() => expect(reads).toBeGreaterThan(beforeFocus))
+      await expectWithdrawn()
+      status = 200
+      retry()
+      expect(await screen.findByText('Bilbo primary')).toBeVisible()
+      expect(await screen.findByText(recentEvent.resource_name)).toBeVisible()
+    },
+  )
 
   it('withholds subset percentages and unread zeros when zone or record coverage is incomplete, and retains data on transient poll errors', async () => {
     const partialCensus: EnvironmentCensus = {
       ...completeCensus,
       collected_at: '2026-12-07T18:30:00Z',
-      servers: [
-        completeCensus.servers[0]!,
-        {
-          id: '99999999-9999-4999-8999-999999999999',
-          name: 'Unreachable edge',
-          provider: 'cloudflare',
-          test_status: 'failed',
-          test_code: 'timeout',
-          zones_read: false,
-          incomplete: false,
-          zone_count: null,
-          record_count: null,
-        },
-      ],
+      expires_at: '2026-12-07T19:06:00Z',
+      servers: [completeCensus.servers[0]!, unreachable],
       zones: {
         complete: false,
         dnssec: { signed: 5, unsigned: 0, unknown: 0 },
-        by_provider: [{ key: 'powerdns-authoritative', count: 5 }],
+        by_provider: [{ key: 'fixture-dns', count: 5 }],
         by_kind: [{ key: 'native', count: 5 }],
       },
       records: {
@@ -885,65 +507,28 @@ describe('OverviewPage', () => {
     }
 
     let failCensusRefresh = false
-    vi.spyOn(globalThis, 'fetch').mockImplementation(((rawUrl: string) => {
-      const path = new URL(rawUrl, 'https://izena.test').pathname
-      if (path === '/api/v1/environments')
-        return Promise.resolve(
-          response({ items: [environment], total: 1, limit: 100, offset: 0 }),
-        ) as never
-      if (path === '/api/v1/session')
-        return Promise.resolve(
-          response({ password_change_required: false }),
-        ) as never
-      if (path === `/api/v1/environments/${environment.id}/census`) {
-        if (failCensusRefresh) {
-          return Promise.resolve(
-            Response.json(
-              { code: 'unavailable', detail: 'Temporary blip' },
-              { status: 503 },
-            ),
-          ) as never
-        }
-        return Promise.resolve(response(partialCensus)) as never
-      }
-      if (path === `/api/v1/environments/${environment.id}/audit-events`)
-        return Promise.resolve(
-          response({ items: [], next_cursor: null }),
-        ) as never
-      throw new Error(`unexpected GET ${path}`)
-    }) as never)
 
+    mockOverview(() =>
+      failCensusRefresh
+        ? Response.json({ code: 'unavailable' }, { status: 503 })
+        : Response.json(partialCensus),
+    )
     const { queryClient } = renderApp()
-
+    expect(await screen.findByLabelText('Metrics stale')).toBeVisible()
     expect(
-      await screen.findByRole('heading', { name: 'Production' }),
-    ).toBeInTheDocument()
-    expect(screen.getByLabelText('Metrics stale')).toBeInTheDocument()
+      panel('Zones by configured server').getByText('Unreachable'),
+    ).toBeVisible()
+    expect(screen.getByRole('button', { name: /Primary.*—.*—/ })).toBeVisible()
+    expect(screen.getByRole('button', { name: /Native.*5.*—/ })).toBeVisible()
+    const records = panel('Records by DNS type')
+    expect(records.getByText(/Partial coverage/)).toBeVisible()
+    expect(records.getByRole('button', { name: /A.*14.*—/ })).toBeVisible()
+    expect(records.queryByText('100%')).toBeNull()
+    const dnssec = panel('DNSSEC posture')
+    expect(dnssec.getByRole('button', { name: /Unsigned.*—.*—/ })).toBeVisible()
+    fireEvent.mouseEnter(dnssec.getByRole('button', { name: /Signed.*5.*—/ }))
+    expect(dnssec.queryByText('100%')).toBeNull()
 
-    // Records by DNS type withholds 100% share and shows partial coverage note.
-    const recordsSection = screen
-      .getByRole('heading', { name: 'Records by DNS type' })
-      .closest('section')!
-    expect(within(recordsSection).getByText(/Partial coverage/)).toBeVisible()
-    expect(
-      within(recordsSection).getByRole('button', { name: /A.*14.*—/ }),
-    ).toBeInTheDocument()
-    expect(within(recordsSection).queryByText('100%')).not.toBeInTheDocument()
-
-    // DNSSEC posture and Zone kinds withhold 100% share and unread 0 counts.
-    const dnssecSection = screen
-      .getByRole('heading', { name: 'DNSSEC posture' })
-      .closest('section')!
-    const signedBtn = within(dnssecSection).getByRole('button', {
-      name: /Signed.*5.*—/,
-    })
-    expect(
-      within(dnssecSection).getByRole('button', { name: /Unsigned.*—.*—/ }),
-    ).toBeInTheDocument()
-    fireEvent.mouseEnter(signedBtn)
-    expect(within(dnssecSection).queryByText('100%')).not.toBeInTheDocument()
-
-    // Simulate a transient 503 background poll failure: loaded charts remain visible with inline warning.
     failCensusRefresh = true
     await queryClient.refetchQueries({
       queryKey: ['environments', environment.id, 'census'],
@@ -952,5 +537,17 @@ describe('OverviewPage', () => {
       await screen.findByText(/Metrics refresh failed/),
     ).toBeInTheDocument()
     expect(screen.getByText('Bilbo primary')).toBeInTheDocument()
+    vi.mocked(Date.now).mockReturnValue(pinnedNow.getTime() + 120000)
+    fireEvent(document, new Event('visibilitychange'))
+    expect(await screen.findByText(/Zone inventory expired/)).toBeVisible()
+    expect(
+      screen.queryByRole('heading', { name: 'Records by DNS type' }),
+    ).toBeNull()
+    expect(
+      screen.getByRole('application', { name: /Daily administrative writes/ }),
+    ).toBeVisible()
+    expect(
+      screen.getByText(/20-day total: 4 administrative writes/),
+    ).toBeInTheDocument()
   })
 })

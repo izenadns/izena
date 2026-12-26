@@ -60,10 +60,14 @@ export function useServerInventory(environmentId: string) {
         const old = client.getQueryData<{ items: Server[] }>(queryKey)
         const current = new Map(items.map((item) => [item.id, item]))
         for (const before of old?.items ?? []) {
-          const change = serverChange(before, current.get(before.id))
+          const after = current.get(before.id)
+          const change = serverChange(before, after)
           if (change)
             void refreshServerSubtree(client, environmentId, before.id, change)
         }
+        void client.invalidateQueries({
+          queryKey: queryKeys.zones.directory(environmentId),
+        })
       }
       try {
         const items = await collectPaginatedItems(
@@ -92,11 +96,12 @@ export function useServerInventory(environmentId: string) {
   })
 }
 
-function invalidateServerInventoryAndActivity(
+async function invalidateServerQueries(
   queryClient: QueryClient,
   environmentId: string,
-): Promise<void> {
-  return Promise.all([
+  serverIds: string[] = [],
+) {
+  await Promise.all([
     queryClient.invalidateQueries({
       queryKey: queryKeys.servers.catalog(environmentId),
     }),
@@ -106,22 +111,10 @@ function invalidateServerInventoryAndActivity(
     queryClient.invalidateQueries({
       queryKey: queryKeys.audit.all(environmentId),
     }),
-  ]).then(() => undefined)
-}
-
-function invalidateServerQueries(
-  queryClient: QueryClient,
-  environmentId: string,
-  serverId?: string,
-): Promise<void> {
-  const invalidations = [
-    invalidateServerInventoryAndActivity(queryClient, environmentId),
-  ]
-  if (serverId)
-    invalidations.push(
-      refreshServerSubtree(queryClient, environmentId, serverId),
-    )
-  return Promise.all(invalidations).then(() => undefined)
+    ...serverIds.map((id) =>
+      refreshServerSubtree(queryClient, environmentId, id),
+    ),
+  ])
 }
 
 async function refreshServerSubtree(
@@ -151,7 +144,11 @@ export function useCreateServer() {
     mutation: {
       gcTime: 0,
       onSettled: (server, _error, { environmentId }) =>
-        invalidateServerQueries(queryClient, environmentId, server?.id),
+        invalidateServerQueries(
+          queryClient,
+          environmentId,
+          server ? [server.id] : [],
+        ),
     },
   })
 }
@@ -162,25 +159,29 @@ export function useUpdateServer() {
     mutation: {
       gcTime: 0,
       onSettled: (_server, _error, { environmentId, serverId }) =>
-        invalidateServerQueries(queryClient, environmentId, serverId),
+        invalidateServerQueries(queryClient, environmentId, [serverId]),
     },
   })
+}
+
+export function serverCleanupPending(error: unknown) {
+  return isApiError(error) && error.code === 'server_cleanup_pending'
 }
 
 export function useDeleteServer() {
   const queryClient = useQueryClient()
   return generated.useDeleteServer({
     mutation: {
-      onSuccess: (_result, { environmentId, serverId }) => {
-        queryClient.removeQueries({
-          queryKey: queryKeys.servers.detail(environmentId, serverId),
-        })
-      },
       onSettled: (_result, error, { environmentId, serverId }) => {
+        const retired = !error || serverCleanupPending(error)
+        if (retired)
+          queryClient.removeQueries({
+            queryKey: queryKeys.servers.detail(environmentId, serverId),
+          })
         return invalidateServerQueries(
           queryClient,
           environmentId,
-          error ? serverId : undefined,
+          retired ? [] : [serverId],
         )
       },
     },
@@ -188,11 +189,16 @@ export function useDeleteServer() {
 }
 
 export function useTestServer() {
-  const queryClient = useQueryClient()
+  const client = useQueryClient()
+  const refreshRelationships = useRefreshRelationships()
   return generated.useTestServer({
     mutation: {
-      onSettled: (_result, _error, { environmentId, serverId }) =>
-        invalidateServerQueries(queryClient, environmentId, serverId),
+      onSettled: (result, error, target) =>
+        target.params?.endpoint_id
+          ? refreshRelationships(result, error, target)
+          : invalidateServerQueries(client, target.environmentId, [
+              target.serverId,
+            ]),
     },
   })
 }
@@ -216,13 +222,71 @@ export function useTestServers() {
           failures.push({ serverId, error })
         }
       }
-      await Promise.all([
-        invalidateServerInventoryAndActivity(queryClient, environmentId),
-        ...serverIds.map((serverId) =>
-          refreshServerSubtree(queryClient, environmentId, serverId),
-        ),
-      ])
+      await invalidateServerQueries(queryClient, environmentId, serverIds)
       return failures
     },
+  })
+}
+
+export function useServerRelationships(
+  environmentId: string,
+  serverId: string,
+) {
+  return generated.useGetServerRelationships(environmentId, serverId, {
+    query: {
+      queryKey: queryKeys.servers.relationships(environmentId, serverId),
+      refetchInterval: serverStatusRefreshIntervalMs,
+      gcTime: 0,
+      retry: false,
+    },
+  })
+}
+
+// Address changes affect grouping without invalidating unrelated live reads.
+function useRefreshRelationships() {
+  const client = useQueryClient()
+  return (
+    _result: unknown,
+    _error: unknown,
+    { environmentId, serverId }: { environmentId: string; serverId: string },
+  ) =>
+    Promise.all([
+      invalidateServerQueries(client, environmentId),
+      client.invalidateQueries({
+        queryKey: queryKeys.servers.relationships(environmentId, serverId),
+      }),
+      client.invalidateQueries({
+        queryKey: queryKeys.audit.serverAll(environmentId, serverId),
+      }),
+    ])
+}
+
+export function useAttachServerMember() {
+  return generated.useAttachServerMember({
+    mutation: { gcTime: 0, onSettled: useRefreshRelationships() },
+  })
+}
+
+export function useRemoveServerMember() {
+  return generated.useRemoveServerMember({
+    mutation: { onSettled: useRefreshRelationships() },
+  })
+}
+
+export function useUpdateServerMember() {
+  return generated.useUpdateServerMember({
+    mutation: { gcTime: 0, onSettled: useRefreshRelationships() },
+  })
+}
+
+export function useReplaceTransferListeners() {
+  return generated.useReplaceTransferListeners({
+    mutation: { onSettled: useRefreshRelationships() },
+  })
+}
+
+export function useSetStorageConfirmation() {
+  return generated.useSetStorageConfirmation({
+    mutation: { onSettled: useRefreshRelationships() },
   })
 }

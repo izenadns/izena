@@ -13,7 +13,7 @@ import {
   DashboardSection,
 } from '@/components/layout/dashboard-section'
 import type { EnvironmentCensus, EnvironmentCensusCount } from '../api'
-import { formatProviderLabel, formatZoneKindLabel } from '../census-summary'
+import { formatZoneKindLabel } from '../census-summary'
 
 const providerPalette = [
   'var(--primary)',
@@ -37,11 +37,16 @@ const extraKindPalette = [
   'var(--record-metadata)',
 ]
 
-function providerSlices(rows: EnvironmentCensusCount[]) {
-  const providers = rows.filter(({ count }) => count > 0)
-  return providers.map(({ key, count }, index) => ({
+function providerSlices(
+  rows: EnvironmentCensusCount[],
+  servers: EnvironmentCensus['servers'],
+) {
+  const names = new Map(
+    servers.map((server) => [server.provider, server.provider_name]),
+  )
+  return rows.map(({ key, count }, index) => ({
     key,
-    label: formatProviderLabel(key),
+    label: names.get(key) ?? key,
     value: count,
     color: providerPalette[index % providerPalette.length]!,
   }))
@@ -133,7 +138,10 @@ function SegmentedRingSection({
   )
 }
 
-export function ZonePosturePanel({ zones }: Pick<EnvironmentCensus, 'zones'>) {
+export function ZonePosturePanel({
+  zones,
+  servers,
+}: Pick<EnvironmentCensus, 'zones' | 'servers'>) {
   const {
     complete,
     dnssec: { signed, unsigned, unknown },
@@ -152,7 +160,7 @@ export function ZonePosturePanel({ zones }: Pick<EnvironmentCensus, 'zones'>) {
         <SegmentedRingSection
           title="Zones by provider"
           ariaLabel="Zone distribution by DNS provider"
-          slices={providerSlices(zones.by_provider)}
+          slices={providerSlices(zones.by_provider, servers)}
           complete={complete}
         />
         <SegmentedRingSection

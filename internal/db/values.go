@@ -1,16 +1,11 @@
 package db
 
 import (
-	"errors"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/uptrace/bun"
 )
-
-func isUniqueViolation(err error) bool { return errors.Is(err, ErrUnique) }
-
-func storageTime(value time.Time) time.Time { return value.UTC().Truncate(time.Microsecond) }
 
 func optionalUUID(value *uuid.UUID) *uuid.UUID {
 	if value != nil && *value == uuid.Nil {
@@ -27,7 +22,7 @@ func (p *Pool) statementTime() bun.Safe {
 }
 
 func (p *Pool) dbTime(value time.Time) any {
-	value = storageTime(value)
+	value = value.UTC().Truncate(time.Microsecond)
 	if p.engine == engineSQLite {
 		return value.UnixMicro()
 	}

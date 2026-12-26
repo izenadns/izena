@@ -26,7 +26,7 @@ func (h apiHandler) PatchZoneSettings(ctx context.Context, request api.PatchZone
 		patch.Reset = *request.Body.Reset
 	}
 	principal, _ := requestPrincipal(ctx)
-	settings, err := h.zones.PatchZoneSettings(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, patch)
+	settings, err := h.zones.PatchZoneSettings(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, request.Params.IzenaExpectedVersion, patch)
 	if err != nil {
 		return nil, updateZoneError(err)
 	}

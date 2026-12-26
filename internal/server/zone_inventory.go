@@ -3,6 +3,7 @@ package server
 import (
 	"cmp"
 	"context"
+	"encoding/base64"
 	"errors"
 	"maps"
 	"slices"
@@ -11,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/authz"
+	"github.com/izenadns/izena/internal/secrets"
 )
 
 const (
@@ -32,7 +34,107 @@ func (s *Service) ListZones(ctx context.Context, actor authz.Principal, environm
 		return ZonePage{}, ErrServerInput
 	}
 
-	return browse[ZonePage](ctx, s, read{Kind: "zones", Actor: actor, EnvironmentID: environmentID, ServerID: serverID, Page: input})
+	r := read{Actor: actor, Resource: authz.Server(environmentID, serverID), Page: &input}
+	page, row, err := browse(ctx, s, &r, s.routedPage)
+	if err != nil {
+		return ZonePage{}, err
+	}
+	if !page.routeCurrent(row) {
+		return ZonePage{}, ErrServerChanged
+	}
+	if len(page.Items) == 0 {
+		return page.ZonePage, nil
+	}
+
+	// Only authorized evidence may invalidate other reads. Checking the
+	// catalog can itself block, so verify the response again at delivery.
+	if err := s.observations.ObservePage(ctx, row, page.Items); err != nil {
+		return ZonePage{}, err
+	}
+	row, _, err = s.recheckRead(ctx, &r)
+	if err != nil {
+		return ZonePage{}, err
+	}
+	if !page.routeCurrent(row) {
+		return ZonePage{}, ErrServerChanged
+	}
+	for i := range page.Items {
+		page.Items[i].Transfer = nil
+	}
+	return page.ZonePage, nil
+}
+
+// ZoneIdentity is carried inside encrypted inventory reports. The object and
+// apex digests identify matching facts. Neither authorizes
+// access to a zone or identifies a registration by itself.
+type ZoneIdentity struct {
+	Object   string
+	Kind     string
+	Apex     string              `json:",omitempty"`
+	RawName  string              `json:",omitempty"`
+	Transfer *connector.Transfer `json:",omitempty"`
+}
+
+// ZoneKey identifies the same opaque zone across locks, deletion barriers,
+// inventory marks and cached reads.
+func ZoneKey(key secrets.MasterKey, id string) (string, error) {
+	digest, err := key.KeyedDigest("zone-id-v1", []byte(id))
+	if err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(digest), nil
+}
+
+func InventoryIdentity(key secrets.MasterKey, id, name, kind string, transfer *connector.Transfer) (ZoneIdentity, error) {
+	object, err := ZoneKey(key, id)
+	if err != nil {
+		return ZoneIdentity{}, err
+	}
+	identity := ZoneIdentity{Object: object, Kind: inventoryLabel(kind), Transfer: transfer}
+	if apex := inventoryApex(name); apex != "" {
+		digest, err := key.KeyedDigest("inventory-apex-v1", []byte(apex))
+		if err != nil {
+			return ZoneIdentity{}, err
+		}
+		identity.Apex = base64.RawURLEncoding.EncodeToString(digest)
+	} else {
+		// A non-canonical name can distinguish replacements of an opaque
+		// ID, but must never establish a replication relationship.
+		identity.RawName = inventoryName(name)
+	}
+	return identity, nil
+}
+
+func (z ZoneIdentity) Equal(other ZoneIdentity) bool {
+	return z.Object == other.Object && z.Apex == other.Apex && z.RawName == other.RawName &&
+		z.Kind == other.Kind && sameTransfer(z.Transfer, other.Transfer)
+}
+
+// Restrict matching to unambiguous ASCII labels. Escaped names, truncated
+// display names and the inventory fallback cannot establish a relationship.
+func inventoryApex(name string) string {
+	if name == "." {
+		return name
+	}
+	if strings.EqualFold(name, "unknown") {
+		return ""
+	}
+	name = strings.TrimSuffix(name, ".")
+	if len(name) > 253 {
+		return ""
+	}
+	for label := range strings.SplitSeq(name, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return ""
+		}
+		for _, c := range label {
+			valid := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_'
+			if !valid {
+				return ""
+			}
+		}
+	}
+	return strings.ToLower(name) + "."
 }
 
 func (scope readScope) listZones(ctx context.Context, client connector.ZoneReader, serverID uuid.UUID, input connector.PageInput) (ZonePage, error) {
@@ -116,7 +218,7 @@ func inventoryZone(metadata connector.ZoneMetadata, role authz.Relation) Zone {
 	return Zone{
 		Zone: connector.Zone{
 			ID: metadata.ID, Name: metadata.Name, Kind: metadata.Kind, Serial: metadata.Serial,
-			DNSSEC: metadata.DNSSEC, DNSSECUnavailable: metadata.DNSSECUnavailable,
+			DNSSEC: metadata.DNSSEC, DNSSECUnavailable: metadata.DNSSECUnavailable, Transfer: metadata.Transfer,
 		},
 		Role: role,
 	}

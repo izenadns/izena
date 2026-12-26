@@ -1,19 +1,114 @@
+import { useEffect } from 'react'
 import * as generated from '@/lib/api/openapi.gen'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  type InfiniteData,
+  type QueryClient,
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query'
 
 import { retryQuery } from '@/lib/query/query-client'
 import { queryKeys } from '@/lib/query/query-keys'
-import { isApiError } from '@/lib/api/errors'
+import { isApiError, isReadDenied } from '@/lib/api/errors'
 import { dnsNotDispatched, dnsEditConflict } from './mutation-error'
 import type { Server } from '@/features/servers/api'
 
-export function zoneReadUnavailable(error: unknown): boolean {
-  return (
-    isApiError(error) &&
-    (error.kind === 'forbidden' ||
-      error.kind === 'unauthenticated' ||
-      error.kind === 'not-found')
-  )
+// Neither a new directory revision nor an expired continuation identifies
+// which grants changed. Recheck active targets, including an open editor.
+function recheckZoneAccess(client: QueryClient, environmentId: string) {
+  void client.resetQueries({
+    queryKey: queryKeys.environments.detail(environmentId),
+    predicate: (query) => query.meta?.zoneRevision === true,
+  })
+  void client.invalidateQueries({
+    queryKey: queryKeys.servers.catalog(environmentId),
+  })
+}
+
+export function useDirectoryPages(
+  environmentId: string,
+  servers: Server[],
+  filters: generated.ListEnvironmentZonesParams,
+) {
+  const scope = servers.map((s) => [s.id, s.scope_revision])
+  const directory = useInfiniteQuery({
+    queryKey: [...queryKeys.zones.directory(environmentId), scope, filters],
+    enabled: Boolean(environmentId && servers.length),
+    queryFn: async ({ client, queryKey, signal, pageParam }) => {
+      let page: generated.ZoneDirectory
+      try {
+        page = await generated.listEnvironmentZones(
+          environmentId,
+          pageParam ? { ...filters, cursor: pageParam } : filters,
+          { signal },
+        )
+      } catch (error) {
+        // Restarting the traversal clears the previous revision, so the
+        // replacement first page cannot detect this change on its own.
+        if (
+          !signal.aborted &&
+          pageParam &&
+          isApiError(error) &&
+          error.status === 409
+        )
+          recheckZoneAccess(client, environmentId)
+        throw error
+      }
+      const previous =
+        client.getQueryData<InfiniteData<generated.ZoneDirectory>>(queryKey)
+      if (
+        !signal.aborted &&
+        !pageParam &&
+        previous &&
+        previous.pages[0]?.revision !== page.revision
+      ) {
+        // A poll can see a grant change before the server catalog does.
+        // Infinite refetches commit all pages together. Withdraw old links
+        // now, even if a later page is delayed or fails.
+        if (previous.pages.length > 1)
+          client.setQueryData(queryKey, {
+            pages: [page],
+            pageParams: [undefined],
+          })
+        recheckZoneAccess(client, environmentId)
+      }
+      return page
+    },
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (page) => page.next_cursor,
+    retry: false,
+    gcTime: 0,
+    refetchOnWindowFocus: 'always',
+  })
+  const pending = directory.data?.pages[0]?.refresh_pending && !directory.error
+  const { refetch } = directory
+  useEffect(() => {
+    if (!pending) return
+    // After a short burst the normal inventory refresh takes over.
+    const poll = window.setInterval(() => {
+      if (!document.hidden) void refetch({ cancelRefetch: false })
+    }, 2000)
+    const stop = window.setTimeout(() => window.clearInterval(poll), 30000)
+    return () => {
+      window.clearInterval(poll)
+      window.clearTimeout(stop)
+    }
+  }, [pending, refetch, environmentId])
+  return directory
+}
+
+export function useRefreshDirectory(environmentId: string) {
+  const client = useQueryClient()
+  return generated.useRefreshEnvironmentZones({
+    mutation: {
+      onSuccess: () =>
+        client.invalidateQueries({
+          queryKey: queryKeys.zones.directory(environmentId),
+        }),
+    },
+  })
 }
 
 type ZoneQueryConfig = {
@@ -39,13 +134,12 @@ export const zonesQueryOptions = (
           : key,
         enabled: Boolean(environmentId && serverId) && (config.enabled ?? true),
         staleTime: config.cursor ? Infinity : 10_000,
-        retry: config.cursor
-          ? false
-          : (failureCount, error) =>
-              !zoneReadUnavailable(error) && retryQuery(failureCount, error),
+        retry: config.cursor ? false : retryQuery,
         refetchOnWindowFocus: false,
         refetchOnReconnect: false,
-        ...(config.cursor ? { meta: { zoneContinuation: true } } : {}),
+        meta: config.cursor
+          ? { zoneContinuation: true }
+          : { discardOnDenied: true },
       },
     },
   )
@@ -85,27 +179,46 @@ export const zoneQueryOptions = (
       query: {
         ...zoneRevisionOptions(key, revision),
         enabled: Boolean(environmentId && serverId && zoneId),
+        // A denied detail must not outlive the workbench that masked it.
+        // Subsequent visits can still join the shared server-side cache.
+        gcTime: 0,
+        retry: retryQuery,
         queryFn: async ({ client, queryKey, signal }) => {
-          const state = client.getQueryState(queryKey)
+          const state = client.getQueryState<generated.Zone>(queryKey)
           const refresh =
             state?.isInvalidated ||
             (state && state.errorUpdatedAt > state.dataUpdatedAt)
-          const started = performance.now()
-          const zone = await generated.getZone(
-            environmentId,
-            serverId,
-            zoneId,
-            refresh ? undefined : { 'Izena-Allow-Cached': 'true' },
-            { signal },
-          )
-          // A cache hit must not start a second ten-second freshness window.
-          const elapsed = Math.ceil(performance.now() - started)
-          return {
-            ...zone,
-            cache_ttl_ms: Math.max(0, (zone.cache_ttl_ms ?? 0) - elapsed),
+          // A changed exact role invalidates the older list of authorized
+          // suppliers and copies. Cancel any directory read still in flight.
+          const recheckDirectory = () => {
+            if (signal.aborted) return
+            void client.resetQueries({
+              queryKey: queryKeys.zones.directory(environmentId),
+            })
+            void client.invalidateQueries({
+              queryKey: queryKeys.servers.catalog(environmentId),
+            })
           }
+          let zone: generated.Zone
+          try {
+            zone = await generated.getZone(
+              environmentId,
+              serverId,
+              zoneId,
+              refresh ? undefined : { 'Izena-Allow-Cached': 'true' },
+              { signal },
+            )
+          } catch (error) {
+            if (isReadDenied(error) && !isReadDenied(state?.error))
+              recheckDirectory()
+            throw error
+          }
+          if (state?.data && state.data.role !== zone.role) recheckDirectory()
+          return zone
         },
-        staleTime: ({ state }) => state.data?.cache_ttl_ms ?? 0,
+        // Share active requests. The server alone decides whether an
+        // observation is fresh enough to reuse on the next read.
+        staleTime: 0,
       },
     },
   )
@@ -159,6 +272,10 @@ export function invalidateZones(
   ]
   if (!dnsNotDispatched(error) && !dnsEditConflict(error)) {
     invalidations.push(
+      // Refresh aliases and the directory through the server catalog.
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.servers.catalog(environmentId),
+      }),
       queryClient.invalidateQueries({
         queryKey: queryKeys.zones.all(environmentId, serverId),
         exact: true,
@@ -316,12 +433,23 @@ export function useZoneAction() {
       serverId,
       zoneId,
       action,
+      headers,
+      endpointId,
     }: {
       environmentId: string
       serverId: string
       zoneId: string
+      headers: generated.NotifyZoneHeaders
       action: generated.DNSAction
-    }) => zoneActionRequests[action](environmentId, serverId, zoneId),
+      endpointId?: string
+    }) =>
+      zoneActionRequests[action](
+        environmentId,
+        serverId,
+        zoneId,
+        headers,
+        endpointId ? { endpoint_id: endpointId } : undefined,
+      ),
     onSettled,
   })
 }

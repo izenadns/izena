@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/izenadns/izena/internal/census"
+
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/audit"
@@ -110,6 +112,10 @@ func TestEnvironmentAdministrationUsesOpenFGAAndHTTP(t *testing.T) {
 			t.Fatalf("rename lost environment identity or creation metadata: %+v", updated)
 		}
 		assertAuditEvent(response, audit.ActionEnvironmentUpdate)
+		view, err := pool.ReadCensus(ctx, parsedEnvironmentID, nil, census.AuditWindowDays)
+		if err != nil || len(view.Environments) != 1 || view.Environments[0].Name != updated.Name {
+			t.Fatalf("census did not load the committed rename: %v", err)
+		}
 		before, err = pool.EnvironmentByID(ctx, parsedEnvironmentID)
 		if err != nil {
 			t.Fatal(err)
@@ -165,6 +171,29 @@ func TestEnvironmentAdministrationUsesOpenFGAAndHTTP(t *testing.T) {
 		}
 		_ = pool.DeleteEnvironment(ctx, parsedEnvironmentID)
 	})
+	t.Run("a member sees only the granted environment and its activity", func(t *testing.T) {
+		base := "/api/v1/environments/" + environmentID
+		f, viewer := fixture, authz.User(memberID)
+		assertProblem(t, f.doAs(viewer, http.MethodGet, base+"/census", ""), http.StatusForbidden, "forbidden")
+		assertProblem(t, f.do(http.MethodGet, "/api/v1/environments/"+uuid.NewString()+"/census", ""), http.StatusNotFound, "environment_not_found")
+		body := fmt.Sprintf(`{"principal_kind":"user","principal_id":%q,"role":"admin","scope":"all_zones"}`, memberID)
+		created := f.do(http.MethodPost, base+"/grants", body)
+		apiResponse(t, created, http.StatusCreated)
+		f.assertGrantPrincipal(t, created, audit.ActionEnvironmentGrantCreate)
+		f.assertMemberEnvironment(t, parsedEnvironmentID)
+		history := decodeResponse[api.AuditPage](t, apiResponse(t, f.doAs(viewer, http.MethodGet, base+"/audit-events", ""), http.StatusOK))
+		view := decodeResponse[api.EnvironmentCensus](t, apiResponse(t, f.doAs(viewer, http.MethodGet, base+"/census", ""), http.StatusOK))
+		var writes int64
+		for _, day := range view.AuditActivity {
+			writes += day.Total
+		}
+		if writes == 0 || writes != int64(len(history.Items)) || len(view.AuditByResource) != 2 {
+			t.Fatalf("charts disagree with granted history: %d writes, %d events, buckets %v", writes, len(history.Items), view.AuditByResource)
+		}
+		revoked := f.do(http.MethodDelete, base+"/grants/user/"+memberID.String()+"/admin", "")
+		apiResponse(t, revoked, http.StatusNoContent)
+		f.assertGrantPrincipal(t, revoked, audit.ActionEnvironmentGrantDelete)
+	})
 	operators := fixture.testGroupAdministration(t)
 	operatorsPath := "/api/v1/groups/" + operators.Id.String()
 	groupGrantPath := "/api/v1/environments/" + environmentID + "/grants"
@@ -174,7 +203,7 @@ func TestEnvironmentAdministrationUsesOpenFGAAndHTTP(t *testing.T) {
 
 	testGroupConflicts(t, func(method, path, body string, status int) string {
 		t.Helper()
-		return string(connectorResponse(t, do(method, path, body), status))
+		return string(apiResponse(t, do(method, path, body), status))
 	}, operators, memberID)
 	grantsAfterConflict := do(http.MethodGet, groupGrantPath, "")
 	var groupGrants []api.EnvironmentGrant
@@ -194,7 +223,7 @@ func TestEnvironmentAdministrationUsesOpenFGAAndHTTP(t *testing.T) {
 		t.Fatalf("group grant lost after conflict: %+v", groupGrants)
 	}
 	response := doAs(authz.User(memberID), http.MethodGet, "/api/v1/environments/"+environmentID, "")
-	visible := decodeResponse[api.Environment](t, connectorResponse(t, response, http.StatusOK))
+	visible := decodeResponse[api.Environment](t, apiResponse(t, response, http.StatusOK))
 	if visible.Role == nil || *visible.Role != api.EnvironmentRoleViewer {
 		t.Fatal("group member lost viewer access after conflict")
 	}

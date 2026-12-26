@@ -59,6 +59,7 @@ import {
 } from '../record-types'
 
 export function RRsetEditorSheet({
+  rechecking,
   inventoryChanged,
   environmentId,
   server,
@@ -73,6 +74,7 @@ export function RRsetEditorSheet({
   server: Server
   zone: Zone
   liveZone: Zone | undefined
+  rechecking: boolean
   inventoryChanged?: boolean
   rrset?: RecordRow
   fixedType?: string
@@ -237,6 +239,7 @@ export function RRsetEditorSheet({
     onClose()
   }
 
+  if (rechecking) return null
   return (
     <Dialog
       open

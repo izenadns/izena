@@ -74,7 +74,7 @@ func (h apiHandler) UpdateServer(ctx context.Context, request api.UpdateServerRe
 
 func (h apiHandler) TestServer(ctx context.Context, request api.TestServerRequestObject) (api.TestServerResponseObject, error) {
 	principal, _ := requestPrincipal(ctx)
-	value, err := h.servers.Test(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId))
+	value, err := h.servers.Test(ctx, principal, request.EnvironmentId, request.ServerId, request.Params.EndpointId)
 	if err != nil {
 		return nil, testServerError(err)
 	}
@@ -101,6 +101,20 @@ func serverResponse(value server.Server) api.Server {
 		DiscoveredDaemonType: value.DiscoveredDaemonType, DiscoveredVersion: value.DiscoveredVersion,
 		LastTestStatus: serverTestStatus(value.LastTestStatus), LastTestCode: value.LastTestCode, LastTestedAt: value.LastTestedAt,
 		CreatedAt: value.CreatedAt, UpdatedAt: value.UpdatedAt,
+	}
+	if value.ScopeRevision != "" {
+		result.CanRemove = &value.CanRemove
+	}
+	result.SharedStorage = &value.SharedStorage
+	result.Transfers = &value.Transfers
+	if n := len(value.Endpoints); n != 0 {
+		endpoints := make([]api.ServerEndpoint, 0, n)
+		for _, endpoint := range value.Endpoints {
+			endpoints = append(endpoints, api.ServerEndpoint{Id: endpoint.ID, Name: endpoint.Name})
+		}
+		result.Endpoints = &endpoints
+		result.MemberCount = &n
+		result.Degraded = &value.Degraded
 	}
 	if value.Role != "" {
 		role := api.ServerRole(value.Role)
@@ -136,7 +150,7 @@ func createServerError(err error) error {
 		return problemError(400, "invalid_server", "The DNS connection request is invalid")
 
 	case errors.Is(err, server.ErrServerConflict):
-		return problemError(409, "server_exists", "A server with that name already exists")
+		return problemError(409, "server_exists", "This name or endpoint conflicts with an existing registration")
 	case errors.Is(err, authz.ErrForbidden):
 		return problemError(403, "forbidden", "You are not allowed to manage servers")
 	case errors.Is(err, authz.ErrNotFound), errors.Is(err, db.ErrEnvironmentNotFound):
@@ -166,7 +180,7 @@ func updateServerError(err error) error {
 	case errors.Is(err, server.ErrServerNotFound), errors.Is(err, authz.ErrNotFound):
 		return problemError(404, "server_not_found", "Server not found")
 	case errors.Is(err, server.ErrServerConflict):
-		return problemError(409, "server_exists", "A server with that name already exists")
+		return problemError(409, "server_exists", "This name or endpoint conflicts with an existing registration")
 	case errors.Is(err, server.ErrServerChanged):
 		return problemError(409, "server_changed", "The server changed while this update was in progress")
 	case errors.Is(err, authz.ErrForbidden):
@@ -179,6 +193,8 @@ func updateServerError(err error) error {
 
 func testServerError(err error) error {
 	switch {
+	case errors.Is(err, server.ErrServerChanged):
+		return problemError(409, "server_changed", "The server changed while the test was in progress")
 	case errors.Is(err, server.ErrServerInput):
 		return problemError(400, "invalid_server", "The DNS connection request is invalid")
 	case errors.Is(err, server.ErrServerNotFound), errors.Is(err, authz.ErrNotFound):
@@ -192,6 +208,12 @@ func testServerError(err error) error {
 
 func deleteServerError(err error) error {
 	switch {
+	case errors.Is(err, server.ErrServerConflict):
+		return problemError(409, "server_conflict", "Remove aliases on other endpoints before retiring this server")
+	case errors.Is(err, db.ErrDispatchBusy):
+		return problemError(409, "server_busy", "A DNS operation is still in progress")
+	case errors.Is(err, server.ErrCleanupPending):
+		return problemError(503, "server_cleanup_pending", "The server was retired. Retry removal to finish clearing its grants.")
 	case errors.Is(err, server.ErrServerInput):
 		return problemError(400, "invalid_server", "The DNS connection request is invalid")
 	case errors.Is(err, server.ErrServerNotFound), errors.Is(err, authz.ErrNotFound):

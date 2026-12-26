@@ -3,9 +3,9 @@ package main
 import "github.com/izenadns/izena/internal/audit"
 
 // auditMutationPolicy describes how an unsafe operation is audited.
-// Transactional operations mutate Izena-owned database state under the shared
+// Transactional operations mutate application state under the shared
 // mutation lock. Operations that cross a dependency boundary use standalone
-// auditing because an Izena rollback cannot undo an external change.
+// auditing because a database rollback cannot undo an external change.
 type auditMutationPolicy struct {
 	Action              audit.Action
 	ResourceType        string
@@ -48,6 +48,11 @@ var mutationPolicies = map[string]auditMutationPolicy{
 	"deletePersonalToken":              {Action: audit.ActionPersonalTokenDelete, ResourceType: "personal_token", ResourceIDParameter: "token_id"},
 	"disablePersonalToken":             {Action: audit.ActionPersonalTokenDisable, ResourceType: "personal_token", ResourceIDParameter: "token_id"},
 	"enablePersonalToken":              {Action: audit.ActionPersonalTokenEnable, ResourceType: "personal_token", ResourceIDParameter: "token_id"},
+	"attachServerMember":               {Action: audit.ActionServerUpdate, ResourceType: "server", ResourceIDParameter: "server_id", DomainOwned: true},
+	"updateServerMember":               {Action: audit.ActionServerUpdate, ResourceType: "server", ResourceIDParameter: "server_id", DomainOwned: true},
+	"removeServerMember":               {Action: audit.ActionServerUpdate, ResourceType: "server", ResourceIDParameter: "server_id", Transactional: true},
+	"replaceTransferListeners":         {Action: audit.ActionServerUpdate, ResourceType: "server", ResourceIDParameter: "server_id", Transactional: true},
+	"setStorageConfirmation":           {Action: audit.ActionServerUpdate, ResourceType: "server", ResourceIDParameter: "server_id", DomainOwned: true},
 	"createServer":                     {Action: audit.ActionServerCreate, ResourceType: "server"},
 	"updateServer":                     {Action: audit.ActionServerUpdate, ResourceType: "server", ResourceIDParameter: "server_id", Transactional: true},
 	"testServer":                       {Action: audit.ActionServerTest, ResourceType: "server", ResourceIDParameter: "server_id"},

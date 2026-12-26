@@ -1,6 +1,7 @@
 package connector
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -9,12 +10,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/izenadns/izena/internal/providerlimit"
+	"github.com/izenadns/izena/internal/requestcontext"
+
 	"github.com/izenadns/izena-connector-interface/abi"
 	"github.com/izenadns/izena-connector-interface/connector"
 )
 
 func TestHTTPBindingSupportsProviderDefinedHeadersAndRoutes(t *testing.T) {
-	key := randomFixtureKey(t)
+	key := randomFixtureKey()
 	var calls atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
@@ -74,6 +78,41 @@ func TestHTTPBindingSupportsProviderDefinedHeadersAndRoutes(t *testing.T) {
 	}
 }
 
+func TestConnectorRateLimit(t *testing.T) {
+	const origin = "https://dns.test"
+	manifest := abi.Manifest{
+		Description: connector.Description{ID: "test", Name: "Test", ConnectionFields: []connector.ConnectionField{{Key: "endpoint", URL: true}}},
+		HTTP:        abi.HTTPBinding{URLSetting: "endpoint"},
+	}
+	config := connector.ConnectionConfig{Settings: map[string]string{"endpoint": origin + "/api"}}
+	check := func(limits providerlimit.Limits, interval time.Duration, burst int) {
+		t.Helper()
+		if err := validateManifest(manifest); err != nil {
+			t.Fatal(err)
+		}
+		conn, err := newTransportPool(HTTPOptions{Limits: limits}, 1, 1).bind(manifest, config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if conn.interval != interval || conn.burst != burst {
+			t.Fatalf("got %v burst %d, want %v burst %d", conn.interval, conn.burst, interval, burst)
+		}
+	}
+	check(nil, 10*time.Millisecond, 20)
+	manifest.HTTP.DefaultRateLimit = &abi.RateLimit{Rate: 5, Burst: 8}
+	check(nil, 200*time.Millisecond, 8)
+	limits := providerlimit.Limits{"*": {Rate: 4, Burst: 2}}
+	check(limits, 250*time.Millisecond, 2)
+	limits[origin] = providerlimit.Limit{Rate: 1, Burst: 1}
+	check(limits, time.Second, 1)
+	for _, invalid := range []abi.RateLimit{{Burst: 1}, {Rate: 1, Burst: 10001}} {
+		manifest.HTTP.DefaultRateLimit = &invalid
+		if !errors.Is(validateManifest(manifest), connector.ErrMalformed) {
+			t.Errorf("accepted invalid connector default %+v", invalid)
+		}
+	}
+}
+
 func TestHTTPInvocationWriteBudget(t *testing.T) {
 	call := &invocation{request: abi.Request{Operation: abi.GetZone}}
 	request := abi.HTTPRequest{Method: http.MethodPatch, Limit: 1024}
@@ -88,4 +127,55 @@ func TestHTTPInvocationWriteBudget(t *testing.T) {
 	if allowedRequest(call, request) {
 		t.Fatal("an invocation may send a second mutation")
 	}
+}
+
+func TestTruncatedRejectionRetainsStatus(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer upstream.Close()
+	pool := newTransportPool(HTTPOptions{Timeout: time.Second}, 1, 1)
+	defer func() { _ = pool.Close(t.Context()) }()
+	conn, err := pool.bind(abi.Manifest{HTTP: abi.HTTPBinding{URLSetting: "origin"}},
+		connector.ConnectionConfig{Settings: map[string]string{"origin": upstream.URL}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = conn.exchange(t.Context(), abi.GetZone, abi.HTTPRequest{Method: http.MethodGet, Limit: 1024})
+	var failure *connector.Error
+	if !errors.As(err, &failure) || failure.StatusCode != http.StatusForbidden {
+		t.Fatalf("lost refusal status on interrupted body: %v", err)
+	}
+}
+
+func TestSharedRoutePreservesLossDuringOptionalLookup(t *testing.T) {
+	shared := requestcontext.WithSharedRoute(t.Context())
+	lost := upstreamFailure(shared, context.DeadlineExceeded)
+	call := invocation{}
+	call.observeHTTP(t.Context(), lost, false)
+	call.observeHTTP(shared, &connector.Error{Kind: connector.ErrUnavailable, Code: "unavailable", StatusCode: http.StatusBadGateway}, false)
+	call.observeHTTP(shared, upstreamFailure(shared, context.Canceled), false)
+	if call.transportLoss != nil {
+		t.Fatal("standalone failure, refusal or cancellation caused shared failover")
+	}
+	call.observeHTTP(shared, lost, false)
+	call.observeHTTP(shared, nil, false)
+	if !errors.Is(call.resultError(nil), connector.ErrTimeout) {
+		t.Fatal("optional timeout disappeared after a successful read")
+	}
+	call.wrote = true
+	if err := call.resultError(&connector.Error{Kind: connector.ErrUnavailable, Code: "unconfirmed"}); !errors.Is(err, connector.ErrTimeout) {
+		t.Fatalf("post-write disconnect lost: %v", err)
+	}
+	if err := call.resultError(nil); err != nil {
+		t.Fatalf("confirmed write was reclassified: %v", err)
+	}
+	throttled := invocation{wrote: true}
+	throttled.observeHTTP(shared, &providerlimit.Deferred{Upstream: true}, false)
+	var failure *connector.Error
+	if err := throttled.resultError(nil); !errors.Is(err, connector.ErrUnavailable) || !errors.As(err, &failure) || failure.Code != "readback_deferred" || !throttled.wrote {
+		t.Fatalf("readback quota was mistaken for transport loss or a safe rejection: %v", err)
+	}
+
 }

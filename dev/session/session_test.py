@@ -14,188 +14,7 @@ from configure import (
     local_login_enabled,
 )
 from providers import parse_provider_selection, seed_configuration_errors
-from seed import ACCOUNTS, GROUPS, APIError, Demo, cloudflare_settings, main
-
-
-ACCOUNT = "a" * 32
-DOMAIN = "example.test"
-OWNER = "izena-demo-pool.example.test."
-SERVERS = "/environments/cloudflare-fixtures/servers"
-SERVER = SERVERS + "/server"
-ZONES = SERVER + "/zones"
-ZONE = ZONES + "/zone"
-
-
-class CloudflareFixtureAPI:
-    def __init__(self):
-        self.server = None
-        self.candidates = {}
-        self.zone = None
-        self.records = []
-        self.calls = []
-        self.concurrent_create = False
-        self.concurrent_record_create = False
-        self.two_zone_pages = False
-
-    def page(self, path):
-        if path != SERVERS:
-            raise AssertionError(path)
-        return [self.server] if self.server else []
-
-    def api(self, path, method="GET", body=None, *, expected=None):
-        self.calls.append((method, path))
-        match method, path:
-            case "POST", "/environments":
-                return {"id": "cloudflare-fixtures", **body}
-            case "POST", path if path == SERVERS:
-                name = body["name"]
-                connection = body["connection"]
-                status = self.test_status(connection)
-                if name == "cloudflare-demo":
-                    self.server = {"id": "server", "name": name, "last_test_status": status, **connection}
-                    return self.server
-                self.candidates[name] = connection
-                return {"id": name, "name": name, "last_test_status": status}
-            case "PATCH", path if path == SERVER:
-                self.server["secrets"] = body["connection"]["secrets"]
-            case "DELETE", path if path == SERVER:
-                self.server = None
-            case "DELETE", path if path.startswith(SERVERS + "/"):
-                del self.candidates[path.rsplit("/", 1)[1]]
-            case "GET", path if path == ZONES:
-                if self.two_zone_pages:
-                    return {"items": [], "next_cursor": "page+2"}
-                return {"items": [self.zone] if self.zone else []}
-            case "GET", path if path == ZONES + "?cursor=page%2B2" and self.two_zone_pages:
-                return {"items": [self.zone]}
-            case "POST", path if path == ZONES:
-                self.zone = {"id": "zone", **body}
-                if self.concurrent_create:
-                    raise APIError(method, path, 409)
-                return self.zone
-            case "GET", path if path == ZONE:
-                return {"zone_context": "context", "records": self.records, "capabilities": {"write_records": True}}
-            case "POST", path if path == ZONE + "/records":
-                assert expected == "create.context"
-                assert set(body) == {"name", "type", "ttl", "content", "comments", "options"}
-                self.records.append(body)
-                if self.concurrent_record_create:
-                    self.concurrent_record_create = False
-                    raise APIError(method, path, 409)
-            case _:
-                raise AssertionError((method, path))
-
-    @staticmethod
-    def test_status(connection):
-        return "failed" if connection["secrets"]["token"] == "invalid-fixture-token" else "passed"
-
-
-class CloudflareSeedTests(unittest.TestCase):
-    def setUp(self):
-        self.api = CloudflareFixtureAPI()
-        self.demo = Demo(self.api, {})
-
-    def seed(self, token="fixture-token"):
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.demo.seed_cloudflare((ACCOUNT, DOMAIN, token))
-
-    def test_normalizes_cloudflare_account_and_zone(self):
-        with patch.dict(os.environ, {
-            "IZENA_CLOUDFLARE_API_TOKEN": "fixture-token",
-            "IZENA_CLOUDFLARE_ACCOUNT_ID": ACCOUNT.upper(),
-            "IZENA_CLOUDFLARE_ZONE": DOMAIN.upper() + ".",
-        }, clear=True):
-            self.assertEqual(cloudflare_settings(), (ACCOUNT, DOMAIN, "fixture-token"))
-
-    def test_reuses_existing_zone_records_and_refreshes_the_token(self):
-        self.api.concurrent_create = True
-        self.api.concurrent_record_create = True
-        self.api.records.append({"name": OWNER, "type": "A", "content": "192.0.2.11"})
-        self.api.records.append({"name": "unrelated.example.test.", "type": "A", "content": "192.0.2.12"})
-        self.seed()
-        self.seed("replacement-token")
-        self.assertEqual(self.api.calls.count(("POST", "/environments")), 1)
-        self.assertEqual(self.api.calls.count(("POST", ZONES)), 1)
-        self.assertEqual(self.api.calls.count(("POST", ZONE + "/records")), 2)
-        self.assertEqual({record["content"] for record in self.api.records}, {
-            "192.0.2.10", "192.0.2.11", "192.0.2.12", "2001:db8::10",
-        })
-        self.assertEqual(self.api.server["secrets"], {"token": "replacement-token"})
-        self.assertEqual(self.api.candidates, {})
-
-    def test_failed_replacement_keeps_the_working_connection(self):
-        self.seed()
-        self.api.calls.clear()
-        with self.assertRaisesRegex(RuntimeError, "connection test failed"):
-            self.seed("invalid-fixture-token")
-        self.assertEqual(self.api.server["secrets"], {"token": "fixture-token"})
-        self.assertEqual(self.api.candidates, {})
-        self.assertNotIn(("PATCH", SERVER), self.api.calls)
-        self.assertNotIn(("POST", ZONE + "/records"), self.api.calls)
-
-    def test_reuses_zone_from_later_inventory_page(self):
-        self.api.zone = {"id": "zone", "name": DOMAIN, "kind": "full"}
-        self.api.two_zone_pages = True
-        self.seed()
-        self.assertIn(("GET", ZONES + "?cursor=page%2B2"), self.api.calls)
-        self.assertNotIn(("POST", ZONES), self.api.calls)
-
-    def test_failed_first_seed_does_not_keep_a_broken_connection(self):
-        with self.assertRaisesRegex(RuntimeError, "connection test failed"):
-            self.seed("invalid-fixture-token")
-        self.assertIsNone(self.api.server)
-        self.assertIsNone(self.api.zone)
-
-    def test_refuses_conflicting_record_before_writing_any_dns_fixtures(self):
-        self.api.zone = {"id": "zone", "name": DOMAIN, "kind": "full"}
-        self.api.records.append({"name": OWNER, "type": "CNAME", "content": "elsewhere.example.test."})
-        with self.assertRaisesRegex(RuntimeError, "reserved Cloudflare demo owner"):
-            self.seed()
-        self.assertNotIn(("POST", ZONE + "/records"), self.api.calls)
-
-    def test_rejects_an_existing_connection_to_a_different_account(self):
-        self.demo.environments["Cloudflare Fixtures"] = {"id": "cloudflare-fixtures"}
-        self.api.server = {"name": "cloudflare-demo", "id": "server", "provider": "cloudflare",
-                           "settings": {"account_id": "b" * 32}}
-        with self.assertRaisesRegex(RuntimeError, "another provider or account"):
-            self.seed()
-        self.assertEqual(self.api.calls, [])
-
-
-class PowerDNSSeedTests(unittest.TestCase):
-    def setUp(self):
-        self.api = Mock()
-        self.demo = Demo(self.api, {})
-        self.demo.servers["primary"] = {"environment_id": "prod", "id": "server"}
-        self.zone = {"zone_context": "context", "id": DOMAIN + ".", "name": DOMAIN + ".", "rrsets": []}
-        self.demo.zones["primary"] = {self.zone["name"]: self.zone}
-        self.target = "/environments/prod/servers/server/zones/example.test./rrsets"
-
-    def test_replaces_default_soa_using_writable_record_fields(self):
-        self.zone["rrsets"].append({
-            "type": "SOA", "ttl": 3600, "resource_version": "soa-version",
-            "records": [{
-                "content": "a.misconfigured.dns.server.invalid. hostmaster.invalid. 1 2 3 4 5",
-                "disabled": False,
-            }],
-        })
-
-        self.demo.soa("primary", self.zone, "ns1.example.test.")
-
-        self.api.api.assert_called_once_with(self.target, "PUT", {
-            "name": self.zone["name"], "type": "SOA", "ttl": 3600,
-            "records": [{"content": "ns1.example.test. hostmaster.northstar.example. 1 2 3 4 5"}],
-            "comments": [],
-        }, expected="soa-version")
-
-    def test_seeds_automation_records_using_the_service_account(self):
-        self.api.api.return_value = {"resource_version": "version"}
-        self.demo.automation("fixture-token", "primary", self.zone["name"], "deployment", ['"ready"'])
-
-        self.api.api.assert_called_once_with(self.target, "PUT", {
-            "name": "deployment.example.test.", "type": "TXT", "ttl": 60,
-            "records": [{"content": '"ready"'}], "comments": [],
-        }, token="fixture-token", expected="create.context")
+from seed import ACCOUNTS, GROUPS, Demo, main
 
 
 class DevSeedSelectionTests(unittest.TestCase):
@@ -212,8 +31,20 @@ class DevSeedSelectionTests(unittest.TestCase):
         }
         catalog["/environments"] = [{"name": name, "id": name} for name in ("Production", "Staging", "Sandbox")]
         client.page.side_effect = catalog.__getitem__
-        credentials = Mock(side_effect=[[{"name": "GitHub Actions staging"}], {"id": "previous"}, None])
-        client.api.side_effect = lambda path, *args: [] if path.endswith("/grants") else credentials(path, *args)
+        credentials = Mock(side_effect=[[{"name": "GitHub Actions staging", "status": "active"}], {"id": "previous"}, None])
+        grants = {name: [] for name in ("Production", "Staging", "Sandbox")}
+
+        def request(path, *args):
+            if not path.endswith("/grants"):
+                return credentials(path, *args)
+            entries = grants[path.split("/")[2]]
+            if not args:
+                return entries
+            method, body = args
+            self.assertEqual(method, "POST")
+            entries.append(body)
+
+        client.api.side_effect = request
         with patch("sys.argv", ["seed.py"]), patch("seed.load_session", return_value=config), \
                 patch("seed.Client", return_value=client), \
                 patch("seed.cloudflare_settings", side_effect=AssertionError("Unexpected credentials lookup")), \
@@ -221,12 +52,28 @@ class DevSeedSelectionTests(unittest.TestCase):
             main()
 
         client.authenticate.assert_called_once_with(config)
+        self.assertEqual([len(entries) for entries in grants.values()], [3, 5, 3])
+        self.assertTrue(all(entry["principal_kind"] != "user"
+                            for entries in grants.values() for entry in entries))
+        self.assertIn({"principal_kind": "service_account", "principal_id": "dns-monitoring",
+                       "role": "viewer", "scope": "all_zones"}, grants["Production"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            demo = Demo(client, config)
+            demo.directory()
+            demo.access({})
+        self.assertEqual([len(entries) for entries in grants.values()], [3, 5, 3])
         path = "/service-accounts/deployment-pipeline/tokens"
         self.assertEqual(credentials.call_args_list, [
             call(path),
             call(path, "POST", {"name": "Previous runner"}),
             call(path + "/previous/disable", "POST"),
         ])
+        credentials.reset_mock()
+        credentials.side_effect = [[{"name": "GitHub Actions staging", "status": "active"},
+                                    {"name": "Previous runner", "status": "active"}]]
+        with self.assertRaisesRegex(RuntimeError, "Previous runner.*disabled"):
+            demo.credentials(None)
+        credentials.assert_called_once_with(path)
 
     def test_reseed_creates_only_missing_mappings_for_available_sources(self):
         client = Mock()
@@ -238,8 +85,11 @@ class DevSeedSelectionTests(unittest.TestCase):
         catalog = {
             "/environments": [{"name": name} for name in ["Production", "Staging", "Sandbox"]],
             "/users": [{
-                "id": "Elowen Pike", "email": "elowen.pike@example.test",
+                "id": "Elowen Pike", "email": "Elowen.Pike@example.test",
                 "identity_provider": "oidc", "status": "active",
+            }, {
+                "id": "local", "email": "elowen.pike@example.test",
+                "identity_provider": "local", "status": "active",
             }],
             "/groups": [{
                 "id": "existing",
@@ -351,6 +201,9 @@ class SessionConfigurationTests(unittest.TestCase):
             os.environ["IZENA_HTTP_PORT"] = "58080"
             check_replica_ports(2, "postgresql", [], "")
             with self.assertRaisesRegex(ValueError, "IZENA_PDNS_HOST_PORT"):
+                check_replica_ports(2, "postgresql", ["powerdns"], "")
+            os.environ["IZENA_HTTP_PORT"] = "58084"
+            with self.assertRaisesRegex(ValueError, "IZENA_PDNS_PEER_HOST_PORT"):
                 check_replica_ports(2, "postgresql", ["powerdns"], "")
 
             os.environ["IZENA_HTTP_PORT"] = "8080"

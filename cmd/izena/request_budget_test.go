@@ -37,15 +37,6 @@ func (m *budgetAction) RectifyZone(ctx context.Context, _ string) error {
 	}
 }
 
-type budgetServerProvider struct {
-	actionHandlerServerProvider
-	mutator connector.ZoneMutator
-}
-
-func (p budgetServerProvider) ClientForZoneMutation(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (connector.ZoneMutator, error) {
-	return p.mutator, nil
-}
-
 type budgetAuditStore struct {
 	auditHTTPStore
 	delay time.Duration
@@ -81,7 +72,7 @@ func TestHTTPRequestBudgetIncludesActionAndAudit(t *testing.T) {
 					t.Fatal(err)
 				}
 				mutator := &budgetAction{delay: test.action}
-				provider := budgetServerProvider{mutator: mutator}
+				provider := actionHandlerServerProvider{mutator: mutator}
 				service, err := dns.NewService(provider, dns.Options{Dispatches: testDispatches{}, ActionTimeout: test.actionTimeout, Audit: writer, ZoneGrantCleaner: provider})
 				if err != nil {
 					t.Fatal(err)
@@ -93,6 +84,7 @@ func TestHTTPRequestBudgetIncludesActionAndAudit(t *testing.T) {
 				server := newHTTPServer(&config.Config{HTTP: config.HTTPConfig{WriteTimeout: test.writeTimeout}}, context.Background(), httpDependencies{Bearer: bearer, Zones: service})
 				path := "/api/v1/environments/" + uuid.NewString() + "/servers/" + uuid.NewString() + "/zones/example.org./actions/rectify"
 				request := httptest.NewRequestWithContext(context.Background(), http.MethodPost, path, nil)
+				request.Header.Set("Izena-Expected-Version", testZoneContext)
 				request.Header.Set("Authorization", "Bearer "+uuid.NewString())
 				response := httptest.NewRecorder()
 				started := time.Now()

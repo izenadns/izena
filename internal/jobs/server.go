@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	"github.com/izenadns/izena/internal/census"
@@ -43,31 +44,62 @@ func (w *serverWorker) Work(ctx context.Context, job *river.Job[serverArgs]) (er
 		return errWork
 	}
 
-	ctx, stop := w.renew(requestcontext.WithBackgroundWork(ctx), a)
+	var detail atomic.Pointer[context.CancelFunc]
+	ctx, stop := w.renew(requestcontext.WithBackgroundWork(ctx), a, record.ProviderID, &detail)
 	defer stop()
+	// Reserve time to persist completed observations. Shutdown and lost
+	// ownership still cancel both the provider read and its publication.
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(w.Timeout(job))
+	}
+	walk, cancel := context.WithDeadline(ctx, deadline.Add(-min(5*time.Second, time.Until(deadline)/4)))
 	if a.Kind == db.HealthWork {
-		result := w.service.ProbeHealth(ctx, record, w.healthTimeout)
+		result := w.service.ProbeHealth(walk, record, w.healthTimeout)
+		interrupted := walk.Err() != nil
+		cancel()
 		if ctx.Err() != nil {
 			return nil
 		}
 		persist, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
-		if result.Deferred != nil {
+		// In a group, the origin limiter holds back only the throttled
+		// peer. Other origins must keep their normal probe cadence.
+		if result.Deferred != nil && len(result.Members) <= 1 {
 			return w.pool.DeferServerWork(persist, a, result.Deferred.RetryAfter)
 		}
 		return w.pool.CompleteServerWork(persist, a, server.DefaultHealthCheckInterval, false, func(ctx context.Context) error {
+			// A standalone probe can spend the entire sweep waiting for a slot.
+			if interrupted && len(result.Members) == 0 {
+				return nil
+			}
 			return w.service.PersistHealth(ctx, record, result)
 		})
 	}
-	// Reserve a small part of River's deadline for recording a timed-out
-	// walk. Shutdown and lost ownership still cancel both operations.
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		deadline = time.Now().Add(w.Timeout(job))
+	if len(record.Members) > 0 {
+		walk = requestcontext.WithSharedRoute(walk)
 	}
-	walk, cancel := context.WithDeadline(ctx, deadline.Add(-min(2*time.Second, time.Until(deadline)/4)))
-	inventory, err := w.service.ReadServerInventory(walk, record)
+	counts, stopCounts := context.WithCancel(walk)
+	var checkpoint census.Checkpoint
+	progress := server.InventoryProgress{
+		Checkpoint: func(listing *server.ServerInventory) (context.Context, error) {
+			saved, err := w.reports.Checkpoint(walk, &a, record.ConfigurationUpdatedAt, listing)
+			if err != nil {
+				return nil, err
+			}
+			checkpoint = saved
+			if !a.ListingOnly {
+				detail.Store(&stopCounts)
+			}
+			return counts, nil
+		},
+		SerialChanged: func(id string) error {
+			return w.reports.Withdraw(ctx, a, &server.InventoryConflict{ID: id, CountsOnly: true})
+		},
+	}
+	inventory, err := w.service.ReadServerInventory(walk, record, progress)
 	timeout := errors.Is(walk.Err(), context.DeadlineExceeded)
+	stopCounts()
 	cancel()
 	if ctx.Err() != nil {
 		return nil
@@ -76,10 +108,15 @@ func (w *serverWorker) Work(ctx context.Context, job *river.Job[serverArgs]) (er
 	if errors.As(err, &deferred) {
 		return w.pool.DeferServerWork(ctx, a, deferred.RetryAfter)
 	}
-	if timeout {
+	var conflict *server.InventoryConflict
+	if errors.As(err, &conflict) {
+		return w.reports.Withdraw(ctx, a, conflict)
+	}
+	if timeout && err != nil {
 		err = context.DeadlineExceeded
 	} else if err == nil {
-		err = w.reports.Publish(ctx, a, record.ConfigurationUpdatedAt, inventory)
+		a.RetryAfter = inventory.RetryAfter
+		err = w.reports.Publish(ctx, a, inventory, checkpoint)
 	}
 	if err == nil {
 		return nil
@@ -97,7 +134,7 @@ func (w *serverWorker) Work(ctx context.Context, job *river.Job[serverArgs]) (er
 	return nil
 }
 
-func (w *serverWorker) renew(ctx context.Context, a db.ServerAttempt) (context.Context, func()) {
+func (w *serverWorker) renew(ctx context.Context, a db.ServerAttempt, provider string, detail *atomic.Pointer[context.CancelFunc]) (context.Context, func()) {
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
@@ -113,6 +150,15 @@ func (w *serverWorker) renew(ctx context.Context, a db.ServerAttempt) (context.C
 				ok, err := w.pool.RenewServerWork(ctx, a)
 				if err != nil || !ok {
 					return
+				}
+				if current := detail.Load(); current != nil {
+					yield, err := w.pool.YieldInventory(ctx, provider, a)
+					if err != nil {
+						return
+					}
+					if yield {
+						(*current)()
+					}
 				}
 			}
 		}

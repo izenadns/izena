@@ -19,7 +19,7 @@ import (
 	"github.com/izenadns/izena/internal/observability"
 )
 
-func TestMetricPublisherHandoverReusesSharedReport(t *testing.T) {
+func TestMetricPublisherHandover(t *testing.T) {
 	url := db.PostgreSQLTestURL(t)
 	ctx := t.Context()
 	a, b := dbtest.Open(t, url, 2), dbtest.Open(t, url, 2)
@@ -44,7 +44,7 @@ func TestMetricPublisherHandoverReusesSharedReport(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = telemetry.Shutdown(context.WithoutCancel(ctx)) })
-		publisher := census.NewPublisher(census.NewReports(pool, key, true))
+		publisher := census.NewPublisher(census.NewReports(pool, key))
 		if err := telemetry.RegisterCensus(publisher); err != nil {
 			t.Fatal(err)
 		}
@@ -71,14 +71,28 @@ func TestMetricPublisherHandoverReusesSharedReport(t *testing.T) {
 		t.Fatalf("missing sample: %s", sample)
 	}
 	const epoch = "\nizena_census_publisher_epoch "
+	unknown := uuid.New()
+	action := provider + ".update"
+	for range 2 {
+		if _, err := a.CreateAuditEvent(ctx, db.AuditEventRecord{
+			ID: uuid.New(), EnvironmentID: &unknown, ActorID: new(uuid.New()), ActorKind: "user", Action: action, ResourceType: "environment",
+			RequestID: uuid.NewString(), Status: "failed", Details: []byte(`{}`), CreatedAt: now, CompletedAt: &now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	first, firstMetrics := start(a)
-	wait(firstMetrics, epoch)
+	sample := `izena_audit_events{action="` + action + `",environment_id="deleted",environment_name="unknown",resource_type="environment",status="failed"} 2` + "\n"
+	wait(firstMetrics, sample)
+	if strings.Contains(scrape(firstMetrics), unknown.String()) {
+		t.Fatal("the shared bucket exposed a deleted environment ID")
+	}
 	old, _ := first.Snapshot()
 	second, secondMetrics := start(b)
 	service := &testProvider{t: t}
 	// Even a worker without local label collection must satisfy the active
 	// installation publisher. Its own job histograms remain process-local.
-	queue := New(b, service, census.NewReports(b, key, false), Config{Providers: []string{provider}, HealthTimeout: time.Second, Metrics: secondMetrics.Metrics()})
+	queue := New(b, service, census.NewReports(b, key), Config{Providers: []string{provider}, HealthTimeout: time.Second, Metrics: secondMetrics.Metrics()})
 	if err := queue.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -92,6 +106,7 @@ func TestMetricPublisherHandoverReusesSharedReport(t *testing.T) {
 		t.Fatal(err)
 	}
 	wait(secondMetrics, "izena_zone_info{")
+	wait(secondMetrics, sample)
 	current, ok := second.Snapshot()
 	if !ok || current.PublisherEpoch <= old.PublisherEpoch || strings.Contains(scrape(firstMetrics), epoch) || service.reads.Load() != 1 {
 		t.Fatal("handover repeated inventory or retained obsolete gauges")

@@ -11,7 +11,7 @@ import (
 	"github.com/izenadns/izena/internal/db"
 )
 
-func startDNSAudit(t *testing.T, p *db.Pool, server db.ServerRecord, action string) uuid.UUID {
+func startDNSEvent(t *testing.T, p *db.Pool, server db.ServerRecord, action string) uuid.UUID {
 	t.Helper()
 	ctx := t.Context()
 	id := uuid.New()
@@ -20,8 +20,11 @@ func startDNSAudit(t *testing.T, p *db.Pool, server db.ServerRecord, action stri
 		_, _ = p.Exec(ctx, "DELETE FROM dns_dispatch_targets WHERE id = ?", id)
 		_, _ = p.Exec(ctx, "DELETE FROM audit_events WHERE id = ?", id)
 	})
-	zone := "example.test."
-	_, err := p.CreateAuditEvent(ctx, db.AuditEventRecord{ID: id, ZoneID: &zone, ServerID: &server.ID, EnvironmentID: &server.EnvironmentID,
+	var zone *string
+	if action != "zone.create" {
+		zone = new("example.test.")
+	}
+	_, err := p.CreateAuditEvent(ctx, db.AuditEventRecord{ID: id, ZoneID: zone, ServerID: &server.ID, EnvironmentID: &server.EnvironmentID,
 		ActorKind: "system", Action: action, ResourceType: "zone", RequestID: uuid.NewString(), Status: "started", Details: []byte("{}"), CreatedAt: time.Now().UTC()})
 	if err != nil {
 		t.Fatal(err)
@@ -29,24 +32,31 @@ func startDNSAudit(t *testing.T, p *db.Pool, server db.ServerRecord, action stri
 	return id
 }
 
-func withDNSMutation(t *testing.T, p *db.Pool, server db.ServerRecord, id uuid.UUID, kind db.DispatchKind, send func(context.Context) error) {
+func withDispatch(t *testing.T, p *db.Pool, server db.ServerRecord, id uuid.UUID, effect db.DispatchEffect, key string, send func(context.Context, db.DNSDispatch) error) {
 	t.Helper()
-	withScopedDNSMutation(t, p, server, id, kind, "", send)
+	if err := tryDispatch(t, p, server, id, effect, key, send); err != nil {
+		t.Fatal(err)
+	}
 }
 
-func withScopedDNSMutation(t *testing.T, p *db.Pool, server db.ServerRecord, id uuid.UUID, kind db.DispatchKind, key string, send func(context.Context) error) {
+func tryDispatch(t *testing.T, p *db.Pool, server db.ServerRecord, id uuid.UUID, effect db.DispatchEffect, key string, send func(context.Context, db.DNSDispatch) error) error {
 	t.Helper()
-	var err error
-	run := func(ctx context.Context) error {
-		if err := p.BeginDNSDispatch(ctx, id, server.ID, kind, key); err != nil {
-			return err
-		}
-		return send(ctx)
+	d := db.DNSDispatch{ID: id, ServerID: server.ID, Effect: effect, ZoneKey: key}
+	if effect == db.CreateDispatch {
+		d.Apex, d.ZoneKey = key, ""
+	}
+	if len(server.Members) > 0 {
+		d.EndpointID, d.RouteRevision = server.Members[0].ID, server.Members[0].RouteRevision
+	}
+	if effect == db.DeleteDispatch || effect == db.CreateDispatch {
+		key = ""
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	err = p.LockDNS(ctx, server.ID, kind == db.DeleteDispatch, run)
-	if err != nil {
-		t.Fatal(err)
-	}
+	return p.LockDNS(ctx, server.ID, key, func(ctx context.Context) error {
+		if err := p.BeginDNSDispatch(ctx, &d); err != nil {
+			return err
+		}
+		return send(ctx, d)
+	})
 }

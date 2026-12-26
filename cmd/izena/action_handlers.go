@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/google/uuid"
+	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/dns"
@@ -12,7 +12,7 @@ import (
 
 func (h apiHandler) RectifyZone(ctx context.Context, request api.RectifyZoneRequestObject) (api.RectifyZoneResponseObject, error) {
 	principal, _ := requestPrincipal(ctx)
-	result, err := h.zones.RectifyZone(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId)
+	result, err := h.zones.RunZoneAction(ctx, principal, request.EnvironmentId, request.ServerId, request.ZoneId, request.Params.IzenaExpectedVersion, request.Params.EndpointId, connector.ActionRectify)
 	if err != nil {
 		return nil, actionError(err)
 	}
@@ -21,7 +21,7 @@ func (h apiHandler) RectifyZone(ctx context.Context, request api.RectifyZoneRequ
 
 func (h apiHandler) NotifyZone(ctx context.Context, request api.NotifyZoneRequestObject) (api.NotifyZoneResponseObject, error) {
 	principal, _ := requestPrincipal(ctx)
-	result, err := h.zones.NotifyZone(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId)
+	result, err := h.zones.RunZoneAction(ctx, principal, request.EnvironmentId, request.ServerId, request.ZoneId, request.Params.IzenaExpectedVersion, request.Params.EndpointId, connector.ActionNotify)
 	if err != nil {
 		return nil, actionError(err)
 	}
@@ -30,7 +30,7 @@ func (h apiHandler) NotifyZone(ctx context.Context, request api.NotifyZoneReques
 
 func (h apiHandler) AxfrZone(ctx context.Context, request api.AxfrZoneRequestObject) (api.AxfrZoneResponseObject, error) {
 	principal, _ := requestPrincipal(ctx)
-	result, err := h.zones.AxfrZone(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId)
+	result, err := h.zones.RunZoneAction(ctx, principal, request.EnvironmentId, request.ServerId, request.ZoneId, request.Params.IzenaExpectedVersion, request.Params.EndpointId, connector.ActionAXFR)
 	if err != nil {
 		return nil, actionError(err)
 	}
@@ -38,8 +38,7 @@ func (h apiHandler) AxfrZone(ctx context.Context, request api.AxfrZoneRequestObj
 }
 
 func actionResultResponse(value dns.ActionResult) api.ActionResult {
-	result := api.ActionResult{Status: api.ActionResultStatus(value.Status)}
-	return result
+	return api.ActionResult{Status: api.ActionResultStatus(value.Status)}
 }
 
 func actionProblem(err error) (status int, code, detail string) {

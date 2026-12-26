@@ -44,6 +44,11 @@ export const queryKeys = {
       ['environments', environmentId, 'servers', 'inventory'] as const,
     detail: (environmentId: string, serverId: string) =>
       ['environments', environmentId, 'servers', serverId] as const,
+    relationships: (environmentId: string, serverId: string) =>
+      [
+        ...queryKeys.servers.detail(environmentId, serverId),
+        'relationships',
+      ] as const,
     capabilities: (environmentId: string, serverId: string) =>
       [
         ...queryKeys.servers.detail(environmentId, serverId),
@@ -51,34 +56,17 @@ export const queryKeys = {
       ] as const,
   },
   zones: {
+    directory: (environmentId: string) =>
+      ['environments', environmentId, 'zones'] as const,
     settings: (environmentId: string, serverId: string, zoneId: string) =>
       [
         ...queryKeys.zones.detail(environmentId, serverId, zoneId),
         'settings',
       ] as const,
     all: (environmentId: string, serverId: string) =>
-      ['environments', environmentId, 'servers', serverId, 'zones'] as const,
+      [...queryKeys.servers.detail(environmentId, serverId), 'zones'] as const,
     detail: (environmentId: string, serverId: string, zoneId: string) =>
-      [
-        'environments',
-        environmentId,
-        'servers',
-        serverId,
-        'zones',
-        zoneId,
-      ] as const,
-  },
-  dnssec: {
-    detail: (environmentId: string, serverId: string, zoneId: string) =>
-      [
-        'environments',
-        environmentId,
-        'servers',
-        serverId,
-        'zones',
-        zoneId,
-        'dnssec',
-      ] as const,
+      [...queryKeys.zones.all(environmentId, serverId), zoneId] as const,
   },
   audit: {
     all: (environmentId: string) =>
@@ -93,10 +81,7 @@ export const queryKeys = {
     ) => [...queryKeys.audit.all(environmentId), 'trail', filters] as const,
     serverAll: (environmentId: string, serverId: string) =>
       [
-        'environments',
-        environmentId,
-        'servers',
-        serverId,
+        ...queryKeys.servers.detail(environmentId, serverId),
         'audit-events',
       ] as const,
     server: (

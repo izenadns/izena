@@ -30,7 +30,7 @@ import (
 	"github.com/izenadns/izena/internal/identity"
 )
 
-const identityHTTPOrigin = "http://izena.test"
+const identityHTTPOrigin = "http://app.test"
 
 type identityHTTPFixture struct {
 	ctx            context.Context

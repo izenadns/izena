@@ -19,8 +19,9 @@ import (
 type lockKey struct{ pool *Pool }
 
 type lockRequest struct {
-	shared bool
-	server uuid.UUID
+	shared  bool
+	server  uuid.UUID
+	zoneKey string
 }
 
 type heldLock struct {
@@ -33,12 +34,12 @@ func (p *Pool) lockScope(ctx context.Context) *heldLock {
 	return scope
 }
 
-// Lock excludes every writer, including DNS requests using shared membership.
+// Lock excludes every writer, including DNS workers using shared membership.
 func (p *Pool) Lock(ctx context.Context, run func(context.Context) error) error {
 	return p.lock(ctx, lockRequest{}, run)
 }
 
-// LockDNSAdmission protects the request while checking live access.
+// LockDNSAdmission protects preflight and enqueue without reserving a target.
 func (p *Pool) LockDNSAdmission(ctx context.Context, run func(context.Context) error) error {
 	return p.lock(ctx, lockRequest{shared: true}, run)
 }
@@ -50,12 +51,12 @@ func (p *Pool) DNSWriteCapacity() int {
 }
 
 // LockDNS protects an existing-zone operation against revocation and competing
-// writes through any registration of this target. Zone lifecycle requires exclusive membership.
-func (p *Pool) LockDNS(ctx context.Context, server uuid.UUID, exclusive bool, run func(context.Context) error) error {
+// writes to the same zone through any registration. Zone lifecycle uses Lock.
+func (p *Pool) LockDNS(ctx context.Context, server uuid.UUID, zoneKey string, run func(context.Context) error) error {
 	if server == uuid.Nil {
 		return ErrInvalidLock
 	}
-	return p.lock(ctx, lockRequest{shared: !exclusive, server: server}, run)
+	return p.lock(ctx, lockRequest{shared: zoneKey != "", server: server, zoneKey: zoneKey}, run)
 }
 
 func (p *Pool) lock(ctx context.Context, request lockRequest, run func(context.Context) error) error {
@@ -175,25 +176,43 @@ type advisorySession struct {
 
 func (s *advisorySession) try(ctx context.Context, renew *time.Time) (bool, error) {
 	conn := s.conn.Conn
-	if !s.shared {
+	if s.shared {
+		acquired, err := s.tryShared(ctx)
+		if err != nil || acquired || s.server == uuid.Nil {
+			return acquired, err
+		}
+	} else {
 		// Migrations acquire this same lock before system_state exists.
 		var ready bool
 		err := conn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock($1), to_regclass('system_state') IS NOT NULL", locking.MembershipMutationLockKey).Scan(&s.membership, &ready)
 		if err != nil || !ready {
 			return s.membership, err
 		}
+		if s.membership {
+			if !renew.IsZero() {
+				_, err = conn.ExecContext(ctx, "DELETE FROM system_state WHERE key = 'dns.exclusive_until'")
+			}
+			return true, err
+		}
+	}
+
+	if time.Now().Before(*renew) {
+		return false, nil
+	}
+	var err error
+	if !s.shared {
 		// Give exclusive waiters a turn under sustained DNS traffic. This
 		// hint expires on the database clock if the waiter disappears.
-		if s.membership && !renew.IsZero() {
-			_, err = conn.ExecContext(ctx, "DELETE FROM system_state WHERE key = 'dns.exclusive_until'")
-		} else if !s.membership && time.Now().After(*renew) {
-			_, err = conn.ExecContext(ctx, `INSERT INTO system_state (key, value)
-				VALUES ('dns.exclusive_until', int8send((extract(epoch FROM clock_timestamp()) * 1000000)::bigint + 500000))
-				ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`)
-			*renew = time.Now().Add(150 * time.Millisecond)
-		}
-		return s.membership, err
+		_, err = conn.ExecContext(ctx, `INSERT INTO system_state (key, value)
+			VALUES ('dns.exclusive_until', int8send((extract(epoch FROM clock_timestamp()) * 1000000)::bigint + 500000))
+			ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`)
 	}
+	*renew = time.Now().Add(150 * time.Millisecond)
+	return false, err
+}
+
+func (s *advisorySession) tryShared(ctx context.Context) (bool, error) {
+	conn := s.conn.Conn
 	err := conn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock_shared($1)", locking.MembershipMutationLockKey).Scan(&s.membership)
 	if err != nil || !s.membership {
 		return false, err
@@ -212,7 +231,7 @@ func (s *advisorySession) try(ctx context.Context, renew *time.Time) (bool, erro
 	if err != nil {
 		return false, err
 	}
-	key := locking.DNSTargetKey(provider, target)
+	key := locking.DNSZoneKey(provider, target, s.zoneKey)
 	var acquired bool
 	err = conn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock($1, $2)", key[0], key[1]).Scan(&acquired)
 	if acquired {

@@ -76,6 +76,10 @@ func registerCensusMetrics(meter metric.Meter, source CensusSource) error {
 	if err != nil {
 		return err
 	}
+	logicalCoverage, err := meter.Int64ObservableGauge("izena.zone.coverage", metric.WithDescription("1 when all authorized zone catalogs and logical groupings are complete."))
+	if err != nil {
+		return err
+	}
 	serverObserved, err := meter.Int64ObservableGauge("izena.server.observed",
 		metric.WithUnit("s"), metric.WithDescription("Unix timestamp of the latest eligible inventory read."))
 	if err != nil {
@@ -86,6 +90,11 @@ func registerCensusMetrics(meter metric.Meter, source CensusSource) error {
 		if !ok {
 			return nil
 		}
+		coverage := int64(1)
+		if snapshot.LogicalIncomplete {
+			coverage = 0
+		}
+		observer.ObserveInt64(logicalCoverage, coverage)
 		for _, environment := range snapshot.Environments {
 			observer.ObserveInt64(environmentInfo, 1, metric.WithAttributes(
 				attribute.String("environment_id", environment.ID.String()),
@@ -101,22 +110,22 @@ func registerCensusMetrics(meter metric.Meter, source CensusSource) error {
 			}
 		}
 		for _, zone := range snapshot.Zones {
-			observer.ObserveInt64(zoneInfo, 1, metric.WithAttributes(append(zoneIdentity(zone),
-				attribute.String("provider", zone.Provider),
+			labels := append(zoneIdentity(zone), attribute.String("provider", zone.Provider))
+			observer.ObserveInt64(zoneInfo, 1, metric.WithAttributes(append(labels,
 				attribute.String("kind", zone.Kind),
 				attribute.String("dnssec", zone.DNSSEC),
 			)...))
-		}
-		for _, record := range snapshot.Records {
-			observer.ObserveInt64(recordCount, record.Count, metric.WithAttributes(append(zoneIdentity(census.Zone{
-				EnvironmentID: record.EnvironmentID, EnvironmentName: record.EnvironmentName,
-				ServerID: record.ServerID, ServerName: record.ServerName,
-				ZoneID: record.ZoneID, ZoneName: record.ZoneName,
-			}),
-				attribute.String("provider", record.Provider),
-				attribute.String("model", record.Model),
-				attribute.String("type", record.Type),
-			)...))
+			if zone.Counts != nil {
+				observe := func(model string, counts map[string]int64) {
+					for typ, count := range counts {
+						observer.ObserveInt64(recordCount, count, metric.WithAttributes(append(labels,
+							attribute.String("model", model), attribute.String("type", typ),
+						)...))
+					}
+				}
+				observe("records", zone.Counts.RecordsByType)
+				observe("rrsets", zone.Counts.RRsetsByType)
+			}
 		}
 		for _, event := range snapshot.Audit {
 			observer.ObserveInt64(auditEvents, event.Count, metric.WithAttributes(
@@ -133,7 +142,7 @@ func registerCensusMetrics(meter metric.Meter, source CensusSource) error {
 			observer.ObserveInt64(auditObserved, snapshot.AuditAsOf.Unix())
 		}
 		return nil
-	}, environmentInfo, serverInfo, serverReachable, serverCollected, zoneInfo, recordCount, auditEvents, epoch, observed, auditObserved, serverObserved)
+	}, environmentInfo, serverInfo, serverReachable, serverCollected, zoneInfo, recordCount, auditEvents, epoch, observed, auditObserved, serverObserved, logicalCoverage)
 	return err
 }
 

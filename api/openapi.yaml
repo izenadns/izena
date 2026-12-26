@@ -38,6 +38,7 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SystemCapabilities'
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
@@ -46,51 +47,44 @@ paths:
       operationId: getSession
       security:
         - browserSession: []
-      tags:
-        - session
+      tags: [session]
+      summary: Read the current browser session without extending it
       responses:
         '200':
-          description: The authenticated browser session.
+          description: The signed-in identity, CSRF token and current session deadlines
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Session'
-        '400': { $ref: '#/components/responses/BadRequest' }
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
-          description: No active session.
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '403':
-          description: The authenticated user must change the bootstrap password before using the API.
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
+          $ref: '#/components/responses/Unauthorized'
         '503':
-          description: The session service is unavailable.
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
+          $ref: '#/components/responses/ServiceUnavailable'
   /session/activity:
     post:
       operationId: recordSessionActivity
       security:
         - browserSession: []
       tags: [session]
-      description: Record user activity on the current Dex browser session. Extends its sliding idle deadline without changing its absolute deadline. Passive reads and background polling do not extend the session.
+      summary: Renew the idle deadline after browser interaction
+      description: Requires a same-origin request with the session CSRF token in X-CSRF-Token. Passive reads and background polling do not extend the idle deadline. The absolute deadline stays fixed.
       responses:
         '200':
-          description: The canonical Dex session deadlines after recording activity.
+          description: The current native session deadlines
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/SessionLifetime' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+              schema:
+                $ref: '#/components/schemas/SessionLifetime'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /environments:
     get:
       operationId: listEnvironments
@@ -192,6 +186,7 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Problem'
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
         '503':
           description: Environment or authorization service unavailable.
           content:
@@ -286,6 +281,7 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Problem'
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
         '503':
           description: Environment or authorization service unavailable.
           content:
@@ -394,6 +390,7 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Problem'
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
         '503':
           description: The identity service could not update the password.
           content:
@@ -511,6 +508,7 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Problem'
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
         '503':
           description: The identity or persistence service is unavailable.
           content:
@@ -536,7 +534,7 @@ paths:
       operationId: createPersonalToken
       tags: [users]
       security: [{ browserSession: [] }]
-      description: Create an automation credential bound to the current user. A non-empty grant list defines its explicit access ceiling; an empty list inherits the user's live permissions. The effective access is checked against the user's current access on every request. The credential cannot administer the global directory or create further credentials.
+      description: Create an automation credential bound to the current user. The credential cannot administer the global directory or create further credentials. An empty grant list inherits the user's live resource permissions. A non-empty list limits those permissions. Access is checked on every request.
       requestBody:
         required: true
         content:
@@ -565,6 +563,7 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /users/me/tokens/{token_id}:
     parameters:
@@ -638,6 +637,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /users/{user_id}:
     parameters:
@@ -731,6 +731,7 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Problem'
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
         '503':
           description: The identity or persistence service is unavailable.
           content:
@@ -804,6 +805,7 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Problem'
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
         '503':
           description: The identity or persistence service is unavailable.
           content:
@@ -820,7 +822,7 @@ paths:
           format: uuid
     post:
       operationId: disableUser
-      description: Disable another user, revoke their browser sessions, and disable their personal credentials. Environment grants and group memberships are retained.
+      description: Disable another user, revoke their browser sessions, and disable their personal credentials. Administrator grants, environment grants and group memberships are retained.
       tags:
         - users
       responses:
@@ -966,6 +968,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /groups/{group_id}:
     parameters:
@@ -1003,6 +1006,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
     delete:
       operationId: deleteGroup
@@ -1059,6 +1063,7 @@ paths:
         '409':
           description: The group is directory-managed or a newly added user is disabled.
           content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
 
   /service-accounts:
@@ -1107,6 +1112,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /service-accounts/{service_account_id}:
     parameters:
@@ -1145,6 +1151,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
     delete:
       operationId: deleteGlobalServiceAccount
@@ -1236,6 +1243,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /service-accounts/{service_account_id}/tokens/{token_id}:
     parameters:
@@ -1336,7 +1344,8 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
-        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '503': { $ref: '#/components/responses/ProviderUnavailable' }
   /system/administrators:
     get:
       operationId: listGlobalAdministrators
@@ -1440,7 +1449,8 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
-        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '503': { $ref: '#/components/responses/ProviderUnavailable' }
     delete:
       operationId: deleteEnvironmentGrant
       tags: [access]
@@ -1519,7 +1529,8 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
-        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '503': { $ref: '#/components/responses/ProviderUnavailable' }
   /environments/{environment_id}/servers/{server_id}:
     parameters:
       - $ref: '#/components/parameters/EnvironmentId'
@@ -1544,7 +1555,7 @@ paths:
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
     patch:
       operationId: updateServer
-      description: Updates the name or editable settings of an existing connection. Its provider and upstream target are immutable.
+      description: Updates the name or editable settings of an existing connection. Its provider and upstream target are immutable. For managed membership, edit connection settings on an individual endpoint.
       tags: [servers]
       security:
         - browserSession: []
@@ -1556,7 +1567,6 @@ paths:
             schema:
               $ref: '#/components/schemas/ServerPatch'
       responses:
-        '429': { $ref: '#/components/responses/ProviderRateLimited' }
         '200':
           description: The updated server without credentials.
           content:
@@ -1568,15 +1578,228 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
     delete:
       operationId: deleteServer
       tags: [servers]
+      description: |
+        Retire a server, its management routes and listener declarations. Removing managed endpoints or listeners requires an environment owner.
+        Retirement returns 409 if the remaining aliases would use different endpoints without a registration comparing them.
+        A pending dispatch can block retirement with 409 server_busy. A 503 server_cleanup_pending means the registration is
+        already retired. An authorized retry completes outstanding grant cleanup and returns 204 even if cleanup has already finished.
       security:
         - browserSession: []
         - serviceAccountBearer: []
       responses:
         '204': { description: The server connection and its selected-zone grants were removed. DNS provider state is unchanged. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /environments/{environment_id}/servers/{server_id}/relationships:
+    parameters:
+      - $ref: '#/components/parameters/EnvironmentId'
+      - $ref: '#/components/parameters/ServerId'
+    get:
+      operationId: getServerRelationships
+      tags: [servers]
+      description: Environment owners can inspect management endpoints and declared transfer addresses.
+      security:
+        - browserSession: []
+        - serviceAccountBearer: []
+      responses:
+        '200':
+          description: Current membership and declared transfer addresses without credentials.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServerRelationships'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /environments/{environment_id}/servers/{server_id}/members:
+    parameters:
+      - $ref: '#/components/parameters/EnvironmentId'
+      - $ref: '#/components/parameters/ServerId'
+    post:
+      operationId: attachServerMember
+      tags: [servers]
+      description: An environment owner adds an endpoint and confirms it shares the current writable store. One registration per store may manage multiple endpoints. Other registrations must use a single endpoint in that set.
+      security:
+        - browserSession: []
+        - serviceAccountBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ServerMemberAttach'
+      responses:
+        '204': { description: The change was applied. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '429': { $ref: '#/components/responses/ProviderRateLimited' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        '503': { $ref: '#/components/responses/ProviderUnavailable' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
+  /environments/{environment_id}/servers/{server_id}/members/{endpoint_id}:
+    parameters:
+      - $ref: '#/components/parameters/EnvironmentId'
+      - $ref: '#/components/parameters/ServerId'
+      - $ref: '#/components/parameters/EndpointId'
+    patch:
+      operationId: updateServerMember
+      tags: [servers]
+      description: An environment owner can edit this endpoint and revalidate it without changing its provider or upstream target.
+      security:
+        - browserSession: []
+        - serviceAccountBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ServerMemberPatch'
+      responses:
+        '204': { description: The change was applied. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '429': { $ref: '#/components/responses/ProviderRateLimited' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        '503': { $ref: '#/components/responses/ProviderUnavailable' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
+    delete:
+      operationId: removeServerMember
+      tags: [servers]
+      description: Remove a management endpoint locally as an environment owner. Remove aliases of that endpoint first. Retire the registration to remove its last endpoint.
+      security:
+        - browserSession: []
+        - serviceAccountBearer: []
+      parameters:
+        - name: revision
+          in: query
+          required: true
+          schema: { $ref: '#/components/schemas/RelationshipRevision' }
+      responses:
+        '204': { description: The change was applied. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /environments/{environment_id}/servers/{server_id}/transfer-listeners:
+    parameters:
+      - $ref: '#/components/parameters/EnvironmentId'
+      - $ref: '#/components/parameters/ServerId'
+    put:
+      operationId: replaceTransferListeners
+      tags: [servers]
+      description: Declare addresses that reach this store from every receiver in the environment. Only owners can replace these declarations. Izena never contacts a declared address.
+      security:
+        - browserSession: []
+        - serviceAccountBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TransferListenersUpdate'
+      responses:
+        '204': { description: The change was applied. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /environments/{environment_id}/servers/{server_id}/storage-confirmation:
+    parameters:
+      - $ref: '#/components/parameters/EnvironmentId'
+      - $ref: '#/components/parameters/ServerId'
+    put:
+      operationId: setStorageConfirmation
+      tags: [servers]
+      description: Withdraw assurance or revalidate shared storage as an environment owner.
+      security:
+        - browserSession: []
+        - serviceAccountBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StorageConfirmation'
+      responses:
+        '204': { description: The change was applied. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '429': { $ref: '#/components/responses/ProviderRateLimited' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        '503': { $ref: '#/components/responses/ProviderUnavailable' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
+  /environments/{environment_id}/zones:
+    parameters:
+      - $ref: '#/components/parameters/EnvironmentId'
+    get:
+      operationId: listEnvironmentZones
+      tags: [zones]
+      description: Read the authorized directory. Only verified copies share a row. A filter matches any visible copy. A stale continuation returns 409 and requires restarting at the first page.
+      security:
+        - browserSession: []
+        - serviceAccountBearer: []
+      parameters:
+        - { name: server_id, in: query, schema: { type: string, format: uuid } }
+        - { name: search, in: query, schema: { type: string, maxLength: 255 } }
+        - { name: kind, in: query, schema: { type: string, maxLength: 100 } }
+        - { name: cursor, in: query, schema: { type: string, maxLength: 256 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100 } }
+      responses:
+        '200':
+          description: Follow next_cursor with the same filters and limit. If the last group has more copies, the next page starts with its remaining copies.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ZoneDirectory'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /environments/{environment_id}/zones/refresh:
+    parameters:
+      - $ref: '#/components/parameters/EnvironmentId'
+    post:
+      operationId: refreshEnvironmentZones
+      tags: [zones]
+      description: Request a new provider listing for servers with full inventory access. Check refresh_pending and refresh_failed on the directory. Use a live exact read for individual grants.
+      security:
+        - browserSession: []
+        - serviceAccountBearer: []
+      responses:
+        '202': { description: The refresh request was accepted. }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -1598,7 +1821,9 @@ paths:
               schema:
                 type: array
                 items: { $ref: '#/components/schemas/ServerProvider' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /environments/{environment_id}/servers/{server_id}/capabilities:
     parameters:
@@ -1625,7 +1850,7 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '422': { $ref: '#/components/responses/UnprocessableEntity' }
         '502': { $ref: '#/components/responses/BadGateway' }
-        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '503': { $ref: '#/components/responses/ProviderUnavailable' }
         '504': { $ref: '#/components/responses/GatewayTimeout' }
   /environments/{environment_id}/servers/{server_id}/test:
     parameters:
@@ -1634,13 +1859,18 @@ paths:
     post:
       operationId: testServer
       tags: [servers]
+      description: Check the registration and return its overall status. Environment owners may select one managed endpoint's result. Peers are checked together to verify shared storage.
+      parameters:
+        - name: endpoint_id
+          in: query
+          schema: { type: string, format: uuid }
       security:
         - browserSession: []
         - serviceAccountBearer: []
       responses:
         '429': { $ref: '#/components/responses/ProviderRateLimited' }
         '200':
-          description: The live server capability result.
+          description: The live server or selected endpoint result.
           content:
             application/json:
               schema:
@@ -1649,7 +1879,8 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
-        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ProviderUnavailable' }
   /environments/{environment_id}/servers/{server_id}/zones:
     parameters:
       - $ref: '#/components/parameters/EnvironmentId'
@@ -1667,7 +1898,7 @@ paths:
           schema: { type: integer, minimum: 1, maximum: 50, default: 25 }
         - name: cursor
           in: query
-          description: Opaque continuation from the previous page for this connection. Use the same limit.
+          description: Opaque continuation bound to the starting endpoint, connection revision and access scope. Use the same limit. On 409 zone_traversal_changed discard this traversal and restart at page one.
           schema: { type: string, minLength: 1, maxLength: 4096 }
       responses:
         '429': { $ref: '#/components/responses/ProviderRateLimited' }
@@ -1681,10 +1912,11 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
         '422': { $ref: '#/components/responses/UnprocessableEntity' }
         '502': { $ref: '#/components/responses/BadGateway' }
         '504': { $ref: '#/components/responses/GatewayTimeout' }
-        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '503': { $ref: '#/components/responses/ProviderUnavailable' }
     post:
       operationId: createZone
       tags: [zones]
@@ -1709,10 +1941,11 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
         '422': { $ref: '#/components/responses/UnprocessableEntity' }
         '502': { $ref: '#/components/responses/BadGateway' }
         '504': { $ref: '#/components/responses/GatewayTimeout' }
-        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '503': { $ref: '#/components/responses/ProviderUnavailable' }
   /environments/{environment_id}/servers/{server_id}/zones/{zone_id}:
     parameters:
       - $ref: '#/components/parameters/EnvironmentId'
@@ -1746,9 +1979,11 @@ paths:
         '422': { $ref: '#/components/responses/UnprocessableEntity' }
         '502': { $ref: '#/components/responses/BadGateway' }
         '504': { $ref: '#/components/responses/GatewayTimeout' }
-        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '503': { $ref: '#/components/responses/ProviderUnavailable' }
     patch:
       operationId: updateZone
+      parameters:
+        - $ref: '#/components/parameters/ExpectedZone'
       description: >-
         Update the zone kind using the choices advertised for the zone.
         The provider validates each transition against current upstream state.
@@ -1766,6 +2001,8 @@ paths:
             schema:
               $ref: '#/components/schemas/ZonePatch'
       responses:
+        '412': { $ref: '#/components/responses/VersionMismatch' }
+        '428': { $ref: '#/components/responses/VersionRequired' }
         '429': { $ref: '#/components/responses/ProviderRateLimited' }
         '200':
           description: The updated zone.
@@ -1778,12 +2015,15 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
         '422': { $ref: '#/components/responses/UnprocessableEntity' }
         '502': { $ref: '#/components/responses/BadGateway' }
         '504': { $ref: '#/components/responses/GatewayTimeout' }
-        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '503': { $ref: '#/components/responses/ProviderUnavailable' }
     delete:
       operationId: deleteZone
+      parameters:
+        - $ref: '#/components/parameters/ExpectedZone'
       description: >-
         Remove the selected-zone grants before deleting the zone. If the DNS provider
         returns an error, the grants stay removed.
@@ -1792,16 +2032,19 @@ paths:
         - browserSession: []
         - serviceAccountBearer: []
       responses:
+        '412': { $ref: '#/components/responses/VersionMismatch' }
+        '428': { $ref: '#/components/responses/VersionRequired' }
         '429': { $ref: '#/components/responses/ProviderRateLimited' }
         '204': { description: The zone was deleted from the DNS provider. }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
         '422': { $ref: '#/components/responses/UnprocessableEntity' }
         '502': { $ref: '#/components/responses/BadGateway' }
         '504': { $ref: '#/components/responses/GatewayTimeout' }
-        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '503': { $ref: '#/components/responses/ProviderUnavailable' }
   /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/metadata:
     parameters:
       - $ref: '#/components/parameters/EnvironmentId'
@@ -1829,7 +2072,7 @@ paths:
         '422': { $ref: '#/components/responses/UnprocessableEntity' }
         '502': { $ref: '#/components/responses/BadGateway' }
         '504': { $ref: '#/components/responses/GatewayTimeout' }
-        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '503': { $ref: '#/components/responses/ProviderUnavailable' }
   /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/rrsets:
     parameters:
       - $ref: '#/components/parameters/EnvironmentId'
@@ -1863,10 +2106,11 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
         '422': { $ref: '#/components/responses/UnprocessableEntity' }
         '502': { $ref: '#/components/responses/BadGateway' }
         '504': { $ref: '#/components/responses/GatewayTimeout' }
-        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '503': { $ref: '#/components/responses/ProviderUnavailable' }
     patch:
       operationId: patchRRsetMembers
       parameters:
@@ -1903,7 +2147,7 @@ paths:
         '422': { $ref: '#/components/responses/UnprocessableEntity' }
         '502': { $ref: '#/components/responses/BadGateway' }
         '504': { $ref: '#/components/responses/GatewayTimeout' }
-        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '503': { $ref: '#/components/responses/ProviderUnavailable' }
     delete:
       operationId: deleteRRset
       tags: [rrsets]
@@ -1926,7 +2170,7 @@ paths:
         '422': { $ref: '#/components/responses/UnprocessableEntity' }
         '502': { $ref: '#/components/responses/BadGateway' }
         '504': { $ref: '#/components/responses/GatewayTimeout' }
-        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '503': { $ref: '#/components/responses/ProviderUnavailable' }
   /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/records:
     parameters:
       - $ref: '#/components/parameters/EnvironmentId'
@@ -1961,10 +2205,11 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
         '422': { $ref: '#/components/responses/UnprocessableEntity' }
         '502': { $ref: '#/components/responses/BadGateway' }
         '504': { $ref: '#/components/responses/GatewayTimeout' }
-        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '503': { $ref: '#/components/responses/ProviderUnavailable' }
   /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/records/{record_id}:
     parameters:
       - $ref: '#/components/parameters/EnvironmentId'
@@ -2000,10 +2245,11 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
         '422': { $ref: '#/components/responses/UnprocessableEntity' }
         '502': { $ref: '#/components/responses/BadGateway' }
         '504': { $ref: '#/components/responses/GatewayTimeout' }
-        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '503': { $ref: '#/components/responses/ProviderUnavailable' }
     delete:
       operationId: deleteRecord
       tags: [records]
@@ -2025,7 +2271,7 @@ paths:
         '422': { $ref: '#/components/responses/UnprocessableEntity' }
         '502': { $ref: '#/components/responses/BadGateway' }
         '504': { $ref: '#/components/responses/GatewayTimeout' }
-        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '503': { $ref: '#/components/responses/ProviderUnavailable' }
   /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/settings:
     parameters:
       - $ref: '#/components/parameters/EnvironmentId'
@@ -2054,9 +2300,11 @@ paths:
         '422': { $ref: '#/components/responses/UnprocessableEntity' }
         '502': { $ref: '#/components/responses/BadGateway' }
         '504': { $ref: '#/components/responses/GatewayTimeout' }
-        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '503': { $ref: '#/components/responses/ProviderUnavailable' }
     patch:
       operationId: patchZoneSettings
+      parameters:
+        - $ref: '#/components/parameters/ExpectedZone'
       summary: Patch connector-provided zone settings.
       tags: [zones]
       security:
@@ -2069,6 +2317,8 @@ paths:
             schema:
               $ref: '#/components/schemas/ZoneSettingsPatch'
       responses:
+        '412': { $ref: '#/components/responses/VersionMismatch' }
+        '428': { $ref: '#/components/responses/VersionRequired' }
         '429': { $ref: '#/components/responses/ProviderRateLimited' }
         '200':
           description: The resulting zone settings.
@@ -2081,10 +2331,11 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
         '422': { $ref: '#/components/responses/UnprocessableEntity' }
         '502': { $ref: '#/components/responses/BadGateway' }
         '504': { $ref: '#/components/responses/GatewayTimeout' }
-        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '503': { $ref: '#/components/responses/ProviderUnavailable' }
   /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/dnssec:
     parameters:
       - $ref: '#/components/parameters/EnvironmentId'
@@ -2111,9 +2362,11 @@ paths:
         '422': { $ref: '#/components/responses/UnprocessableEntity' }
         '502': { $ref: '#/components/responses/BadGateway' }
         '504': { $ref: '#/components/responses/GatewayTimeout' }
-        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '503': { $ref: '#/components/responses/ProviderUnavailable' }
     put:
       operationId: updateDNSSEC
+      parameters:
+        - $ref: '#/components/parameters/ExpectedZone'
       tags: [dnssec]
       security:
         - browserSession: []
@@ -2125,6 +2378,8 @@ paths:
             schema:
               $ref: '#/components/schemas/DNSSECPutRequest'
       responses:
+        '412': { $ref: '#/components/responses/VersionMismatch' }
+        '428': { $ref: '#/components/responses/VersionRequired' }
         '429': { $ref: '#/components/responses/ProviderRateLimited' }
         '200':
           description: The resulting DNSSEC state.
@@ -2136,10 +2391,12 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
         '422': { $ref: '#/components/responses/UnprocessableEntity' }
         '502': { $ref: '#/components/responses/BadGateway' }
         '504': { $ref: '#/components/responses/GatewayTimeout' }
-        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '503': { $ref: '#/components/responses/ProviderUnavailable' }
   /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/actions/rectify:
     parameters:
       - $ref: '#/components/parameters/EnvironmentId'
@@ -2147,11 +2404,16 @@ paths:
       - $ref: '#/components/parameters/ZoneId'
     post:
       operationId: rectifyZone
+      parameters:
+        - $ref: '#/components/parameters/ExpectedZone'
+        - $ref: '#/components/parameters/ActionEndpoint'
       tags: [actions]
       security:
         - browserSession: []
         - serviceAccountBearer: []
       responses:
+        '412': { $ref: '#/components/responses/VersionMismatch' }
+        '428': { $ref: '#/components/responses/VersionRequired' }
         '429': { $ref: '#/components/responses/ProviderRateLimited' }
         '200': { description: The DNS provider accepted and completed the rectify request synchronously; Izena does not track later DNS convergence., content: { application/json: { schema: { $ref: '#/components/schemas/ActionResult' } } } }
         '400': { $ref: '#/components/responses/BadRequest' }
@@ -2162,7 +2424,7 @@ paths:
         '422': { $ref: '#/components/responses/UnprocessableEntity' }
         '502': { $ref: '#/components/responses/BadGateway' }
         '504': { $ref: '#/components/responses/GatewayTimeout' }
-        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '503': { $ref: '#/components/responses/ProviderUnavailable' }
   /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/actions/notify:
     parameters:
       - $ref: '#/components/parameters/EnvironmentId'
@@ -2170,11 +2432,16 @@ paths:
       - $ref: '#/components/parameters/ZoneId'
     post:
       operationId: notifyZone
+      parameters:
+        - $ref: '#/components/parameters/ExpectedZone'
+        - $ref: '#/components/parameters/ActionEndpoint'
       tags: [actions]
       security:
         - browserSession: []
         - serviceAccountBearer: []
       responses:
+        '412': { $ref: '#/components/responses/VersionMismatch' }
+        '428': { $ref: '#/components/responses/VersionRequired' }
         '429': { $ref: '#/components/responses/ProviderRateLimited' }
         '200': { description: The DNS provider accepted the notify request synchronously; NOTIFY delivery and later convergence are not tracked by Izena., content: { application/json: { schema: { $ref: '#/components/schemas/ActionResult' } } } }
         '400': { $ref: '#/components/responses/BadRequest' }
@@ -2185,7 +2452,7 @@ paths:
         '422': { $ref: '#/components/responses/UnprocessableEntity' }
         '502': { $ref: '#/components/responses/BadGateway' }
         '504': { $ref: '#/components/responses/GatewayTimeout' }
-        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '503': { $ref: '#/components/responses/ProviderUnavailable' }
   /environments/{environment_id}/servers/{server_id}/zones/{zone_id}/actions/axfr:
     parameters:
       - $ref: '#/components/parameters/EnvironmentId'
@@ -2193,11 +2460,16 @@ paths:
       - $ref: '#/components/parameters/ZoneId'
     post:
       operationId: axfrZone
+      parameters:
+        - $ref: '#/components/parameters/ExpectedZone'
+        - $ref: '#/components/parameters/ActionEndpoint'
       tags: [actions]
       security:
         - browserSession: []
         - serviceAccountBearer: []
       responses:
+        '412': { $ref: '#/components/responses/VersionMismatch' }
+        '428': { $ref: '#/components/responses/VersionRequired' }
         '429': { $ref: '#/components/responses/ProviderRateLimited' }
         '200': { description: The DNS provider accepted the AXFR request synchronously. Izena does not track transfer completion., content: { application/json: { schema: { $ref: '#/components/schemas/ActionResult' } } } }
         '400': { $ref: '#/components/responses/BadRequest' }
@@ -2208,7 +2480,7 @@ paths:
         '422': { $ref: '#/components/responses/UnprocessableEntity' }
         '502': { $ref: '#/components/responses/BadGateway' }
         '504': { $ref: '#/components/responses/GatewayTimeout' }
-        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '503': { $ref: '#/components/responses/ProviderUnavailable' }
   /environments/{environment_id}/audit-events:
     parameters:
       - $ref: '#/components/parameters/EnvironmentId'
@@ -2261,7 +2533,7 @@ paths:
       operationId: listSystemAuditEvents
       tags: [audit]
       summary: List system-wide audit events
-      description: Audit events across all environments. This endpoint is restricted to system administrators.
+      description: Only system administrators can retrieve the system audit history. This includes events across all environments.
       security:
         - browserSession: []
         - serviceAccountBearer: []
@@ -2332,22 +2604,21 @@ paths:
       summary: List contextual environment audit filter choices
       description: |
         Returns distinct choices from the complete authorized audit history,
-        independently of event pagination. The requested dimension ignores its own
-        active filter: actor ignores both actor and actor_kind; action ignores
-        action; server ignores the server_id query filter; status ignores status.
-        All other audit filters, including q, resource_type, zone_id and date
-        bounds, still apply.
-        Authorization is identical to the corresponding audit event list, including
-        bearer credential ceilings; whole-environment readers include detached-server
-        history, while server- or selected-zone readers are restricted to their live
-        authorized servers or zones.
-        Labels use the latest known safe historical audit snapshots, so deleted
-        actors and detached servers remain available without live directory joins.
-        Choices are ordered by their stable value, not by a mutable display label.
-        Cursor pages seek after the previous value; concurrent audit writes can
-        introduce new choices and no frozen snapshot is promised. A selected value
-        excluded by another active filter may be absent from this response; clients
-        retain that selection using its previous label or the stable value.
+        independently of event pagination. Each dimension ignores its own
+        filter and respects the others. Actor choices ignore both actor and
+        actor_kind. Server choices ignore server_id.
+        The same access rules apply as for the corresponding audit event list.
+        Bearer credentials remain subject to their grant limits.
+        Whole-environment readers can see detached server history. Readers
+        with server or selected-zone access can see only their authorized
+        live servers or zones.
+        Actor labels use the latest safe historical snapshots so deleted actors
+        remain identifiable without a live directory lookup.
+        Server labels also use historical snapshots for detached servers.
+        Choices are ordered by stable value. Cursor pages seek after the previous
+        value and can include choices introduced by concurrent audit writes.
+        If another active filter excludes a selected value, clients retain that
+        selection using its previous label or the stable value.
       security:
         - browserSession: []
         - serviceAccountBearer: []
@@ -2384,20 +2655,18 @@ paths:
       summary: List contextual system audit filter choices
       description: |
         Returns distinct choices from the complete authorized audit history,
-        independently of event pagination. The requested dimension ignores its own
-        active filter: actor ignores both actor and actor_kind; action ignores
-        action; server ignores the server_id query filter; status ignores status.
-        All other audit filters, including q, resource_type, zone_id and date
-        bounds, still apply.
-        Authorization is identical to the corresponding audit event list, including
-        bearer credential ceilings; server history does not require a live server.
-        Labels use the latest known safe historical audit snapshots, so deleted
-        actors and detached servers remain available without live directory joins.
-        Choices are ordered by their stable value, not by a mutable display label.
-        Cursor pages seek after the previous value; concurrent audit writes can
-        introduce new choices and no frozen snapshot is promised. A selected value
-        excluded by another active filter may be absent from this response; clients
-        retain that selection using its previous label or the stable value.
+        independently of event pagination. Each dimension ignores its own
+        filter and respects the others. Actor choices ignore both actor and
+        actor_kind. Server choices ignore server_id.
+        The same access rules apply as for the corresponding audit event list.
+        Bearer credentials remain subject to their grant limits.
+        Actor labels use the latest safe historical snapshots so deleted actors
+        remain identifiable without a live directory lookup.
+        Server labels also use historical snapshots for detached servers.
+        Choices are ordered by stable value. Cursor pages seek after the previous
+        value and can include choices introduced by concurrent audit writes.
+        If another active filter excludes a selected value, clients retain that
+        selection using its previous label or the stable value.
       security:
         - browserSession: []
         - serviceAccountBearer: []
@@ -2417,14 +2686,20 @@ components:
     browserSession:
       type: apiKey
       in: cookie
-      name: izena_session
-      description: Dex issues this browser session cookie. HTTPS uses the name `__Host-izena_session`.
+      name: __Host-izena_session
+      description: Native Dex cookie. The loopback HTTP development name is izena_session.
     serviceAccountBearer:
       type: http
       scheme: bearer
       bearerFormat: JWT access token
-      description: Every request is validated through the configured token issuer. Native Izena bearer secrets are not accepted.
+      description: Use a Dex access token for a service account or a personal API credential. Izena checks the credential and its owner on every request. A client secret cannot be used as a bearer token.
   parameters:
+    ExpectedZone:
+      name: Izena-Expected-Version
+      in: header
+      required: true
+      description: Original zone_context from the exact read. Reopen the zone on conflict.
+      schema: { type: string, pattern: '^[A-Za-z0-9_-]{43}$' }
     ExpectedVersion:
       name: Izena-Expected-Version
       in: header
@@ -2465,6 +2740,16 @@ components:
       name: server_id
       in: path
       required: true
+      schema: { type: string, format: uuid }
+    EndpointId:
+      name: endpoint_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    ActionEndpoint:
+      name: endpoint_id
+      in: query
+      description: Target management endpoint. Required when the server lists managed endpoints. Machine-local actions never fail over.
       schema: { type: string, format: uuid }
     ZoneId:
       name: zone_id
@@ -2507,13 +2792,13 @@ components:
       name: actor_kind
       in: query
       required: false
-      description: Historical actor kind. Combine user or service_account with actor for an exact actor identity; system must omit actor because system events have no actor UUID.
+      description: Historical actor kind. Combine user or service_account with actor for an exact actor identity. The system actor must omit actor because system events have no actor UUID.
       schema: { type: string, enum: [user, service_account, system] }
     AuditFilterChoiceDimension:
       name: dimension
       in: query
       required: true
-      description: The filter whose distinct choices are requested; its own active filter is ignored.
+      description: The filter whose distinct choices are requested. Its own active filter is ignored.
       schema: { type: string, enum: [actor, action, server, status] }
     AuditFilterChoiceLimit:
       name: limit
@@ -2525,7 +2810,7 @@ components:
       name: cursor
       in: query
       required: false
-      description: Opaque cursor returned for the same choice dimension and filter context. Contains the dimension and last stable choice value; event-list cursors are not valid here.
+      description: Opaque cursor returned for the same choice dimension and filter context. Contains the dimension and last stable choice value. Event-list cursors are not valid here.
       schema: { type: string, minLength: 1, maxLength: 512 }
     AuditServerID:
       name: server_id
@@ -2599,11 +2884,14 @@ components:
     BadRequest:
       description: The request is invalid.
       content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
+    ContentTooLarge:
+      description: The request body exceeds the configured size limit.
+      content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
     Unauthorized:
-      description: Authentication is required or invalid.
+      description: The request lacks an active credential accepted by this operation.
       content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
     Forbidden:
-      description: The principal is authenticated but not allowed to perform this operation.
+      description: The request failed an origin, CSRF or permission check.
       content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
     NotFound:
       description: The resource does not exist or is not visible to the principal.
@@ -2621,9 +2909,21 @@ components:
       description: The DNS provider operation exceeded its deadline. A dns_provider_outcome_unknown response means the write may have taken effect.
       content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
     ServiceUnavailable:
+      description: |
+        A required dependency is unavailable.
+        With authorization_write_unconfirmed, a grant, revocation or membership change may still take effect.
+        Check current access before repeating the change. The audit event remains started.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    ProviderUnavailable:
       headers:
         Retry-After: { description: Minimum delay in seconds for provider_busy or zone_read_busy., schema: { type: integer, minimum: 1 } }
-      description: A required dependency is unavailable. A dns_not_dispatched response confirms the DNS write stopped before submission.
+      description: |
+        A required dependency is unavailable. A dns_not_dispatched response confirms the DNS write stopped before submission.
+        With authorization_write_unconfirmed, a grant, revocation or membership change may still take effect.
+        Check current access before repeating the change. The audit event remains started.
       content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
   schemas:
     SystemVersion:
@@ -2645,15 +2945,21 @@ components:
       properties:
         is_system_admin:
           type: boolean
-          description: Whether the authenticated user can manage system-wide administration resources.
+          description: Whether the authenticated user is a system administrator.
     SessionLifetime:
       type: object
+      additionalProperties: false
       required: [idle_expires_at, absolute_expires_at]
       properties:
-        idle_expires_at: { type: string, format: date-time }
-        absolute_expires_at: { type: string, format: date-time }
+        idle_expires_at:
+          type: string
+          format: date-time
+        absolute_expires_at:
+          type: string
+          format: date-time
     Session:
       type: object
+      additionalProperties: false
       required:
         - idle_expires_at
         - absolute_expires_at
@@ -2784,6 +3090,7 @@ components:
       type: object
       additionalProperties: false
       required:
+        - collected_at
         - refresh_pending
         - servers
         - zones
@@ -2791,13 +3098,17 @@ components:
         - audit_activity
         - audit_by_resource
       properties:
+        expires_at:
+          type: string
+          format: date-time
+          description: Discard inventory totals at this time and refresh. Audit results are independent.
         collected_at:
           type: [string, 'null']
           format: date-time
-          description: Start of the oldest visible contributing inventory read, or null when there are no eligible observations.
+          description: Oldest contributing observation visible with whole-server access. Null when no such observation is visible, including selected-zone-only access.
         refresh_pending:
           type: boolean
-          description: A visible connection is waiting for inventory. Counts can still reflect the last observation at observed_at.
+          description: A visible connection awaits a listing or a scheduled count sample. Totals can include previous unexpired counts at their original observation time.
         servers:
           type: array
           items:
@@ -2823,6 +3134,7 @@ components:
         - id
         - name
         - provider
+        - provider_name
         - test_status
         - zones_read
         - incomplete
@@ -2834,6 +3146,8 @@ components:
           type: string
         provider:
           type: string
+        provider_name: { type: string }
+        degraded: { type: boolean, description: The server remains reachable with a failed endpoint. }
         test_status:
           type: string
           enum: [passed, failed, untested, unknown]
@@ -2847,10 +3161,10 @@ components:
         observed_at:
           type: [string, 'null']
           format: date-time
-          description: Start of this inventory read, or null if no eligible report exists.
+          description: Oldest contributing observation on this server. Null for selected-zone-only access or when no eligible report exists.
         refresh_failed:
           type: boolean
-          description: The latest refresh failed and an earlier eligible observation is still shown.
+          description: The latest refresh failed. An earlier observation is shown if it is still eligible.
         zones_read:
           type: boolean
         incomplete:
@@ -2883,11 +3197,12 @@ components:
           $ref: '#/components/schemas/EnvironmentCensusDNSSEC'
         by_provider:
           type: array
-          description: Observed zone counts grouped by DNS provider identifier across readable servers, including only providers with at least one zone.
+          description: Distinct visible zone counts grouped by the preferred copy’s DNS provider identifier across readable servers, including only providers with at least one zone.
           items:
             $ref: '#/components/schemas/EnvironmentCensusCount'
         by_kind:
           type: array
+          description: Positive zone counts by lowercase kind, ordered by descending count and then key.
           items:
             $ref: '#/components/schemas/EnvironmentCensusCount'
     EnvironmentCensusDNSSEC:
@@ -2933,6 +3248,7 @@ components:
       properties:
         complete:
           type: boolean
+          description: All visible zones have record counts. Check refresh_pending separately for updates in progress.
         models:
           type: array
           items:
@@ -2940,7 +3256,7 @@ components:
             enum: [rrsets, records]
         by_type:
           type: array
-          description: Stored DNS record counts grouped by uppercase DNS type across readable servers, expanding RRsets into individual record values.
+          description: Record counts from one preferred authorized copy per logical zone, grouped by uppercase DNS type. Stored records and additional distinct published values are counted. Missing counts make this aggregate partial.
           items:
             $ref: '#/components/schemas/EnvironmentCensusRecordType'
     EnvironmentCensusRecordType:
@@ -3376,6 +3692,84 @@ components:
         client_id: { type: string, description: OAuth2 client identifier. }
         client_secret: { type: string, writeOnly: false, readOnly: true, description: 'OAuth2 client secret, returned only at creation.' }
         token_endpoint: { type: string, format: uri, description: OAuth2 endpoint for the client_credentials grant. }
+    RelationshipRevision:
+      type: string
+      minLength: 1
+      maxLength: 256
+      description: Opaque configuration revision from the current relationship view. Reload and resolve conflicts after 409 server_relationship_conflict.
+    ServerEndpoint:
+      type: object
+      additionalProperties: false
+      required: [id, name]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string, minLength: 1, maxLength: 200 }
+    ServerMember:
+      type: object
+      additionalProperties: false
+      required: [id, name, settings, configured_fields]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string, minLength: 1, maxLength: 200 }
+        settings:
+          type: object
+          description: Readable, non-secret connection settings.
+          additionalProperties: { type: string }
+        configured_fields:
+          type: array
+          items: { type: string }
+        last_test_status: { type: string, enum: [passed, failed] }
+        last_test_code: { type: string, maxLength: 100 }
+        last_tested_at: { type: string, format: date-time }
+    ServerRelationships:
+      type: object
+      additionalProperties: false
+      required: [revision, members, listeners, storage_confirmed]
+      properties:
+        revision: { $ref: '#/components/schemas/RelationshipRevision' }
+        members:
+          type: array
+          description: Managed endpoints. Empty for a standalone connection.
+          items: { $ref: '#/components/schemas/ServerMember' }
+        storage_confirmed: { type: boolean }
+        listeners:
+          type: array
+          items: { type: string }
+    ServerMemberAttach:
+      type: object
+      additionalProperties: false
+      required: [revision, confirm_storage, name, connection]
+      properties:
+        revision: { $ref: '#/components/schemas/RelationshipRevision' }
+        confirm_storage: { type: boolean, description: Must confirm one consistent fenced store with immediate write visibility. }
+        name: { type: string, minLength: 1, maxLength: 200 }
+        connection: { $ref: '#/components/schemas/ServerConnectionConfiguration' }
+    ServerMemberPatch:
+      type: object
+      additionalProperties: false
+      required: [revision]
+      minProperties: 2
+      properties:
+        revision: { $ref: '#/components/schemas/RelationshipRevision' }
+        name: { type: string, minLength: 1, maxLength: 200 }
+        connection: { $ref: '#/components/schemas/ServerConnectionConfiguration' }
+    TransferListenersUpdate:
+      type: object
+      additionalProperties: false
+      required: [revision, listeners]
+      properties:
+        revision: { $ref: '#/components/schemas/RelationshipRevision' }
+        listeners:
+          type: array
+          description: Exclusive IP addresses with explicit ports. Enclose IPv6 addresses in brackets.
+          items: { type: string, minLength: 1, maxLength: 64 }
+    StorageConfirmation:
+      type: object
+      additionalProperties: false
+      required: [revision, confirmed]
+      properties:
+        revision: { $ref: '#/components/schemas/RelationshipRevision' }
+        confirmed: { type: boolean }
     Server:
       type: object
       additionalProperties: false
@@ -3390,7 +3784,16 @@ components:
           description: Effective whole-server role on read/list responses. Absent when visible only through selected-zone access.
         scope_revision:
           type: string
-          description: Opaque access revision on read/list responses. Discard cached DNS data and drafts for this connection when it changes or access disappears.
+          description: Opaque access revision on read/list responses. When it changes, discard cached DNS data and withhold drafts until access to the exact zone is revalidated. Discard drafts if the required access is lost.
+        can_remove: { type: boolean, description: Effective permission to retire this registration on read/list responses. }
+        member_count: { type: integer, minimum: 1 }
+        degraded: { type: boolean, description: At least one endpoint failed while a peer remains reachable. }
+        shared_storage: { type: boolean, description: The connector supports interchangeable management endpoints. }
+        transfers: { type: boolean, description: The connector can report transfer relationships. }
+        endpoints:
+          type: array
+          description: Targets for explicitly addressed machine-local actions. Present for managed membership even if only one member remains.
+          items: { $ref: '#/components/schemas/ServerEndpoint' }
         inventory_revision:
           type: string
           description: Opaque revision of known inventory changes on read/list responses. Refresh active provider reads and discard continuation cursors when it changes. External DNS changes may require an explicit refresh.
@@ -3644,6 +4047,44 @@ components:
         next_cursor:
           type: string
           description: Continuation for the next page, omitted at the end of the inventory.
+    ZoneDirectory:
+      type: object
+      additionalProperties: false
+      required: [items, complete, refresh_pending, refresh_failed, kinds, revision]
+      properties:
+        revision: { type: string, description: Visible directory membership and order. }
+        complete: { type: boolean, description: All authorized zones are accounted for and relationships resolved. }
+        refresh_pending: { type: boolean, description: A visible zone listing is pending. Count sampling does not affect this flag. }
+        refresh_failed: { type: boolean, description: A visible zone listing failed. }
+        expires_at: { type: string, format: date-time, description: Stop using this directory at expiry. }
+        kinds: { type: array, items: { type: string } }
+        items: { type: array, items: { $ref: '#/components/schemas/ZoneDirectoryRow' } }
+        next_cursor: { type: string }
+    ZoneDirectoryRow:
+      type: object
+      additionalProperties: false
+      required: [copies, unresolved]
+      properties:
+        unresolved: { type: boolean, description: Inspect this instance separately. It is omitted from verified totals. }
+        more_copies: { type: boolean, description: The first row on the next page continues this group. Only the last row can have more copies. }
+        copies:
+          type: array
+          minItems: 1
+          description: Authorized targets. Each group starts with a matching copy, preferring the verified origin when it matches.
+          items: { $ref: '#/components/schemas/ZoneCopy' }
+    ZoneCopy:
+      type: object
+      additionalProperties: false
+      required: [server_id, zone]
+      properties:
+        server_id: { type: string, format: uuid }
+        zone: { $ref: '#/components/schemas/Zone' }
+        transfer_role: { type: string, enum: [primary, secondary] }
+        view: { type: string }
+        suppliers:
+          type: array
+          description: Authorized immediate transfer sources of a resolved copy.
+          items: { $ref: '#/components/schemas/ZoneGrantTarget' }
     ObservedZoneCounts:
       type: object
       additionalProperties: false
@@ -3672,11 +4113,6 @@ components:
       required: [id, name, kind, rrsets]
       properties:
         zone_context: { type: string, description: Opaque edit condition issued for stored DNS data. Preserve the value from when the editor opened. }
-        cache_ttl_ms:
-          type: integer
-          minimum: 0
-          maximum: 10000
-          description: Remaining browser reuse time in milliseconds for a zone detail response, measured from the start of the shared read.
         id: { type: string, minLength: 1, maxLength: 255, description: Opaque DNS provider zone identifier. }
         name: { type: string, minLength: 1, maxLength: 255 }
         kind: { type: string, minLength: 1, maxLength: 100 }
@@ -3688,9 +4124,12 @@ components:
         dnssec:
           type: [boolean, 'null']
           description: The provider's signing configuration. Zone inventories include it for zones that support DNSSEC inspection. The DNSSEC operation reports live signing and key details.
+        dnssec_deferred:
+          type: boolean
+          description: The directory is awaiting signing inspection. A directory entry without a signing value or either status flag does not support inspection.
         dnssec_unavailable:
           type: boolean
-          description: The connector could read the zone but could not read its signing configuration.
+          description: The zone was readable but its signing configuration could not be established, including when visible aliases disagree.
         capabilities: { $ref: '#/components/schemas/ZoneCapabilities', description: Connector capabilities included when reading an individual zone. }
         rrsets:
           type: array
@@ -4029,7 +4468,7 @@ components:
           type: string
           minLength: 1
           maxLength: 100
-          description: Stable identity. Actor choices encode user:<uuid>, service_account:<uuid>, or system; pass the UUID as actor and its prefix as actor_kind, while system uses only actor_kind=system. Server choices are UUIDs; action and status choices use their literal audit values.
+          description: Stable choice value. Actor choices encode user:<uuid>, service_account:<uuid> or system. Use the prefix as actor_kind and supply actor only for UUIDs. Action and status choices use their literal audit values. Server choices are UUIDs.
         label:
           type: string
           minLength: 1
@@ -4090,7 +4529,10 @@ components:
         zone_id: { type: [string, 'null'], maxLength: 255 }
         rrset_name: { type: [string, 'null'], maxLength: 255 }
         rrset_type: { type: [string, 'null'], maxLength: 64 }
-        status: { type: string, enum: [started, succeeded, failed] }
+        status:
+          type: string
+          enum: [started, succeeded, failed]
+          description: A started event has no recorded outcome. The operation may still be running or its result may be unknown.
         request_id: { type: string, minLength: 1, maxLength: 128 }
         details:
           type: object

@@ -1,10 +1,6 @@
 import { describe, expect, it } from 'vite-plus/test'
 import sharedVectors from '../../../../internal/server/testdata/zone_projection_cases.json'
-import {
-  countRecordValues,
-  projectZoneRRsets,
-  zoneRecordRows,
-} from './rrset-projection'
+import { projectZoneRRsets, zoneRecordRows } from './rrset-projection'
 
 const stored = {
   name: 'example.test.',
@@ -38,7 +34,6 @@ describe('zone record presentation', () => {
         comments: [],
       },
     ])
-    expect(countRecordValues(rows)).toBe(2)
   })
 
   it('keeps individual IDs and automatic TTL in the stored record export', () => {
@@ -79,15 +74,12 @@ describe('zone record presentation', () => {
         published_rrsets: vector.published_rrsets,
       })
 
-      expect(countRecordValues(projected), vector.name).toBe(
+      expect(projected.length, vector.name).toBe(
+        vector.want_rrset_count ?? vector.want_record_count,
+      )
+      expect(projected.flatMap((row) => row.records).length, vector.name).toBe(
         vector.want_record_count,
       )
-      if (vector.want_rrset_count !== null) {
-        expect(projected.length, vector.name).toBe(vector.want_rrset_count)
-      } else {
-        expect(projected.length, vector.name).toBe(vector.want_record_count)
-      }
-
       const byType: Record<string, number> = {}
       for (const row of projected) {
         const typ = row.type.trim().toUpperCase() || 'unknown'

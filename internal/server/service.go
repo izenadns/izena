@@ -20,6 +20,7 @@ import (
 )
 
 var (
+	ErrCleanupPending   = errors.New("retired server grant cleanup pending")
 	ErrServerNotFound   = db.ErrServerNotFound
 	ErrServerConflict   = db.ErrServerConflict
 	ErrServerInput      = errors.New("invalid DNS server input")
@@ -33,9 +34,19 @@ const (
 	maxServerPageSize     = 100
 )
 
+type EndpointSummary struct {
+	ID   uuid.UUID
+	Name string
+}
+
 // Server is the sanitized server model returned to transport callers. It has
 // no plaintext credential or encrypted envelope fields.
 type Server struct {
+	CanRemove            bool
+	Endpoints            []EndpointSummary
+	SharedStorage        bool
+	Transfers            bool
+	Degraded             bool
 	ScopeRevision        string
 	InventoryRevision    string
 	Provider             string
@@ -67,25 +78,29 @@ type ServerPage struct {
 
 // Zone pairs provider state with the authority of the current caller.
 type Zone struct {
-	ReadID      uuid.UUID     `json:"-"`
-	CacheTTL    time.Duration `json:"-"`
-	ZoneContext string        `json:",omitempty"`
+	EditPending bool   `json:"-"`
+	ZoneContext string `json:"-"`
+	readRoute
 	connector.Zone
-	Role           authz.Relation
+	Role           authz.Relation `json:"-"`
 	Records        []connector.IndividualRecord
 	RecordCount    *int64
 	RRsetCount     *int64
-	ObservedCounts *ObservedZoneCounts
+	ObservedCounts *ObservedZoneCounts `json:"-"`
 }
 
 type ObservedZoneCounts struct {
-	ObservedAt, ExpiresAt time.Time
-	RecordCount           int64
-	RRsetCount            *int64
+	ZoneCounts
+	ObservedAt time.Time
+}
+
+func (c ObservedZoneCounts) ExpiresAt() time.Time {
+	return c.ObservedAt.Add(db.ReportLifetime)
 }
 
 type ZoneObservations interface {
-	AddZoneCounts(ctx context.Context, environmentID, serverID uuid.UUID, zones []Zone)
+	ObserveZone(context.Context, db.ServerRecord, string, uuid.UUID, *Zone) error
+	ObservePage(context.Context, db.ServerRecord, []Zone) error
 }
 
 type CreateInput struct {
@@ -99,12 +114,16 @@ type UpdateInput struct {
 }
 
 type TestResult struct {
-	Deferred   *providerlimit.Deferred `json:"-"`
-	Status     string
-	Code       *string
-	Detail     *string
-	DaemonType *string
-	Version    *string
+	CatalogRevision *db.InventoryRevision
+	TransportLost   bool
+	StorageConflict bool
+	Members         []MemberHealth
+	Deferred        *providerlimit.Deferred
+	Status          string
+	Code            *string
+	Detail          *string
+	DaemonType      *string
+	Version         *string
 }
 
 type serverRelationships interface {
@@ -126,9 +145,11 @@ type accessLocker interface {
 }
 
 type Service struct {
+	rotation uint64
+
+	workKey       secrets.MasterKey
 	pending       chan struct{}
 	slots         map[string]providerSlots
-	workKey       secrets.MasterKey
 	store         Store
 	locker        accessLocker
 	authorizer    authorizer
@@ -146,8 +167,9 @@ func NewService(store Store, authorizer authorizer, relationships serverRelation
 	for _, id := range registry.ids {
 		slots[id] = providerSlots{reads: make(chan struct{}, 6), writes: make(chan struct{}, MutationSlots(store.DNSWriteCapacity()))}
 	}
-	return &Service{slots: slots, pending: make(chan struct{}, 64), workKey: workKey, observations: observations,
+	return &Service{
 		store: store, authorizer: authorizer, relationships: relationships,
+		workKey: workKey, observations: observations, slots: slots, pending: make(chan struct{}, 64),
 		locker: locker, masterKey: masterKey, registry: registry,
 	}, nil
 }
@@ -165,31 +187,29 @@ func (s *Service) Create(ctx context.Context, actor authz.Principal, environment
 	}); err != nil {
 		return Server{}, err
 	}
-	provider := s.registry.provider(input.Connection.Provider)
-	if provider == nil {
-		return Server{}, ErrServerInput
-	}
-	config, err := validateProviderConfiguration(provider, input.Connection, false)
+	endpoint, err := s.newEndpoint(ctx, name, input.Connection)
 	if err != nil {
 		return Server{}, err
 	}
-	prepared, err := preparedSettings(ctx, provider, config.Settings)
-	if err != nil {
-		return Server{}, err
-	}
-	record := db.ServerRecord{
-		ID: uuid.New(), EnvironmentID: environmentID, Name: name,
-		ProviderID: config.Provider, TargetKey: prepared.TargetKey, Settings: prepared.Settings,
-	}
-	if err := s.encryptConnectionSecrets(&record, config.Secrets); err != nil {
-		return Server{}, err
-	}
-	result, err := s.testConnection(ctx, record)
+	provider := input.Connection.Provider
+	var result TestResult
+	err = s.probe(ctx, actor, provider, func(ctx context.Context) error {
+		return s.authorizeEnvironmentManager(ctx, actor, authz.RelationAdmin, environmentID)
+	}, func() error {
+		result = s.probeEndpoint(ctx, provider, endpoint, 0)
+		if result.Deferred != nil {
+			return result.Deferred
+		}
+		return nil
+	})
 	if err != nil {
 		return Server{}, err
 	}
 	now := time.Now().UTC()
-	record = recordWithTestResult(record, result, now)
+	record := recordWithTestResult(db.ServerRecord{
+		ID: endpoint.ID, EnvironmentID: environmentID, Name: name, ProviderID: provider,
+		TargetKey: endpoint.TargetKey, Settings: endpoint.Settings, EncryptedSecrets: endpoint.EncryptedSecrets,
+	}, result, now)
 	record.CreatedAt, record.UpdatedAt, record.ConfigurationUpdatedAt = now, now, now
 	var created Server
 	err = s.locker.Lock(ctx, func(ctx context.Context) error {
@@ -201,6 +221,29 @@ func (s *Service) Create(ctx context.Context, actor authz.Principal, environment
 		return err
 	})
 	return created, err
+}
+
+func (s *Service) newEndpoint(ctx context.Context, name string, connection ProviderConfiguration) (db.ServerEndpoint, error) {
+	provider := s.registry.provider(connection.Provider)
+	if provider == nil {
+		return db.ServerEndpoint{}, ErrServerInput
+	}
+	config, err := validateProviderConfiguration(provider, connection, false)
+	if err != nil {
+		return db.ServerEndpoint{}, err
+	}
+	prepared, err := preparedSettings(ctx, provider, config.Settings)
+	if err != nil {
+		return db.ServerEndpoint{}, err
+	}
+	endpoint := db.ServerEndpoint{
+		ID: uuid.New(), Name: name,
+		TargetKey: prepared.TargetKey, Settings: prepared.Settings,
+	}
+	if err := s.encryptConnectionSecrets(config.Provider, &endpoint, config.Secrets); err != nil {
+		return db.ServerEndpoint{}, err
+	}
+	return endpoint, nil
 }
 
 func (s *Service) authorizeEnvironmentManager(ctx context.Context, actor authz.Principal, role authz.Relation, environmentID uuid.UUID) error {
@@ -283,6 +326,9 @@ func (s *Service) updateLocked(ctx context.Context, actor authz.Principal, envir
 	if err != nil {
 		return Server{}, err
 	}
+	if len(record.Members) > 0 && input.Connection != nil {
+		return Server{}, ErrServerConflict
+	}
 	expectedConfigurationUpdatedAt := record.ConfigurationUpdatedAt
 	expectedUpdatedAt := record.UpdatedAt
 	if input.Name != nil {
@@ -291,7 +337,8 @@ func (s *Service) updateLocked(ctx context.Context, actor authz.Principal, envir
 	if !validConnectionName(record.Name) {
 		return Server{}, ErrServerInput
 	}
-	configurationChanged, err := s.applyConnectionPatch(ctx, &record, input.Connection)
+	endpoint := record.Endpoint()
+	configurationChanged, err := s.applyConnectionPatch(ctx, record.ProviderID, &endpoint, input.Connection)
 	if err != nil {
 		return Server{}, err
 	}
@@ -299,6 +346,7 @@ func (s *Service) updateLocked(ctx context.Context, actor authz.Principal, envir
 	var updated db.ServerRecord
 	switch {
 	case configurationChanged:
+		record.Settings, record.EncryptedSecrets = endpoint.Settings, endpoint.EncryptedSecrets
 		record.ConfigurationUpdatedAt = record.UpdatedAt
 		updated, err = s.store.UpdateServer(ctx, record, expectedUpdatedAt, expectedConfigurationUpdatedAt, input.Name != nil)
 	case input.Name != nil:
@@ -312,19 +360,19 @@ func (s *Service) updateLocked(ctx context.Context, actor authz.Principal, envir
 	return s.serverFromRecord(updated), nil
 }
 
-func (s *Service) applyConnectionPatch(ctx context.Context, record *db.ServerRecord, input *ProviderConfiguration) (bool, error) {
+func (s *Service) applyConnectionPatch(ctx context.Context, providerID string, endpoint *db.ServerEndpoint, input *ProviderConfiguration) (bool, error) {
 	if input == nil {
 		return false, nil
 	}
-	provider := s.registry.provider(record.ProviderID)
-	if input.Provider != record.ProviderID || provider == nil || len(input.Settings)+len(input.Secrets) == 0 {
+	provider := s.registry.provider(providerID)
+	if input.Provider != providerID || provider == nil || len(input.Settings)+len(input.Secrets) == 0 {
 		return false, ErrServerInput
 	}
 	patch, err := validateProviderConfiguration(provider, *input, true)
 	if err != nil {
 		return false, err
 	}
-	settings := maps.Clone(record.Settings)
+	settings := maps.Clone(endpoint.Settings)
 	if settings == nil {
 		settings = make(map[string]string)
 	}
@@ -336,34 +384,66 @@ func (s *Service) applyConnectionPatch(ctx context.Context, record *db.ServerRec
 		}
 	}
 	prepared, err := preparedSettings(ctx, provider, settings)
-	if err != nil || prepared.TargetKey != record.TargetKey {
+	if err != nil || prepared.TargetKey != endpoint.TargetKey {
 		return false, ErrServerInput
 	}
-	changed := !maps.Equal(record.Settings, prepared.Settings) || len(patch.Secrets) != 0
-	record.Settings = prepared.Settings
+	changed := endpoint.InvalidBinding || !maps.Equal(endpoint.Settings, prepared.Settings) || len(patch.Secrets) != 0
+	endpoint.Settings, endpoint.InvalidBinding = prepared.Settings, false
 	if len(patch.Secrets) != 0 {
-		if err := s.encryptConnectionSecrets(record, patch.Secrets); err != nil {
+		if err := s.encryptConnectionSecrets(providerID, endpoint, patch.Secrets); err != nil {
 			return false, err
 		}
 	}
 	return changed, nil
 }
 
-func (s *Service) Test(ctx context.Context, actor authz.Principal, environmentID, id uuid.UUID) (TestResult, error) {
-	if environmentID == uuid.Nil || id == uuid.Nil {
+// Testing one endpoint uses the same peer comparison as a registration
+// check. Only an environment owner can request individual diagnostics.
+func (s *Service) Test(ctx context.Context, actor authz.Principal, environmentID, id uuid.UUID, endpoint *uuid.UUID) (TestResult, error) {
+	if environmentID == uuid.Nil || id == uuid.Nil || endpoint != nil && *endpoint == uuid.Nil {
 		return TestResult{}, ErrServerInput
 	}
+	load := func(ctx context.Context) (db.ServerRecord, error) {
+		if endpoint == nil {
+			return s.authorizedRecord(ctx, actor, authz.RelationAdmin, environmentID, id)
+		}
+		if err := s.authorizeEnvironmentManager(ctx, actor, authz.RelationOwner, environmentID); err != nil {
+			return db.ServerRecord{}, err
+		}
+		return s.serverRecord(ctx, environmentID, id)
+	}
 	var record db.ServerRecord
-	if err := s.locker.Lock(ctx, func(ctx context.Context) error {
+	if err := s.locker.WithDNSAccess(ctx, actor, func(ctx context.Context) error {
 		var err error
-		record, err = s.authorizedRecord(ctx, actor, authz.RelationAdmin, environmentID, id)
+		record, err = load(ctx)
 		return err
 	}); err != nil {
 		return TestResult{}, err
 	}
-	result, readErr := s.testConnection(ctx, record)
+	index := -1
+	if endpoint != nil {
+		index = memberIndex(record, *endpoint)
+		if index < 0 {
+			return TestResult{}, ErrServerNotFound
+		}
+	}
+
+	var result TestResult
+	readErr := s.probe(ctx, actor, record.ProviderID, func(ctx context.Context) error {
+		current, err := load(ctx)
+		if err == nil && !current.ConfigurationUpdatedAt.Equal(record.ConfigurationUpdatedAt) {
+			return ErrServerChanged
+		}
+		return err
+	}, func() error {
+		result = s.ProbeHealth(ctx, record, 0)
+		if result.Deferred != nil && len(result.Members) == 0 {
+			return result.Deferred
+		}
+		return nil
+	})
 	err := s.locker.Lock(ctx, func(ctx context.Context) error {
-		current, err := s.authorizedRecord(ctx, actor, authz.RelationAdmin, environmentID, id)
+		current, err := load(authz.FreshRead(ctx))
 		if err != nil {
 			return err
 		}
@@ -374,15 +454,36 @@ func (s *Service) Test(ctx context.Context, actor authz.Principal, environmentID
 		if readErr != nil {
 			return readErr
 		}
+		if index >= 0 && !sameDiagnostics(current, record) {
+			return ErrServerChanged
+		}
 		result, err = s.persistTestResultAt(ctx, record, result, true)
 		return err
 	})
-	return result, err
+	if err != nil {
+		return TestResult{}, err
+	}
+	if index >= 0 {
+		if index >= len(result.Members) || result.Members[index].ID != *endpoint {
+			return TestResult{}, ErrServerChanged
+		}
+		m := result.Members[index]
+		// A sibling's quota cannot undo the selected member's test.
+		if m.Status == "passed" {
+			result.Deferred = nil
+		}
+		result.Status, result.Code = m.Status, m.Code
+		result.DaemonType, result.Version = nil, nil
+	}
+	if result.Deferred != nil {
+		return TestResult{}, result.Deferred
+	}
+	return result, nil
 }
 
-func (s *Service) probeRecord(ctx context.Context, record db.ServerRecord, credentials map[string]string, backgroundTimeout time.Duration) TestResult {
-	client, err := s.connect(record, credentials)
-	if err != nil || client == nil {
+func (s *Service) probeEndpoint(ctx context.Context, providerID string, endpoint db.ServerEndpoint, backgroundTimeout time.Duration) TestResult {
+	client, err := s.connect(providerID, endpoint)
+	if err != nil {
 		return TestResult{Status: "failed", Code: stringPointer("invalid_server"), Detail: stringPointer("The server configuration is invalid")}
 	}
 	profile, probeErr := probeConnection(ctx, client, backgroundTimeout)
@@ -439,48 +540,95 @@ func (s *Service) detach(ctx context.Context, actor authz.Principal, environment
 	if err := s.authorizer.AuthorizeHidden(ctx, actor, authz.RelationAdmin, authorize); err != nil {
 		return err
 	}
-	if !missing {
+	if missing {
+		if _, err := s.store.EnvironmentByID(ctx, environmentID); err != nil {
+			if errors.Is(err, db.ErrEnvironmentNotFound) {
+				return ErrServerNotFound
+			}
+			return err
+		}
+	} else {
+		managed := len(record.Members) > 0
+		if !managed {
+			listeners, err := s.store.TransferListeners(ctx, environmentID, []uuid.UUID{id})
+			if err != nil {
+				return err
+			}
+			managed = len(listeners) != 0
+		}
+		if managed {
+			if err := s.authorizeEnvironmentManager(ctx, actor, authz.RelationOwner, environmentID); err != nil {
+				return err
+			}
+		}
 		deleteErr := s.store.DeleteServer(ctx, environmentID, id)
 		if deleteErr != nil && !errors.Is(deleteErr, db.ErrServerNotFound) {
 			return deleteErr
 		}
 	}
-	removed, err := s.relationships.DeleteResourceGrants(ctx, resource)
-	if err == nil && missing && !removed {
-		return ErrServerNotFound
+	// A previous attempt can have cleared the last grant before the caller
+	// lost the response. Only an authorized, successful cleanup is conclusive.
+	_, err = s.relationships.DeleteResourceGrants(ctx, resource)
+	if err != nil {
+		return errors.Join(ErrCleanupPending, err)
 	}
-	return err
+	return nil
+}
+
+// A scheduled check can refresh the timestamp during a manual test without
+// changing routing evidence. Only identical results can be shared.
+func sameHealth(a, b db.ServerRecord) bool {
+	return a.StorageConfirmed == b.StorageConfirmed &&
+		dereferenceString(a.LastTestStatus) == dereferenceString(b.LastTestStatus) &&
+		dereferenceString(a.LastTestCode) == dereferenceString(b.LastTestCode) &&
+		dereferenceString(a.DiscoveredDaemonType) == dereferenceString(b.DiscoveredDaemonType) &&
+		slices.EqualFunc(a.Members, b.Members, func(x, y db.ServerEndpoint) bool {
+			return x.ID == y.ID && x.RouteRevision == y.RouteRevision && x.InvalidBinding == y.InvalidBinding && dereferenceString(x.LastTestStatus) == dereferenceString(y.LastTestStatus) && dereferenceString(x.LastTestCode) == dereferenceString(y.LastTestCode)
+		})
 }
 
 func (s *Service) persistTestResultAt(ctx context.Context, record db.ServerRecord, result TestResult, touchUpdatedAt bool) (TestResult, error) {
-	prevStatus := dereferenceString(record.LastTestStatus)
-	prevCode := dereferenceString(record.LastTestCode)
-	prevDaemon := dereferenceString(record.DiscoveredDaemonType)
-	observedAt := record.LastTestedAt
-	expectedConfigurationUpdatedAt := record.ConfigurationUpdatedAt
+	previous := record
 	now := time.Now().UTC()
 	record = recordWithTestResult(record, result, now)
 	if touchUpdatedAt {
 		record.UpdatedAt = now
 	}
-	unchanged := prevStatus == dereferenceString(record.LastTestStatus) &&
-		prevCode == dereferenceString(record.LastTestCode) &&
-		prevDaemon == dereferenceString(record.DiscoveredDaemonType)
-	updated, err := s.store.UpdateServerDiagnostics(ctx, record, db.ServerDiagnosticsRevision{
-		ConfigurationUpdatedAt: expectedConfigurationUpdatedAt, LastTestedAt: observedAt,
-		MatchLastTestedAt: !touchUpdatedAt, UnchangedHealth: unchanged,
-	})
+	var lost []string
+	for i, m := range record.Members {
+		if i < len(result.Members) && result.Members[i].ID == m.ID && result.Members[i].TransportLost {
+			lost = append(lost, m.TargetKey)
+		}
+	}
+	save := func(next db.ServerRecord, revision *db.InventoryRevision) (db.ServerRecord, error) {
+		return s.store.UpdateServerDiagnostics(ctx, next, db.ServerDiagnosticsRevision{
+			CatalogRevision: revision, LostEndpoints: lost,
+			RecoveringSingle: len(next.Members) == 1 && !previous.Members[0].Eligible() && next.Members[0].Eligible(),
+			UpdatedAt:        previous.UpdatedAt, ConfigurationUpdatedAt: previous.ConfigurationUpdatedAt, LastTestedAt: previous.LastTestedAt,
+			WithdrawStorage:   previous.StorageConfirmed && !next.StorageConfirmed,
+			MatchLastTestedAt: !touchUpdatedAt || len(next.Members) > 0, UnchangedHealth: !touchUpdatedAt && sameHealth(previous, next),
+		})
+	}
+	updated, err := save(record, result.CatalogRevision)
 	if errors.Is(err, db.ErrServerChanged) {
+		if result.CatalogRevision != nil && len(lost) > 0 {
+			// Use the original diagnostics guard. A newer health decision wins.
+			loss := recordWithTestResult(previous, transportLosses(previous, lost), now)
+			if _, lossErr := save(loss, nil); lossErr != nil && !errors.Is(lossErr, db.ErrServerChanged) {
+				return TestResult{}, lossErr
+			}
+		}
 		if !touchUpdatedAt {
-			// Newer diagnostics, configuration changes, or deletion supersede
-			// background work; there is no response to reconstruct.
-			return TestResult{}, nil
+			return TestResult{}, err
 		}
 		current, loadErr := s.store.ServerByID(ctx, record.ID)
 		if loadErr != nil {
 			return TestResult{}, loadErr
 		}
-		return changedConfiguration(current), nil
+		if !current.ConfigurationUpdatedAt.Equal(record.ConfigurationUpdatedAt) || !sameHealth(current, record) {
+			return changedConfiguration(current), nil
+		}
+		updated, err = current, nil
 	}
 	if err != nil {
 		return TestResult{}, err
@@ -489,6 +637,9 @@ func (s *Service) persistTestResultAt(ctx context.Context, record db.ServerRecor
 	result.Version = cloneString(updated.DiscoveredVersion)
 	result.Status = dereferenceString(updated.LastTestStatus)
 	result.Code = cloneString(updated.LastTestCode)
+	if len(updated.Members) == 1 && len(result.Members) == 1 {
+		result.Members[0].Status, result.Members[0].Code = result.Status, result.Code
+	}
 	return result, nil
 }
 
@@ -499,15 +650,32 @@ func changedConfiguration(current db.ServerRecord) TestResult {
 }
 
 func recordWithTestResult(record db.ServerRecord, result TestResult, testedAt time.Time) db.ServerRecord {
+	if result.StorageConflict {
+		record.StorageConfirmed = false
+	}
+	record.Members = slices.Clone(record.Members)
+	for i := range record.Members {
+		if i < len(result.Members) && record.Members[i].ID == result.Members[i].ID && result.Members[i].Status != "" {
+			m := &record.Members[i]
+			if m.Eligible() && result.Members[i].Status != "passed" {
+				m.RouteRevision++
+			}
+			m.LastTestStatus, m.LastTestCode, m.LastTestedAt = stringPointer(result.Members[i].Status), result.Members[i].Code, &testedAt
+		}
+	}
 	record.DiscoveredDaemonType, record.DiscoveredVersion = cloneString(result.DaemonType), cloneString(result.Version)
 	record.LastTestStatus, record.LastTestCode, record.LastTestedAt = stringPointer(result.Status), cloneString(result.Code), &testedAt
 	return record
 }
 
 func failedProbeResult(err error) TestResult {
+	var deferred *providerlimit.Deferred
+	if errors.As(err, &deferred) {
+		return TestResult{Deferred: deferred}
+	}
 	code := probeErrorCode(err)
 	detail := "DNS connection test failed"
-	return TestResult{Status: "failed", Code: &code, Detail: &detail}
+	return TestResult{Status: "failed", Code: &code, Detail: &detail, TransportLost: TransportFailure(err)}
 }
 
 func probeErrorCode(err error) string {
@@ -540,34 +708,49 @@ func dereferenceString(value *string) string {
 	return *value
 }
 
-func (s *Service) serverFromRecord(record db.ServerRecord) Server {
-	providerName := record.ProviderID
-	configured := make([]string, 0, len(record.Settings)+len(record.EncryptedSecrets))
-	publicSettings := make(map[string]string)
-	if provider := s.registry.provider(record.ProviderID); provider != nil {
-		description := provider.Describe()
-		providerName = description.Name
-		for _, field := range description.ConnectionFields {
-			if field.Secret {
-				if _, stored := record.EncryptedSecrets[field.Key]; stored {
-					configured = append(configured, field.Key)
-				}
-			} else if value := record.Settings[field.Key]; value != "" {
+func (s *Service) providerDescription(id string) connector.Description {
+	if provider := s.registry.provider(id); provider != nil {
+		return provider.Describe()
+	}
+	return connector.Description{ID: id, Name: id}
+}
+
+func publicSettings(fields []connector.ConnectionField, endpoint db.ServerEndpoint) (map[string]string, []string) {
+	settings := make(map[string]string)
+	configured := make([]string, 0, len(fields))
+	for _, field := range fields {
+		if field.Secret {
+			if _, stored := endpoint.EncryptedSecrets[field.Key]; stored {
 				configured = append(configured, field.Key)
-				if !field.WriteOnly {
-					publicSettings[field.Key] = value
-				}
+			}
+		} else if value := endpoint.Settings[field.Key]; value != "" {
+			configured = append(configured, field.Key)
+			if !field.WriteOnly {
+				settings[field.Key] = value
 			}
 		}
 	}
-	return Server{
-		Provider: record.ProviderID, ProviderName: providerName, ConfiguredFields: configured,
+	return settings, configured
+}
+
+func (s *Service) serverFromRecord(record db.ServerRecord) Server {
+	description := s.providerDescription(record.ProviderID)
+	settings, configured := publicSettings(description.ConnectionFields, record.Endpoint())
+	out := Server{SharedStorage: description.SharedStorage, Transfers: description.Transfers,
+		Provider: record.ProviderID, ProviderName: description.Name, ConfiguredFields: configured,
 		ID: record.ID, EnvironmentID: record.EnvironmentID, Name: record.Name,
-		Settings: publicSettings, CredentialConfigured: len(record.EncryptedSecrets) != 0,
+		Settings: settings, CredentialConfigured: len(record.EncryptedSecrets) != 0,
 		DiscoveredDaemonType: cloneString(record.DiscoveredDaemonType), DiscoveredVersion: cloneString(record.DiscoveredVersion),
 		LastTestStatus: cloneString(record.LastTestStatus), LastTestCode: cloneString(record.LastTestCode), LastTestedAt: cloneTime(record.LastTestedAt),
 		CreatedAt: record.CreatedAt, UpdatedAt: record.UpdatedAt,
 	}
+	for _, member := range record.Members {
+		out.Endpoints = append(out.Endpoints, EndpointSummary{ID: member.ID, Name: member.Name})
+		out.CredentialConfigured = out.CredentialConfigured || len(member.EncryptedSecrets) != 0
+		out.Degraded = out.Degraded || dereferenceString(member.LastTestStatus) == "failed"
+	}
+	out.Degraded = out.Degraded && dereferenceString(out.LastTestStatus) == "passed"
+	return out
 }
 
 func cloneString(value *string) *string {

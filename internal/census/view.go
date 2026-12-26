@@ -2,170 +2,251 @@ package census
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
-	"maps"
-	"slices"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/db"
+	"github.com/izenadns/izena/internal/server"
+	"golang.org/x/sync/singleflight"
 )
 
-func (r *Reports) readEnvironment(ctx context.Context, id uuid.UUID, scope *censusScope) (Snapshot, error) {
-	var ids []uuid.UUID
-	var permitted map[string]string
-	if scope != nil {
-		ids = slices.Collect(maps.Keys(scope.servers))
-		permitted = make(map[string]string, len(scope.zones))
-		for target := range scope.zones {
-			key, err := r.zoneKey(target.ServerID, target.ZoneID)
-			if err != nil {
-				return Snapshot{}, err
-			}
-			permitted[key] = target.ZoneID
-		}
-	}
-	for attempt := 0; ; attempt++ {
-		rows, err := r.pool.ReadCensus(ctx, id, ids, AuditWindowDays)
-		if err != nil {
-			return Snapshot{}, err
-		}
-		view, names := r.project(ctx, rows, permitted, nil)
-		changed, err := r.pool.SupersededReports(ctx, id, rows.Servers)
-		if err != nil {
-			return Snapshot{}, err
-		}
-		if len(changed) > 0 {
-			if attempt == 0 {
-				continue
-			}
-			// A continuously changing registration must not hide stable peers.
-			for i := range rows.Servers {
-				if changed[rows.Servers[i].ID] {
-					rows.Servers[i].ServerReport = db.ServerReport{}
-				}
-			}
-			view, names = r.project(ctx, rows, permitted, nil)
-		}
-		view.AuditDays = compactAuditDays(rows.Days, names, view.Servers, view.Zones)
-		return view, nil
-	}
+// A publication is immutable. A scope, registration, listener or withdrawal
+// is never cached with it.
+type publication struct {
+	binding, nonce string
+	version        uint8
+	data           reportData
 }
 
-func (r *Reports) project(ctx context.Context, rows db.CensusRows, permitted map[string]string, metrics *metricReports) (Snapshot, map[uuid.UUID]string) {
-	view := Snapshot{AsOf: rows.Now}
-	var previous map[int64]metricReport
-	if metrics != nil {
-		previous = metrics.byJob
-		metrics.byJob = make(map[int64]metricReport, len(rows.Servers))
-		view.Zones = make([]Zone, 0, metrics.zones)
-		view.Records = make([]RecordCount, 0, metrics.records)
+type publications map[uuid.UUID]publication
+
+func (p publications) nonces() [][]byte {
+	known := make([][]byte, 0, len(p))
+	for _, entry := range p {
+		known = append(known, []byte(entry.nonce))
 	}
-	names := make(map[uuid.UUID]string, len(rows.Environments))
-	for _, e := range rows.Environments {
-		names[e.ID] = e.Name
-		view.Environments = append(view.Environments, Environment{ID: e.ID, Name: e.Name})
+	return known
+}
+
+func (r *Reports) decodePublications(ctx context.Context, rows []db.ObservedServer, known publications, cutoff int64) publications {
+	decoded := make(publications, len(rows))
+	for i := range rows {
+		row := &rows[i]
+		if row.JobID <= 0 || row.CompletedAt <= cutoff {
+			continue
+		}
+		binding := string(reportBinding(row.ServerReport, row.ConfigurationUpdatedAt))
+		if entry, ok := known[row.ID]; ok && entry.binding == binding && entry.version == row.Version && entry.nonce == string(row.Nonce) {
+			decoded[row.ID] = entry
+			continue
+		}
+		if len(row.Ciphertext) == 0 && known != nil {
+			continue // The binding changed on a payload omitted by SQL.
+		}
+		data, err := r.open(row.ServerReport, row.ConfigurationUpdatedAt)
+		if err != nil {
+			slog.Default().Warn("unreadable inventory report", "server_id", row.ID)
+			if err := r.pool.DiscardReport(ctx, row.ServerReport); err != nil {
+				slog.Default().Warn("inventory repair unavailable", "server_id", row.ID)
+			}
+			continue
+		}
+		decoded[row.ID] = publication{binding: binding, nonce: string(row.Nonce), version: row.Version, data: data}
 	}
+	return decoded
+}
+
+// Share only the expensive payload read and decode. The final transaction
+// and permission check belong to each reader.
+func (r *Reports) prepare(ctx context.Context, id uuid.UUID, ids []uuid.UUID) (publications, error) {
+	key := fmt.Sprintf("rows:%s:%t:%v", id, ids == nil, ids)
+	load := func() (any, error) {
+		rows, err := r.pool.ReadPublications(ctx, id, ids)
+		if err != nil {
+			return nil, err
+		}
+		return r.decodePublications(ctx, rows, nil, 0), ctx.Err()
+	}
+	read := r.inflight.DoChan(key, load)
+	var result singleflight.Result
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case result = <-read:
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if result.Shared && (errors.Is(result.Err, context.Canceled) || errors.Is(result.Err, context.DeadlineExceeded)) {
+		result.Val, result.Err = load()
+	}
+	if result.Err != nil {
+		return nil, result.Err
+	}
+	return result.Val.(publications), nil
+}
+
+func (r *Reports) readEnvironment(ctx context.Context, id uuid.UUID, scope db.EnvironmentTargets, days int) (Snapshot, error) {
+	known, err := r.prepare(ctx, id, scope.ServerIDs())
+	if err != nil {
+		return Snapshot{}, err
+	}
+	return r.current(ctx, id, scope, days, known)
+}
+
+func (r *Reports) current(ctx context.Context, id uuid.UUID, scope db.EnvironmentTargets, days int, known publications) (Snapshot, error) {
+	rows, err := r.pool.ReadCensus(ctx, id, scope, days, known.nonces()...)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	use := directoryView
+	if days > 0 {
+		use = overviewView
+	}
+	view, _ := r.project(ctx, rows, scope, &known, use)
+	return view, nil
+}
+
+type projection uint8
+
+const (
+	directoryView projection = iota
+	overviewView
+	metricView
+)
+
+func (r *Reports) project(ctx context.Context, rows db.CensusRows, scope db.EnvironmentTargets, cache *publications, use projection) (Snapshot, map[uuid.UUID]string) {
+	view, names := environmentView(rows)
+	view.listeners = rows.Listeners
+	now := rows.Now
+	if use == metricView {
+		// Expiring counts must not shorten the lifetime of unrelated gauges.
+		now = now.Add(viewLifetime)
+	}
+	*cache = r.decodePublications(ctx, rows.Servers, *cache, now.Add(-db.ReportLifetime).UnixMicro())
 	view.Servers = make([]Server, len(rows.Servers))
+	zoneCount := 0
+	for id, entry := range *cache {
+		if scope.WholeServer(id) {
+			zoneCount += len(entry.data.Zones)
+		} else {
+			zoneCount += len(scope[id])
+		}
+	}
+	view.Zones = make([]Zone, 0, zoneCount)
 	for i := range rows.Servers {
 		row := &rows.Servers[i]
 		item := &view.Servers[i]
 		*item = serverView(row.ServerRecord, names)
+		item.storage = row.TargetKey
+		item.Degraded = row.Degraded
 		item.Incomplete = true
-		item.Pending = item.TestStatus != "failed" && row.Failures == 0
-		// Expiring counts must not shorten the lifetime of unrelated gauges.
-		if row.JobID <= 0 || metrics != nil && row.CompletedAt <= rows.Now.Add(viewLifetime-db.ReportLifetime).UnixMicro() {
+		full := scope.WholeServer(item.ID)
+		offline := item.TestStatus == "failed" || item.storage == ""
+		item.Pending = full && !offline && row.Failures == 0
+		item.RefreshPending = full && !offline && (row.RefreshPending || row.JobID == 0)
+		item.RefreshFailed = full && (row.Failures > 0 || row.RefreshPending && offline)
+		entry, ok := (*cache)[row.ID]
+		if !ok {
 			continue
 		}
-		entry, known := previous[row.JobID]
-		if !known {
-			data, err := r.open(row.ServerReport, row.ConfigurationUpdatedAt)
-			if err != nil {
-				slog.Default().Warn("unreadable inventory report", "server_id", row.ID)
-				if err := r.pool.DiscardReport(ctx, row.ID, row.JobID); err != nil {
-					slog.Default().Warn("inventory repair unavailable", "server_id", row.ID)
-				}
-				continue
-			}
-			entry.data = data
+		if full {
+			item.ObservedAt = time.UnixMicro(row.ObservedAt).UTC()
+			item.Pending = item.TestStatus != "failed" && (row.CountsPending() || row.RefreshPending)
 		}
-		if metrics != nil {
-			binding := string(reportBinding(row.ServerReport, row.ConfigurationUpdatedAt))
-			if known && (entry.binding != binding || entry.version != row.Version || entry.nonce != string(row.Nonce)) {
-				// Refetch an unexpected identity on the next tick.
+		item.expiresAt = time.UnixMicro(row.CompletedAt).UTC().Add(db.ReportLifetime)
+		if !full {
+			// A selected-zone grant must not expose the registration's
+			// renewal time. Serve only through the next common minute.
+			next := now.Truncate(time.Minute).Add(time.Minute)
+			if item.expiresAt.Before(next) {
+				item.expiresAt = time.Time{}
 				continue
 			}
-			entry.binding, entry.version, entry.nonce = binding, row.Version, string(row.Nonce)
-			if !known && !entry.data.Labels && len(entry.data.Zones) > 0 {
-				if err := r.pool.RequestMetricLabels(ctx, row.ID, row.JobID); err != nil {
-					slog.Default().Warn("inventory metric labels unavailable", "server_id", row.ID)
-					continue
-				}
-				// Remember only the identity until a labeled report replaces it.
-				entry.pendingLabels = true
-				entry.data = reportData{}
-			}
-			metrics.byJob[row.JobID] = entry
-			if entry.pendingLabels {
-				continue
-			}
+			item.expiresAt = next
 		}
-		item.ObservedAt = time.UnixMicro(row.ObservedAt).UTC()
-		item.RefreshFailed = row.Failures > 0
-		item.Pending = row.Pending
-		view.addInventory(item, entry.data, permitted)
+		view.addInventory(item, entry.data, scope, row.Marks, now, use)
+		if row.Counting && item.Incomplete && full {
+			item.Pending = true
+		}
 	}
-	if metrics != nil {
-		metrics.zones, metrics.records = len(view.Zones), len(view.Records)
+	if use == metricView {
+		view.logicalMetrics()
 	}
 	return view, names
 }
 
-// Without metric labels, only exact authorized pairs need their opaque zone
-// IDs restored. The overview never exposes the stored digest.
-func (s *Snapshot) addInventory(item *Server, data reportData, permitted map[string]string) {
+func (s *Snapshot) addInventory(item *Server, data reportData, scope db.EnvironmentTargets, marks map[string]db.InventoryMark, now time.Time, use projection) {
+	s.includeExpiry(item.expiresAt)
 	item.RecordModel = data.Model
 	item.ZonesRead = true
-	item.Incomplete = false
+	// An addition need not share an apex with any published row. Only
+	// whole-registration readers can infer that something is missing.
+	if scope.WholeServer(item.ID) {
+		for _, mark := range marks {
+			if mark.Adding || mark.Withdrawn {
+				item.catalogGap = true
+				break
+			}
+		}
+	}
+	item.Incomplete = item.catalogGap
 	for _, zone := range data.Zones {
 		id := zone.ID
-		if !data.Labels {
-			id = permitted[zone.Key]
+		if !scope.Allows(item.ID, id) {
+			continue
 		}
-		item.Incomplete = item.Incomplete || zone.Incomplete
-		s.Zones = append(s.Zones, Zone{
+		mark := marks[zone.Identity.Object]
+		if mark.Signing {
+			zone.DNSSEC = server.DNSSECDeferred
+		}
+		counts := zone.counts(mark, now)
+		// Only the overview can show a dated sample awaiting periodic renewal.
+		if use == overviewView && counts == nil && !mark.Withdrawn && !mark.Signing {
+			counts = zone.observation(now)
+			if counts != nil {
+				item.Pending = true
+			}
+		}
+		if counts != nil {
+			s.includeExpiry(counts.ExpiresAt())
+			if use == overviewView && counts.ObservedAt.Before(item.ObservedAt) {
+				item.ObservedAt = counts.ObservedAt
+			}
+		}
+		item.Incomplete = item.Incomplete || counts == nil
+		itemZone := Zone{
 			EnvironmentID: item.EnvironmentID, EnvironmentName: item.EnvironmentName,
 			ServerID: item.ID, ServerName: item.Name, Provider: item.Provider,
-			ZoneID: id, ZoneName: zone.Name, Kind: zone.Kind, DNSSEC: zone.DNSSEC, RecordsIncomplete: zone.Incomplete,
-		})
-		for _, count := range zone.Counts {
-			s.Records = append(s.Records, RecordCount{
-				EnvironmentID: item.EnvironmentID, EnvironmentName: item.EnvironmentName,
-				ServerID: item.ID, ServerName: item.Name, Provider: item.Provider,
-				ZoneID: id, ZoneName: zone.Name, Model: count.Model, Type: count.Type, Count: count.Count,
-			})
+			ZoneID: id, ZoneName: zone.Name, Kind: zone.Identity.Kind, DNSSEC: zone.DNSSEC,
+			identity: zone.Identity, serial: zone.Serial, withdrawn: mark.Withdrawn, disputed: marks[zone.Identity.Apex].Adding, Counts: counts,
 		}
+		s.Zones = append(s.Zones, itemZone)
+	}
+}
+
+// A count or scoped view can expire before its enclosing publication.
+func (s *Snapshot) includeExpiry(deadline time.Time) {
+	if s.expiresAt == nil || deadline.Before(*s.expiresAt) {
+		s.expiresAt = &deadline
 	}
 }
 
 // InvalidateUntrackedZones is a best-effort hint after a grant. A normal
 // periodic renewal covers a missed hint without calling the provider here.
 func (r *Reports) InvalidateUntrackedZones(ctx context.Context, env uuid.UUID, targets []authz.ZoneTarget) {
-	ids := make([]uuid.UUID, 0, len(targets))
-	expected := map[uuid.UUID]map[string]bool{}
+	expected := make(db.EnvironmentTargets)
 	for _, target := range targets {
 		if expected[target.ServerID] == nil {
-			ids = append(ids, target.ServerID)
 			expected[target.ServerID] = map[string]bool{}
 		}
-		key, err := r.zoneKey(target.ServerID, target.ZoneID)
-		if err != nil {
-			return
-		}
-		expected[target.ServerID][key] = true
+		expected[target.ServerID][target.ZoneID] = true
 	}
-	rows, err := r.pool.ReadGrantReports(ctx, env, ids)
+	rows, err := r.pool.ReadPublications(ctx, env, expected.ServerIDs())
 	if err != nil {
 		return
 	}
@@ -176,12 +257,13 @@ func (r *Reports) InvalidateUntrackedZones(ctx context.Context, env uuid.UUID, t
 			continue
 		}
 		for _, z := range report.Zones {
-			delete(expected[row.ID], z.Key)
+			delete(expected[row.ID], z.ID)
 		}
-		if len(expected[row.ID]) > 0 {
-			if err := r.pool.RefreshMissingZone(ctx, row.ID, row.JobID); err != nil {
-				slog.Default().Warn("zone inventory refresh unavailable", "server_id", row.ID)
-			}
+		if len(expected[row.ID]) == 0 {
+			delete(expected, row.ID)
 		}
+	}
+	if err := r.pool.RequestZoneRefresh(ctx, env, expected.ServerIDs()); err != nil {
+		slog.Default().Warn("zone inventory refresh unavailable", "environment_id", env)
 	}
 }

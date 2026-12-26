@@ -1,10 +1,8 @@
 import { expect, test } from '@playwright/test'
-import {
-  environmentId,
-  mockApplicationReads,
-  session,
-} from './helpers/application'
+import { environmentId, mockApplicationReads } from './helpers/application'
+import { directoryPage, mockDNSReads, zoneDirectory } from './helpers/dns'
 import { mockEnvironmentCatalog } from './helpers/environment-catalog'
+import { expectDisclosureNavigation } from './helpers/navigation'
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off' })
 test.beforeEach(async ({ page }) => mockApplicationReads(page))
@@ -13,9 +11,6 @@ test('retains navigation after a failed catalog poll and clears a revoked select
   page,
 }) => {
   await page.clock.install()
-  await page.route('**/api/v1/session', (route) =>
-    route.fulfill({ json: session }),
-  )
   let unavailable = false
   let revoked = false
   let failedReads = 0
@@ -80,9 +75,6 @@ for (const outcome of ['success', 'failure'] as const) {
   }) => {
     await page.clock.install()
     const beta = '22222222-2222-4222-8222-222222222222'
-    await page.route('**/api/v1/session', (route) =>
-      route.fulfill({ json: session }),
-    )
     let includeBeta = true
     let hold = false
     let failed = outcome === 'failure'
@@ -162,9 +154,6 @@ test('known environment filters remain responsive during a catalog refresh', asy
   page,
 }) => {
   await page.clock.install()
-  await page.route('**/api/v1/session', (route) =>
-    route.fulfill({ json: session }),
-  )
   const items = [{ id: environmentId, name: 'Alpha', role: 'owner' }]
   await mockEnvironmentCatalog(page, items)
   await page.goto(`/environments/${environmentId}/audit`)
@@ -210,32 +199,16 @@ test('header disclosures keep ordinary Tab navigation and Escape focus return', 
   await mockEnvironmentCatalog(page, [
     { id: environmentId, name: 'Alpha', role: 'owner' },
   ])
-  await page.route('**/api/v1/session', (route) =>
-    route.fulfill({ json: session }),
-  )
   await page.goto(`/environments/${environmentId}/servers`)
 
-  const disclosures = [
-    {
-      trigger: page.getByRole('button', { name: /Environment.*Alpha/ }),
-      firstAction: page.getByRole('button', { name: 'Alpha', exact: true }),
-    },
-    {
-      trigger: page.getByRole('button', { name: 'Open session menu' }),
-      firstAction: page.getByRole('button', { name: 'Change password' }),
-    },
-  ]
-  for (const { trigger, firstAction } of disclosures) {
-    await expect(trigger).not.toHaveAttribute('aria-haspopup')
-    await trigger.focus()
-    await trigger.press('Enter')
-    await expect(trigger).toHaveAttribute('aria-expanded', 'true')
-    await trigger.press('Tab')
-    await expect(firstAction).toBeFocused()
-    await firstAction.press('Escape')
-    await expect(trigger).toHaveAttribute('aria-expanded', 'false')
-    await expect(trigger).toBeFocused()
-  }
+  await expectDisclosureNavigation(
+    page.getByRole('button', { name: /Environment.*Alpha/ }),
+    page.getByRole('button', { name: 'Alpha', exact: true }),
+  )
+  await expectDisclosureNavigation(
+    page.getByRole('button', { name: 'Open session menu' }),
+    page.getByRole('button', { name: 'Change password' }),
+  )
 })
 
 test('switches environment context from an opaque zone deep link and remembers the destination', async ({
@@ -278,79 +251,27 @@ test('switches environment context from an opaque zone deep link and remembers t
     { id: environmentId, name: 'Alpha', role: 'viewer' },
     { id: secondEnvironmentId, name: 'Beta', role: 'viewer' },
   ])
-  await page.route('**/api/v1/session', (route) =>
-    route.fulfill({
-      json: {
-        ...session,
-      },
-    }),
-  )
-  await page.route(`**/api/v1/environments/${secondEnvironmentId}`, (route) =>
-    route.fulfill({
-      json: {
-        id: secondEnvironmentId,
-        name: 'Beta',
-        created_at: '2026-01-01T00:00:00Z',
-        updated_at: '2026-01-01T00:00:00Z',
-      },
-    }),
-  )
-  await page.route(
-    (url) =>
-      new URL(url).pathname ===
-      `/api/v1/environments/${secondEnvironmentId}/servers`,
-    (route) =>
-      route.fulfill({ json: { items: [], total: 0, limit: 100, offset: 0 } }),
-  )
-  await page.route(
-    (url) =>
-      new URL(url).pathname ===
-      `/api/v1/environments/${secondEnvironmentId}/audit-events`,
-    (route) => route.fulfill({ json: { items: [], next_cursor: null } }),
-  )
   await page.route(
     `**/api/v1/environments/${environmentId}/servers/${serverId}`,
     (route) => route.fulfill({ json: primaryServer }),
   )
-  await page.route(
-    (url) =>
-      new URL(url).pathname ===
-      `/api/v1/environments/${environmentId}/servers/${serverId}/zones/${encodeURIComponent('opaque/zone.')}`,
-    (route) =>
-      route.fulfill({
-        json: {
-          role: 'viewer',
-          id: 'opaque/zone.',
-          name: 'opaque/zone.',
-          kind: 'native',
-          serial: 1,
-          rrsets: [],
-        },
-      }),
+  const zone = {
+    role: 'viewer',
+    id: 'opaque/zone.',
+    name: 'opaque/zone.',
+    kind: 'native',
+    serial: 1,
+    rrsets: [],
+  }
+  await page.route(zoneDirectory, (route) =>
+    route.fulfill({ json: directoryPage(serverId, [zone]) }),
   )
   await page.route(
     (url) =>
-      new URL(url).pathname ===
-      `/api/v1/environments/${environmentId}/servers/${serverId}/zones/${encodeURIComponent('opaque/zone.')}/dnssec`,
-    (route) => route.fulfill({ json: { enabled: false, active: false } }),
-  )
-  await page.route(
-    (url) =>
-      new URL(url).pathname ===
-      `/api/v1/environments/${environmentId}/servers/${serverId}/zones`,
+      url.pathname ===
+      `/api/v1/environments/${environmentId}/servers/${serverId}/zones/${encodeURIComponent(zone.id)}`,
     (route) =>
-      route.fulfill({
-        json: {
-          items: [
-            {
-              id: 'opaque/zone.',
-              name: 'opaque/zone.',
-              kind: 'native',
-              serial: 1,
-            },
-          ],
-        },
-      }),
+      route.fulfill({ json: { ...zone, zone_context: 'A'.repeat(43) } }),
   )
   await page.goto(
     `/environments/${environmentId}/zones?server=${encodeURIComponent(serverId)}&zone=${encodeURIComponent('opaque/zone.')}`,
@@ -391,18 +312,6 @@ test('keeps the authenticated header usable at the compact viewport width', asyn
 }) => {
   await page.setViewportSize({ width: 320, height: 640 })
   await mockEnvironmentCatalog(page, [{ id: environmentId, name: 'Alpha' }])
-  await page.route('**/api/v1/session', (route) =>
-    route.fulfill({
-      json: {
-        ...session,
-      },
-    }),
-  )
-  await page.route('**/api/v1/system/version', (route) =>
-    route.fulfill({
-      json: { version: 'test', commit: 'test', build_date: '' },
-    }),
-  )
 
   await page.goto('/')
 
@@ -422,4 +331,35 @@ test('keeps the authenticated header usable at the compact viewport width', asyn
         document.documentElement.clientWidth,
     ),
   ).toBe(true)
+})
+
+test('scoped access retains overview and audit without environment administration', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 900 })
+  await mockEnvironmentCatalog(page, [{ id: environmentId, name: 'Alpha' }])
+  await mockDNSReads(page, 'viewer')
+  await page.goto('/')
+  await expect(page).toHaveURL('/')
+  await expect(
+    page.getByRole('heading', { name: 'Alpha', exact: true }),
+  ).toBeVisible()
+  await expect(page.getByText('Scoped access', { exact: true })).toBeVisible()
+  const navigation = page.getByRole('navigation', {
+    name: 'Primary navigation',
+  })
+  const scopedLinks = ['Overview', 'Servers', 'DNS', 'Audit']
+  await expect(navigation.getByRole('link')).toHaveText(scopedLinks)
+  await navigation.getByRole('link', { name: 'Audit', exact: true }).click()
+  await expect(
+    page.getByRole('heading', { name: 'Audit trail', exact: true }),
+  ).toBeVisible()
+  await page.setViewportSize({ width: 375, height: 812 })
+  await page.getByRole('button', { name: 'Open primary navigation' }).click()
+  const sheet = page.getByRole('dialog', { name: 'Navigation' })
+  await expect(
+    sheet
+      .getByRole('navigation', { name: 'Primary navigation' })
+      .getByRole('link'),
+  ).toHaveText(scopedLinks)
 })

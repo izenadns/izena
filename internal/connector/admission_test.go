@@ -14,6 +14,7 @@ import (
 	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/locking"
 	"github.com/izenadns/izena/internal/providerlimit"
+	"github.com/izenadns/izena/internal/requestcontext"
 )
 
 type testBudget struct {
@@ -24,6 +25,88 @@ type testBudget struct {
 	attempts int
 	err      error
 	key      string
+}
+
+type cacheBudget struct {
+	*testBudget
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b *cacheBudget) AdmitProvider(ctx context.Context, key string, interval time.Duration, burst int) (time.Duration, bool, error) {
+	b.entered <- struct{}{}
+	select {
+	case <-b.release:
+		return b.testBudget.AdmitProvider(ctx, key, interval, burst)
+	case <-ctx.Done():
+		return 0, false, ctx.Err()
+	}
+}
+
+func TestCacheAdmissionAfterCreditAndTransportWaits(t *testing.T) {
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer upstream.Close()
+	budget := &cacheBudget{testBudget: &testBudget{}, entered: make(chan struct{}, 3), release: make(chan struct{})}
+	pool := newTransportPool(HTTPOptions{Timeout: time.Second, ActionTimeout: 5 * time.Second, Admission: budget}, 1, 1)
+	defer func() { _ = pool.Close(t.Context()) }()
+	manifest := abi.Manifest{ZoneCache: true, Description: connector.Description{ID: "test", SharedStorage: true}, HTTP: abi.HTTPBinding{URLSetting: "origin"}}
+	config := connector.ConnectionConfig{ConnectionID: "member", Settings: map[string]string{"origin": upstream.URL}}
+	conn, err := pool.bind(manifest, config)
+	if err != nil || !conn.zoneCache {
+		t.Fatalf("bind: %v", err)
+	}
+	exchange := func(ctx context.Context) error {
+		call := &invocation{request: abi.Request{Operation: abi.InvalidateZoneCache}}
+		ctx = context.WithValue(ctx, callKey{}, call)
+		req := abi.HTTPRequest{Method: http.MethodPut, Parts: []string{"maintenance"}, Limit: 128, Action: true}
+		if !allowedRequest(call, req) {
+			return connector.ErrValidation
+		}
+		_, err := conn.exchange(ctx, call.request.Operation, req)
+		return err
+	}
+	var eligible atomic.Bool
+	eligible.Store(true)
+	var checks atomic.Int32
+	ctx := requestcontext.WithCacheAdmission(t.Context(), func(context.Context) error {
+		checks.Add(1)
+		if len(pool.slots) == 0 || !eligible.Load() {
+			return connector.ErrUnavailable
+		}
+		return nil
+	})
+	result := make(chan error, 1)
+	go func() { result <- exchange(ctx) }()
+	select {
+	case <-budget.entered:
+	case <-time.After(time.Second):
+		t.Fatal("cache call never tried to spend credit")
+	}
+	eligible.Store(false)
+	close(budget.release)
+	var refusal *connector.Error
+	if err := <-result; !errors.As(err, &refusal) || refusal.Code != "local_unavailable" || checks.Load() != 1 || calls.Load() != 0 {
+		t.Fatalf("removed during credit wait: checks=%d sends=%d err=%v", checks.Load(), calls.Load(), err)
+	}
+	if err := exchange(t.Context()); err == nil || calls.Load() != 0 {
+		t.Fatal("missing admission authorized a call")
+	}
+	eligible.Store(true)
+	if err := exchange(ctx); err != nil || checks.Load() != 2 || calls.Load() != 1 {
+		t.Fatalf("admitted call: checks=%d sends=%d err=%v", checks.Load(), calls.Load(), err)
+	}
+	manifest.ZoneCache = false
+	disabled, err := pool.bind(manifest, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := (&wasmClient{transport: disabled}).InvalidateZoneCache(ctx, "example.test."); !errors.Is(err, connector.ErrUnsupported) {
+		t.Fatal("connector without cache support entered the reactor")
+	}
 }
 
 func (b *testBudget) ProviderDelay(_ context.Context, key string, interval time.Duration, burst int) (time.Duration, bool, error) {

@@ -13,46 +13,39 @@ import (
 	"testing"
 
 	"github.com/izenadns/izena-connector-interface/connector"
-	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/db/connection"
 )
 
 type interruptedDeleteProvider struct {
-	*stubCensusTestProvider
+	stubDNS
 	exitAt string
 	sends  atomic.Int32
 }
 
 func (p *interruptedDeleteProvider) Connect(connector.ConnectionConfig) (connector.Client, error) {
-	return &interruptedDeleteClient{&stubCensusTestClient{provider: p.stubCensusTestProvider}, p}, nil
+	return p, nil
 }
 
-type interruptedDeleteClient struct {
-	*stubCensusTestClient
-	control *interruptedDeleteProvider
-}
-
-func (c *interruptedDeleteClient) GetZoneMetadata(_ context.Context, id string) (connector.ZoneMetadata, error) {
-	if c.control.exitAt == "before" {
-		runtime.Goexit() // Authorized, before the one-way dispatch guard.
+func (c *interruptedDeleteProvider) GetZoneMetadata(_ context.Context, id string) (connector.ZoneMetadata, error) {
+	if c.exitAt == "before" {
+		runtime.Goexit()
 	}
 	return connector.ZoneMetadata{ID: id, Name: id, Kind: "Native", DeleteZone: true}, nil
 }
 
-func (c *interruptedDeleteClient) DeleteZone(context.Context, string) error {
-	c.control.sends.Add(1)
-	if c.control.exitAt == "after" {
+func (c *interruptedDeleteProvider) DeleteZone(context.Context, string) error {
+	c.sends.Add(1)
+	if c.exitAt == "after" {
 		runtime.Goexit()
 	}
-	return io.ErrUnexpectedEOF
+	return io.ErrUnexpectedEOF // Accepted by the provider, response lost.
 }
 
 func TestInterruptedDeleteCannotGrantTheOldZone(t *testing.T) {
-	provider := &interruptedDeleteProvider{stubCensusTestProvider: &stubCensusTestProvider{}}
+	provider := &interruptedDeleteProvider{}
 	f := newEnvironmentHTTPFixture(t, provider)
 	record, base := dispatchTarget(t, f, provider)
 	t.Cleanup(func() { expireDispatch(t, f, record.ID) })
-	res := f.do(http.MethodDelete, base+"/zones/example.test.", "")
+	res := f.do(http.MethodDelete, base+"/zones/example.test.", "", dispatchCondition(t, f, record, "example.test."))
 	if res.Code != http.StatusBadGateway || !strings.Contains(res.Body.String(), "dns_provider_outcome_unknown") {
 		t.Fatalf("unknown delete returned HTTP %d", res.Code)
 	}
@@ -66,21 +59,19 @@ func TestInterruptedDeleteCannotGrantTheOldZone(t *testing.T) {
 // Stop the HTTP goroutine without a result, on either side of reservation.
 // A peer sees the committed guard, never a request it can execute again.
 func TestDeleteSenderExit(t *testing.T) {
-	provider := &interruptedDeleteProvider{stubCensusTestProvider: &stubCensusTestProvider{readback: true}}
+	provider := &interruptedDeleteProvider{stubDNS: stubDNS{readback: true}}
 	f := newEnvironmentHTTPFixture(t, provider)
-	peer := f
-	if _, engine := db.TestDatabase(t); engine == connection.PostgreSQL {
-		peer = newEnvironmentHTTPFixture(t, provider)
-	}
+	peer := peerFixture(t, f, provider)
 	record, base := dispatchTarget(t, f, provider)
 	t.Cleanup(func() { expireDispatch(t, f, record.ID) })
 	path := base + "/zones/example.test."
+	version := dispatchCondition(t, f, record, "example.test.")
 	for _, stage := range []string{"before", "after"} {
 		provider.exitAt = stage
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			res := f.do(http.MethodDelete, path, "")
+			res := f.do(http.MethodDelete, path, "", version)
 			t.Errorf("expected sender to exit %s dispatch, got HTTP %d", stage, res.Code)
 		}()
 		<-done
@@ -96,5 +87,17 @@ func TestDeleteSenderExit(t *testing.T) {
 		if started != want+1 || protected != want || int(provider.sends.Load()) != want {
 			t.Fatalf("%s: started=%d protected=%d sent=%d", stage, started, protected, provider.sends.Load())
 		}
+	}
+	provider.exitAt = ""
+	var withdrawn bool
+	if err := peer.auditDB.QueryRowContext(peer.ctx, "SELECT EXISTS (SELECT 1 FROM inventory_marks WHERE server_id=$1 AND withdrawn)", record.ID).Scan(&withdrawn); err != nil || !withdrawn {
+		t.Fatalf("deletion reached provider without withdrawal: %v", err)
+	}
+	if res := peer.do(http.MethodDelete, path, "", version); res.Code != http.StatusServiceUnavailable || provider.sends.Load() != 1 {
+		t.Fatalf("overlapping delete HTTP %d, sends=%d", res.Code, provider.sends.Load())
+	}
+	expireDispatch(t, f, record.ID)
+	if res := peer.do(http.MethodPut, base+"/zones/another.test./dnssec", `{"enabled":true}`, dispatchCondition(t, peer, record, "another.test.")); res.Code != http.StatusOK || provider.writes.Load() != 1 || provider.sends.Load() != 1 {
+		t.Fatalf("later HTTP %d, edits %d, deletes %d", res.Code, provider.writes.Load(), provider.sends.Load())
 	}
 }

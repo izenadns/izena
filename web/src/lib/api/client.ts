@@ -50,16 +50,27 @@ export async function apiFetch<T>(
     response = await globalThis.fetch(url, {
       ...options,
       headers,
+      mode: 'same-origin',
       credentials: 'same-origin',
+      redirect: 'error',
     })
-    if (response.ok)
-      return response.status === 204 ? (undefined as T) : await response.json()
+    if (response.ok) {
+      if (
+        unsafeMethods.has(method) &&
+        (response.status === 202 || response.status === 204)
+      )
+        return undefined as T
+      return await response.json()
+    }
   } catch (error) {
-    if (isAbortError(error)) throw error
+    if (options.signal?.aborted || isAbortError(error)) throw error
     throw new ApiError(503, null)
   }
 
   if (response.status === 401) clearCsrfToken()
-  const problem: unknown = await response.json().catch(() => null)
+  const problem: unknown = await response.json().catch((error: unknown) => {
+    if (options.signal?.aborted || isAbortError(error)) throw error
+    return null
+  })
   throw normalizeApiError(response, problem)
 }

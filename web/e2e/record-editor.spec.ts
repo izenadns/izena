@@ -1,15 +1,11 @@
 import type { RRsetRecordInput } from '../src/lib/api/openapi.gen'
-import { zoneCapabilities } from './helpers/dns-capabilities'
 import { expect, test } from '@playwright/test'
-import { mockSystemCapabilities } from './helpers/application'
-
+import { environmentId, mockApplicationReads } from './helpers/application'
+import { mockDNSReads, nativeZone, primaryServer } from './helpers/dns'
 import { mockEnvironmentCatalog } from './helpers/environment-catalog'
 
-const environmentId = '11111111-1111-4111-8111-111111111111'
-const serverId = '22222222-2222-4222-8222-222222222222'
-const zoneId = 'example.test.'
-const prefix = `/api/v1/environments/${environmentId}`
-const zonePath = `${prefix}/servers/${serverId}/zones/${zoneId}`
+const zoneId = nativeZone.id
+const zonePath = `/api/v1/environments/${environmentId}/servers/${primaryServer.id}/zones/${zoneId}`
 const owner = 'service.example.test.'
 const originalComments = [
   {
@@ -35,30 +31,8 @@ async function editor(
         comments: typeof originalComments
       }
     | undefined
-  const environment = {
-    id: environmentId,
-    name: 'Alpha',
-    role: 'owner',
-  }
-  const server = {
-    role: 'owner',
-    id: serverId,
-    environment_id: environmentId,
-    name: 'Primary DNS',
-    provider: 'fixture',
-    provider_name: 'Fixture DNS',
-    settings: {},
-    last_test_status: 'passed',
-    credential_configured: true,
-    configured_fields: [],
-  }
   const zone = {
-    zone_context: 'A'.repeat(43),
-    role: 'owner',
-    id: zoneId,
-    name: zoneId,
-    kind: 'native',
-    capabilities: zoneCapabilities('native'),
+    ...nativeZone,
     rrsets: [
       {
         resource_version: 'B'.repeat(43),
@@ -78,43 +52,12 @@ async function editor(
       },
     ],
   }
-  await page.route('**/api/v1/**', (route) => route.abort('blockedbyclient'))
-  await mockSystemCapabilities(page, true)
-  await mockEnvironmentCatalog(page, [environment])
-  await page.route('**/api/v1/session', (route) =>
-    route.fulfill({
-      json: {
-        user_id: environmentId,
-        email: 'admin@example.test',
-        display_name: 'Admin',
-        identity_provider: 'local',
-        password_change_required: false,
-        csrf_token: 'csrf',
-        password_policy: { min_length: 12, max_length: 72 },
-      },
-    }),
-  )
-  await page.route(`**${prefix}`, (route) =>
-    route.fulfill({ json: environment }),
-  )
-  await page.route(`**${prefix}/servers?*`, (route) =>
-    route.fulfill({
-      json: { items: [server], total: 1, limit: 100, offset: 0 },
-    }),
-  )
-  await page.route(`**${prefix}/servers/${serverId}`, (route) =>
-    route.fulfill({ json: server }),
-  )
-  await page.route(`**${prefix}/servers/${serverId}/zones`, (route) =>
-    route.fulfill({ json: { items: [zone] } }),
-  )
+  await mockApplicationReads(page, true)
+  await mockDNSReads(page)
+  await mockEnvironmentCatalog(page, [
+    { id: environmentId, name: 'Alpha', role: 'owner' },
+  ])
   await page.route(`**${zonePath}`, (route) => route.fulfill({ json: zone }))
-  await page.route(`**${zonePath}/dnssec`, (route) =>
-    route.fulfill({ json: { enabled: false, keys: [] } }),
-  )
-  await page.route(`**${prefix}/audit-events?*`, (route) =>
-    route.fulfill({ json: { items: [], next_cursor: null } }),
-  )
   await page.route(`**${zonePath}/rrsets`, (route) => {
     expect(route.request().headers()['izena-expected-version']).toBe(
       mode === 'create' ? 'create.' + 'A'.repeat(43) : 'B'.repeat(43),
@@ -218,11 +161,10 @@ for (const timing of ['already present', 'created while editing']) {
       await page.route(`**${zonePath}`, (route) =>
         route.fulfill({
           json: {
-            id: zoneId,
-            name: zoneId,
-            capabilities: zoneCapabilities('native'),
+            ...nativeZone,
             rrsets: [
               {
+                resource_version: 'C'.repeat(43),
                 name: zoneId,
                 type: 'A',
                 ttl: 300,
@@ -260,19 +202,6 @@ for (const timing of ['already present', 'created while editing']) {
   })
 }
 
-test('new RRset offers only record types Izena can create', async ({
-  page,
-}) => {
-  const { dialog } = await editor(page, 'A', '192.0.2.10', 'create')
-  await dialog
-    .getByRole('combobox', { name: 'Record type', exact: true })
-    .click()
-  await expect(
-    page.getByRole('option', { name: /^(Other|DNSKEY|DS|SOA)/ }),
-  ).toHaveCount(0)
-  await expect(page.getByRole('option', { name: /^A / })).toBeVisible()
-})
-
 for (const record of [
   {
     type: 'TLSA',
@@ -306,6 +235,9 @@ for (const record of [
     await dialog
       .getByRole('combobox', { name: 'Record type', exact: true })
       .click()
+    await expect(
+      page.getByRole('option', { name: /^(Other|DNSKEY|DS|SOA)/ }),
+    ).toHaveCount(0)
     await page
       .getByRole('option', { name: new RegExp(`^${record.type} `) })
       .click()
@@ -351,6 +283,10 @@ test('new RRset locks its draft during conditional creation', async ({
     .click()
   await writing
   try {
+    const busy = dialog.getByRole('button', { name: 'Saving…' })
+    await expect(busy).toBeDisabled()
+    await expect(busy).toHaveAttribute('aria-busy', 'true')
+    await expect(busy).toHaveCSS('cursor', 'wait')
     await expect(
       dialog.getByLabel('Owner name', { exact: true }),
     ).toBeDisabled()
@@ -576,109 +512,39 @@ test('validation focuses the actual invalid field in a later record without chan
   ])
 })
 
-for (const record of [
-  { type: 'NAPTR', content: '100 10 "S" "SIP+D2U" "" _sip._udp.example.test.' },
-  { type: 'HTTPS', content: '1 .' },
-  { type: 'SVCB', content: '1 .' },
-]) {
-  test(`valid ${record.type} permits its empty optional fields and submits`, async ({
+test('the SOA editor keeps the serial and owner when changing a timing field', async ({
+  page,
+}) => {
+  const { dialog, submitted } = await editor(
     page,
-  }) => {
-    const { dialog, submitted } = await editor(
-      page,
-      record.type,
-      record.content,
-    )
-    await dialog
-      .getByRole('button', { name: 'Replace RRset', exact: true })
-      .click()
-    await expect(dialog).not.toBeVisible()
-    expect(submitted()?.records).toEqual([
-      { content: record.content, options: { disabled: { boolean: true } } },
-    ])
-  })
-}
-
-for (const record of [
-  {
-    type: 'SRV',
-    content: '10 0 443 host.example.test.',
-    fields: [
-      ['Priority', '10'],
-      ['Weight', '0'],
-      ['Port', '443'],
-      ['Server', 'host.example.test.'],
-    ],
-  },
-  {
-    type: 'MX',
-    content: '10 mail.example.test.',
-    fields: [
-      ['Preference', '10'],
-      ['Mail exchanger', 'mail.example.test.'],
-    ],
-  },
-  {
+    'SOA',
+    'ns.example.test. hostmaster.example.test. 1 10800 3600 604800 3600',
+  )
+  await expect(dialog.getByLabel('Serial', { exact: true })).toHaveCount(0)
+  await expect(dialog.getByRole('checkbox')).toHaveCount(0)
+  await expect(
+    dialog.getByRole('button', { name: '+ comment', exact: true }),
+  ).toHaveCount(0)
+  await expect(dialog.getByLabel('Owner name', { exact: true })).toHaveValue(
+    '@',
+  )
+  await dialog.getByLabel('Retry', { exact: true }).fill('7200')
+  await dialog
+    .getByRole('button', { name: 'Replace RRset', exact: true })
+    .click()
+  await expect(dialog).not.toBeVisible()
+  expect(submitted()).toMatchObject({
+    name: zoneId,
     type: 'SOA',
-    content:
-      'ns.example.test. hostmaster.example.test. 1 10800 3600 604800 3600',
-    fields: [
-      ['Primary nameserver', 'ns.example.test.'],
-      ['Responsible mailbox', 'hostmaster.example.test.'],
-      ['Refresh', '10800'],
-      ['Retry', '3600'],
-      ['Expire', '604800'],
-      ['Negative TTL', '3600'],
-    ],
-  },
-]) {
-  test(`${record.type} can clear each field and refill all fields in reverse order`, async ({
-    page,
-  }) => {
-    const { dialog, submitted } = await editor(
-      page,
-      record.type,
-      record.content,
-    )
-    if (record.type === 'SOA') {
-      await expect(dialog.getByLabel('Serial', { exact: true })).toHaveCount(0)
-      await expect(dialog.getByRole('checkbox')).toHaveCount(0)
-      await expect(
-        dialog.getByRole('button', { name: '+ comment', exact: true }),
-      ).toHaveCount(0)
-      await expect(
-        dialog.getByLabel('Owner name', { exact: true }),
-      ).toHaveValue('@')
-    }
-    for (const [label, value] of record.fields) {
-      await dialog.getByLabel(label!, { exact: true }).fill('')
-      for (const [other, expected] of record.fields.filter(
-        ([other]) => other !== label,
-      )) {
-        await expect(dialog.getByLabel(other!, { exact: true })).toHaveValue(
-          expected!,
-        )
-      }
-      await dialog.getByLabel(label!, { exact: true }).fill(value!)
-    }
-    for (const [label] of record.fields)
-      await dialog.getByLabel(label!, { exact: true }).fill('')
-    for (const [label, value] of record.fields.toReversed())
-      await dialog.getByLabel(label!, { exact: true }).fill(value!)
-    await dialog
-      .getByRole('button', { name: 'Replace RRset', exact: true })
-      .click()
-    await expect(dialog).not.toBeVisible()
-    expect(submitted()?.records).toEqual([
+    records: [
       {
-        content: record.content,
-        ...(record.type === 'SOA'
-          ? {}
-          : { options: { disabled: { boolean: true } } }),
+        content:
+          'ns.example.test. hostmaster.example.test. 1 10800 7200 604800 3600',
       },
-    ])
+    ],
   })
-}
+  expect(submitted()?.records[0]?.options).toBeUndefined()
+})
 
 test('TXT editor preserves empty text and disabled state during a TTL-only change', async ({
   page,

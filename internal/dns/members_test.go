@@ -9,6 +9,7 @@ import (
 	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/providerlimit"
+	"github.com/izenadns/izena/internal/server"
 )
 
 func hasBothRecords(rows []Record, a, b Record) bool {
@@ -100,10 +101,7 @@ func TestConditionalWriteStopsBeforeDispatch(t *testing.T) {
 	live.TTL++
 	mutator := &fakeRRsetMutator{fakeZoneMutator: testZoneMutator()}
 	mutator.zone.RRsets = []RRset{live}
-	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	service := newTestService(t, fakeServerReader{mutator: mutator}, Options{})
 	actor, env, id := authz.User(uuid.New()), uuid.New(), uuid.New()
 	for expected, want := range map[string]error{"": ErrVersionRequired, "bad": ErrZoneInput, version: ErrVersionMismatch, "create." + version: ErrVersionMismatch} {
 		if _, err := service.ReplaceRRset(t.Context(), actor, env, id, "example.org.", expected, replaceInput(base)); !errors.Is(err, want) {
@@ -133,12 +131,29 @@ func TestConditionalWriteStopsBeforeDispatch(t *testing.T) {
 
 func TestThrottleDuringReadbackKeepsUncertainOutcome(t *testing.T) {
 	m := &fakeRRsetMutator{fakeZoneMutator: testZoneMutator(), readbackErr: &providerlimit.Deferred{Upstream: true}}
-	s, err := newTestService(fakeServerReader{mutator: m}, Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = s.ReplaceRRset(t.Context(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", setVersion(t, testSet()), replaceInput(testSet()))
+	s := newTestService(t, fakeServerReader{mutator: m}, Options{})
+	_, err := s.ReplaceRRset(t.Context(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", setVersion(t, testSet()), replaceInput(testSet()))
 	if !errors.Is(err, ErrZoneMutationUncertain) || m.replaceInput.Name == "" {
 		t.Fatalf("lost attempted write: %v", err)
+	}
+}
+
+type unsentMutation struct{ error }
+
+func (e unsentMutation) Unwrap() error         { return e.error }
+func (unsentMutation) MutationAttempted() bool { return false }
+
+func TestPreflightLossRetainsTransportClassification(t *testing.T) {
+	for _, c := range []struct {
+		cause     error
+		transport bool
+	}{
+		{connector.ErrTimeout, true},
+		{&connector.Error{Kind: connector.ErrUnavailable, StatusCode: 503, Code: "unavailable"}, false},
+	} {
+		got := mapMutationError(unsentMutation{c.cause})
+		if !errors.Is(got, ErrNotDispatched) || server.TransportFailure(got) != c.transport || errors.Is(got, ErrZoneMutationUncertain) {
+			t.Fatalf("misclassified %v: %v", c.cause, got)
+		}
 	}
 }

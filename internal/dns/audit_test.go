@@ -17,7 +17,6 @@ import (
 	connectorhost "github.com/izenadns/izena/internal/connector"
 	"github.com/izenadns/izena/internal/connectortest"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/server"
 )
 
 type auditMemoryStore struct {
@@ -25,6 +24,15 @@ type auditMemoryStore struct {
 	err         error
 	environment map[uuid.UUID]db.EnvironmentRecord
 	servers     map[uuid.UUID]db.ServerRecord
+}
+
+func (s *auditMemoryStore) writer(t *testing.T) *audit.Writer {
+	t.Helper()
+	w, err := audit.NewWriter(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return w
 }
 
 func (s *auditMemoryStore) EnvironmentByID(_ context.Context, id uuid.UUID) (db.EnvironmentRecord, error) {
@@ -60,37 +68,11 @@ func (s *auditMemoryStore) CreateAuditEvent(_ context.Context, event db.AuditEve
 }
 
 func (s *auditMemoryStore) FinalizeAuditEvent(_ context.Context, id uuid.UUID, finalization db.AuditEventFinalization) (db.AuditEventRecord, error) {
-	status, details, errorCode, completedAt := finalization.Status, finalization.Details, finalization.ErrorCode, finalization.CompletedAt
-	for index := range s.events {
-		if s.events[index].ID == id {
-			var merged map[string]string
-			if err := json.Unmarshal(s.events[index].Details, &merged); err != nil {
-				return db.AuditEventRecord{}, err
-			}
-			if err := json.Unmarshal(details, &merged); err != nil {
-				return db.AuditEventRecord{}, err
-			}
-			value, err := json.Marshal(merged)
-			if err != nil {
-				return db.AuditEventRecord{}, err
-			}
-			s.events[index].Status = status
-			s.events[index].Details = value
-			s.events[index].ErrorCode = errorCode
-			s.events[index].CompletedAt = &completedAt
-			if s.events[index].EnvironmentID == nil {
-				s.events[index].EnvironmentID = finalization.EnvironmentID
-			}
-			if s.events[index].ServerID == nil {
-				s.events[index].ServerID = finalization.ServerID
-			}
-			if s.events[index].ZoneID == nil {
-				s.events[index].ZoneID = finalization.ZoneID
-			}
-			if s.events[index].ResourceID == nil {
-				s.events[index].ResourceID = finalization.ResourceID
-			}
-			return s.events[index], nil
+	for i := range s.events {
+		event := &s.events[i]
+		if event.ID == id && event.Status == "started" {
+			err := event.ApplyFinalization(finalization)
+			return *event, err
 		}
 	}
 	return db.AuditEventRecord{}, db.ErrAuditEventNotFound
@@ -103,15 +85,9 @@ func TestZoneMutationAuditsStartedAndFinalizedEvents(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			store := &auditMemoryStore{}
-			writer, err := audit.NewWriter(store)
-			if err != nil {
-				t.Fatal(err)
-			}
+			writer := store.writer(t)
 			mutator := &fakeZoneMutator{created: connector.Zone{ID: test.zoneID, Name: "example.org.", Kind: "primary"}}
-			service, err := newTestService(fakeServerReader{mutator: mutator}, Options{Audit: writer})
-			if err != nil {
-				t.Fatal(err)
-			}
+			service := newTestService(t, fakeServerReader{mutator: mutator}, Options{Audit: writer})
 			environmentID, serverID := uuid.New(), uuid.New()
 			if _, err := service.CreateZone(context.Background(), authz.User(uuid.New()), environmentID, serverID, ZoneCreateInput{Name: "example.org.", Kind: "primary"}); err != nil {
 				t.Fatalf("CreateZone() error = %v", err)
@@ -139,10 +115,7 @@ func TestZoneAuditFinalizationRetainsHumanSnapshots(t *testing.T) {
 			serverID: {ID: serverID, EnvironmentID: environmentID, Name: "Primary DNS", ProviderID: "fixture-rrsets"},
 		},
 	}
-	writer, err := audit.NewWriter(store)
-	if err != nil {
-		t.Fatal(err)
-	}
+	writer := store.writer(t)
 	const zoneID = "opaque-zone-id"
 	mutator := &fakeZoneMutator{fakeZoneReader: fakeZoneReader{zone: connector.Zone{ID: zoneID, Name: "example.org.", Kind: "primary"}}}
 	mutator.onDelete = func() {
@@ -150,11 +123,8 @@ func TestZoneAuditFinalizationRetainsHumanSnapshots(t *testing.T) {
 		delete(store.servers, serverID)
 		mutator.zone = connector.Zone{}
 	}
-	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{Audit: writer})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := service.DeleteZone(t.Context(), authz.User(uuid.New()), environmentID, serverID, zoneID); err != nil {
+	service := newTestService(t, fakeServerReader{mutator: mutator}, Options{Audit: writer})
+	if err := service.DeleteZone(t.Context(), authz.User(uuid.New()), environmentID, serverID, zoneID, testZoneContext); err != nil {
 		t.Fatal(err)
 	}
 	if len(store.events) != 1 || mutator.deletes != 1 || mutator.metadataCalls != 1 {
@@ -189,7 +159,7 @@ func TestFailedZoneOperationsRetainKnownMetadata(t *testing.T) {
 			name: "rejected notification", kind: "primary", want: ErrZoneValidation,
 			mutator: &fakeActionMutator{fakeZoneMutator: &fakeZoneMutator{fakeZoneReader: fakeZoneReader{zone: zone}, metadataActions: []connector.ZoneAction{connector.ActionNotify}}, actionErr: &connector.Error{Kind: connector.ErrValidation}},
 			invoke: func(service *Service) error {
-				_, err := service.NotifyZone(t.Context(), actor, environmentID, serverID, zoneID)
+				_, err := service.RunZoneAction(t.Context(), actor, environmentID, serverID, zoneID, testZoneContext, nil, connector.ActionNotify)
 				return err
 			},
 		},
@@ -197,7 +167,7 @@ func TestFailedZoneOperationsRetainKnownMetadata(t *testing.T) {
 			name: "unsupported secondary conversion", kind: "primary", want: ErrZoneUnsupported,
 			mutator: &fakeZoneMutator{updateResult: &connector.ZoneUpdateResult{Previous: &connector.ZoneMetadata{ID: zoneID, Name: zone.Name, Kind: zone.Kind}}, updateErr: connector.ErrUnsupported},
 			invoke: func(service *Service) error {
-				_, err := service.UpdateZone(t.Context(), actor, environmentID, serverID, zoneID, ZoneUpdateInput{Kind: secondary})
+				_, err := service.UpdateZone(t.Context(), actor, environmentID, serverID, zoneID, testZoneContext, ZoneUpdateInput{Kind: secondary})
 				return err
 			},
 		},
@@ -205,7 +175,7 @@ func TestFailedZoneOperationsRetainKnownMetadata(t *testing.T) {
 			name: "secondary readback unavailable", kind: "secondary", want: ErrZoneTimeout,
 			mutator: &fakeZoneMutator{updateResult: &connector.ZoneUpdateResult{Previous: &connector.ZoneMetadata{ID: zoneID, Name: zone.Name, Kind: secondary}}, fakeZoneReader: fakeZoneReader{err: &connector.Error{Kind: connector.ErrTimeout}}},
 			invoke: func(service *Service) error {
-				_, err := service.UpdateZone(t.Context(), actor, environmentID, serverID, zoneID, ZoneUpdateInput{Kind: secondary})
+				_, err := service.UpdateZone(t.Context(), actor, environmentID, serverID, zoneID, testZoneContext, ZoneUpdateInput{Kind: secondary})
 				return err
 			},
 		},
@@ -213,20 +183,14 @@ func TestFailedZoneOperationsRetainKnownMetadata(t *testing.T) {
 			name: "rejected deletion", kind: "primary", want: ErrZoneValidation,
 			mutator: &fakeZoneMutator{fakeZoneReader: fakeZoneReader{zone: zone}, deleteErr: &connector.Error{Kind: connector.ErrValidation}},
 			invoke: func(service *Service) error {
-				return service.DeleteZone(t.Context(), actor, environmentID, serverID, zoneID)
+				return service.DeleteZone(t.Context(), actor, environmentID, serverID, zoneID, testZoneContext)
 			},
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			store := &auditMemoryStore{}
-			writer, err := audit.NewWriter(store)
-			if err != nil {
-				t.Fatal(err)
-			}
-			service, err := newTestService(fakeServerReader{mutator: test.mutator}, Options{Audit: writer})
-			if err != nil {
-				t.Fatal(err)
-			}
+			writer := store.writer(t)
+			service := newTestService(t, fakeServerReader{mutator: test.mutator}, Options{Audit: writer})
 			if err := test.invoke(service); !errors.Is(err, test.want) {
 				t.Fatalf("operation = %v, want %v", err, test.want)
 			}
@@ -247,77 +211,23 @@ func TestFailedZoneOperationsRetainKnownMetadata(t *testing.T) {
 
 func TestAuditFailurePreventsProviderMutation(t *testing.T) {
 	store := &auditMemoryStore{err: errors.New("audit storage unavailable")}
-	writer, err := audit.NewWriter(store)
-	if err != nil {
-		t.Fatal(err)
-	}
+	writer := store.writer(t)
 	mutator := &fakeZoneMutator{created: connector.Zone{ID: "zone-id", Name: "example.org.", Kind: "primary"}}
 	var clientResolutions int
-	service, err := newTestService(fakeServerReader{mutator: mutator, mutationCalls: &clientResolutions}, Options{Audit: writer})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = service.CreateZone(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), ZoneCreateInput{Name: "example.org.", Kind: "primary"})
-	if err == nil || clientResolutions != 0 || mutator.lastCreate.Name != "" {
+	service := newTestService(t, fakeServerReader{mutator: mutator, mutationCalls: &clientResolutions}, Options{Audit: writer})
+	ctx := audit.WithRequestMarker(t.Context())
+	_, err := service.CreateZone(ctx, authz.User(uuid.New()), uuid.New(), uuid.New(), ZoneCreateInput{Name: "example.org.", Kind: "primary"})
+	if !errors.Is(err, ErrNotDispatched) || !audit.RequestRecorded(ctx) || clientResolutions != 0 || mutator.lastCreate.Name != "" {
 		t.Fatalf("CreateZone() = %v, client resolutions = %d, mutation input = %#v; audit failure must gate server resolution", err, clientResolutions, mutator.lastCreate)
-	}
-}
-
-func TestMissingServerAuditPreservesRequestedIdentifiers(t *testing.T) {
-	store := &auditMemoryStore{environment: map[uuid.UUID]db.EnvironmentRecord{}, servers: map[uuid.UUID]db.ServerRecord{}}
-	writer, err := audit.NewWriter(store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	service, err := newTestService(fakeServerReader{err: server.ErrServerNotFound}, Options{Audit: writer})
-	if err != nil {
-		t.Fatal(err)
-	}
-	environmentID, serverID := uuid.New(), uuid.New()
-	if err := service.DeleteZone(t.Context(), authz.User(uuid.New()), environmentID, serverID, "example.org."); !errors.Is(err, ErrServerNotFound) {
-		t.Fatalf("delete zone on missing server = %v", err)
-	}
-	if len(store.events) != 1 || store.events[0].EnvironmentID == nil || *store.events[0].EnvironmentID != environmentID || store.events[0].ServerID == nil || *store.events[0].ServerID != serverID {
-		t.Fatalf("audit event = %#v; want requested environment and server IDs retained", store.events)
-	}
-	if event := store.events[0]; event.Status != string(audit.StatusFailed) || event.ErrorCode == nil || *event.ErrorCode != "not_found" {
-		t.Fatalf("missing-server audit result = %#v; want failed/not_found", event)
-	}
-}
-
-func TestWorkerOwnerDenialFinalizesAuditBeforeServerResolution(t *testing.T) {
-	store := &auditMemoryStore{}
-	writer, err := audit.NewWriter(store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var clientResolutions int
-	mutator := &fakeZoneMutator{}
-	service, err := newTestService(fakeServerReader{ownerErr: authz.ErrForbidden, mutator: mutator, mutationCalls: &clientResolutions}, Options{Audit: writer})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = service.CreateZone(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), ZoneCreateInput{Name: "example.org.", Kind: "primary"})
-	if !errors.Is(err, authz.ErrForbidden) || clientResolutions != 0 || mutator.lastCreate.Name != "" {
-		t.Fatalf("CreateZone() = %v, client resolutions = %d, mutation input = %#v; want forbidden before server resolution", err, clientResolutions, mutator.lastCreate)
-	}
-	if len(store.events) != 1 || store.events[0].Status != "failed" {
-		t.Fatal("worker denial must finalize the accepted audit intent")
 	}
 }
 
 func TestProviderTimeoutIsRecordedAsOutcomeUnknown(t *testing.T) {
 	store := &auditMemoryStore{}
-	writer, err := audit.NewWriter(store)
-	if err != nil {
-		t.Fatal(err)
-	}
+	writer := store.writer(t)
 	mutator := &fakeZoneMutator{createErr: &connector.Error{Kind: connector.ErrTimeout}}
-	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{Audit: writer})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = service.CreateZone(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), ZoneCreateInput{Name: "example.org.", Kind: "primary"})
+	service := newTestService(t, fakeServerReader{mutator: mutator}, Options{Audit: writer})
+	_, err := service.CreateZone(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), ZoneCreateInput{Name: "example.org.", Kind: "primary"})
 	if !errors.Is(err, ErrZoneMutationUncertain) || len(store.events) != 1 || store.events[0].Status != string(audit.StatusFailed) || store.events[0].ErrorCode == nil || *store.events[0].ErrorCode != "dns_provider_outcome_unknown" {
 		t.Fatalf("timeout result/event = %v / %#v", err, store.events)
 	}
@@ -341,12 +251,14 @@ func TestCreateZoneUnreadableResponseIsOutcomeUnknown(t *testing.T) {
 		}
 	})
 	for _, test := range []struct {
-		name string
-		body string
-		kind error
+		name   string
+		body   string
+		kind   error
+		status int
 	}{
-		{name: "malformed JSON", body: "{", kind: connector.ErrMalformed},
-		{name: "oversized response", body: strings.Repeat("x", 32<<10), kind: connector.ErrResponseTooLarge},
+		{name: "malformed JSON", body: "{", kind: connector.ErrMalformed, status: http.StatusCreated},
+		{name: "oversized response", body: strings.Repeat("x", 32<<10), kind: connector.ErrResponseTooLarge, status: http.StatusCreated},
+		{name: "missing zone ID", body: `{"Value":{"Name":"example.org."}}`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var posts atomic.Int32
@@ -367,26 +279,20 @@ func TestCreateZoneUnreadableResponseIsOutcomeUnknown(t *testing.T) {
 				t.Fatal(err)
 			}
 			store := &auditMemoryStore{}
-			writer, err := audit.NewWriter(store)
-			if err != nil {
-				t.Fatal(err)
-			}
-			service, err := newTestService(fakeServerReader{mutator: client}, Options{Audit: writer})
-			if err != nil {
-				t.Fatal(err)
-			}
+			writer := store.writer(t)
+			service := newTestService(t, fakeServerReader{mutator: client}, Options{Audit: writer})
 			_, err = service.CreateZone(t.Context(), authz.User(uuid.New()), uuid.New(), uuid.New(), ZoneCreateInput{Name: "example.org.", Kind: "native"})
 			if posts.Load() != 1 {
 				t.Fatalf("fixture POST count = %d, want one mutation", posts.Load())
 			}
-			if !errors.Is(err, ErrZoneMutationUncertain) || !errors.Is(err, ErrZoneMalformed) || !errors.Is(err, test.kind) {
+			if !errors.Is(err, ErrZoneMutationUncertain) || !errors.Is(err, ErrZoneMalformed) || test.kind != nil && !errors.Is(err, test.kind) {
 				t.Fatalf("CreateZone() = %v, want uncertain malformed response preserving %v", err, test.kind)
 			}
 			if len(store.events) != 1 || store.events[0].Status != string(audit.StatusFailed) || store.events[0].ErrorCode == nil || *store.events[0].ErrorCode != "dns_provider_outcome_unknown" {
 				t.Fatalf("audit events = %#v, want one outcome-unknown event", store.events)
 			}
-			if connector.ErrorStatusCode(err) != http.StatusCreated {
-				t.Fatalf("upstream status = %d, want 201 preserved", connector.ErrorStatusCode(err))
+			if connector.ErrorStatusCode(err) != test.status {
+				t.Fatalf("upstream status = %d, want %d", connector.ErrorStatusCode(err), test.status)
 			}
 		})
 	}
@@ -394,16 +300,10 @@ func TestCreateZoneUnreadableResponseIsOutcomeUnknown(t *testing.T) {
 
 func TestProviderValidationDiagnosticIsRecordedInAudit(t *testing.T) {
 	store := &auditMemoryStore{}
-	writer, err := audit.NewWriter(store)
-	if err != nil {
-		t.Fatal(err)
-	}
+	writer := store.writer(t)
 	mutator := &fakeZoneMutator{createErr: &connector.Error{Kind: connector.ErrValidation, StatusCode: 422, Code: "validation_failed", Detail: "rrset content is invalid"}}
-	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{Audit: writer})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = service.CreateZone(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), ZoneCreateInput{Name: "example.org.", Kind: "primary"})
+	service := newTestService(t, fakeServerReader{mutator: mutator}, Options{Audit: writer})
+	_, err := service.CreateZone(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), ZoneCreateInput{Name: "example.org.", Kind: "primary"})
 	if !errors.Is(err, ErrZoneValidation) || len(store.events) != 1 {
 		t.Fatalf("CreateZone() = %v, events = %#v", err, store.events)
 	}
@@ -428,17 +328,11 @@ func TestRRsetAuditResourceIDFallsBackToBoundedFields(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			longName := test.owner
 			store := &auditMemoryStore{}
-			writer, err := audit.NewWriter(store)
-			if err != nil {
-				t.Fatal(err)
-			}
+			writer := store.writer(t)
 			mutator := &fakeRRsetMutator{fakeZoneMutator: &fakeZoneMutator{fakeZoneReader: fakeZoneReader{zone: connector.Zone{
 				RRsets: []connector.RRset{{Name: longName, Type: "A", TTL: 300, Records: []connector.Record{{Content: "192.0.2.1"}}}},
 			}}}}
-			service, err := newTestService(fakeServerReader{mutator: mutator}, Options{Audit: writer})
-			if err != nil {
-				t.Fatal(err)
-			}
+			service := newTestService(t, fakeServerReader{mutator: mutator}, Options{Audit: writer})
 			if _, err := service.ReplaceRRset(context.Background(), authz.User(uuid.New()), uuid.New(), uuid.New(), "example.org.", setVersion(t, mutator.zone.RRsets[0]), RRsetReplaceInput{
 				Name: longName, Type: "A", TTL: 300, Records: []Record{{Content: "192.0.2.1"}},
 			}); err != nil {

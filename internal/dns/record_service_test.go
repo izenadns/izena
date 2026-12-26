@@ -23,22 +23,13 @@ func TestUpdateRecordUsesAuthorizedZoneAndAuditsOpaqueID(t *testing.T) {
 		return connector.IndividualRecord{ID: record, IndividualRecordInput: value}
 	}}
 	store := &auditMemoryStore{}
-	writer, err := audit.NewWriter(store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	blocked, err := newTestService(fakeServerReader{mutator: mutator, err: authz.ErrForbidden}, Options{Audit: writer})
-	if err != nil {
-		t.Fatal(err)
-	}
+	writer := store.writer(t)
+	blocked := newTestService(t, fakeServerReader{mutator: mutator, err: authz.ErrForbidden}, Options{Audit: writer})
 	if _, err := blocked.UpdateRecord(t.Context(), actor, environmentID, serverID, zoneID, recordID, recordVersion(t, recordID), input); !errors.Is(err, authz.ErrForbidden) || mutator.calls != 0 {
 		t.Fatalf("denied UpdateRecord() = %v, upstream calls = %d", err, mutator.calls)
 	}
 
-	service, err := newTestService(fakeServerReader{mutator: mutator}, Options{Audit: writer})
-	if err != nil {
-		t.Fatal(err)
-	}
+	service := newTestService(t, fakeServerReader{mutator: mutator}, Options{Audit: writer})
 	result, err := service.UpdateRecord(t.Context(), actor, environmentID, serverID, zoneID, recordID, recordVersion(t, recordID), input)
 	if err != nil || result.ID != recordID || mutator.calls != 1 || len(store.events) != 2 {
 		t.Fatalf("UpdateRecord() = %+v, %v, upstream calls = %d, audit events = %d", result, err, mutator.calls, len(store.events))

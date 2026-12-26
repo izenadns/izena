@@ -7,6 +7,7 @@ import (
 	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/audit"
 	"github.com/izenadns/izena/internal/authz"
+	"github.com/izenadns/izena/internal/db"
 )
 
 func (s *Service) CreateRecord(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID, expected string, input connector.IndividualRecordInput) (SavedRecord, error) {
@@ -35,19 +36,18 @@ func (s *Service) writeRecord(ctx context.Context, actor authz.Principal, enviro
 	if recordID != "" {
 		details["record_id"] = recordID
 	}
-	op := s.mutation(ctx, actor, environmentID, serverID, action, recordID, zoneID, "", "", details)
-	op.expected = expected
-	return runMutation(ctx, op, func(ctx context.Context) (SavedRecord, error) { return op.writeRecord(ctx, input) })
+	op := s.mutation(actor, environmentID, serverID, zoneID, expected, db.CountDispatch)
+	event := audit.Input{Action: action, ResourceType: "record", ResourceID: recordID, Details: details}
+	return runMutation(ctx, op, event, func(ctx context.Context) (SavedRecord, error) { return op.writeRecord(ctx, recordID, input) })
 }
 
-func (s *execution) writeRecord(ctx context.Context, input connector.IndividualRecordInput) (SavedRecord, error) {
-	zoneID := s.intent.ZoneID
-	recordID := s.intent.ResourceID
-	client, err := s.recordMutationClient(ctx)
+func (s *execution) writeRecord(ctx context.Context, recordID string, input connector.IndividualRecordInput) (SavedRecord, error) {
+	zoneID := s.zoneID
+	client, err := s.recordMutationClient()
 	if err != nil {
 		return SavedRecord{}, err
 	}
-	if err := s.checkRecord(ctx, client); err != nil {
+	if err := s.checkRecord(ctx, client, recordID); err != nil {
 		return SavedRecord{}, err
 	}
 	if err := s.guard(ctx); err != nil {
@@ -67,7 +67,7 @@ func (s *execution) writeRecord(ctx context.Context, input connector.IndividualR
 	}
 	details := map[string]string{"zone_id": zoneID, "record_id": record.ID, "record_name": record.Name, "record_type": record.Type}
 	s.completion = audit.Completion{ResourceID: record.ID, Details: details}
-	version, err := s.recordVersion(s.binding, record)
+	version, err := s.recordVersion(s.target.Binding, record)
 	if err != nil {
 		return SavedRecord{}, ErrZoneMutationUncertain
 	}
@@ -79,34 +79,31 @@ func (s *Service) DeleteRecord(ctx context.Context, actor authz.Principal, envir
 		return ErrZoneInput
 	}
 	details := map[string]string{"zone_id": zoneID, "record_id": recordID}
-	op := s.mutation(ctx, actor, environmentID, serverID, audit.ActionRecordDelete, recordID, zoneID, "", "", details)
-	op.expected = expected
-	return op.execute(ctx, op.deleteRecord)
+	op := s.mutation(actor, environmentID, serverID, zoneID, expected, db.CountDispatch)
+	event := audit.Input{Action: audit.ActionRecordDelete, ResourceType: "record", ResourceID: recordID, Details: details}
+	return op.execute(ctx, event, func(ctx context.Context) error { return op.deleteRecord(ctx, recordID) })
 }
 
-func (s *execution) deleteRecord(ctx context.Context) error {
-	zoneID := s.intent.ZoneID
-	recordID := s.intent.ResourceID
-	client, err := s.recordMutationClient(ctx)
-	if err == nil {
-		if err := s.checkRecord(ctx, client); err != nil {
-			return err
-		}
-		if err := s.guard(ctx); err != nil {
-			return err
-		}
-		if upstream := client.DeleteRecord(ctx, zoneID, recordID); upstream != nil {
-			err = mapMutationError(upstream)
-		}
-	}
-	return err
-}
-
-func (s *execution) recordMutationClient(ctx context.Context) (connector.IndividualRecordOperations, error) {
-	client, err := s.zoneMutationClient(ctx)
+func (s *execution) deleteRecord(ctx context.Context, recordID string) error {
+	zoneID := s.zoneID
+	client, err := s.recordMutationClient()
 	if err != nil {
-		return nil, err
+		return err
 	}
+	if err := s.checkRecord(ctx, client, recordID); err != nil {
+		return err
+	}
+	if err := s.guard(ctx); err != nil {
+		return err
+	}
+	if err := client.DeleteRecord(ctx, zoneID, recordID); err != nil {
+		return mapMutationError(err)
+	}
+	return nil
+}
+
+func (s *execution) recordMutationClient() (connector.IndividualRecordOperations, error) {
+	client := s.client
 	records, ok := client.(connector.IndividualRecordOperations)
 	if !ok {
 		return nil, ErrZoneUnsupported

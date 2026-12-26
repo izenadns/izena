@@ -41,9 +41,11 @@ func TestZoneInventoryReadsOnePageAndReauthorizesContinuation(t *testing.T) {
 				client.nextCursor = opaqueCursor
 				client.zones = client.zones[:1]
 			}
-			service.observations = testObservations{
-				{ServerID: server.ID, ZoneID: firstGrant.ZoneID}: {RecordCount: 3},
-			}
+			service.observations = testObservations(func(row db.ServerRecord, zones []Zone) {
+				if row.ID == server.ID && zones[0].ID == firstGrant.ZoneID {
+					zones[0].ObservedCounts = &ObservedZoneCounts{ZoneCounts: ZoneCounts{RecordsByType: map[string]int64{"A": 3}}}
+				}
+			})
 			page, err := service.ListZones(t.Context(), actor, environmentID, server.ID, connector.PageInput{Limit: 1})
 			if err != nil || len(page.Items) != 1 || page.Items[0].ID != firstGrant.ZoneID || page.Items[0].Role != authz.RelationAdmin ||
 				page.Items[0].DNSSEC == nil || !*page.Items[0].DNSSEC || page.NextCursor == "" {
@@ -58,7 +60,7 @@ func TestZoneInventoryReadsOnePageAndReauthorizesContinuation(t *testing.T) {
 				second.Items[0].Role != authz.RelationOperator || second.NextCursor != "" {
 				t.Fatalf("second page = %+v, %v", second, err)
 			}
-			if counts := page.Items[0].ObservedCounts; counts == nil || counts.RecordCount != 3 || second.Items[0].ObservedCounts != nil {
+			if counts := page.Items[0].ObservedCounts; counts == nil || counts.RecordCount() != 3 || second.Items[0].ObservedCounts != nil {
 				t.Fatal("zone observations did not reflect the report at delivery")
 			}
 			if inheritedRole == "" {
@@ -71,10 +73,32 @@ func TestZoneInventoryReadsOnePageAndReauthorizesContinuation(t *testing.T) {
 				if !slices.Equal(client.pageInputs, want) || client.metadataReads != 0 {
 					t.Fatalf("server reads = %+v, %d metadata", client.pageInputs, client.metadataReads)
 				}
-				delete(relationships.roles, authz.Environment(environmentID))
+				current := store.records[server.ID]
+				current.StorageConfirmed, current.LastTestStatus = true, new("passed")
+				current.Members = []db.ServerEndpoint{current.Endpoint()}
+				store.records[server.ID] = current
+				service.observations = testObservations(func(db.ServerRecord, []Zone) { t.Error("accepted evidence from a withdrawn route") })
+				before := client.zoneReads
+				service.locker = serverTestLocker{beforeRead: func() {
+					if client.zoneReads > before {
+						current.Members = slices.Clone(current.Members)
+						current.Members[0].RouteRevision++
+						store.records[server.ID] = current
+					}
+				}}
+				if _, err := service.ListZones(t.Context(), actor, environmentID, server.ID, connector.PageInput{}); !errors.Is(err, ErrServerChanged) {
+					t.Errorf("page from excluded and re-admitted endpoint returned: %v", err)
+				}
+				service.locker = serverTestLocker{}
+				service.observations = testObservations(func(db.ServerRecord, []Zone) {
+					delete(relationships.roles, authz.Environment(environmentID))
+				})
+				if page, err := service.ListZones(t.Context(), actor, environmentID, server.ID, connector.PageInput{}); !errors.Is(err, authz.ErrNotFound) || len(page.Items) != 0 {
+					t.Errorf("page delivered after scope narrowed: %v", err)
+				}
 			}
-			if _, err := service.ListZones(t.Context(), actor, environmentID, server.ID, connector.PageInput{Limit: 1, Cursor: page.NextCursor}); !errors.Is(err, ErrServerInput) {
-				t.Fatalf("continuation with different scope = %v, want invalid cursor", err)
+			if _, err := service.ListZones(t.Context(), actor, environmentID, server.ID, connector.PageInput{Limit: 1, Cursor: page.NextCursor}); !errors.Is(err, ErrServerChanged) {
+				t.Fatalf("continuation with different scope = %v, want restart", err)
 			}
 		})
 	}

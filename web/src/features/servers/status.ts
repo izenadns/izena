@@ -3,7 +3,7 @@ import type { Server } from './api'
 
 type ServerConnectionStatus = {
   label: string
-  variant: 'muted' | 'success' | 'error'
+  variant: 'muted' | 'success' | 'error' | 'warning'
 }
 
 const relativeProbeTime = new Intl.RelativeTimeFormat('en', { style: 'short' })
@@ -49,11 +49,18 @@ export function isServerReadEligible(
 export function serverConnectionStatus(
   status: Server['last_test_status'],
   code: Server['last_test_code'],
+  degraded = false,
 ): ServerConnectionStatus {
+  if (degraded && status === 'passed')
+    return { label: 'Degraded', variant: 'warning' }
   if (status === 'passed') return { label: 'Reachable', variant: 'success' }
   if (status !== 'failed') return { label: 'Not tested', variant: 'muted' }
 
   switch (code) {
+    case 'storage_mismatch':
+      return { label: 'Storage mismatch', variant: 'error' }
+    case 'validation_pending':
+      return { label: 'Validation pending', variant: 'warning' }
     case 'authentication_failed':
       return { label: 'Authentication failed', variant: 'error' }
     case 'unsupported':

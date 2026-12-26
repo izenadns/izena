@@ -3,10 +3,10 @@ import { expect, test } from '@playwright/test'
 import {
   environmentId,
   mockApplicationReads,
-  mockDNSReads,
   mockEmptyDirectory,
   problem,
 } from './helpers/application'
+import { mockDNSReads } from './helpers/dns'
 import { mockEnvironmentCatalog } from './helpers/environment-catalog'
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off' })

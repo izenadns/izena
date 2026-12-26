@@ -20,10 +20,10 @@ func (c *inventoryClient) ListInventoryPage(ctx context.Context, input connector
 
 func (c *inventoryClient) GetZoneInventory(ctx context.Context, id string) (connector.Zone, []connector.IndividualRecord, error) {
 	result, err := invoke[abi.ZoneInventory](ctx, c.reactor, c.transport, abi.Request{Operation: abi.GetZoneInventory, ZoneID: id})
-	if err != nil && result.Zone.ID == "" {
-		return connector.Zone{}, nil, err
-	}
 	if result.Zone.ID != id {
+		if err != nil {
+			return connector.Zone{}, nil, err
+		}
 		return connector.Zone{}, nil, connector.ErrMalformed
 	}
 	if err == nil && result.Records.NextCursor == "" {

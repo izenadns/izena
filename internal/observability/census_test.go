@@ -1,7 +1,6 @@
 package observability
 
 import (
-	"context"
 	"strconv"
 	"strings"
 	"testing"
@@ -9,7 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/census"
-	"github.com/izenadns/izena/internal/config"
+	"github.com/izenadns/izena/internal/server"
 )
 
 type fixedCensus struct{ snapshot census.Snapshot }
@@ -20,7 +19,7 @@ func TestCensusMetricsPublishTheSnapshot(t *testing.T) {
 	environmentID, serverID, failedID := uuid.New(), uuid.New(), uuid.New()
 	telemetry := newPrometheusTelemetry(t)
 	err := telemetry.RegisterCensus(fixedCensus{snapshot: census.Snapshot{
-		PublisherEpoch: 5, AsOf: time.Now(), AuditAsOf: time.Now(),
+		LogicalIncomplete: true, PublisherEpoch: 5, AsOf: time.Unix(800, 0), AuditAsOf: time.Unix(600, 0),
 		Environments: []census.Environment{{ID: environmentID, Name: "Production"}},
 		Servers: []census.Server{
 			{
@@ -36,26 +35,18 @@ func TestCensusMetricsPublishTheSnapshot(t *testing.T) {
 			{
 				EnvironmentID: environmentID, EnvironmentName: "Production", ServerID: serverID, ServerName: "primary",
 				ZoneID: "zone", ZoneName: "example.test.", Provider: "fixture-dns", Kind: "Native", DNSSEC: "signed",
+				Counts: &server.ObservedZoneCounts{ZoneCounts: server.ZoneCounts{RRsetsByType: map[string]int64{"A": 3}, RecordsByType: map[string]int64{"A": 7}}},
 			},
 			{
 				EnvironmentID: environmentID, EnvironmentName: "Production", ServerID: serverID, ServerName: "primary",
 				ZoneID: "other", ZoneName: "other.example.", Provider: "fixture-dns", Kind: "Native", DNSSEC: "unsigned",
 			},
 		},
-		Records: []census.RecordCount{
-			{
-				EnvironmentID: environmentID, EnvironmentName: "Production", ServerID: serverID, ServerName: "primary",
-				ZoneID: "zone", ZoneName: "example.test.", Provider: "fixture-dns", Model: "rrsets", Type: "A", Count: 3,
-			},
-			{
-				EnvironmentID: environmentID, EnvironmentName: "Production", ServerID: serverID, ServerName: "primary",
-				ZoneID: "zone", ZoneName: "example.test.", Provider: "fixture-dns", Model: "records", Type: "A", Count: 7,
-			},
-		},
 		Audit: []census.AuditCount{
 			{EnvironmentID: environmentID, EnvironmentName: "Production", Action: "zone.create", ResourceType: "zone", Status: "succeeded", Count: 4},
 			{EnvironmentID: uuid.Nil, EnvironmentName: "unknown", Action: "environment.update", ResourceType: "environment", Status: "failed", Count: 2500},
-			{EnvironmentID: uuid.Nil, EnvironmentName: "none", Action: "user.create", ResourceType: "user", Status: "succeeded", Count: 1},
+			{EnvironmentID: uuid.Nil, EnvironmentName: "none", Action: "user.create", ResourceType: "user", Status: "succeeded", Count: 4},
+			{EnvironmentID: uuid.Nil, EnvironmentName: "none", Action: "user.create", ResourceType: "user", Status: "failed", Count: 1},
 		},
 	}})
 	if err != nil {
@@ -63,132 +54,103 @@ func TestCensusMetricsPublishTheSnapshot(t *testing.T) {
 	}
 
 	body := scrape(t, telemetry)
-	for _, name := range []string{
-		"izena_environment_info", "izena_server_info", "izena_server_reachable", "izena_zone_info", "izena_records",
-		"izena_server_collected", "izena_audit_events", "izena_census_publisher_epoch", "izena_census_observed", "izena_census_audit_observed",
+	for _, sample := range []string{
+		"# TYPE izena_audit_events gauge",
+		"# TYPE izena_census_publisher_epoch gauge",
+		"# TYPE izena_census_observed_seconds gauge",
+		"# TYPE izena_census_audit_observed_seconds gauge",
+		"# TYPE izena_environment_info gauge",
+		"# TYPE izena_server_info gauge",
+		"# TYPE izena_server_reachable gauge",
+		"# TYPE izena_zone_info gauge",
+		"# TYPE izena_records gauge",
+		"# TYPE izena_zone_coverage gauge",
+		"# TYPE izena_server_collected gauge",
+		"izena_census_publisher_epoch 5",
+		"izena_census_observed_seconds 800",
+		"izena_census_audit_observed_seconds 600",
+		`izena_audit_events{action="user.create",environment_id="none",environment_name="none",resource_type="user",status="succeeded"} 4`,
+		`izena_audit_events{action="user.create",environment_id="none",environment_name="none",resource_type="user",status="failed"} 1`,
 	} {
-		if !strings.Contains(body, name) {
-			t.Errorf("scrape missing %s\n%s", name, body)
+		if count := strings.Count(body, sample+"\n"); count != 1 {
+			t.Errorf("got %d matches for %s, want one", count, sample)
 		}
 	}
-	for _, name := range []string{"izena_zone_info", "izena_records", "izena_audit_events", "izena_server_reachable", "izena_server_collected"} {
-		if !strings.Contains(body, "# TYPE "+name+" gauge") {
-			t.Errorf("%s is not a gauge\n%s", name, body)
-		}
+	if strings.Contains(body, "izena_zone_inventory_incomplete") || strings.Contains(body, "izena_zones{") {
+		t.Error("unexpected duplicate coverage or zone totals")
 	}
-	for _, label := range []string{
-		`environment_name="Production"`, `server_name="primary"`, `zone_name="example.test."`, `zone_id="zone"`, `dnssec="signed"`,
-		`environment_id="deleted"`, `environment_id="none"`,
+	for _, want := range []struct{ name, label, also, value string }{
+		{"environment_info", `environment_name="Production"`, `environment_id="` + environmentID.String() + `"`, "1"},
+		{"zone_coverage", "", "", "0"},
+		{"zone_info", `zone_name="example.test."`, `dnssec="signed"`, "1"},
+		{"zone_info", `zone_name="other.example."`, `dnssec="unsigned"`, "1"},
+		{"records", `model="rrsets"`, `zone_id="zone"`, "3"},
+		{"records", `model="records"`, `zone_id="zone"`, "7"},
+		{"server_collected", `server_name="primary"`, `environment_name="Production"`, "1"},
+		{"server_collected", `server_name="standby"`, `environment_name="Production"`, "0"},
+		{"server_reachable", `server_name="primary"`, "", "1"},
+		{"server_reachable", `server_name="standby"`, "", "0"},
+		{"audit_events", `environment_id="deleted"`, `action="environment.update"`, "2500"},
+		{"audit_events", `action="zone.create"`, `environment_id="` + environmentID.String() + `"`, "4"},
 	} {
-		if !strings.Contains(body, label) {
-			t.Errorf("scrape missing %s\n%s", label, body)
-		}
-	}
-	var zones, reachable, down, complete, partial, rrsetSeries, recordSeries int
-	for _, line := range strings.Split(body, "\n") {
-		switch {
-		case strings.Contains(line, "izena_zone_inventory_incomplete"):
-			t.Errorf("old incomplete series = %s", line)
-		case strings.HasPrefix(line, "izena_zones{"):
-			t.Errorf("zone count series = %s", line)
-		case strings.HasPrefix(line, "izena_records{") && strings.Contains(line, `model="rrsets"`):
-			rrsetSeries++
-			if !strings.HasSuffix(line, " 3") {
-				t.Errorf("rrsets series = %s", line)
+		var n int
+		for line := range strings.SplitSeq(body, "\n") {
+			if !strings.HasPrefix(line, "izena_"+want.name) || !strings.Contains(line, want.label) {
+				continue
 			}
-		case strings.HasPrefix(line, "izena_records{") && strings.Contains(line, `model="records"`):
-			recordSeries++
-			if !strings.HasSuffix(line, " 7") {
-				t.Errorf("records series = %s", line)
-			}
-		case strings.HasPrefix(line, "izena_server_collected{") && strings.Contains(line, `server_name="primary"`):
-			complete++
-			if !strings.HasSuffix(line, " 1") {
-				t.Errorf("complete series = %s", line)
-			}
-		case strings.HasPrefix(line, "izena_server_collected{") && strings.Contains(line, `server_name="standby"`):
-			partial++
-			if !strings.HasSuffix(line, " 0") {
-				t.Errorf("incomplete series = %s", line)
-			}
-		case strings.HasPrefix(line, "izena_zone_info{"):
-			zones++
-			if !strings.Contains(line, "zone_name=") || !strings.Contains(line, "dnssec=") || !strings.HasSuffix(line, " 1") {
-				t.Errorf("zone series = %s", line)
-			}
-		case strings.HasPrefix(line, "izena_server_reachable{") && strings.Contains(line, `server_name="primary"`):
-			reachable++
-			if !strings.HasSuffix(line, " 1") {
-				t.Errorf("reachable series = %s", line)
-			}
-		case strings.HasPrefix(line, "izena_server_reachable{") && strings.Contains(line, `server_name="standby"`):
-			down++
-			if !strings.HasSuffix(line, " 0") {
-				t.Errorf("unreachable series = %s", line)
+			n++
+			if !strings.Contains(line, want.also) || !strings.HasSuffix(line, " "+want.value) {
+				t.Errorf("unexpected series %s", line)
 			}
 		}
-	}
-	if zones != 2 || reachable != 1 || down != 1 || complete != 1 || partial != 1 || rrsetSeries != 1 || recordSeries != 1 {
-		t.Errorf("zones=%d reachable=%d down=%d complete=%d partial=%d rrsetSeries=%d recordSeries=%d\n%s", zones, reachable, down, complete, partial, rrsetSeries, recordSeries, body)
+		if n != 1 {
+			t.Errorf("got %d samples for %s %s, want one", n, want.name, want.label)
+		}
 	}
 }
 
-func TestCensusMetricsKeepEveryZone(t *testing.T) {
-	clearOTELEnv(t)
-	t.Setenv("OTEL_GO_X_CARDINALITY_LIMIT", "2")
-	telemetry, err := NewTelemetry(context.Background(), config.TelemetryConfig{
-		Prometheus: config.PrometheusConfig{Enabled: true},
-	}, testBuild, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = telemetry.Shutdown(context.Background()) })
-
+func TestCensusMetricsKeepEveryEnvironmentAndZone(t *testing.T) {
+	telemetry := newPrometheusTelemetry(t)
 	const series = 2001
-	environmentID, serverID := uuid.New(), uuid.New()
-	zones := make([]census.Zone, series)
-	records := make([]census.RecordCount, series)
+	var snapshot census.Snapshot
+	for range series {
+		id := uuid.New()
+		snapshot.Environments = append(snapshot.Environments, census.Environment{ID: id, Name: "Production"})
+		snapshot.Audit = append(snapshot.Audit, census.AuditCount{
+			EnvironmentID: id, EnvironmentName: "Production", Action: "environment.create",
+			ResourceType: "environment", Status: "succeeded", Count: 1,
+		})
+	}
+	environmentID, serverID := snapshot.Environments[0].ID, uuid.New()
+	snapshot.Servers = []census.Server{{
+		ID: serverID, EnvironmentID: environmentID, EnvironmentName: "Production", Name: "primary",
+		Provider: "fixture-dns", TestStatus: "passed", ZonesRead: true,
+	}}
+	snapshot.Zones = make([]census.Zone, series)
 	for index := range series {
 		zoneID := "z" + strconv.Itoa(index)
 		zoneName := zoneID + ".example."
-		zones[index] = census.Zone{
+		snapshot.Zones[index] = census.Zone{
 			EnvironmentID: environmentID, EnvironmentName: "Production", ServerID: serverID, ServerName: "primary",
 			ZoneID: zoneID, ZoneName: zoneName, Provider: "fixture-dns", Kind: "Native", DNSSEC: "signed",
-		}
-		records[index] = census.RecordCount{
-			EnvironmentID: environmentID, EnvironmentName: "Production", ServerID: serverID, ServerName: "primary",
-			ZoneID: zoneID, ZoneName: zoneName, Provider: "fixture-dns", Model: "rrsets", Type: "A", Count: 1,
+			Counts: &server.ObservedZoneCounts{ZoneCounts: server.ZoneCounts{RRsetsByType: map[string]int64{"A": 1}}},
 		}
 	}
-	if err := telemetry.RegisterCensus(fixedCensus{snapshot: census.Snapshot{
-		Environments: []census.Environment{{ID: environmentID, Name: "Production"}},
-		Servers: []census.Server{{
-			ID: serverID, EnvironmentID: environmentID, EnvironmentName: "Production", Name: "primary",
-			Provider: "fixture-dns", TestStatus: "passed", ZonesRead: true,
-		}},
-		Zones: zones, Records: records,
-	}}); err != nil {
+	if err := telemetry.RegisterCensus(fixedCensus{snapshot: snapshot}); err != nil {
 		t.Fatal(err)
 	}
-
-	var zoneSeries, recordSeries, recordSum int
-	for _, line := range strings.Split(scrape(t, telemetry), "\n") {
-		if strings.Contains(line, "otel_metric_overflow") {
-			t.Fatalf("overflow series = %s", line)
-		}
-		switch {
-		case strings.HasPrefix(line, "izena_zone_info{"):
-			zoneSeries++
-		case strings.HasPrefix(line, "izena_records{"):
-			recordSeries++
-			value, err := strconv.Atoi(line[strings.LastIndex(line, " ")+1:])
-			if err != nil {
-				t.Fatalf("record series %s: %v", line, err)
-			}
-			recordSum += value
+	body := scrape(t, telemetry)
+	if strings.Contains(body, "otel_metric_overflow") {
+		t.Fatal("census series collapsed into an overflow metric")
+	}
+	for _, metric := range []string{"izena_environment_info", "izena_audit_events", "izena_zone_info", "izena_records"} {
+		if got := strings.Count(body, "\n"+metric+"{"); got != series {
+			t.Errorf("%s emitted %d series, want %d", metric, got, series)
 		}
 	}
-	if zoneSeries != series || recordSeries != series || recordSum != series {
-		t.Fatalf("zones=%d records=%d recordSum=%d, want %d", zoneSeries, recordSeries, recordSum, series)
+	for line := range strings.SplitSeq(body, "\n") {
+		if strings.HasPrefix(line, "izena_records{") && !strings.HasSuffix(line, " 1") {
+			t.Errorf("unexpected record count: %s", line)
+		}
 	}
 }

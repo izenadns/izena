@@ -130,7 +130,7 @@ func recordResult[T any](operation string, record T, err, notFound, conflict err
 		return zero, notFound
 	}
 	err = queryError(operation, err)
-	if conflict != nil && isUniqueViolation(err) {
+	if conflict != nil && errors.Is(err, ErrUnique) {
 		err = NewError(operation, conflict, err)
 	}
 	return zero, err

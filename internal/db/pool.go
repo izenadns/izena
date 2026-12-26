@@ -8,12 +8,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db/connection"
+
+	"github.com/izenadns/izena/internal/config"
+	"github.com/uptrace/bun"
+
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
-	"github.com/uptrace/bun"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -82,7 +84,6 @@ func NewPool(databaseURL string, cfg config.DatabaseConfig) (*Pool, error) {
 		// available for authorization and writes.
 		p.cacheWriter = make(chan struct{}, min(4, max(1, cfg.MaxConns/3)))
 		p.activityWriter = make(chan struct{}, 1)
-
 		p.dnsWriters = make(chan struct{}, max(1, cfg.MaxConns-1))
 	} else {
 		p.sqliteLock = make(chan struct{}, 1)

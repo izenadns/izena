@@ -3,7 +3,6 @@
 package main
 
 import (
-	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
@@ -12,10 +11,9 @@ import (
 	"net/url"
 	"testing"
 
-	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/config"
-	"github.com/izenadns/izena/internal/db"
+	"github.com/izenadns/izena/internal/db/connection"
 )
 
 func TestStartupWithInvalidSavedEndpoint(t *testing.T) {
@@ -50,28 +48,17 @@ func TestStartupWithInvalidSavedEndpoint(t *testing.T) {
 			},
 		}, csrf, http.StatusCreated))
 	}
-	good, invalid := create("Healthy"), create("Saved legacy URL")
+	good, invalid := create("Healthy"), create("Invalid endpoint")
 	stop()
 
-	cfg, err := config.Load()
+	database, err := connection.Open(t.Context(), databaseURL.Path, connection.ApplicationFile)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pool, err := db.NewPool(cfg.DatabaseURL(), cfg.Database)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := pool.Start(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = pool.Close(context.WithoutCancel(t.Context())) })
+	t.Cleanup(func() { _ = database.Close() })
 	const invalidURL = "http://bad.example?untrusted"
-	if err := pool.UpdateServerBindings(t.Context(), map[uuid.UUID]db.ServerBinding{
-		invalid.Id: {TargetKey: invalidURL, Settings: map[string]string{"endpoint": invalidURL}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := pool.Close(t.Context()); err != nil {
+	seedConnectorBinding(t, database, invalid.Id, invalidURL, invalidURL)
+	if err := database.Close(); err != nil {
 		t.Fatal(err)
 	}
 

@@ -4,8 +4,6 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,79 +15,36 @@ import (
 	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/audit"
 	"github.com/izenadns/izena/internal/authz"
-	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/dns"
 	"github.com/izenadns/izena/internal/httpserver"
-	"github.com/izenadns/izena/internal/jobs"
-	"github.com/izenadns/izena/internal/locking"
 )
 
-func expireDispatch(t *testing.T, f *environmentHTTPFixture, id uuid.UUID) {
-	t.Helper()
-	if _, err := f.auditDB.ExecContext(f.ctx, "UPDATE dns_dispatch_targets SET deadline = 0 WHERE id IN (SELECT id FROM audit_events WHERE server_id = $1)", id); err != nil {
-		t.Fatal(err)
+func TestMissingConnectorDoesNotServeZoneData(t *testing.T) {
+	f := newEnvironmentHTTPFixture(t)
+	record, base := dispatchTarget(t, f, &stubDNS{})
+	path := base + "/zones/example.test."
+	apiResponse(t, f.cachedZone(f.adminPrincipal, path), http.StatusServiceUnavailable)
+	res := f.do(http.MethodPut, path+"/dnssec", `{"enabled":true}`, dispatchCondition(t, f, record, "example.test."))
+	if res.Code != http.StatusServiceUnavailable || !strings.Contains(res.Body.String(), "dns_not_dispatched") {
+		t.Fatalf("missing connector: HTTP %d", res.Code)
 	}
 }
 
-func startBackground(t *testing.T, f *environmentHTTPFixture, provider connector.Provider) {
-	t.Helper()
-	queue := jobs.New(f.pool, f.serverService, f.reports, jobs.Config{
-		Providers: []string{provider.Describe().ID}, HealthTimeout: time.Second,
-	})
-	if err := queue.Start(f.ctx); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(f.ctx, 10*time.Second)
-		defer cancel()
-		if err := queue.Close(ctx); err != nil {
-			t.Error(err)
-		}
-	})
-}
-
-func (c *stubCensusTestClient) SetDNSSEC(context.Context, string, bool) error {
-	c.provider.writes.Add(1)
-	return nil
-}
-
-func (c *stubCensusTestClient) GetDNSSEC(context.Context, string) (connector.DNSSEC, error) {
-	c.provider.mu.Lock()
-	defer c.provider.mu.Unlock()
-	if c.provider.readback {
-		return connector.DNSSEC{Enabled: true}, nil
-	}
-	return connector.DNSSEC{}, connector.ErrUnavailable
-}
-
-func dispatchTarget(t *testing.T, f *environmentHTTPFixture, provider connector.Provider) (db.ServerRecord, string) {
-	t.Helper()
-	ctx, now := f.ctx, time.Now().UTC()
-	env, err := f.pool.CreateEnvironment(ctx, db.EnvironmentRecord{ID: uuid.New(), Name: uuid.NewString(), CreatedAt: now, UpdatedAt: now})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = f.pool.DeleteEnvironment(ctx, env.ID) })
-	record, err := f.pool.CreateServer(ctx, db.ServerRecord{
-		ID: uuid.New(), EnvironmentID: env.ID, Name: "primary", ProviderID: provider.Describe().ID,
-		TargetKey: uuid.NewString(), CreatedAt: now, UpdatedAt: now, ConfigurationUpdatedAt: now,
-		LastTestStatus: new("passed"), LastTestCode: new("ok"), DiscoveredDaemonType: new("authoritative"), LastTestedAt: &now,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = f.pool.DeleteServer(ctx, env.ID, record.ID) })
-	return record, "/api/v1/environments/" + env.ID.String() + "/servers/" + record.ID.String()
-}
-
-func TestMutationUnconfirmedReadbackDoesNotBlockAnotherEdit(t *testing.T) {
-	provider := &stubCensusTestProvider{}
+func TestUnconfirmedMutationBlocksOnlyAffectedZoneUntilDeadline(t *testing.T) {
+	provider := &stubDNS{}
 	f := newEnvironmentHTTPFixture(t, provider)
+
 	server, base := dispatchTarget(t, f, provider)
+	alias := server
+	alias.ID, alias.Name = uuid.New(), "alias"
+	alias, err := f.pool.CreateServer(f.ctx, alias)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.pool.DeleteServer(f.ctx, alias.EnvironmentID, alias.ID) })
 	path := base + "/zones/example.test./dnssec"
 	const body = `{"enabled":true}`
-	first := f.do(http.MethodPut, path, body)
+	first := f.do(http.MethodPut, path, body, dispatchCondition(t, f, server, "example.test."))
 	if first.Code != http.StatusBadGateway || !strings.Contains(first.Body.String(), "dns_provider_outcome_unknown") || provider.writes.Load() != 1 {
 		t.Fatalf("unconfirmed readback: status %d, sends %d", first.Code, provider.writes.Load())
 	}
@@ -97,25 +52,44 @@ func TestMutationUnconfirmedReadbackDoesNotBlockAnotherEdit(t *testing.T) {
 	if err := f.auditDB.QueryRowContext(f.ctx, "SELECT error_code FROM audit_events WHERE request_id = $1 AND status = 'failed'", first.Header().Get(httpserver.RequestIDHeader)).Scan(&code); err != nil || code != "dns_provider_outcome_unknown" {
 		t.Fatalf("first audit: %q, %v", code, err)
 	}
-	provider.mu.Lock()
 	provider.readback = true
-	provider.mu.Unlock()
-	if res := f.do(http.MethodPut, base+"/zones/another.test./dnssec", body); res.Code != http.StatusOK || provider.writes.Load() != 2 {
+	if res := f.do(http.MethodPut, path, body, dispatchCondition(t, f, server, "example.test.")); res.Code != http.StatusServiceUnavailable || provider.writes.Load() != 1 {
+		t.Fatalf("unconfirmed zone mutation lost protection: status %d, sends %d", res.Code, provider.writes.Load())
+	}
+	aliasPath := strings.Replace(path, server.ID.String(), alias.ID.String(), 1)
+	if res := f.do(http.MethodPut, aliasPath, body, dispatchCondition(t, f, alias, "example.test.")); res.Code != http.StatusServiceUnavailable || provider.writes.Load() != 1 {
+		t.Fatalf("alias bypassed protection: status %d, sends %d", res.Code, provider.writes.Load())
+	}
+	before := provider.reads.Load()
+	for range 2 {
+		apiResponse(t, f.cachedZone(f.adminPrincipal, base+"/zones/example.test."), http.StatusOK)
+	}
+	if provider.reads.Load() != before+2 {
+		t.Fatal("shared a result during an uncertain write")
+	}
+	if res := f.do(http.MethodPut, base+"/zones/another.test./dnssec", body, dispatchCondition(t, f, server, "another.test.")); res.Code != http.StatusOK || provider.writes.Load() != 2 {
 		t.Fatalf("independent edit: status %d, sends %d", res.Code, provider.writes.Load())
 	}
-	var generation int
-	if err := f.auditDB.QueryRowContext(f.ctx, "SELECT generation FROM server_work WHERE kind = 'inventory' AND server_id = $1 AND mutation_id IS NULL", server.ID).Scan(&generation); err != nil || generation != 3 {
-		t.Fatalf("expected two inventory invalidations: %d %v", generation, err)
+	var revision int
+	if err := f.auditDB.QueryRowContext(f.ctx, "SELECT revision FROM server_work WHERE kind = 'inventory' AND server_id = $1", server.ID).Scan(&revision); err != nil || revision != 3 {
+		t.Fatalf("expected two inventory invalidations: %d %v", revision, err)
 	}
+	expireDispatch(t, f, server.ID)
+	res := f.do(http.MethodPut, path, body, dispatchCondition(t, f, server, "example.test."))
+	if res.Code != http.StatusOK || provider.writes.Load() != 3 {
+		t.Fatalf("affected zone did not recover after deadline: status %d, sends %d", res.Code, provider.writes.Load())
+	}
+	f.assertAuditEvent(res, audit.ActionDNSSECUpdate)
 }
 
 func TestReadRequiresALiveSessionAtDelivery(t *testing.T) {
 	for _, path := range []string{"/zones", "/capabilities"} {
 		t.Run(path[1:], func(t *testing.T) {
-			provider := &stubCensusTestProvider{}
+			provider := &stubDNS{}
 			f := newEnvironmentHTTPFixture(t, provider)
 			logout := func(ctx context.Context) error { return f.pool.DeleteUserSessions(ctx, f.adminPrincipal.ID) }
 			provider.onList, provider.onCapabilities = logout, logout
+
 			_, base := dispatchTarget(t, f, provider)
 			res := f.do(http.MethodGet, base+path, "")
 			if res.Code != http.StatusUnauthorized || strings.Contains(res.Body.String(), "example.test.") {
@@ -125,145 +99,188 @@ func TestReadRequiresALiveSessionAtDelivery(t *testing.T) {
 	}
 }
 
-func TestMutationChecksLiveOriginAndDeliversOnce(t *testing.T) {
-	for _, scenario := range []string{"current", "expired", "audit_failure"} {
-		t.Run(scenario, func(t *testing.T) {
-			provider := &stubCensusTestProvider{readback: true}
-			f := newEnvironmentHTTPFixture(t, provider)
-			var failedWriter *audit.Writer
-			switch scenario {
-			case "expired":
-				f.dnsAccess.before = func(ctx context.Context) error {
-					if locking.MutationLockHeld(ctx) {
-						return f.pool.DeleteUserSessions(ctx, f.adminPrincipal.ID)
-					}
-					return nil
-				}
-			case "audit_failure":
-				writer, err := audit.NewWriter(auditFinalizeFailureStore{f.pool})
-				if err != nil {
-					t.Fatal(err)
-				}
-				failedWriter = writer
-				f.dependencies.Zones, err = dns.NewService(f.serverService, dns.Options{
-					Audit: writer, Dispatches: f.pool, ZoneGrantCleaner: f.authorization,
-				})
-				if err != nil {
-					t.Fatal(err)
-				}
-			}
-			f.serve()
-			ctx := f.ctx
-			server, base := dispatchTarget(t, f, provider)
-			path := base + "/zones/example.test./dnssec"
-			response := f.do(http.MethodPut, path, `{"enabled":true}`)
-			wantWrites := int32(1)
-			if scenario == "expired" {
-				wantWrites = 0
-				if response.Code != http.StatusUnauthorized {
-					t.Fatalf("expired session accepted: %d", response.Code)
-				}
-				var failed, events int
-				err := f.auditDB.QueryRowContext(ctx, "SELECT COUNT(*), COUNT(*) FILTER (WHERE status = 'failed') FROM audit_events WHERE request_id = $1", response.Header().Get(httpserver.RequestIDHeader)).Scan(&events, &failed)
-				if err != nil || failed != 1 || events != 1 {
-					t.Fatalf("expired audit %d/%d: %v", failed, events, err)
-				}
-			} else {
-				if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"enabled":true`) {
-					t.Fatalf("response: %d %s", response.Code, response.Body.String())
-				}
-				if scenario == "audit_failure" {
-					var unfinished int
-					err := f.auditDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM audit_events e JOIN server_work w ON e.server_id = w.server_id
-						WHERE e.server_id = $1 AND e.status = 'started' AND w.kind = 'inventory' AND w.mutation_id = e.id`, server.ID).Scan(&unfinished)
-					if err != nil || unfinished != 1 || failedWriter.FinalizationFailureCount() != 1 {
-						t.Fatalf("missing audit failure or pending guard: %d, %v", unfinished, err)
-					}
-				} else {
-					f.assertAuditEvent(response, audit.ActionDNSSECUpdate)
-				}
-			}
-			if provider.writes.Load() != wantWrites {
-				t.Fatalf("provider calls = %d, want %d", provider.writes.Load(), wantWrites)
-			}
+func TestLocalMutationRechecksSessionBeforeDispatch(t *testing.T) {
+	provider := &stubDNS{readback: true}
+	f := newEnvironmentHTTPFixture(t, provider)
+	server, base := dispatchTarget(t, f, provider)
+	f.dnsAccess.after = func(ctx context.Context) error {
+		f.dnsAccess.after = nil
+		return f.pool.DeleteUserSessions(ctx, f.adminPrincipal.ID)
+	}
+	res := f.do(http.MethodPut, base+"/zones/example.test./dnssec", `{"enabled":true}`, dispatchCondition(t, f, server, "example.test."))
+	if res.Code != http.StatusUnauthorized || provider.writes.Load() != 0 {
+		t.Fatalf("expired session: HTTP %d, sends %d", res.Code, provider.writes.Load())
+	}
+	var failed, events int
+	err := f.auditDB.QueryRowContext(f.ctx, "SELECT COUNT(*), COUNT(*) FILTER (WHERE status = 'failed') FROM audit_events WHERE request_id = $1", res.Header().Get(httpserver.RequestIDHeader)).Scan(&events, &failed)
+	if err != nil || failed != 1 || events != 1 {
+		t.Fatalf("expired audit %d/%d: %v", failed, events, err)
+	}
+}
 
+func TestLocalMutationKeepsKnownResultAndGuardAfterAuditFailure(t *testing.T) {
+	provider := &stubDNS{readback: true}
+	f := newEnvironmentHTTPFixture(t, provider)
+	server, base := dispatchTarget(t, f, provider)
+	t.Cleanup(func() { expireDispatch(t, f, server.ID) })
+	writer, err := audit.NewWriter(auditFinalizeFailureStore{f.pool})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.zoneOptions.Audit = writer
+	f.serve(t)
+	res := f.do(http.MethodPut, base+"/zones/example.test./dnssec", `{"enabled":true}`, dispatchCondition(t, f, server, "example.test."))
+	if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `"enabled":true`) || provider.writes.Load() != 1 {
+		t.Fatalf("confirmed change: HTTP %d, sends %d", res.Code, provider.writes.Load())
+	}
+	var unfinished int
+	err = f.auditDB.QueryRowContext(f.ctx, `SELECT COUNT(*) FROM audit_events e JOIN dns_dispatch_targets d ON e.id = d.id JOIN server_work w ON e.server_id = w.server_id
+		WHERE e.server_id = $1 AND e.status = 'started' AND w.kind = 'inventory' AND w.revision = 2`, server.ID).Scan(&unfinished)
+	if err != nil || unfinished != 1 || writer.FinalizationFailureCount() != 1 {
+		t.Fatalf("missing audit failure or inventory invalidation: %d, %v", unfinished, err)
+	}
+}
+
+func TestConcurrentZoneRefresh(t *testing.T) {
+	for _, test := range []struct {
+		name               string
+		hold               int64
+		force, alias, warm bool
+	}{
+		{name: "refresh is exclusive", hold: 1, force: true},
+		{name: "ordinary fill joins the refresh", hold: 1},
+		{name: "recovery after a lost cache hit joins the refresh", hold: 3, warm: true},
+		{name: "recovery respects an alias refresh", hold: 2, alias: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			entered, resume := make(chan struct{}), make(chan struct{})
+			provider := &stubDNS{}
+			f := newEnvironmentHTTPFixture(t, provider)
+
+			peer := peerFixture(t, f, provider)
+			registration, base := dispatchTarget(t, f, provider)
+			path := base + "/zones/example.test."
+			if test.warm {
+				apiResponse(t, f.cachedZone(f.adminPrincipal, path), http.StatusOK)
+				f.dnsAccess.after = func(ctx context.Context) error {
+					f.dnsAccess.after = nil
+					return f.pool.InvalidateZoneReads(ctx, registration.ID, "")
+				}
+			}
+			provider.onZone = func(ctx context.Context, z *connector.Zone) {
+				if *z.Serial < test.hold {
+					// A concurrent write retired the initial fill.
+					if err := f.pool.InvalidateZoneReads(ctx, registration.ID, ""); err != nil {
+						t.Error(err)
+					}
+				}
+				if *z.Serial == test.hold {
+					close(entered)
+					select {
+					case <-resume:
+					case <-ctx.Done():
+					}
+				}
+			}
+			refresh := path
+			if test.alias {
+				alias := registration
+				alias.ID, alias.Name = uuid.New(), "alias"
+				if _, err := f.pool.CreateServer(f.ctx, alias); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = f.pool.DeleteServer(f.ctx, alias.EnvironmentID, alias.ID) })
+				refresh = strings.Replace(path, registration.ID.String(), alias.ID.String(), 1)
+			}
+			done := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				if !test.force {
+					done <- f.cachedZone(f.adminPrincipal, path)
+				} else {
+					done <- f.do(http.MethodGet, path, "")
+				}
+			}()
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				close(resume)
+				t.Fatal("read never reached the provider")
+			}
+			second := peer.do(http.MethodGet, refresh, "")
+			close(resume)
+			first := <-done
+			if test.force {
+				apiResponse(t, first, http.StatusOK)
+				requireZoneBusy(t, second)
+				if provider.reads.Load() != 1 {
+					t.Fatal("second refresh reached the provider")
+				}
+				apiResponse(t, f.do(http.MethodGet, path, ""), http.StatusOK)
+				return
+			}
+			reads := []*httptest.ResponseRecorder{second, f.cachedZone(f.adminPrincipal, refresh)}
+			if test.alias {
+				requireZoneBusy(t, first)
+			} else {
+				reads = append(reads, first)
+			}
+			for _, res := range reads {
+				zone := decodeResponse[api.Zone](t, apiResponse(t, res, http.StatusOK))
+				if zone.Serial == nil || *zone.Serial != test.hold+1 {
+					t.Fatal("reader did not receive the refresh result")
+				}
+			}
+			if got := provider.reads.Load(); got != test.hold+1 {
+				t.Fatalf("expected %d provider reads, got %d", test.hold+1, got)
+			}
 		})
 	}
 }
 
-func TestIndividualRecords(t *testing.T) {
-	provider := &individualRecordFixture{records: make(map[string]connector.IndividualRecord)}
-	f := newEnvironmentHTTPFixture(t, provider)
-	testIndividualRecordHTTP(t, f, provider)
-}
-
-func TestConcurrentZoneRefresh(t *testing.T) {
-	entered, resume := make(chan struct{}), make(chan struct{})
-	provider := &stubCensusTestProvider{onZone: func(ctx context.Context, z *connector.Zone) {
-		if *z.Serial == 1 {
-			close(entered)
-			select {
-			case <-resume:
-			case <-ctx.Done():
-			}
-		}
-	}}
-	f := newEnvironmentHTTPFixture(t, provider)
-	_, base := dispatchTarget(t, f, provider)
-	path := base + "/zones/example.test."
-	done := make(chan *httptest.ResponseRecorder, 1)
-	go func() { done <- f.do(http.MethodGet, path, "") }()
-	select {
-	case <-entered:
-	case <-time.After(5 * time.Second):
-		close(resume)
-		t.Fatal("first refresh never reached the provider")
+func requireZoneBusy(t *testing.T, res *httptest.ResponseRecorder) {
+	t.Helper()
+	if res.Code != http.StatusServiceUnavailable || res.Header().Get("Retry-After") == "" || !strings.Contains(res.Body.String(), "zone_read_busy") {
+		t.Fatalf("expected retry guidance for busy zone, got HTTP %d", res.Code)
 	}
-	second := f.do(http.MethodGet, path, "")
-	close(resume)
-	first := <-done
-	if first.Code != http.StatusOK || second.Code != http.StatusServiceUnavailable || second.Header().Get("Retry-After") == "" || !strings.Contains(second.Body.String(), "zone_read_busy") || provider.reads.Load() != 1 {
-		t.Fatalf("refreshes returned %d and %d with %d provider reads", first.Code, second.Code, provider.reads.Load())
-	}
-	connectorResponse(t, f.do(http.MethodGet, path, ""), http.StatusOK)
 }
 
 func TestZoneUnshareableBurst(t *testing.T) {
-	provider := &stubCensusTestProvider{onZone: func(ctx context.Context, z *connector.Zone) {
+	provider := &stubDNS{onZone: func(_ context.Context, z *connector.Zone) {
 		z.RecordInventoryIncomplete = true
-		select {
-		case <-time.After(100 * time.Millisecond):
-		case <-ctx.Done():
-		}
 	}}
 	f := newEnvironmentHTTPFixture(t, provider)
+
 	_, base := dispatchTarget(t, f, provider)
 	const readers = 12
 	results := make(chan *httptest.ResponseRecorder, readers)
 	for range readers {
 		go func() { results <- f.cachedZone(f.adminPrincipal, base+"/zones/example.test.") }()
 	}
-	var delivered int64
+	// Individual requests may arrive after an earlier partial result was
+	// retired. Each successful response must come from its own provider call.
+	seen := make(map[int64]bool)
 	for range readers {
 		res := <-results
 		switch res.Code {
 		case http.StatusOK:
-			delivered++
-		case http.StatusServiceUnavailable:
-			if res.Header().Get("Retry-After") == "" || !strings.Contains(res.Body.String(), "zone_read_busy") {
-				t.Error("missing retry guidance")
+			zone := decodeResponse[api.Zone](t, res.Body.Bytes())
+			if zone.RecordInventoryIncomplete == nil || !*zone.RecordInventoryIncomplete || zone.Serial == nil || seen[*zone.Serial] {
+				t.Fatal("incomplete response was shared or lost its partial status")
 			}
+			seen[*zone.Serial] = true
+		case http.StatusServiceUnavailable:
+			requireZoneBusy(t, res)
 		default:
 			t.Errorf("unexpected response %d", res.Code)
 		}
 	}
-	if delivered == 0 || delivered == readers || delivered != provider.reads.Load() {
-		t.Fatalf("delivered %d partial responses from %d provider reads", delivered, provider.reads.Load())
+	if len(seen) == 0 || int64(len(seen)) != provider.reads.Load() {
+		t.Fatalf("delivered %d partial responses from %d provider reads", len(seen), provider.reads.Load())
 	}
 }
 
 func TestZoneExpiresDuringSessionCheck(t *testing.T) {
-	provider := &stubCensusTestProvider{}
+	provider := &stubDNS{}
 	f := newEnvironmentHTTPFixture(t, provider)
 	server, base := dispatchTarget(t, f, provider)
 	path := base + "/zones/example.test."
@@ -271,49 +288,96 @@ func TestZoneExpiresDuringSessionCheck(t *testing.T) {
 		if provider.reads.Load() == 0 {
 			return nil // Initial access check, before the first provider read.
 		}
-		f.dnsAccess.before = nil
-		res, err := f.auditDB.ExecContext(ctx, "UPDATE zone_cache SET expires_at = 0 WHERE server_id = $1 AND ciphertext IS NOT NULL", server.ID)
+		f.dnsAccess.after = nil
+		res, err := f.auditDB.ExecContext(ctx, "UPDATE zone_cache SET expires_at = 0 WHERE server_id = $1 AND (ciphertext IS NULL) = $2", server.ID, provider.reads.Load() == 1)
 		if err != nil {
 			return err
 		}
 		if n, err := res.RowsAffected(); err != nil || n != 1 {
-			t.Errorf("expected a warm zone read: %d, %v", n, err)
+			t.Errorf("expected a reservation before first delivery and a cache hit on the second: %d, %v", n, err)
 		}
 		return nil
 	}
 	// Expire the original fill at delivery, then a hit on its replacement.
 	for _, want := range []int64{2, 3} {
-		f.dnsAccess.before = expire
-		fresh := decodeResponse[api.Zone](t, connectorResponse(t, f.cachedZone(f.adminPrincipal, path), http.StatusOK))
-		if f.dnsAccess.before != nil || fresh.Serial == nil || *fresh.Serial != want {
+		f.dnsAccess.after = expire
+		fresh := decodeResponse[api.Zone](t, apiResponse(t, f.cachedZone(f.adminPrincipal, path), http.StatusOK))
+		if f.dnsAccess.after != nil || fresh.Serial == nil || *fresh.Serial != want {
 			t.Fatalf("expected replacement serial %d after expiry during session revalidation", want)
 		}
+	}
+
+	// All callers have hit the same warm entry before it is retired.
+	// Their rechecks must share one replacement, without a provider burst.
+	const readers = 8
+	arrived := make(chan struct{}, readers)
+	resume := make(chan struct{})
+	f.dnsAccess.after = func(ctx context.Context) error {
+		select {
+		case <-resume:
+			return nil
+		default:
+			arrived <- struct{}{}
+		}
+		select {
+		case <-resume:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	results := make(chan *httptest.ResponseRecorder, readers)
+	for range readers {
+		go func() { results <- f.cachedZone(f.adminPrincipal, path) }()
+	}
+	timeout := time.After(5 * time.Second)
+	for range readers {
+		select {
+		case <-arrived:
+		case <-timeout:
+			close(resume)
+			t.Fatal("readers did not reach delivery")
+		}
+	}
+	err := f.pool.InvalidateZoneReads(f.ctx, server.ID, "")
+	close(resume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range readers {
+		z := decodeResponse[api.Zone](t, apiResponse(t, <-results, http.StatusOK))
+		if z.Serial == nil || *z.Serial != 4 {
+			t.Fatal("readers did not share the fresh detail")
+		}
+	}
+	if provider.reads.Load() != 4 {
+		t.Fatal("retiring a hit triggered a provider burst")
+	}
+
+	// Deny delivery after the provider returned, before publication. The next
+	// authorized reader must neither reuse it nor wait for its expiry.
+	f.dnsAccess.after = func(context.Context) error {
+		if provider.reads.Load() == 5 {
+			return authz.ErrForbidden
+		}
+		return nil
+	}
+	apiResponse(t, f.do(http.MethodGet, path, ""), http.StatusForbidden)
+	f.dnsAccess.after = nil
+	next := decodeResponse[api.Zone](t, apiResponse(t, f.cachedZone(f.adminPrincipal, path), http.StatusOK))
+	if next.Serial == nil || *next.Serial != 6 {
+		t.Fatal("a rejected fill became reusable")
 	}
 }
 
 func TestMutationReloadsTheActiveBearer(t *testing.T) {
-	provider := &stubCensusTestProvider{readback: true}
+	provider := &stubDNS{readback: true}
 	f := newEnvironmentHTTPFixture(t, provider)
-	actor := f.adminPrincipal
-	actor.CredentialID = uuid.New()
-	f.dependencies.Bearer = &testBearer{principal: actor}
-	f.serve()
+
 	record, base := dispatchTarget(t, f, provider)
-	err := f.pool.CreateAPIToken(f.ctx, db.APITokenRecord{
-		Status: db.APITokenActive, ID: actor.CredentialID, UserID: actor.ID, Name: "scoped", CreatedAt: time.Now(),
-		Grants: []db.CredentialGrant{{EnvironmentID: record.EnvironmentID, ServerID: &record.ID, ZoneID: new("example.test."), Role: string(authz.RelationAdmin)}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = f.pool.DeleteAPIToken(f.ctx, actor.CredentialID) }()
+	actor := f.scopedAdmin(t, db.CredentialGrant{EnvironmentID: record.EnvironmentID, ServerID: &record.ID, ZoneID: new("example.test."), Role: string(authz.RelationAdmin)})
 	send := func(zone string) int {
-		req := httptest.NewRequestWithContext(f.ctx, http.MethodPut, "http://izena.test"+base+"/zones/"+zone+"/dnssec", strings.NewReader(`{"enabled":true}`))
-		req.Header.Set("Authorization", "Bearer "+rand.Text())
-		req.Header.Set("Content-Type", "application/json")
-		reply := httptest.NewRecorder()
-		f.httpServer.Handler.ServeHTTP(reply, req)
-		return reply.Code
+		return f.doAs(actor, http.MethodPut, base+"/zones/"+zone+"/dnssec", `{"enabled":true}`, dispatchCondition(t, f, record, zone)).Code
 	}
 	if status := send("example.test."); status != http.StatusOK {
 		t.Fatalf("allowed token: %d", status)
@@ -321,40 +385,11 @@ func TestMutationReloadsTheActiveBearer(t *testing.T) {
 	if status := send("hidden.test."); status != http.StatusForbidden {
 		t.Fatalf("operation beyond token ceiling: %d", status)
 	}
-	f.dnsAccess.before = func(ctx context.Context) error {
-		if locking.MutationLockHeld(ctx) {
-			return f.pool.DeleteAPIToken(ctx, actor.CredentialID)
-		}
-		return nil
+	f.dnsAccess.after = func(ctx context.Context) error {
+		f.dnsAccess.after = nil
+		return f.pool.DeleteAPIToken(ctx, actor.CredentialID)
 	}
 	if status := send("example.test."); status != http.StatusForbidden || provider.writes.Load() != 1 {
 		t.Fatalf("revoked token: status %d, provider sends %d", status, provider.writes.Load())
-	}
-}
-
-func TestDatabaseStartupBoundsLockWait(t *testing.T) {
-	url := db.PostgreSQLTestURL(t)
-	peer := newEnvironmentHTTPFixture(t, &stubCensusTestProvider{})
-	p, err := db.NewPool(url, config.DatabaseConfig{
-		MaxConns: 3, MinConns: 1, ConnMaxLifetime: time.Minute, ConnMaxIdleTime: time.Minute,
-		StartupTimeout: 500 * time.Millisecond, QueryTimeout: time.Second,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer p.Close(peer.ctx)
-	if err := p.Start(peer.ctx); err != nil {
-		t.Fatal(err)
-	}
-	d := migratedDatabase{Pool: p}
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-	if err := peer.pool.Lock(ctx, func(context.Context) error {
-		if err := d.Start(ctx); !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
-			t.Fatalf("startup did not respect configured timeout: %v, parent %v", err, ctx.Err())
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
 	}
 }

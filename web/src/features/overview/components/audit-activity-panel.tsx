@@ -8,7 +8,7 @@ import { ChartTooltip } from '@/components/data-display/chart-tooltip'
 import { DashboardSection } from '@/components/layout/dashboard-section'
 import { useNow } from '@/hooks/use-now'
 import type { EnvironmentCensusAuditDay } from '../api'
-import { formatShortUTCDate } from '../census-summary'
+import { formatShortUTCDate } from '@/lib/format/date'
 
 const outcomes = [
   { key: 'succeeded', label: 'Succeeded', color: 'var(--primary)' },

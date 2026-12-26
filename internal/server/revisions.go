@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"slices"
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/authz"
@@ -26,8 +28,8 @@ func (scope readScope) overrides() map[uuid.UUID]map[string]authz.Relation {
 	return zones
 }
 
-func (s *Service) ZoneContext(row db.ServerRecord, id string) (string, error) {
-	return s.revision("dns-zone-v1", row.EnvironmentID, row.ID, row.ProviderID, row.ConfigurationUpdatedAt.UnixMicro(), id)
+func (s *Service) ZoneContext(row db.ServerRecord, id, stamp string) (string, error) {
+	return s.revision("dns-zone-v1", row.EnvironmentID, row.ID, row.ProviderID, row.ConfigurationUpdatedAt.UnixMicro(), id, stamp)
 }
 
 func (s *Service) revision(purpose string, inputs ...any) (string, error) {
@@ -39,9 +41,8 @@ func (s *Service) revision(purpose string, inputs ...any) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(mac), err
 }
 
-func (s *Service) scopeRevision(actor authz.Principal, row db.ServerRecord, scope readScope, zones map[string]authz.Relation, states map[string][]byte) (string, error) {
-	key := zoneGrantRevisionKey(row.ProviderID, row.TargetKey)
-	return s.revision("server-scope-v1", actor, row.EnvironmentID, row.ID, key, states[key],
+func (s *Service) scopeRevision(actor authz.Principal, row db.ServerRecord, scope readScope, zones map[string]authz.Relation) (string, error) {
+	return s.revision("server-scope-v1", actor, row.EnvironmentID, row.ID,
 		scope.serverRole(row.ID), zones, scope.ceilings[uuid.Nil], scope.ceilings[row.ID])
 }
 
@@ -53,19 +54,38 @@ func (s *Service) describeServers(ctx context.Context, actor authz.Principal, sc
 		return items, nil
 	}
 	ids := make([]uuid.UUID, len(rows))
-	keys := make([]string, len(rows))
 	for i, r := range rows {
-		ids[i], keys[i] = r.ID, zoneGrantRevisionKey(r.ProviderID, r.TargetKey)
-	}
-	states, err := s.store.LoadStates(ctx, keys...)
-	if err != nil {
-		return nil, err
+		ids[i] = r.ID
 	}
 	inventory, err := s.store.InventoryRevisions(ctx, ids)
 	if err != nil {
 		return nil, err
 	}
 	zones := scope.overrides()
+	// Listener addresses are owner-only. Administrators only need the
+	// resulting permission, computed once for the whole page.
+	owner := scope.role == authz.RelationOwner
+	if owner && actor.UsesPersonalCredential() {
+		err := s.authorizer.Authorize(ctx, actor, authz.RelationOwner, authz.Environment(scope.environmentID))
+		if err != nil && !errors.Is(err, authz.ErrForbidden) {
+			return nil, err
+		}
+		owner = err == nil
+	}
+	admin := func(r db.ServerRecord) bool {
+		role := scope.serverRole(r.ID)
+		return role == authz.RelationAdmin || role == authz.RelationOwner
+	}
+	listeners := make(map[uuid.UUID]bool)
+	if !owner && slices.ContainsFunc(rows, admin) {
+		addresses, err := s.store.TransferListeners(ctx, scope.environmentID, ids)
+		if err != nil {
+			return nil, err
+		}
+		for _, listener := range addresses {
+			listeners[listener.ServerID] = true
+		}
+	}
 	for i, r := range rows {
 		work, ok := inventory[r.ID]
 		if !ok {
@@ -73,11 +93,14 @@ func (s *Service) describeServers(ctx context.Context, actor authz.Principal, sc
 		}
 		item := s.serverFromRecord(r)
 		item.Role = scope.serverRole(r.ID)
-		item.ScopeRevision, err = s.scopeRevision(actor, r, scope, zones[r.ID], states)
+		item.CanRemove = admin(r) && (owner || len(r.Members) == 0 && !listeners[r.ID])
+		item.ScopeRevision, err = s.scopeRevision(actor, r, scope, zones[r.ID])
 		if err != nil {
 			return nil, err
 		}
-		item.InventoryRevision, err = s.revision("server-inventory-v1", r.EnvironmentID, r.ID, r.ConfigurationUpdatedAt.UnixMicro(), work.Generation, work.Suppressed)
+		if item.Role != "" {
+			item.InventoryRevision, err = s.revision("server-inventory-v1", r.EnvironmentID, r.ID, r.ConfigurationUpdatedAt.UnixMicro(), work.Revision, work.Suppressed)
+		}
 		if err != nil {
 			return nil, err
 		}

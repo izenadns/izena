@@ -38,7 +38,7 @@ export interface SystemVersion {
 }
 
 export interface SystemCapabilities {
-  /** Whether the authenticated user can manage system-wide administration resources. */
+  /** Whether the authenticated user is a system administrator. */
   is_system_admin: boolean;
 }
 
@@ -126,6 +126,9 @@ export interface EnvironmentCensusServer {
   id: string;
   name: string;
   provider: string;
+  provider_name: string;
+  /** The server remains reachable with a failed endpoint. */
+  degraded?: boolean;
   test_status: EnvironmentCensusServerTestStatus;
   /**
      * @maxLength 100
@@ -135,11 +138,11 @@ export interface EnvironmentCensusServer {
   /** Coverage of the visible inventory. Stale reports can also be incomplete. */
   inventory_state?: EnvironmentCensusServerInventoryState;
   /**
-     * Start of this inventory read, or null if no eligible report exists.
+     * Oldest contributing observation on this server. Null for selected-zone-only access or when no eligible report exists.
      * @nullable
      */
   observed_at?: string | null;
-  /** The latest refresh failed and an earlier eligible observation is still shown. */
+  /** The latest refresh failed. An earlier observation is shown if it is still eligible. */
   refresh_failed?: boolean;
   zones_read: boolean;
   incomplete: boolean;
@@ -175,8 +178,9 @@ export interface EnvironmentCensusCount {
 export interface EnvironmentCensusZones {
   complete: boolean;
   dnssec: EnvironmentCensusDNSSEC;
-  /** Observed zone counts grouped by DNS provider identifier across readable servers, including only providers with at least one zone. */
+  /** Distinct visible zone counts grouped by the preferred copy’s DNS provider identifier across readable servers, including only providers with at least one zone. */
   by_provider: EnvironmentCensusCount[];
+  /** Positive zone counts by lowercase kind, ordered by descending count and then key. */
   by_kind: EnvironmentCensusCount[];
 }
 
@@ -188,9 +192,10 @@ export interface EnvironmentCensusRecordType {
 }
 
 export interface EnvironmentCensusRecords {
+  /** All visible zones have record counts. Check refresh_pending separately for updates in progress. */
   complete: boolean;
   models: EnvironmentCensusRecordsModelsItem[];
-  /** Stored DNS record counts grouped by uppercase DNS type across readable servers, expanding RRsets into individual record values. */
+  /** Record counts from one preferred authorized copy per logical zone, grouped by uppercase DNS type. Stored records and additional distinct published values are counted. Missing counts make this aggregate partial. */
   by_type: EnvironmentCensusRecordType[];
 }
 
@@ -207,12 +212,14 @@ export interface EnvironmentCensusAuditDay {
 }
 
 export interface EnvironmentCensus {
+  /** Discard inventory totals at this time and refresh. Audit results are independent. */
+  expires_at?: string;
   /**
-     * Start of the oldest visible contributing inventory read, or null when there are no eligible observations.
+     * Oldest contributing observation visible with whole-server access. Null when no such observation is visible, including selected-zone-only access.
      * @nullable
      */
-  collected_at?: string | null;
-  /** A visible connection is waiting for inventory. Counts can still reflect the last observation at observed_at. */
+  collected_at: string | null;
+  /** A visible connection awaits a listing or a scheduled count sample. Totals can include previous unexpired counts at their original observation time. */
   refresh_pending: boolean;
   servers: EnvironmentCensusServer[];
   zones: EnvironmentCensusZones;
@@ -630,6 +637,104 @@ export interface APITokenCreation {
 }
 
 /**
+ * Opaque configuration revision from the current relationship view. Reload and resolve conflicts after 409 server_relationship_conflict.
+ * @minLength 1
+ * @maxLength 256
+ */
+export type RelationshipRevision = string;
+
+export interface ServerEndpoint {
+  id: string;
+  /**
+     * @minLength 1
+     * @maxLength 200
+     */
+  name: string;
+}
+
+/**
+ * Readable, non-secret connection settings.
+ */
+export type ServerMemberSettings = {[key: string]: string};
+
+export type ServerMemberLastTestStatus = 'passed' | 'failed';
+export interface ServerMember {
+  id: string;
+  /**
+     * @minLength 1
+     * @maxLength 200
+     */
+  name: string;
+  /** Readable, non-secret connection settings. */
+  settings: ServerMemberSettings;
+  configured_fields: string[];
+  last_test_status?: ServerMemberLastTestStatus;
+  /** @maxLength 100 */
+  last_test_code?: string;
+  last_tested_at?: string;
+}
+
+export interface ServerRelationships {
+  revision: RelationshipRevision;
+  /** Managed endpoints. Empty for a standalone connection. */
+  members: ServerMember[];
+  storage_confirmed: boolean;
+  listeners: string[];
+}
+
+export type ServerConnectionConfigurationSettings = {[key: string]: string};
+
+export type ServerConnectionConfigurationSecrets = {[key: string]: string};
+
+export interface ServerConnectionConfiguration {
+  /**
+     * An installed provider ID. The provider of an existing connection is immutable.
+     * @minLength 1
+     * @maxLength 100
+     */
+  provider: string;
+  settings?: ServerConnectionConfigurationSettings;
+  secrets?: ServerConnectionConfigurationSecrets;
+}
+
+export interface ServerMemberAttach {
+  revision: RelationshipRevision;
+  /** Must confirm one consistent fenced store with immediate write visibility. */
+  confirm_storage: boolean;
+  /**
+     * @minLength 1
+     * @maxLength 200
+     */
+  name: string;
+  connection: ServerConnectionConfiguration;
+}
+
+export interface ServerMemberPatch {
+  revision: RelationshipRevision;
+  /**
+     * @minLength 1
+     * @maxLength 200
+     */
+  name?: string;
+  connection?: ServerConnectionConfiguration;
+}
+
+export interface TransferListenersUpdate {
+  revision: RelationshipRevision;
+  /**
+     * Exclusive IP addresses with explicit ports. Enclose IPv6 addresses in brackets.
+     * @items.minLength 1
+     * @items.maxLength 64
+     */
+  listeners: string[];
+}
+
+export interface StorageConfirmation {
+  revision: RelationshipRevision;
+  confirmed: boolean;
+}
+
+/**
  * Effective whole-server role on read/list responses. Absent when visible only through selected-zone access.
  */
 export type ServerRole = 'owner' | 'admin' | 'operator' | 'viewer';
@@ -649,8 +754,20 @@ export interface Server {
   name: string;
   /** Effective whole-server role on read/list responses. Absent when visible only through selected-zone access. */
   role?: ServerRole;
-  /** Opaque access revision on read/list responses. Discard cached DNS data and drafts for this connection when it changes or access disappears. */
+  /** Opaque access revision on read/list responses. When it changes, discard cached DNS data and withhold drafts until access to the exact zone is revalidated. Discard drafts if the required access is lost. */
   scope_revision?: string;
+  /** Effective permission to retire this registration on read/list responses. */
+  can_remove?: boolean;
+  /** @minimum 1 */
+  member_count?: number;
+  /** At least one endpoint failed while a peer remains reachable. */
+  degraded?: boolean;
+  /** The connector supports interchangeable management endpoints. */
+  shared_storage?: boolean;
+  /** The connector can report transfer relationships. */
+  transfers?: boolean;
+  /** Targets for explicitly addressed machine-local actions. Present for managed membership even if only one member remains. */
+  endpoints?: ServerEndpoint[];
   /** Opaque revision of known inventory changes on read/list responses. Refresh active provider reads and discard continuation cursors when it changes. External DNS changes may require an explicit refresh. */
   inventory_revision?: string;
   provider: string;
@@ -718,21 +835,6 @@ export interface ServerProvider {
   id: string;
   name: string;
   fields: ServerProviderField[];
-}
-
-export type ServerConnectionConfigurationSettings = {[key: string]: string};
-
-export type ServerConnectionConfigurationSecrets = {[key: string]: string};
-
-export interface ServerConnectionConfiguration {
-  /**
-     * An installed provider ID. The provider of an existing connection is immutable.
-     * @minLength 1
-     * @maxLength 100
-     */
-  provider: string;
-  settings?: ServerConnectionConfigurationSettings;
-  secrets?: ServerConnectionConfigurationSecrets;
 }
 
 export interface ServerCreateRequest {
@@ -1079,12 +1181,6 @@ export interface Zone {
   /** Opaque edit condition issued for stored DNS data. Preserve the value from when the editor opened. */
   zone_context?: string;
   /**
-     * Remaining browser reuse time in milliseconds for a zone detail response, measured from the start of the shared read.
-     * @minimum 0
-     * @maximum 10000
-     */
-  cache_ttl_ms?: number;
-  /**
      * Opaque DNS provider zone identifier.
      * @minLength 1
      * @maxLength 255
@@ -1112,7 +1208,9 @@ export interface Zone {
      * @nullable
      */
   dnssec?: boolean | null;
-  /** The connector could read the zone but could not read its signing configuration. */
+  /** The directory is awaiting signing inspection. A directory entry without a signing value or either status flag does not support inspection. */
+  dnssec_deferred?: boolean;
+  /** The zone was readable but its signing configuration could not be established, including when visible aliases disagree. */
   dnssec_unavailable?: boolean;
   /** Connector capabilities included when reading an individual zone. */
   capabilities?: ZoneCapabilities;
@@ -1144,6 +1242,44 @@ export interface Zone {
 export interface ZonePage {
   items: Zone[];
   /** Continuation for the next page, omitted at the end of the inventory. */
+  next_cursor?: string;
+}
+
+export type ZoneCopyTransferRole = 'primary' | 'secondary';
+export interface ZoneCopy {
+  server_id: string;
+  zone: Zone;
+  transfer_role?: ZoneCopyTransferRole;
+  view?: string;
+  /** Authorized immediate transfer sources of a resolved copy. */
+  suppliers?: ZoneGrantTarget[];
+}
+
+export interface ZoneDirectoryRow {
+  /** Inspect this instance separately. It is omitted from verified totals. */
+  unresolved: boolean;
+  /** The first row on the next page continues this group. Only the last row can have more copies. */
+  more_copies?: boolean;
+  /**
+     * Authorized targets. Each group starts with a matching copy, preferring the verified origin when it matches.
+     * @minItems 1
+     */
+  copies: ZoneCopy[];
+}
+
+export interface ZoneDirectory {
+  /** Visible directory membership and order. */
+  revision: string;
+  /** All authorized zones are accounted for and relationships resolved. */
+  complete: boolean;
+  /** A visible zone listing is pending. Count sampling does not affect this flag. */
+  refresh_pending: boolean;
+  /** A visible zone listing failed. */
+  refresh_failed: boolean;
+  /** Stop using this directory at expiry. */
+  expires_at?: string;
+  kinds: string[];
+  items: ZoneDirectoryRow[];
   next_cursor?: string;
 }
 
@@ -1323,7 +1459,7 @@ export interface ActionResult {
 
 export interface AuditFilterChoice {
   /**
-     * Stable identity. Actor choices encode user:<uuid>, service_account:<uuid>, or system; pass the UUID as actor and its prefix as actor_kind, while system uses only actor_kind=system. Server choices are UUIDs; action and status choices use their literal audit values.
+     * Stable choice value. Actor choices encode user:<uuid>, service_account:<uuid> or system. Use the prefix as actor_kind and supply actor only for UUIDs. Action and status choices use their literal audit values. Server choices are UUIDs.
      * @minLength 1
      * @maxLength 100
      */
@@ -1347,6 +1483,9 @@ export interface AuditFilterChoicePage {
 }
 
 export type AuditEventActorKind = 'user' | 'service_account' | 'system';
+/**
+ * A started event has no recorded outcome. The operation may still be running or its result may be unknown.
+ */
 export type AuditEventStatus = 'started' | 'succeeded' | 'failed';
 export type AuditEventDetails = {[key: string]: string};
 
@@ -1436,6 +1575,7 @@ export interface AuditEvent {
      * @nullable
      */
   rrset_type?: string | null;
+  /** A started event has no recorded outcome. The operation may still be running or its result may be unknown. */
   status: AuditEventStatus;
   /**
      * @minLength 1
@@ -1528,12 +1668,17 @@ export type ProviderRateLimitedResponse = Problem;
 export type BadRequestResponse = Problem;
 
 /**
- * Authentication is required or invalid.
+ * The request body exceeds the configured size limit.
+ */
+export type ContentTooLargeResponse = Problem;
+
+/**
+ * The request lacks an active credential accepted by this operation.
  */
 export type UnauthorizedResponse = Problem;
 
 /**
- * The principal is authenticated but not allowed to perform this operation.
+ * The request failed an origin, CSRF or permission check.
  */
 export type ForbiddenResponse = Problem;
 
@@ -1563,14 +1708,33 @@ export type BadGatewayResponse = Problem;
 export type GatewayTimeoutResponse = Problem;
 
 /**
- * A required dependency is unavailable. A dns_not_dispatched response confirms the DNS write stopped before submission.
+ * A required dependency is unavailable.
+ * With authorization_write_unconfirmed, a grant, revocation or membership change may still take effect.
+ * Check current access before repeating the change. The audit event remains started.
  */
 export type ServiceUnavailableResponse = Problem;
+
+/**
+ * A required dependency is unavailable. A dns_not_dispatched response confirms the DNS write stopped before submission.
+ * With authorization_write_unconfirmed, a grant, revocation or membership change may still take effect.
+ * Check current access before repeating the change. The audit event remains started.
+ */
+export type ProviderUnavailableResponse = Problem;
+
+/**
+ * Original zone_context from the exact read. Reopen the zone on conflict.
+ */
+export type ExpectedZoneParameter = string;
 
 /**
  * Send the original resource_version to update or delete. For creation send create. followed by the original zone_context. Conditions apply only to the selected record or set.
  */
 export type ExpectedVersionParameter = string;
+
+/**
+ * Target management endpoint. Required when the server lists managed endpoints. Machine-local actions never fail over.
+ */
+export type ActionEndpointParameter = string;
 
 export type RRsetNameParameter = string;
 
@@ -1596,7 +1760,7 @@ export type AuditFilterChoiceDimensionParameter = 'actor' | 'action' | 'server' 
 export type AuditFilterChoiceLimitParameter = number;
 
 /**
- * Opaque cursor returned for the same choice dimension and filter context. Contains the dimension and last stable choice value; event-list cursors are not valid here.
+ * Opaque cursor returned for the same choice dimension and filter context. Contains the dimension and last stable choice value. Event-list cursors are not valid here.
  */
 export type AuditFilterChoiceCursorParameter = string;
 
@@ -1736,6 +1900,29 @@ export type ListServersParams = {
   offset?: number;
 };
 
+export type RemoveServerMemberParams = {
+  revision: RelationshipRevision;
+};
+
+export type ListEnvironmentZonesParams = {
+  server_id?: string;
+  /** @maxLength 255 */
+  search?: string;
+  /** @maxLength 100 */
+  kind?: string;
+  /** @maxLength 256 */
+  cursor?: string;
+  /**
+   * @minimum 1
+   * @maximum 100
+   */
+  limit?: number;
+};
+
+export type TestServerParams = {
+  endpoint_id?: string;
+};
+
 export type ListZonesParams = {
   /**
    * Requested number of zones. A connector that supplies a single complete inventory may return more.
@@ -1744,7 +1931,7 @@ export type ListZonesParams = {
    */
   limit?: number;
   /**
-   * Opaque continuation from the previous page for this connection. Use the same limit.
+   * Opaque continuation bound to the starting endpoint, connection revision and access scope. Use the same limit. On 409 zone_traversal_changed discard this traversal and restart at page one.
    * @minLength 1
    * @maxLength 4096
    */
@@ -1757,6 +1944,22 @@ export type GetZoneHeaders = {
 };
 
 export type GetZoneIzenaAllowCached = 'true';
+export type UpdateZoneHeaders = {
+  /**
+   * Original zone_context from the exact read. Reopen the zone on conflict.
+   * @pattern ^[A-Za-z0-9_-]{43}$
+   */
+  'Izena-Expected-Version': ExpectedZoneParameter;
+};
+
+export type DeleteZoneHeaders = {
+  /**
+   * Original zone_context from the exact read. Reopen the zone on conflict.
+   * @pattern ^[A-Za-z0-9_-]{43}$
+   */
+  'Izena-Expected-Version': ExpectedZoneParameter;
+};
+
 export type ReplaceRRsetHeaders = {
   /**
    * Send the original resource_version to update or delete. For creation send create. followed by the original zone_context. Conditions apply only to the selected record or set.
@@ -1818,6 +2021,61 @@ export type DeleteRecordHeaders = {
   'Izena-Expected-Version': ExpectedVersionParameter;
 };
 
+export type PatchZoneSettingsHeaders = {
+  /**
+   * Original zone_context from the exact read. Reopen the zone on conflict.
+   * @pattern ^[A-Za-z0-9_-]{43}$
+   */
+  'Izena-Expected-Version': ExpectedZoneParameter;
+};
+
+export type UpdateDNSSECHeaders = {
+  /**
+   * Original zone_context from the exact read. Reopen the zone on conflict.
+   * @pattern ^[A-Za-z0-9_-]{43}$
+   */
+  'Izena-Expected-Version': ExpectedZoneParameter;
+};
+
+export type RectifyZoneParams = {
+  /** Target management endpoint. Required when the server lists managed endpoints. Machine-local actions never fail over. */
+  endpoint_id?: ActionEndpointParameter;
+};
+
+export type RectifyZoneHeaders = {
+  /**
+   * Original zone_context from the exact read. Reopen the zone on conflict.
+   * @pattern ^[A-Za-z0-9_-]{43}$
+   */
+  'Izena-Expected-Version': ExpectedZoneParameter;
+};
+
+export type NotifyZoneParams = {
+  /** Target management endpoint. Required when the server lists managed endpoints. Machine-local actions never fail over. */
+  endpoint_id?: ActionEndpointParameter;
+};
+
+export type NotifyZoneHeaders = {
+  /**
+   * Original zone_context from the exact read. Reopen the zone on conflict.
+   * @pattern ^[A-Za-z0-9_-]{43}$
+   */
+  'Izena-Expected-Version': ExpectedZoneParameter;
+};
+
+export type AxfrZoneParams = {
+  /** Target management endpoint. Required when the server lists managed endpoints. Machine-local actions never fail over. */
+  endpoint_id?: ActionEndpointParameter;
+};
+
+export type AxfrZoneHeaders = {
+  /**
+   * Original zone_context from the exact read. Reopen the zone on conflict.
+   * @pattern ^[A-Za-z0-9_-]{43}$
+   */
+  'Izena-Expected-Version': ExpectedZoneParameter;
+};
+
 export type ListAuditEventsParams = {
   /**
    * Maximum number of audit events to return per cursor page (default 20).
@@ -1832,7 +2090,7 @@ export type ListAuditEventsParams = {
   cursor?: AuditCursorParameter;
   /** Historical actor UUID. Requires actor_kind=user or actor_kind=service_account. */
   actor?: AuditActorParameter;
-  /** Historical actor kind. Combine user or service_account with actor for an exact actor identity; system must omit actor because system events have no actor UUID. */
+  /** Historical actor kind. Combine user or service_account with actor for an exact actor identity. The system actor must omit actor because system events have no actor UUID. */
   actor_kind?: AuditActorKindParameter;
   server_id?: AuditServerIDParameter;
   /**
@@ -1875,7 +2133,7 @@ export type ListSystemAuditEventsParams = {
   cursor?: AuditCursorParameter;
   /** Historical actor UUID. Requires actor_kind=user or actor_kind=service_account. */
   actor?: AuditActorParameter;
-  /** Historical actor kind. Combine user or service_account with actor for an exact actor identity; system must omit actor because system events have no actor UUID. */
+  /** Historical actor kind. Combine user or service_account with actor for an exact actor identity. The system actor must omit actor because system events have no actor UUID. */
   actor_kind?: AuditActorKindParameter;
   server_id?: AuditServerIDParameter;
   /**
@@ -1918,7 +2176,7 @@ export type ListServerAuditEventsParams = {
   cursor?: AuditCursorParameter;
   /** Historical actor UUID. Requires actor_kind=user or actor_kind=service_account. */
   actor?: AuditActorParameter;
-  /** Historical actor kind. Combine user or service_account with actor for an exact actor identity; system must omit actor because system events have no actor UUID. */
+  /** Historical actor kind. Combine user or service_account with actor for an exact actor identity. The system actor must omit actor because system events have no actor UUID. */
   actor_kind?: AuditActorKindParameter;
   /**
    * @minLength 1
@@ -1947,7 +2205,7 @@ export type ListServerAuditEventsParams = {
 };
 
 export type ListEnvironmentAuditFilterChoicesParams = {
-  /** The filter whose distinct choices are requested; its own active filter is ignored. */
+  /** The filter whose distinct choices are requested. Its own active filter is ignored. */
   dimension: AuditFilterChoiceDimensionParameter;
   /**
    * Maximum number of distinct choices in this cursor page (default 100).
@@ -1956,14 +2214,14 @@ export type ListEnvironmentAuditFilterChoicesParams = {
    */
   limit?: AuditFilterChoiceLimitParameter;
   /**
-   * Opaque cursor returned for the same choice dimension and filter context. Contains the dimension and last stable choice value; event-list cursors are not valid here.
+   * Opaque cursor returned for the same choice dimension and filter context. Contains the dimension and last stable choice value. Event-list cursors are not valid here.
    * @minLength 1
    * @maxLength 512
    */
   cursor?: AuditFilterChoiceCursorParameter;
   /** Historical actor UUID. Requires actor_kind=user or actor_kind=service_account. */
   actor?: AuditActorParameter;
-  /** Historical actor kind. Combine user or service_account with actor for an exact actor identity; system must omit actor because system events have no actor UUID. */
+  /** Historical actor kind. Combine user or service_account with actor for an exact actor identity. The system actor must omit actor because system events have no actor UUID. */
   actor_kind?: AuditActorKindParameter;
   server_id?: AuditServerIDParameter;
   /**
@@ -1993,7 +2251,7 @@ export type ListEnvironmentAuditFilterChoicesParams = {
 };
 
 export type ListSystemAuditFilterChoicesParams = {
-  /** The filter whose distinct choices are requested; its own active filter is ignored. */
+  /** The filter whose distinct choices are requested. Its own active filter is ignored. */
   dimension: AuditFilterChoiceDimensionParameter;
   /**
    * Maximum number of distinct choices in this cursor page (default 100).
@@ -2002,14 +2260,14 @@ export type ListSystemAuditFilterChoicesParams = {
    */
   limit?: AuditFilterChoiceLimitParameter;
   /**
-   * Opaque cursor returned for the same choice dimension and filter context. Contains the dimension and last stable choice value; event-list cursors are not valid here.
+   * Opaque cursor returned for the same choice dimension and filter context. Contains the dimension and last stable choice value. Event-list cursors are not valid here.
    * @minLength 1
    * @maxLength 512
    */
   cursor?: AuditFilterChoiceCursorParameter;
   /** Historical actor UUID. Requires actor_kind=user or actor_kind=service_account. */
   actor?: AuditActorParameter;
-  /** Historical actor kind. Combine user or service_account with actor for an exact actor identity; system must omit actor because system events have no actor UUID. */
+  /** Historical actor kind. Combine user or service_account with actor for an exact actor identity. The system actor must omit actor because system events have no actor UUID. */
   actor_kind?: AuditActorKindParameter;
   server_id?: AuditServerIDParameter;
   /**
@@ -2191,7 +2449,7 @@ export const getGetSystemCapabilitiesQueryKey = () => {
     }
 
 
-export const getGetSystemCapabilitiesQueryOptions = <TData = Awaited<ReturnType<typeof getSystemCapabilities>>, TError = ErrorType<UnauthorizedResponse | ForbiddenResponse | ServiceUnavailableResponse>>( options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getSystemCapabilities>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
+export const getGetSystemCapabilitiesQueryOptions = <TData = Awaited<ReturnType<typeof getSystemCapabilities>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ServiceUnavailableResponse>>( options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getSystemCapabilities>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
 ) => {
 
 const {query: queryOptions, request: requestOptions} = options ?? {};
@@ -2210,11 +2468,11 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 }
 
 export type GetSystemCapabilitiesQueryResult = NonNullable<Awaited<ReturnType<typeof getSystemCapabilities>>>
-export type GetSystemCapabilitiesQueryError = ErrorType<UnauthorizedResponse | ForbiddenResponse | ServiceUnavailableResponse>
+export type GetSystemCapabilitiesQueryError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ServiceUnavailableResponse>
 
 
 /** Returns the current browser user's system administration capability. Server operations still authorize each request independently. */
-export function useGetSystemCapabilities<TData = Awaited<ReturnType<typeof getSystemCapabilities>>, TError = ErrorType<UnauthorizedResponse | ForbiddenResponse | ServiceUnavailableResponse>>(
+export function useGetSystemCapabilities<TData = Awaited<ReturnType<typeof getSystemCapabilities>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ServiceUnavailableResponse>>(
   options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getSystemCapabilities>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
           Awaited<ReturnType<typeof getSystemCapabilities>>,
@@ -2225,7 +2483,7 @@ export function useGetSystemCapabilities<TData = Awaited<ReturnType<typeof getSy
  , queryClient?: QueryClient
   ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
 /** Returns the current browser user's system administration capability. Server operations still authorize each request independently. */
-export function useGetSystemCapabilities<TData = Awaited<ReturnType<typeof getSystemCapabilities>>, TError = ErrorType<UnauthorizedResponse | ForbiddenResponse | ServiceUnavailableResponse>>(
+export function useGetSystemCapabilities<TData = Awaited<ReturnType<typeof getSystemCapabilities>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ServiceUnavailableResponse>>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getSystemCapabilities>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
           Awaited<ReturnType<typeof getSystemCapabilities>>,
@@ -2236,12 +2494,12 @@ export function useGetSystemCapabilities<TData = Awaited<ReturnType<typeof getSy
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
 /** Returns the current browser user's system administration capability. Server operations still authorize each request independently. */
-export function useGetSystemCapabilities<TData = Awaited<ReturnType<typeof getSystemCapabilities>>, TError = ErrorType<UnauthorizedResponse | ForbiddenResponse | ServiceUnavailableResponse>>(
+export function useGetSystemCapabilities<TData = Awaited<ReturnType<typeof getSystemCapabilities>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ServiceUnavailableResponse>>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getSystemCapabilities>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
 /** Returns the current browser user's system administration capability. Server operations still authorize each request independently. */
-export function useGetSystemCapabilities<TData = Awaited<ReturnType<typeof getSystemCapabilities>>, TError = ErrorType<UnauthorizedResponse | ForbiddenResponse | ServiceUnavailableResponse>>(
+export function useGetSystemCapabilities<TData = Awaited<ReturnType<typeof getSystemCapabilities>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ServiceUnavailableResponse>>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getSystemCapabilities>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
@@ -2267,6 +2525,9 @@ export const getGetSessionUrl = () => {
   return `/api/v1/session`
 }
 
+/**
+ * @summary Read the current browser session without extending it
+ */
 export const getSession = async ( options?: Parameters<typeof apiFetch>[1]): Promise<Session> => {
 
   return apiFetch<Session>(getGetSessionUrl(),
@@ -2289,7 +2550,7 @@ export const getGetSessionQueryKey = () => {
     }
 
 
-export const getGetSessionQueryOptions = <TData = Awaited<ReturnType<typeof getSession>>, TError = ErrorType<BadRequestResponse | Problem>>( options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getSession>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
+export const getGetSessionQueryOptions = <TData = Awaited<ReturnType<typeof getSession>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ServiceUnavailableResponse>>( options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getSession>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
 ) => {
 
 const {query: queryOptions, request: requestOptions} = options ?? {};
@@ -2308,10 +2569,11 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 }
 
 export type GetSessionQueryResult = NonNullable<Awaited<ReturnType<typeof getSession>>>
-export type GetSessionQueryError = ErrorType<BadRequestResponse | Problem>
+export type GetSessionQueryError = ErrorType<BadRequestResponse | UnauthorizedResponse | ServiceUnavailableResponse>
 
 
-export function useGetSession<TData = Awaited<ReturnType<typeof getSession>>, TError = ErrorType<BadRequestResponse | Problem>>(
+/** @summary Read the current browser session without extending it */
+export function useGetSession<TData = Awaited<ReturnType<typeof getSession>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ServiceUnavailableResponse>>(
   options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getSession>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
           Awaited<ReturnType<typeof getSession>>,
@@ -2321,7 +2583,8 @@ export function useGetSession<TData = Awaited<ReturnType<typeof getSession>>, TE
       >, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
   ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-export function useGetSession<TData = Awaited<ReturnType<typeof getSession>>, TError = ErrorType<BadRequestResponse | Problem>>(
+/** @summary Read the current browser session without extending it */
+export function useGetSession<TData = Awaited<ReturnType<typeof getSession>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ServiceUnavailableResponse>>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getSession>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
           Awaited<ReturnType<typeof getSession>>,
@@ -2331,11 +2594,13 @@ export function useGetSession<TData = Awaited<ReturnType<typeof getSession>>, TE
       >, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-export function useGetSession<TData = Awaited<ReturnType<typeof getSession>>, TError = ErrorType<BadRequestResponse | Problem>>(
+/** @summary Read the current browser session without extending it */
+export function useGetSession<TData = Awaited<ReturnType<typeof getSession>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ServiceUnavailableResponse>>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getSession>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-export function useGetSession<TData = Awaited<ReturnType<typeof getSession>>, TError = ErrorType<BadRequestResponse | Problem>>(
+/** @summary Read the current browser session without extending it */
+export function useGetSession<TData = Awaited<ReturnType<typeof getSession>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ServiceUnavailableResponse>>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getSession>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
@@ -2362,7 +2627,8 @@ export const getRecordSessionActivityUrl = () => {
 }
 
 /**
- * Record user activity on the current Dex browser session. Extends its sliding idle deadline without changing its absolute deadline. Passive reads and background polling do not extend the session.
+ * Requires a same-origin request with the session CSRF token in X-CSRF-Token. Passive reads and background polling do not extend the idle deadline. The absolute deadline stays fixed.
+ * @summary Renew the idle deadline after browser interaction
  */
 export const recordSessionActivity = async ( options?: Parameters<typeof apiFetch>[1]): Promise<SessionLifetime> => {
 
@@ -2413,7 +2679,10 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type RecordSessionActivityMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ServiceUnavailableResponse>
 
 
-    /** Record user activity on the current Dex browser session. Extends its sliding idle deadline without changing its absolute deadline. Passive reads and background polling do not extend the session. */
+    /**
+ * Requires a same-origin request with the session CSRF token in X-CSRF-Token. Passive reads and background polling do not extend the idle deadline. The absolute deadline stays fixed.
+ * @summary Renew the idle deadline after browser interaction
+ */
 export const useRecordSessionActivity = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ServiceUnavailableResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof recordSessionActivity>>, TError,void, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -2565,7 +2834,7 @@ return apiFetch<Environment>(getCreateEnvironmentUrl(),
 
 export const getCreateEnvironmentMutationKey = () => ['createEnvironment'] as const;
 
-export const getCreateEnvironmentMutationOptions = <TError = ErrorType<Problem>,
+export const getCreateEnvironmentMutationOptions = <TError = ErrorType<Problem | ContentTooLargeResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof createEnvironment>>, TError,CreateEnvironmentMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof createEnvironment>>, TError,CreateEnvironmentMutationVariables, TContext> => {
 
@@ -2594,10 +2863,10 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type CreateEnvironmentMutationResult = NonNullable<Awaited<ReturnType<typeof createEnvironment>>>
     export type CreateEnvironmentMutationBody = EnvironmentCreateRequest
-    export type CreateEnvironmentMutationError = ErrorType<Problem>
+    export type CreateEnvironmentMutationError = ErrorType<Problem | ContentTooLargeResponse>
     export type CreateEnvironmentMutationVariables = {data: EnvironmentCreateRequest}
 
-    export const useCreateEnvironment = <TError = ErrorType<Problem>,
+    export const useCreateEnvironment = <TError = ErrorType<Problem | ContentTooLargeResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof createEnvironment>>, TError,CreateEnvironmentMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof createEnvironment>>,
@@ -2742,7 +3011,7 @@ return apiFetch<Environment>(getUpdateEnvironmentUrl(environmentId),
 
 export const getUpdateEnvironmentMutationKey = () => ['updateEnvironment'] as const;
 
-export const getUpdateEnvironmentMutationOptions = <TError = ErrorType<Problem>,
+export const getUpdateEnvironmentMutationOptions = <TError = ErrorType<Problem | ContentTooLargeResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateEnvironment>>, TError,UpdateEnvironmentMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof updateEnvironment>>, TError,UpdateEnvironmentMutationVariables, TContext> => {
 
@@ -2771,10 +3040,10 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type UpdateEnvironmentMutationResult = NonNullable<Awaited<ReturnType<typeof updateEnvironment>>>
     export type UpdateEnvironmentMutationBody = EnvironmentPatch
-    export type UpdateEnvironmentMutationError = ErrorType<Problem>
+    export type UpdateEnvironmentMutationError = ErrorType<Problem | ContentTooLargeResponse>
     export type UpdateEnvironmentMutationVariables = {environmentId: string;data: EnvironmentPatch}
 
-    export const useUpdateEnvironment = <TError = ErrorType<Problem>,
+    export const useUpdateEnvironment = <TError = ErrorType<Problem | ContentTooLargeResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateEnvironment>>, TError,UpdateEnvironmentMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof updateEnvironment>>,
@@ -2996,7 +3265,7 @@ return apiFetch<void>(getChangeMyPasswordUrl(),
 
 export const getChangeMyPasswordMutationKey = () => ['changeMyPassword'] as const;
 
-export const getChangeMyPasswordMutationOptions = <TError = ErrorType<Problem>,
+export const getChangeMyPasswordMutationOptions = <TError = ErrorType<Problem | ContentTooLargeResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof changeMyPassword>>, TError,ChangeMyPasswordMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof changeMyPassword>>, TError,ChangeMyPasswordMutationVariables, TContext> => {
 
@@ -3025,11 +3294,11 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type ChangeMyPasswordMutationResult = NonNullable<Awaited<ReturnType<typeof changeMyPassword>>>
     export type ChangeMyPasswordMutationBody = PasswordChangeRequest
-    export type ChangeMyPasswordMutationError = ErrorType<Problem>
+    export type ChangeMyPasswordMutationError = ErrorType<Problem | ContentTooLargeResponse>
     export type ChangeMyPasswordMutationVariables = {data: PasswordChangeRequest}
 
     /** Cookie-authenticated requests must include the X-CSRF-Token header returned by GET /session. */
-export const useChangeMyPassword = <TError = ErrorType<Problem>,
+export const useChangeMyPassword = <TError = ErrorType<Problem | ContentTooLargeResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof changeMyPassword>>, TError,ChangeMyPasswordMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof changeMyPassword>>,
@@ -3180,7 +3449,7 @@ return apiFetch<User>(getCreateUserUrl(),
 
 export const getCreateUserMutationKey = () => ['createUser'] as const;
 
-export const getCreateUserMutationOptions = <TError = ErrorType<Problem>,
+export const getCreateUserMutationOptions = <TError = ErrorType<Problem | ContentTooLargeResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof createUser>>, TError,CreateUserMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof createUser>>, TError,CreateUserMutationVariables, TContext> => {
 
@@ -3209,10 +3478,10 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type CreateUserMutationResult = NonNullable<Awaited<ReturnType<typeof createUser>>>
     export type CreateUserMutationBody = UserCreateRequest
-    export type CreateUserMutationError = ErrorType<Problem>
+    export type CreateUserMutationError = ErrorType<Problem | ContentTooLargeResponse>
     export type CreateUserMutationVariables = {data: UserCreateRequest}
 
-    export const useCreateUser = <TError = ErrorType<Problem>,
+    export const useCreateUser = <TError = ErrorType<Problem | ContentTooLargeResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof createUser>>, TError,CreateUserMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof createUser>>,
@@ -3326,7 +3595,7 @@ export const getCreatePersonalTokenUrl = () => {
 }
 
 /**
- * Create an automation credential bound to the current user. A non-empty grant list defines its explicit access ceiling; an empty list inherits the user's live permissions. The effective access is checked against the user's current access on every request. The credential cannot administer the global directory or create further credentials.
+ * Create an automation credential bound to the current user. The credential cannot administer the global directory or create further credentials. An empty grant list inherits the user's live resource permissions. A non-empty list limits those permissions. Access is checked on every request.
  */
 export const createPersonalToken = async (createPersonalTokenBody: CreatePersonalTokenBody, options?: Parameters<typeof apiFetch>[1]): Promise<PersonalTokenCreation> => {
 
@@ -3359,7 +3628,7 @@ return apiFetch<PersonalTokenCreation>(getCreatePersonalTokenUrl(),
 
 export const getCreatePersonalTokenMutationKey = () => ['createPersonalToken'] as const;
 
-export const getCreatePersonalTokenMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ServiceUnavailableResponse>,
+export const getCreatePersonalTokenMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ContentTooLargeResponse | ServiceUnavailableResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof createPersonalToken>>, TError,CreatePersonalTokenMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof createPersonalToken>>, TError,CreatePersonalTokenMutationVariables, TContext> => {
 
@@ -3388,11 +3657,11 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type CreatePersonalTokenMutationResult = NonNullable<Awaited<ReturnType<typeof createPersonalToken>>>
     export type CreatePersonalTokenMutationBody = CreatePersonalTokenBody
-    export type CreatePersonalTokenMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ServiceUnavailableResponse>
+    export type CreatePersonalTokenMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ContentTooLargeResponse | ServiceUnavailableResponse>
     export type CreatePersonalTokenMutationVariables = {data: CreatePersonalTokenBody}
 
-    /** Create an automation credential bound to the current user. A non-empty grant list defines its explicit access ceiling; an empty list inherits the user's live permissions. The effective access is checked against the user's current access on every request. The credential cannot administer the global directory or create further credentials. */
-export const useCreatePersonalToken = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ServiceUnavailableResponse>,
+    /** Create an automation credential bound to the current user. The credential cannot administer the global directory or create further credentials. An empty grant list inherits the user's live resource permissions. A non-empty list limits those permissions. Access is checked on every request. */
+export const useCreatePersonalToken = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ContentTooLargeResponse | ServiceUnavailableResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof createPersonalToken>>, TError,CreatePersonalTokenMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof createPersonalToken>>,
@@ -3650,7 +3919,7 @@ return apiFetch<PersonalToken>(getReplacePersonalTokenGrantsUrl(tokenId),
 
 export const getReplacePersonalTokenGrantsMutationKey = () => ['replacePersonalTokenGrants'] as const;
 
-export const getReplacePersonalTokenGrantsMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ServiceUnavailableResponse>,
+export const getReplacePersonalTokenGrantsMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ContentTooLargeResponse | ServiceUnavailableResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof replacePersonalTokenGrants>>, TError,ReplacePersonalTokenGrantsMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof replacePersonalTokenGrants>>, TError,ReplacePersonalTokenGrantsMutationVariables, TContext> => {
 
@@ -3679,11 +3948,11 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type ReplacePersonalTokenGrantsMutationResult = NonNullable<Awaited<ReturnType<typeof replacePersonalTokenGrants>>>
     export type ReplacePersonalTokenGrantsMutationBody = PersonalTokenGrantReplacementRequest
-    export type ReplacePersonalTokenGrantsMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ServiceUnavailableResponse>
+    export type ReplacePersonalTokenGrantsMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ContentTooLargeResponse | ServiceUnavailableResponse>
     export type ReplacePersonalTokenGrantsMutationVariables = {tokenId: string;data: PersonalTokenGrantReplacementRequest}
 
     /** Replace the role and scope limits on one of the current user's personal tokens, including disabled tokens. An empty list inherits the user's live permissions. A scope limits access by resource identifier and never grants access on its own. */
-export const useReplacePersonalTokenGrants = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ServiceUnavailableResponse>,
+export const useReplacePersonalTokenGrants = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ContentTooLargeResponse | ServiceUnavailableResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof replacePersonalTokenGrants>>, TError,ReplacePersonalTokenGrantsMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof replacePersonalTokenGrants>>,
@@ -3831,7 +4100,7 @@ return apiFetch<User>(getUpdateUserUrl(userId),
 
 export const getUpdateUserMutationKey = () => ['updateUser'] as const;
 
-export const getUpdateUserMutationOptions = <TError = ErrorType<Problem>,
+export const getUpdateUserMutationOptions = <TError = ErrorType<Problem | ContentTooLargeResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateUser>>, TError,UpdateUserMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof updateUser>>, TError,UpdateUserMutationVariables, TContext> => {
 
@@ -3860,11 +4129,11 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type UpdateUserMutationResult = NonNullable<Awaited<ReturnType<typeof updateUser>>>
     export type UpdateUserMutationBody = UserProfilePatch
-    export type UpdateUserMutationError = ErrorType<Problem>
+    export type UpdateUserMutationError = ErrorType<Problem | ContentTooLargeResponse>
     export type UpdateUserMutationVariables = {userId: string;data: UserProfilePatch}
 
     /** Change the display name of a local user. The login email is fixed at creation. */
-export const useUpdateUser = <TError = ErrorType<Problem>,
+export const useUpdateUser = <TError = ErrorType<Problem | ContentTooLargeResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateUser>>, TError,UpdateUserMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof updateUser>>,
@@ -3987,7 +4256,7 @@ return apiFetch<void>(getResetUserPasswordUrl(userId),
 
 export const getResetUserPasswordMutationKey = () => ['resetUserPassword'] as const;
 
-export const getResetUserPasswordMutationOptions = <TError = ErrorType<Problem>,
+export const getResetUserPasswordMutationOptions = <TError = ErrorType<Problem | ContentTooLargeResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof resetUserPassword>>, TError,ResetUserPasswordMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof resetUserPassword>>, TError,ResetUserPasswordMutationVariables, TContext> => {
 
@@ -4016,10 +4285,10 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type ResetUserPasswordMutationResult = NonNullable<Awaited<ReturnType<typeof resetUserPassword>>>
     export type ResetUserPasswordMutationBody = PasswordResetRequest
-    export type ResetUserPasswordMutationError = ErrorType<Problem>
+    export type ResetUserPasswordMutationError = ErrorType<Problem | ContentTooLargeResponse>
     export type ResetUserPasswordMutationVariables = {userId: string;data: PasswordResetRequest}
 
-    export const useResetUserPassword = <TError = ErrorType<Problem>,
+    export const useResetUserPassword = <TError = ErrorType<Problem | ContentTooLargeResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof resetUserPassword>>, TError,ResetUserPasswordMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof resetUserPassword>>,
@@ -4039,7 +4308,7 @@ export const getDisableUserUrl = (userId: string,) => {
 }
 
 /**
- * Disable another user, revoke their browser sessions, and disable their personal credentials. Environment grants and group memberships are retained.
+ * Disable another user, revoke their browser sessions, and disable their personal credentials. Administrator grants, environment grants and group memberships are retained.
  */
 export const disableUser = async (userId: string, options?: Parameters<typeof apiFetch>[1]): Promise<User> => {
 
@@ -4090,7 +4359,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type DisableUserMutationError = ErrorType<Problem>
     export type DisableUserMutationVariables = {userId: string}
 
-    /** Disable another user, revoke their browser sessions, and disable their personal credentials. Environment grants and group memberships are retained. */
+    /** Disable another user, revoke their browser sessions, and disable their personal credentials. Administrator grants, environment grants and group memberships are retained. */
 export const useDisableUser = <TError = ErrorType<Problem>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof disableUser>>, TError,DisableUserMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -4317,7 +4586,7 @@ return apiFetch<Group>(getCreateGroupUrl(),
 
 export const getCreateGroupMutationKey = () => ['createGroup'] as const;
 
-export const getCreateGroupMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ConflictResponse | ServiceUnavailableResponse>,
+export const getCreateGroupMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ConflictResponse | ContentTooLargeResponse | ServiceUnavailableResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof createGroup>>, TError,CreateGroupMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof createGroup>>, TError,CreateGroupMutationVariables, TContext> => {
 
@@ -4346,11 +4615,11 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type CreateGroupMutationResult = NonNullable<Awaited<ReturnType<typeof createGroup>>>
     export type CreateGroupMutationBody = GroupCreateRequest
-    export type CreateGroupMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ConflictResponse | ServiceUnavailableResponse>
+    export type CreateGroupMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ConflictResponse | ContentTooLargeResponse | ServiceUnavailableResponse>
     export type CreateGroupMutationVariables = {data: GroupCreateRequest}
 
     /** Create a local group or link a group to an exact membership value from a configured identity provider. The source is set at creation. */
-export const useCreateGroup = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ConflictResponse | ServiceUnavailableResponse>,
+export const useCreateGroup = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ConflictResponse | ContentTooLargeResponse | ServiceUnavailableResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof createGroup>>, TError,CreateGroupMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof createGroup>>,
@@ -4495,7 +4764,7 @@ return apiFetch<Group>(getUpdateGroupUrl(groupId),
 
 export const getUpdateGroupMutationKey = () => ['updateGroup'] as const;
 
-export const getUpdateGroupMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ServiceUnavailableResponse>,
+export const getUpdateGroupMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ContentTooLargeResponse | ServiceUnavailableResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateGroup>>, TError,UpdateGroupMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof updateGroup>>, TError,UpdateGroupMutationVariables, TContext> => {
 
@@ -4524,10 +4793,10 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type UpdateGroupMutationResult = NonNullable<Awaited<ReturnType<typeof updateGroup>>>
     export type UpdateGroupMutationBody = GroupPatch
-    export type UpdateGroupMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ServiceUnavailableResponse>
+    export type UpdateGroupMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ContentTooLargeResponse | ServiceUnavailableResponse>
     export type UpdateGroupMutationVariables = {groupId: string;data: GroupPatch}
 
-    export const useUpdateGroup = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ServiceUnavailableResponse>,
+    export const useUpdateGroup = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ContentTooLargeResponse | ServiceUnavailableResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateGroup>>, TError,UpdateGroupMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof updateGroup>>,
@@ -4747,7 +5016,7 @@ return apiFetch<Group>(getReplaceGroupMembersUrl(groupId),
 
 export const getReplaceGroupMembersMutationKey = () => ['replaceGroupMembers'] as const;
 
-export const getReplaceGroupMembersMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | Problem | ServiceUnavailableResponse>,
+export const getReplaceGroupMembersMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | Problem | ContentTooLargeResponse | ServiceUnavailableResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof replaceGroupMembers>>, TError,ReplaceGroupMembersMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof replaceGroupMembers>>, TError,ReplaceGroupMembersMutationVariables, TContext> => {
 
@@ -4776,11 +5045,11 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type ReplaceGroupMembersMutationResult = NonNullable<Awaited<ReturnType<typeof replaceGroupMembers>>>
     export type ReplaceGroupMembersMutationBody = GroupMembersReplaceRequest
-    export type ReplaceGroupMembersMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | Problem | ServiceUnavailableResponse>
+    export type ReplaceGroupMembersMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | Problem | ContentTooLargeResponse | ServiceUnavailableResponse>
     export type ReplaceGroupMembersMutationVariables = {groupId: string;data: GroupMembersReplaceRequest}
 
     /** Replace a local group's members. Membership in linked directory groups is resolved at sign-in. */
-export const useReplaceGroupMembers = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | Problem | ServiceUnavailableResponse>,
+export const useReplaceGroupMembers = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | Problem | ContentTooLargeResponse | ServiceUnavailableResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof replaceGroupMembers>>, TError,ReplaceGroupMembersMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof replaceGroupMembers>>,
@@ -4931,7 +5200,7 @@ return apiFetch<GlobalServiceAccount>(getCreateGlobalServiceAccountUrl(),
 
 export const getCreateGlobalServiceAccountMutationKey = () => ['createGlobalServiceAccount'] as const;
 
-export const getCreateGlobalServiceAccountMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ConflictResponse | ServiceUnavailableResponse>,
+export const getCreateGlobalServiceAccountMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ConflictResponse | ContentTooLargeResponse | ServiceUnavailableResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof createGlobalServiceAccount>>, TError,CreateGlobalServiceAccountMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof createGlobalServiceAccount>>, TError,CreateGlobalServiceAccountMutationVariables, TContext> => {
 
@@ -4960,10 +5229,10 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type CreateGlobalServiceAccountMutationResult = NonNullable<Awaited<ReturnType<typeof createGlobalServiceAccount>>>
     export type CreateGlobalServiceAccountMutationBody = GlobalServiceAccountCreateRequest
-    export type CreateGlobalServiceAccountMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ConflictResponse | ServiceUnavailableResponse>
+    export type CreateGlobalServiceAccountMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ConflictResponse | ContentTooLargeResponse | ServiceUnavailableResponse>
     export type CreateGlobalServiceAccountMutationVariables = {data: GlobalServiceAccountCreateRequest}
 
-    export const useCreateGlobalServiceAccount = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ConflictResponse | ServiceUnavailableResponse>,
+    export const useCreateGlobalServiceAccount = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ConflictResponse | ContentTooLargeResponse | ServiceUnavailableResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof createGlobalServiceAccount>>, TError,CreateGlobalServiceAccountMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof createGlobalServiceAccount>>,
@@ -5111,7 +5380,7 @@ return apiFetch<GlobalServiceAccount>(getUpdateGlobalServiceAccountUrl(serviceAc
 
 export const getUpdateGlobalServiceAccountMutationKey = () => ['updateGlobalServiceAccount'] as const;
 
-export const getUpdateGlobalServiceAccountMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ServiceUnavailableResponse>,
+export const getUpdateGlobalServiceAccountMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ContentTooLargeResponse | ServiceUnavailableResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateGlobalServiceAccount>>, TError,UpdateGlobalServiceAccountMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof updateGlobalServiceAccount>>, TError,UpdateGlobalServiceAccountMutationVariables, TContext> => {
 
@@ -5140,11 +5409,11 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type UpdateGlobalServiceAccountMutationResult = NonNullable<Awaited<ReturnType<typeof updateGlobalServiceAccount>>>
     export type UpdateGlobalServiceAccountMutationBody = GlobalServiceAccountPatch
-    export type UpdateGlobalServiceAccountMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ServiceUnavailableResponse>
+    export type UpdateGlobalServiceAccountMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ContentTooLargeResponse | ServiceUnavailableResponse>
     export type UpdateGlobalServiceAccountMutationVariables = {serviceAccountId: string;data: GlobalServiceAccountPatch}
 
     /** Update the profile of a service account. An account being deleted cannot be edited. */
-export const useUpdateGlobalServiceAccount = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ServiceUnavailableResponse>,
+export const useUpdateGlobalServiceAccount = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ContentTooLargeResponse | ServiceUnavailableResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateGlobalServiceAccount>>, TError,UpdateGlobalServiceAccountMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof updateGlobalServiceAccount>>,
@@ -5501,7 +5770,7 @@ return apiFetch<APITokenCreation>(getCreateGlobalServiceAccountTokenUrl(serviceA
 
 export const getCreateGlobalServiceAccountTokenMutationKey = () => ['createGlobalServiceAccountToken'] as const;
 
-export const getCreateGlobalServiceAccountTokenMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ServiceUnavailableResponse>,
+export const getCreateGlobalServiceAccountTokenMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ContentTooLargeResponse | ServiceUnavailableResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof createGlobalServiceAccountToken>>, TError,CreateGlobalServiceAccountTokenMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof createGlobalServiceAccountToken>>, TError,CreateGlobalServiceAccountTokenMutationVariables, TContext> => {
 
@@ -5530,10 +5799,10 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type CreateGlobalServiceAccountTokenMutationResult = NonNullable<Awaited<ReturnType<typeof createGlobalServiceAccountToken>>>
     export type CreateGlobalServiceAccountTokenMutationBody = APITokenCreateRequest
-    export type CreateGlobalServiceAccountTokenMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ServiceUnavailableResponse>
+    export type CreateGlobalServiceAccountTokenMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ContentTooLargeResponse | ServiceUnavailableResponse>
     export type CreateGlobalServiceAccountTokenMutationVariables = {serviceAccountId: string;data: APITokenCreateRequest}
 
-    export const useCreateGlobalServiceAccountToken = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ServiceUnavailableResponse>,
+    export const useCreateGlobalServiceAccountToken = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ContentTooLargeResponse | ServiceUnavailableResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof createGlobalServiceAccountToken>>, TError,CreateGlobalServiceAccountTokenMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof createGlobalServiceAccountToken>>,
@@ -5896,7 +6165,7 @@ return apiFetch<EnvironmentGrant>(getCreateEnvironmentGrantUrl(environmentId),
 
 export const getCreateEnvironmentGrantMutationKey = () => ['createEnvironmentGrant'] as const;
 
-export const getCreateEnvironmentGrantMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ProviderRateLimitedResponse | ServiceUnavailableResponse>,
+export const getCreateEnvironmentGrantMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ContentTooLargeResponse | ProviderRateLimitedResponse | ProviderUnavailableResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof createEnvironmentGrant>>, TError,CreateEnvironmentGrantMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof createEnvironmentGrant>>, TError,CreateEnvironmentGrantMutationVariables, TContext> => {
 
@@ -5925,10 +6194,10 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type CreateEnvironmentGrantMutationResult = NonNullable<Awaited<ReturnType<typeof createEnvironmentGrant>>>
     export type CreateEnvironmentGrantMutationBody = EnvironmentGrantCreateRequest
-    export type CreateEnvironmentGrantMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ProviderRateLimitedResponse | ServiceUnavailableResponse>
+    export type CreateEnvironmentGrantMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ContentTooLargeResponse | ProviderRateLimitedResponse | ProviderUnavailableResponse>
     export type CreateEnvironmentGrantMutationVariables = {environmentId: string;data: EnvironmentGrantCreateRequest}
 
-    export const useCreateEnvironmentGrant = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ProviderRateLimitedResponse | ServiceUnavailableResponse>,
+    export const useCreateEnvironmentGrant = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ContentTooLargeResponse | ProviderRateLimitedResponse | ProviderUnavailableResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof createEnvironmentGrant>>, TError,CreateEnvironmentGrantMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof createEnvironmentGrant>>,
@@ -6332,7 +6601,7 @@ return apiFetch<EnvironmentGrant>(getUpdateEnvironmentGrantUrl(environmentId,pri
 
 export const getUpdateEnvironmentGrantMutationKey = () => ['updateEnvironmentGrant'] as const;
 
-export const getUpdateEnvironmentGrantMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ProviderRateLimitedResponse | ServiceUnavailableResponse>,
+export const getUpdateEnvironmentGrantMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ContentTooLargeResponse | ProviderRateLimitedResponse | ProviderUnavailableResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateEnvironmentGrant>>, TError,UpdateEnvironmentGrantMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof updateEnvironmentGrant>>, TError,UpdateEnvironmentGrantMutationVariables, TContext> => {
 
@@ -6361,10 +6630,10 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type UpdateEnvironmentGrantMutationResult = NonNullable<Awaited<ReturnType<typeof updateEnvironmentGrant>>>
     export type UpdateEnvironmentGrantMutationBody = EnvironmentGrantPatch
-    export type UpdateEnvironmentGrantMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ProviderRateLimitedResponse | ServiceUnavailableResponse>
+    export type UpdateEnvironmentGrantMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ContentTooLargeResponse | ProviderRateLimitedResponse | ProviderUnavailableResponse>
     export type UpdateEnvironmentGrantMutationVariables = {environmentId: string;principalKind: 'user' | 'group' | 'service_account';principalId: string;role: EnvironmentRole;data: EnvironmentGrantPatch}
 
-    export const useUpdateEnvironmentGrant = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ProviderRateLimitedResponse | ServiceUnavailableResponse>,
+    export const useUpdateEnvironmentGrant = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ContentTooLargeResponse | ProviderRateLimitedResponse | ProviderUnavailableResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateEnvironmentGrant>>, TError,UpdateEnvironmentGrantMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof updateEnvironmentGrant>>,
@@ -6598,7 +6867,7 @@ return apiFetch<Server>(getCreateServerUrl(environmentId),
 
 export const getCreateServerMutationKey = () => ['createServer'] as const;
 
-export const getCreateServerMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ProviderRateLimitedResponse | ServiceUnavailableResponse>,
+export const getCreateServerMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ContentTooLargeResponse | ProviderRateLimitedResponse | ProviderUnavailableResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof createServer>>, TError,CreateServerMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof createServer>>, TError,CreateServerMutationVariables, TContext> => {
 
@@ -6627,10 +6896,10 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type CreateServerMutationResult = NonNullable<Awaited<ReturnType<typeof createServer>>>
     export type CreateServerMutationBody = ServerCreateRequest
-    export type CreateServerMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ProviderRateLimitedResponse | ServiceUnavailableResponse>
+    export type CreateServerMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ContentTooLargeResponse | ProviderRateLimitedResponse | ProviderUnavailableResponse>
     export type CreateServerMutationVariables = {environmentId: string;data: ServerCreateRequest}
 
-    export const useCreateServer = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ProviderRateLimitedResponse | ServiceUnavailableResponse>,
+    export const useCreateServer = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ContentTooLargeResponse | ProviderRateLimitedResponse | ProviderUnavailableResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof createServer>>, TError,CreateServerMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof createServer>>,
@@ -6753,7 +7022,7 @@ export const getUpdateServerUrl = (environmentId: string,
 }
 
 /**
- * Updates the name or editable settings of an existing connection. Its provider and upstream target are immutable.
+ * Updates the name or editable settings of an existing connection. Its provider and upstream target are immutable. For managed membership, edit connection settings on an individual endpoint.
  */
 export const updateServer = async (environmentId: string,
     serverId: string,
@@ -6788,7 +7057,7 @@ return apiFetch<Server>(getUpdateServerUrl(environmentId,serverId),
 
 export const getUpdateServerMutationKey = () => ['updateServer'] as const;
 
-export const getUpdateServerMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ProviderRateLimitedResponse | ServiceUnavailableResponse>,
+export const getUpdateServerMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ContentTooLargeResponse | ServiceUnavailableResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateServer>>, TError,UpdateServerMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof updateServer>>, TError,UpdateServerMutationVariables, TContext> => {
 
@@ -6817,11 +7086,11 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type UpdateServerMutationResult = NonNullable<Awaited<ReturnType<typeof updateServer>>>
     export type UpdateServerMutationBody = ServerPatch
-    export type UpdateServerMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ProviderRateLimitedResponse | ServiceUnavailableResponse>
+    export type UpdateServerMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ContentTooLargeResponse | ServiceUnavailableResponse>
     export type UpdateServerMutationVariables = {environmentId: string;serverId: string;data: ServerPatch}
 
-    /** Updates the name or editable settings of an existing connection. Its provider and upstream target are immutable. */
-export const useUpdateServer = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ProviderRateLimitedResponse | ServiceUnavailableResponse>,
+    /** Updates the name or editable settings of an existing connection. Its provider and upstream target are immutable. For managed membership, edit connection settings on an individual endpoint. */
+export const useUpdateServer = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ContentTooLargeResponse | ServiceUnavailableResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateServer>>, TError,UpdateServerMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof updateServer>>,
@@ -6841,6 +7110,12 @@ export const getDeleteServerUrl = (environmentId: string,
   return `/api/v1/environments/${encodeURIComponent(String(environmentId))}/servers/${encodeURIComponent(String(serverId))}`
 }
 
+/**
+ * Retire a server, its management routes and listener declarations. Removing managed endpoints or listeners requires an environment owner.
+ * Retirement returns 409 if the remaining aliases would use different endpoints without a registration comparing them.
+ * A pending dispatch can block retirement with 409 server_busy. A 503 server_cleanup_pending means the registration is
+ * already retired. An authorized retry completes outstanding grant cleanup and returns 204 even if cleanup has already finished.
+ */
 export const deleteServer = async (environmentId: string,
     serverId: string, options?: Parameters<typeof apiFetch>[1]): Promise<void> => {
 
@@ -6859,7 +7134,7 @@ export const deleteServer = async (environmentId: string,
 
 export const getDeleteServerMutationKey = () => ['deleteServer'] as const;
 
-export const getDeleteServerMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>,
+export const getDeleteServerMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ServiceUnavailableResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof deleteServer>>, TError,DeleteServerMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof deleteServer>>, TError,DeleteServerMutationVariables, TContext> => {
 
@@ -6888,10 +7163,16 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type DeleteServerMutationResult = NonNullable<Awaited<ReturnType<typeof deleteServer>>>
 
-    export type DeleteServerMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>
+    export type DeleteServerMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ServiceUnavailableResponse>
     export type DeleteServerMutationVariables = {environmentId: string;serverId: string}
 
-    export const useDeleteServer = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>,
+    /**
+ * Retire a server, its management routes and listener declarations. Removing managed endpoints or listeners requires an environment owner.
+ * Retirement returns 409 if the remaining aliases would use different endpoints without a registration comparing them.
+ * A pending dispatch can block retirement with 409 server_busy. A 503 server_cleanup_pending means the registration is
+ * already retired. An authorized retry completes outstanding grant cleanup and returns 204 even if cleanup has already finished.
+ */
+export const useDeleteServer = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ServiceUnavailableResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof deleteServer>>, TError,DeleteServerMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof deleteServer>>,
@@ -6900,6 +7181,746 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
         TContext
       > => {
       return useMutation(getDeleteServerMutationOptions(options), queryClient);
+    }
+
+export const getGetServerRelationshipsUrl = (environmentId: string,
+    serverId: string,) => {
+
+
+
+
+  return `/api/v1/environments/${encodeURIComponent(String(environmentId))}/servers/${encodeURIComponent(String(serverId))}/relationships`
+}
+
+/**
+ * Environment owners can inspect management endpoints and declared transfer addresses.
+ */
+export const getServerRelationships = async (environmentId: string,
+    serverId: string, options?: Parameters<typeof apiFetch>[1]): Promise<ServerRelationships> => {
+
+  return apiFetch<ServerRelationships>(getGetServerRelationshipsUrl(environmentId,serverId),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+);}
+
+
+
+
+
+export const getGetServerRelationshipsQueryKey = (environmentId: string,
+    serverId: string,) => {
+    return [
+    `/api/v1/environments/${environmentId}/servers/${serverId}/relationships`
+    ] as const;
+    }
+
+
+export const getGetServerRelationshipsQueryOptions = <TData = Awaited<ReturnType<typeof getServerRelationships>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(environmentId: string,
+    serverId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getServerRelationships>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
+) => {
+
+const {query: queryOptions, request: requestOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getGetServerRelationshipsQueryKey(environmentId,serverId);
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getServerRelationships>>> = ({ signal }) => getServerRelationships(environmentId,serverId, { signal, ...requestOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, enabled: environmentId !== null && environmentId !== undefined && serverId !== null && serverId !== undefined, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getServerRelationships>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+}
+
+export type GetServerRelationshipsQueryResult = NonNullable<Awaited<ReturnType<typeof getServerRelationships>>>
+export type GetServerRelationshipsQueryError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>
+
+
+/** Environment owners can inspect management endpoints and declared transfer addresses. */
+export function useGetServerRelationships<TData = Awaited<ReturnType<typeof getServerRelationships>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
+ environmentId: string,
+    serverId: string, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getServerRelationships>>, TError, TData>> & Pick<
+        DefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getServerRelationships>>,
+          TError,
+          Awaited<ReturnType<typeof getServerRelationships>>
+        > , 'initialData'
+      >, request?: SecondParameter<typeof apiFetch>}
+ , queryClient?: QueryClient
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/** Environment owners can inspect management endpoints and declared transfer addresses. */
+export function useGetServerRelationships<TData = Awaited<ReturnType<typeof getServerRelationships>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
+ environmentId: string,
+    serverId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getServerRelationships>>, TError, TData>> & Pick<
+        UndefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getServerRelationships>>,
+          TError,
+          Awaited<ReturnType<typeof getServerRelationships>>
+        > , 'initialData'
+      >, request?: SecondParameter<typeof apiFetch>}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/** Environment owners can inspect management endpoints and declared transfer addresses. */
+export function useGetServerRelationships<TData = Awaited<ReturnType<typeof getServerRelationships>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
+ environmentId: string,
+    serverId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getServerRelationships>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/** Environment owners can inspect management endpoints and declared transfer addresses. */
+export function useGetServerRelationships<TData = Awaited<ReturnType<typeof getServerRelationships>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
+ environmentId: string,
+    serverId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getServerRelationships>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
+ , queryClient?: QueryClient
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+
+  const queryOptions = getGetServerRelationshipsQueryOptions(environmentId,serverId,options)
+
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
+
+export const getAttachServerMemberUrl = (environmentId: string,
+    serverId: string,) => {
+
+
+
+
+  return `/api/v1/environments/${encodeURIComponent(String(environmentId))}/servers/${encodeURIComponent(String(serverId))}/members`
+}
+
+/**
+ * An environment owner adds an endpoint and confirms it shares the current writable store. One registration per store may manage multiple endpoints. Other registrations must use a single endpoint in that set.
+ */
+export const attachServerMember = async (environmentId: string,
+    serverId: string,
+    serverMemberAttach: ServerMemberAttach, options?: Parameters<typeof apiFetch>[1]): Promise<void> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+return apiFetch<void>(getAttachServerMemberUrl(environmentId,serverId),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(serverMemberAttach)
+  }
+);}
+
+
+
+
+
+export const getAttachServerMemberMutationKey = () => ['attachServerMember'] as const;
+
+export const getAttachServerMemberMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ContentTooLargeResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof attachServerMember>>, TError,AttachServerMemberMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof attachServerMember>>, TError,AttachServerMemberMutationVariables, TContext> => {
+
+const mutationKey = getAttachServerMemberMutationKey();
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof attachServerMember>>, AttachServerMemberMutationVariables> = (props) => {
+          const {environmentId,serverId,data} = props ?? {};
+
+          return  attachServerMember(environmentId,serverId,data,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type AttachServerMemberMutationResult = NonNullable<Awaited<ReturnType<typeof attachServerMember>>>
+    export type AttachServerMemberMutationBody = ServerMemberAttach
+    export type AttachServerMemberMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ContentTooLargeResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>
+    export type AttachServerMemberMutationVariables = {environmentId: string;serverId: string;data: ServerMemberAttach}
+
+    /** An environment owner adds an endpoint and confirms it shares the current writable store. One registration per store may manage multiple endpoints. Other registrations must use a single endpoint in that set. */
+export const useAttachServerMember = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ContentTooLargeResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof attachServerMember>>, TError,AttachServerMemberMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof attachServerMember>>,
+        TError,
+        AttachServerMemberMutationVariables,
+        TContext
+      > => {
+      return useMutation(getAttachServerMemberMutationOptions(options), queryClient);
+    }
+
+export const getUpdateServerMemberUrl = (environmentId: string,
+    serverId: string,
+    endpointId: string,) => {
+
+
+
+
+  return `/api/v1/environments/${encodeURIComponent(String(environmentId))}/servers/${encodeURIComponent(String(serverId))}/members/${encodeURIComponent(String(endpointId))}`
+}
+
+/**
+ * An environment owner can edit this endpoint and revalidate it without changing its provider or upstream target.
+ */
+export const updateServerMember = async (environmentId: string,
+    serverId: string,
+    endpointId: string,
+    serverMemberPatch: ServerMemberPatch, options?: Parameters<typeof apiFetch>[1]): Promise<void> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+return apiFetch<void>(getUpdateServerMemberUrl(environmentId,serverId,endpointId),
+  {
+    ...options,
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(serverMemberPatch)
+  }
+);}
+
+
+
+
+
+export const getUpdateServerMemberMutationKey = () => ['updateServerMember'] as const;
+
+export const getUpdateServerMemberMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ContentTooLargeResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateServerMember>>, TError,UpdateServerMemberMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof updateServerMember>>, TError,UpdateServerMemberMutationVariables, TContext> => {
+
+const mutationKey = getUpdateServerMemberMutationKey();
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof updateServerMember>>, UpdateServerMemberMutationVariables> = (props) => {
+          const {environmentId,serverId,endpointId,data} = props ?? {};
+
+          return  updateServerMember(environmentId,serverId,endpointId,data,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type UpdateServerMemberMutationResult = NonNullable<Awaited<ReturnType<typeof updateServerMember>>>
+    export type UpdateServerMemberMutationBody = ServerMemberPatch
+    export type UpdateServerMemberMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ContentTooLargeResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>
+    export type UpdateServerMemberMutationVariables = {environmentId: string;serverId: string;endpointId: string;data: ServerMemberPatch}
+
+    /** An environment owner can edit this endpoint and revalidate it without changing its provider or upstream target. */
+export const useUpdateServerMember = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ContentTooLargeResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateServerMember>>, TError,UpdateServerMemberMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof updateServerMember>>,
+        TError,
+        UpdateServerMemberMutationVariables,
+        TContext
+      > => {
+      return useMutation(getUpdateServerMemberMutationOptions(options), queryClient);
+    }
+
+export const getRemoveServerMemberUrl = (environmentId: string,
+    serverId: string,
+    endpointId: string,
+    params: RemoveServerMemberParams,) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0 ? `/api/v1/environments/${encodeURIComponent(String(environmentId))}/servers/${encodeURIComponent(String(serverId))}/members/${encodeURIComponent(String(endpointId))}?${stringifiedParams}` : `/api/v1/environments/${encodeURIComponent(String(environmentId))}/servers/${encodeURIComponent(String(serverId))}/members/${encodeURIComponent(String(endpointId))}`
+}
+
+/**
+ * Remove a management endpoint locally as an environment owner. Remove aliases of that endpoint first. Retire the registration to remove its last endpoint.
+ */
+export const removeServerMember = async (environmentId: string,
+    serverId: string,
+    endpointId: string,
+    params: RemoveServerMemberParams, options?: Parameters<typeof apiFetch>[1]): Promise<void> => {
+
+  return apiFetch<void>(getRemoveServerMemberUrl(environmentId,serverId,endpointId,params),
+  {
+    ...options,
+    method: 'DELETE'
+
+
+  }
+);}
+
+
+
+
+
+export const getRemoveServerMemberMutationKey = () => ['removeServerMember'] as const;
+
+export const getRemoveServerMemberMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ServiceUnavailableResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof removeServerMember>>, TError,RemoveServerMemberMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof removeServerMember>>, TError,RemoveServerMemberMutationVariables, TContext> => {
+
+const mutationKey = getRemoveServerMemberMutationKey();
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof removeServerMember>>, RemoveServerMemberMutationVariables> = (props) => {
+          const {environmentId,serverId,endpointId,params} = props ?? {};
+
+          return  removeServerMember(environmentId,serverId,endpointId,params,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type RemoveServerMemberMutationResult = NonNullable<Awaited<ReturnType<typeof removeServerMember>>>
+
+    export type RemoveServerMemberMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ServiceUnavailableResponse>
+    export type RemoveServerMemberMutationVariables = {environmentId: string;serverId: string;endpointId: string;params: RemoveServerMemberParams}
+
+    /** Remove a management endpoint locally as an environment owner. Remove aliases of that endpoint first. Retire the registration to remove its last endpoint. */
+export const useRemoveServerMember = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ServiceUnavailableResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof removeServerMember>>, TError,RemoveServerMemberMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof removeServerMember>>,
+        TError,
+        RemoveServerMemberMutationVariables,
+        TContext
+      > => {
+      return useMutation(getRemoveServerMemberMutationOptions(options), queryClient);
+    }
+
+export const getReplaceTransferListenersUrl = (environmentId: string,
+    serverId: string,) => {
+
+
+
+
+  return `/api/v1/environments/${encodeURIComponent(String(environmentId))}/servers/${encodeURIComponent(String(serverId))}/transfer-listeners`
+}
+
+/**
+ * Declare addresses that reach this store from every receiver in the environment. Only owners can replace these declarations. Izena never contacts a declared address.
+ */
+export const replaceTransferListeners = async (environmentId: string,
+    serverId: string,
+    transferListenersUpdate: TransferListenersUpdate, options?: Parameters<typeof apiFetch>[1]): Promise<void> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+return apiFetch<void>(getReplaceTransferListenersUrl(environmentId,serverId),
+  {
+    ...options,
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(transferListenersUpdate)
+  }
+);}
+
+
+
+
+
+export const getReplaceTransferListenersMutationKey = () => ['replaceTransferListeners'] as const;
+
+export const getReplaceTransferListenersMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ContentTooLargeResponse | ServiceUnavailableResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof replaceTransferListeners>>, TError,ReplaceTransferListenersMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof replaceTransferListeners>>, TError,ReplaceTransferListenersMutationVariables, TContext> => {
+
+const mutationKey = getReplaceTransferListenersMutationKey();
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof replaceTransferListeners>>, ReplaceTransferListenersMutationVariables> = (props) => {
+          const {environmentId,serverId,data} = props ?? {};
+
+          return  replaceTransferListeners(environmentId,serverId,data,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type ReplaceTransferListenersMutationResult = NonNullable<Awaited<ReturnType<typeof replaceTransferListeners>>>
+    export type ReplaceTransferListenersMutationBody = TransferListenersUpdate
+    export type ReplaceTransferListenersMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ContentTooLargeResponse | ServiceUnavailableResponse>
+    export type ReplaceTransferListenersMutationVariables = {environmentId: string;serverId: string;data: TransferListenersUpdate}
+
+    /** Declare addresses that reach this store from every receiver in the environment. Only owners can replace these declarations. Izena never contacts a declared address. */
+export const useReplaceTransferListeners = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ContentTooLargeResponse | ServiceUnavailableResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof replaceTransferListeners>>, TError,ReplaceTransferListenersMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof replaceTransferListeners>>,
+        TError,
+        ReplaceTransferListenersMutationVariables,
+        TContext
+      > => {
+      return useMutation(getReplaceTransferListenersMutationOptions(options), queryClient);
+    }
+
+export const getSetStorageConfirmationUrl = (environmentId: string,
+    serverId: string,) => {
+
+
+
+
+  return `/api/v1/environments/${encodeURIComponent(String(environmentId))}/servers/${encodeURIComponent(String(serverId))}/storage-confirmation`
+}
+
+/**
+ * Withdraw assurance or revalidate shared storage as an environment owner.
+ */
+export const setStorageConfirmation = async (environmentId: string,
+    serverId: string,
+    storageConfirmation: StorageConfirmation, options?: Parameters<typeof apiFetch>[1]): Promise<void> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+return apiFetch<void>(getSetStorageConfirmationUrl(environmentId,serverId),
+  {
+    ...options,
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(storageConfirmation)
+  }
+);}
+
+
+
+
+
+export const getSetStorageConfirmationMutationKey = () => ['setStorageConfirmation'] as const;
+
+export const getSetStorageConfirmationMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ContentTooLargeResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof setStorageConfirmation>>, TError,SetStorageConfirmationMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof setStorageConfirmation>>, TError,SetStorageConfirmationMutationVariables, TContext> => {
+
+const mutationKey = getSetStorageConfirmationMutationKey();
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof setStorageConfirmation>>, SetStorageConfirmationMutationVariables> = (props) => {
+          const {environmentId,serverId,data} = props ?? {};
+
+          return  setStorageConfirmation(environmentId,serverId,data,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type SetStorageConfirmationMutationResult = NonNullable<Awaited<ReturnType<typeof setStorageConfirmation>>>
+    export type SetStorageConfirmationMutationBody = StorageConfirmation
+    export type SetStorageConfirmationMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ContentTooLargeResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>
+    export type SetStorageConfirmationMutationVariables = {environmentId: string;serverId: string;data: StorageConfirmation}
+
+    /** Withdraw assurance or revalidate shared storage as an environment owner. */
+export const useSetStorageConfirmation = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ContentTooLargeResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof setStorageConfirmation>>, TError,SetStorageConfirmationMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof setStorageConfirmation>>,
+        TError,
+        SetStorageConfirmationMutationVariables,
+        TContext
+      > => {
+      return useMutation(getSetStorageConfirmationMutationOptions(options), queryClient);
+    }
+
+export const getListEnvironmentZonesUrl = (environmentId: string,
+    params?: ListEnvironmentZonesParams,) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0 ? `/api/v1/environments/${encodeURIComponent(String(environmentId))}/zones?${stringifiedParams}` : `/api/v1/environments/${encodeURIComponent(String(environmentId))}/zones`
+}
+
+/**
+ * Read the authorized directory. Only verified copies share a row. A filter matches any visible copy. A stale continuation returns 409 and requires restarting at the first page.
+ */
+export const listEnvironmentZones = async (environmentId: string,
+    params?: ListEnvironmentZonesParams, options?: Parameters<typeof apiFetch>[1]): Promise<ZoneDirectory> => {
+
+  return apiFetch<ZoneDirectory>(getListEnvironmentZonesUrl(environmentId,params),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+);}
+
+
+
+
+
+export const getListEnvironmentZonesQueryKey = (environmentId: string,
+    params?: ListEnvironmentZonesParams,) => {
+    return [
+    `/api/v1/environments/${environmentId}/zones`, ...(params ? [params] : [])
+    ] as const;
+    }
+
+
+export const getListEnvironmentZonesQueryOptions = <TData = Awaited<ReturnType<typeof listEnvironmentZones>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ServiceUnavailableResponse>>(environmentId: string,
+    params?: ListEnvironmentZonesParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listEnvironmentZones>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
+) => {
+
+const {query: queryOptions, request: requestOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getListEnvironmentZonesQueryKey(environmentId,params);
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof listEnvironmentZones>>> = ({ signal }) => listEnvironmentZones(environmentId,params, { signal, ...requestOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, enabled: environmentId !== null && environmentId !== undefined, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listEnvironmentZones>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+}
+
+export type ListEnvironmentZonesQueryResult = NonNullable<Awaited<ReturnType<typeof listEnvironmentZones>>>
+export type ListEnvironmentZonesQueryError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ServiceUnavailableResponse>
+
+
+/** Read the authorized directory. Only verified copies share a row. A filter matches any visible copy. A stale continuation returns 409 and requires restarting at the first page. */
+export function useListEnvironmentZones<TData = Awaited<ReturnType<typeof listEnvironmentZones>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ServiceUnavailableResponse>>(
+ environmentId: string,
+    params: undefined |  ListEnvironmentZonesParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof listEnvironmentZones>>, TError, TData>> & Pick<
+        DefinedInitialDataOptions<
+          Awaited<ReturnType<typeof listEnvironmentZones>>,
+          TError,
+          Awaited<ReturnType<typeof listEnvironmentZones>>
+        > , 'initialData'
+      >, request?: SecondParameter<typeof apiFetch>}
+ , queryClient?: QueryClient
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/** Read the authorized directory. Only verified copies share a row. A filter matches any visible copy. A stale continuation returns 409 and requires restarting at the first page. */
+export function useListEnvironmentZones<TData = Awaited<ReturnType<typeof listEnvironmentZones>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ServiceUnavailableResponse>>(
+ environmentId: string,
+    params?: ListEnvironmentZonesParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listEnvironmentZones>>, TError, TData>> & Pick<
+        UndefinedInitialDataOptions<
+          Awaited<ReturnType<typeof listEnvironmentZones>>,
+          TError,
+          Awaited<ReturnType<typeof listEnvironmentZones>>
+        > , 'initialData'
+      >, request?: SecondParameter<typeof apiFetch>}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/** Read the authorized directory. Only verified copies share a row. A filter matches any visible copy. A stale continuation returns 409 and requires restarting at the first page. */
+export function useListEnvironmentZones<TData = Awaited<ReturnType<typeof listEnvironmentZones>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ServiceUnavailableResponse>>(
+ environmentId: string,
+    params?: ListEnvironmentZonesParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listEnvironmentZones>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/** Read the authorized directory. Only verified copies share a row. A filter matches any visible copy. A stale continuation returns 409 and requires restarting at the first page. */
+export function useListEnvironmentZones<TData = Awaited<ReturnType<typeof listEnvironmentZones>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ServiceUnavailableResponse>>(
+ environmentId: string,
+    params?: ListEnvironmentZonesParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listEnvironmentZones>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
+ , queryClient?: QueryClient
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+
+  const queryOptions = getListEnvironmentZonesQueryOptions(environmentId,params,options)
+
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
+
+export const getRefreshEnvironmentZonesUrl = (environmentId: string,) => {
+
+
+
+
+  return `/api/v1/environments/${encodeURIComponent(String(environmentId))}/zones/refresh`
+}
+
+/**
+ * Request a new provider listing for servers with full inventory access. Check refresh_pending and refresh_failed on the directory. Use a live exact read for individual grants.
+ */
+export const refreshEnvironmentZones = async (environmentId: string, options?: Parameters<typeof apiFetch>[1]): Promise<void> => {
+
+  return apiFetch<void>(getRefreshEnvironmentZonesUrl(environmentId),
+  {
+    ...options,
+    method: 'POST'
+
+
+  }
+);}
+
+
+
+
+
+export const getRefreshEnvironmentZonesMutationKey = () => ['refreshEnvironmentZones'] as const;
+
+export const getRefreshEnvironmentZonesMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof refreshEnvironmentZones>>, TError,RefreshEnvironmentZonesMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof refreshEnvironmentZones>>, TError,RefreshEnvironmentZonesMutationVariables, TContext> => {
+
+const mutationKey = getRefreshEnvironmentZonesMutationKey();
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof refreshEnvironmentZones>>, RefreshEnvironmentZonesMutationVariables> = (props) => {
+          const {environmentId} = props ?? {};
+
+          return  refreshEnvironmentZones(environmentId,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type RefreshEnvironmentZonesMutationResult = NonNullable<Awaited<ReturnType<typeof refreshEnvironmentZones>>>
+
+    export type RefreshEnvironmentZonesMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>
+    export type RefreshEnvironmentZonesMutationVariables = {environmentId: string}
+
+    /** Request a new provider listing for servers with full inventory access. Check refresh_pending and refresh_failed on the directory. Use a live exact read for individual grants. */
+export const useRefreshEnvironmentZones = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof refreshEnvironmentZones>>, TError,RefreshEnvironmentZonesMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof refreshEnvironmentZones>>,
+        TError,
+        RefreshEnvironmentZonesMutationVariables,
+        TContext
+      > => {
+      return useMutation(getRefreshEnvironmentZonesMutationOptions(options), queryClient);
     }
 
 export const getListServerProvidersUrl = () => {
@@ -6935,7 +7956,7 @@ export const getListServerProvidersQueryKey = () => {
     }
 
 
-export const getListServerProvidersQueryOptions = <TData = Awaited<ReturnType<typeof listServerProviders>>, TError = ErrorType<UnauthorizedResponse | ServiceUnavailableResponse>>( options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listServerProviders>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
+export const getListServerProvidersQueryOptions = <TData = Awaited<ReturnType<typeof listServerProviders>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ServiceUnavailableResponse>>( options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listServerProviders>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
 ) => {
 
 const {query: queryOptions, request: requestOptions} = options ?? {};
@@ -6954,11 +7975,11 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 }
 
 export type ListServerProvidersQueryResult = NonNullable<Awaited<ReturnType<typeof listServerProviders>>>
-export type ListServerProvidersQueryError = ErrorType<UnauthorizedResponse | ServiceUnavailableResponse>
+export type ListServerProvidersQueryError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ServiceUnavailableResponse>
 
 
 /** List the DNS connection providers installed in Izena and their public configuration fields. */
-export function useListServerProviders<TData = Awaited<ReturnType<typeof listServerProviders>>, TError = ErrorType<UnauthorizedResponse | ServiceUnavailableResponse>>(
+export function useListServerProviders<TData = Awaited<ReturnType<typeof listServerProviders>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ServiceUnavailableResponse>>(
   options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof listServerProviders>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
           Awaited<ReturnType<typeof listServerProviders>>,
@@ -6969,7 +7990,7 @@ export function useListServerProviders<TData = Awaited<ReturnType<typeof listSer
  , queryClient?: QueryClient
   ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
 /** List the DNS connection providers installed in Izena and their public configuration fields. */
-export function useListServerProviders<TData = Awaited<ReturnType<typeof listServerProviders>>, TError = ErrorType<UnauthorizedResponse | ServiceUnavailableResponse>>(
+export function useListServerProviders<TData = Awaited<ReturnType<typeof listServerProviders>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ServiceUnavailableResponse>>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listServerProviders>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
           Awaited<ReturnType<typeof listServerProviders>>,
@@ -6980,12 +8001,12 @@ export function useListServerProviders<TData = Awaited<ReturnType<typeof listSer
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
 /** List the DNS connection providers installed in Izena and their public configuration fields. */
-export function useListServerProviders<TData = Awaited<ReturnType<typeof listServerProviders>>, TError = ErrorType<UnauthorizedResponse | ServiceUnavailableResponse>>(
+export function useListServerProviders<TData = Awaited<ReturnType<typeof listServerProviders>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ServiceUnavailableResponse>>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listServerProviders>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
 /** List the DNS connection providers installed in Izena and their public configuration fields. */
-export function useListServerProviders<TData = Awaited<ReturnType<typeof listServerProviders>>, TError = ErrorType<UnauthorizedResponse | ServiceUnavailableResponse>>(
+export function useListServerProviders<TData = Awaited<ReturnType<typeof listServerProviders>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ServiceUnavailableResponse>>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listServerProviders>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
@@ -7039,7 +8060,7 @@ export const getGetServerCapabilitiesQueryKey = (environmentId: string,
     }
 
 
-export const getGetServerCapabilitiesQueryOptions = <TData = Awaited<ReturnType<typeof getServerCapabilities>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>>(environmentId: string,
+export const getGetServerCapabilitiesQueryOptions = <TData = Awaited<ReturnType<typeof getServerCapabilities>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>>(environmentId: string,
     serverId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getServerCapabilities>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
 ) => {
 
@@ -7059,11 +8080,11 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 }
 
 export type GetServerCapabilitiesQueryResult = NonNullable<Awaited<ReturnType<typeof getServerCapabilities>>>
-export type GetServerCapabilitiesQueryError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>
+export type GetServerCapabilitiesQueryError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>
 
 
 /** Discover DNS functions implemented for a reachable connection. Requires whole-server visibility. Individual operations also depend on the upstream backend configuration and Izena permissions. */
-export function useGetServerCapabilities<TData = Awaited<ReturnType<typeof getServerCapabilities>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>>(
+export function useGetServerCapabilities<TData = Awaited<ReturnType<typeof getServerCapabilities>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>>(
  environmentId: string,
     serverId: string, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getServerCapabilities>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -7075,7 +8096,7 @@ export function useGetServerCapabilities<TData = Awaited<ReturnType<typeof getSe
  , queryClient?: QueryClient
   ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
 /** Discover DNS functions implemented for a reachable connection. Requires whole-server visibility. Individual operations also depend on the upstream backend configuration and Izena permissions. */
-export function useGetServerCapabilities<TData = Awaited<ReturnType<typeof getServerCapabilities>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>>(
+export function useGetServerCapabilities<TData = Awaited<ReturnType<typeof getServerCapabilities>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>>(
  environmentId: string,
     serverId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getServerCapabilities>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -7087,13 +8108,13 @@ export function useGetServerCapabilities<TData = Awaited<ReturnType<typeof getSe
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
 /** Discover DNS functions implemented for a reachable connection. Requires whole-server visibility. Individual operations also depend on the upstream backend configuration and Izena permissions. */
-export function useGetServerCapabilities<TData = Awaited<ReturnType<typeof getServerCapabilities>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>>(
+export function useGetServerCapabilities<TData = Awaited<ReturnType<typeof getServerCapabilities>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>>(
  environmentId: string,
     serverId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getServerCapabilities>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
 /** Discover DNS functions implemented for a reachable connection. Requires whole-server visibility. Individual operations also depend on the upstream backend configuration and Izena permissions. */
-export function useGetServerCapabilities<TData = Awaited<ReturnType<typeof getServerCapabilities>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>>(
+export function useGetServerCapabilities<TData = Awaited<ReturnType<typeof getServerCapabilities>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>>(
  environmentId: string,
     serverId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getServerCapabilities>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
@@ -7113,18 +8134,30 @@ export function useGetServerCapabilities<TData = Awaited<ReturnType<typeof getSe
 
 
 export const getTestServerUrl = (environmentId: string,
-    serverId: string,) => {
+    serverId: string,
+    params?: TestServerParams,) => {
+  const normalizedParams = new URLSearchParams();
 
+  Object.entries(params || {}).forEach(([key, value]) => {
 
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  });
 
+  const stringifiedParams = normalizedParams.toString();
 
-  return `/api/v1/environments/${encodeURIComponent(String(environmentId))}/servers/${encodeURIComponent(String(serverId))}/test`
+  return stringifiedParams.length > 0 ? `/api/v1/environments/${encodeURIComponent(String(environmentId))}/servers/${encodeURIComponent(String(serverId))}/test?${stringifiedParams}` : `/api/v1/environments/${encodeURIComponent(String(environmentId))}/servers/${encodeURIComponent(String(serverId))}/test`
 }
 
+/**
+ * Check the registration and return its overall status. Environment owners may select one managed endpoint's result. Peers are checked together to verify shared storage.
+ */
 export const testServer = async (environmentId: string,
-    serverId: string, options?: Parameters<typeof apiFetch>[1]): Promise<ServerTestResult> => {
+    serverId: string,
+    params?: TestServerParams, options?: Parameters<typeof apiFetch>[1]): Promise<ServerTestResult> => {
 
-  return apiFetch<ServerTestResult>(getTestServerUrl(environmentId,serverId),
+  return apiFetch<ServerTestResult>(getTestServerUrl(environmentId,serverId,params),
   {
     ...options,
     method: 'POST'
@@ -7139,7 +8172,7 @@ export const testServer = async (environmentId: string,
 
 export const getTestServerMutationKey = () => ['testServer'] as const;
 
-export const getTestServerMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ProviderRateLimitedResponse | ServiceUnavailableResponse>,
+export const getTestServerMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ProviderRateLimitedResponse | ProviderUnavailableResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof testServer>>, TError,TestServerMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof testServer>>, TError,TestServerMutationVariables, TContext> => {
 
@@ -7154,9 +8187,9 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
 
       const mutationFn: MutationFunction<Awaited<ReturnType<typeof testServer>>, TestServerMutationVariables> = (props) => {
-          const {environmentId,serverId} = props ?? {};
+          const {environmentId,serverId,params} = props ?? {};
 
-          return  testServer(environmentId,serverId,requestOptions)
+          return  testServer(environmentId,serverId,params,requestOptions)
         }
 
 
@@ -7168,10 +8201,11 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type TestServerMutationResult = NonNullable<Awaited<ReturnType<typeof testServer>>>
 
-    export type TestServerMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ProviderRateLimitedResponse | ServiceUnavailableResponse>
-    export type TestServerMutationVariables = {environmentId: string;serverId: string}
+    export type TestServerMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ProviderRateLimitedResponse | ProviderUnavailableResponse>
+    export type TestServerMutationVariables = {environmentId: string;serverId: string;params?: TestServerParams}
 
-    export const useTestServer = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ProviderRateLimitedResponse | ServiceUnavailableResponse>,
+    /** Check the registration and return its overall status. Environment owners may select one managed endpoint's result. Peers are checked together to verify shared storage. */
+export const useTestServer = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | ProviderRateLimitedResponse | ProviderUnavailableResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof testServer>>, TError,TestServerMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof testServer>>,
@@ -7225,7 +8259,7 @@ export const getListZonesQueryKey = (environmentId: string,
     }
 
 
-export const getListZonesQueryOptions = <TData = Awaited<ReturnType<typeof listZones>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>>(environmentId: string,
+export const getListZonesQueryOptions = <TData = Awaited<ReturnType<typeof listZones>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>>(environmentId: string,
     serverId: string,
     params?: ListZonesParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listZones>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
 ) => {
@@ -7246,10 +8280,10 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 }
 
 export type ListZonesQueryResult = NonNullable<Awaited<ReturnType<typeof listZones>>>
-export type ListZonesQueryError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>
+export type ListZonesQueryError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>
 
 
-export function useListZones<TData = Awaited<ReturnType<typeof listZones>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>>(
+export function useListZones<TData = Awaited<ReturnType<typeof listZones>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>>(
  environmentId: string,
     serverId: string,
     params: undefined |  ListZonesParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof listZones>>, TError, TData>> & Pick<
@@ -7261,7 +8295,7 @@ export function useListZones<TData = Awaited<ReturnType<typeof listZones>>, TErr
       >, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
   ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-export function useListZones<TData = Awaited<ReturnType<typeof listZones>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>>(
+export function useListZones<TData = Awaited<ReturnType<typeof listZones>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>>(
  environmentId: string,
     serverId: string,
     params?: ListZonesParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listZones>>, TError, TData>> & Pick<
@@ -7273,13 +8307,13 @@ export function useListZones<TData = Awaited<ReturnType<typeof listZones>>, TErr
       >, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-export function useListZones<TData = Awaited<ReturnType<typeof listZones>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>>(
+export function useListZones<TData = Awaited<ReturnType<typeof listZones>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>>(
  environmentId: string,
     serverId: string,
     params?: ListZonesParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listZones>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-export function useListZones<TData = Awaited<ReturnType<typeof listZones>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>>(
+export function useListZones<TData = Awaited<ReturnType<typeof listZones>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>>(
  environmentId: string,
     serverId: string,
     params?: ListZonesParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listZones>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
@@ -7341,7 +8375,7 @@ return apiFetch<Zone>(getCreateZoneUrl(environmentId,serverId),
 
 export const getCreateZoneMutationKey = () => ['createZone'] as const;
 
-export const getCreateZoneMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ConflictResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>,
+export const getCreateZoneMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ConflictResponse | ContentTooLargeResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof createZone>>, TError,CreateZoneMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof createZone>>, TError,CreateZoneMutationVariables, TContext> => {
 
@@ -7370,10 +8404,10 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type CreateZoneMutationResult = NonNullable<Awaited<ReturnType<typeof createZone>>>
     export type CreateZoneMutationBody = ZoneCreateRequest
-    export type CreateZoneMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ConflictResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>
+    export type CreateZoneMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ConflictResponse | ContentTooLargeResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>
     export type CreateZoneMutationVariables = {environmentId: string;serverId: string;data: ZoneCreateRequest}
 
-    export const useCreateZone = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ConflictResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>,
+    export const useCreateZone = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ConflictResponse | ContentTooLargeResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof createZone>>, TError,CreateZoneMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof createZone>>,
@@ -7435,7 +8469,7 @@ export const getGetZoneQueryKey = (environmentId: string,
     }
 
 
-export const getGetZoneQueryOptions = <TData = Awaited<ReturnType<typeof getZone>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>>(environmentId: string,
+export const getGetZoneQueryOptions = <TData = Awaited<ReturnType<typeof getZone>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>>(environmentId: string,
     serverId: string,
     zoneId: string,
     headers?: GetZoneHeaders, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getZone>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
@@ -7457,10 +8491,10 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 }
 
 export type GetZoneQueryResult = NonNullable<Awaited<ReturnType<typeof getZone>>>
-export type GetZoneQueryError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>
+export type GetZoneQueryError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>
 
 
-export function useGetZone<TData = Awaited<ReturnType<typeof getZone>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>>(
+export function useGetZone<TData = Awaited<ReturnType<typeof getZone>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>>(
  environmentId: string,
     serverId: string,
     zoneId: string,
@@ -7473,7 +8507,7 @@ export function useGetZone<TData = Awaited<ReturnType<typeof getZone>>, TError =
       >, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
   ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-export function useGetZone<TData = Awaited<ReturnType<typeof getZone>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>>(
+export function useGetZone<TData = Awaited<ReturnType<typeof getZone>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>>(
  environmentId: string,
     serverId: string,
     zoneId: string,
@@ -7486,14 +8520,14 @@ export function useGetZone<TData = Awaited<ReturnType<typeof getZone>>, TError =
       >, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-export function useGetZone<TData = Awaited<ReturnType<typeof getZone>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>>(
+export function useGetZone<TData = Awaited<ReturnType<typeof getZone>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>>(
  environmentId: string,
     serverId: string,
     zoneId: string,
     headers?: GetZoneHeaders, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getZone>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-export function useGetZone<TData = Awaited<ReturnType<typeof getZone>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>>(
+export function useGetZone<TData = Awaited<ReturnType<typeof getZone>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>>(
  environmentId: string,
     serverId: string,
     zoneId: string,
@@ -7530,7 +8564,8 @@ export const getUpdateZoneUrl = (environmentId: string,
 export const updateZone = async (environmentId: string,
     serverId: string,
     zoneId: string,
-    zonePatch: ZonePatch, options?: Parameters<typeof apiFetch>[1]): Promise<Zone> => {
+    zonePatch: ZonePatch,
+    headers: UpdateZoneHeaders, options?: Parameters<typeof apiFetch>[1]): Promise<Zone> => {
 
     const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
     if (!h) return {};
@@ -7550,7 +8585,7 @@ return apiFetch<Zone>(getUpdateZoneUrl(environmentId,serverId,zoneId),
   {
     ...options,
     method: 'PATCH',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: { 'Content-Type': 'application/json',...headers, ...getHeaders(options?.headers) },
     body: JSON.stringify(zonePatch)
   }
 );}
@@ -7561,7 +8596,7 @@ return apiFetch<Zone>(getUpdateZoneUrl(environmentId,serverId,zoneId),
 
 export const getUpdateZoneMutationKey = () => ['updateZone'] as const;
 
-export const getUpdateZoneMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>,
+export const getUpdateZoneMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | ContentTooLargeResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateZone>>, TError,UpdateZoneMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof updateZone>>, TError,UpdateZoneMutationVariables, TContext> => {
 
@@ -7576,9 +8611,9 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
 
       const mutationFn: MutationFunction<Awaited<ReturnType<typeof updateZone>>, UpdateZoneMutationVariables> = (props) => {
-          const {environmentId,serverId,zoneId,data} = props ?? {};
+          const {environmentId,serverId,zoneId,data,headers} = props ?? {};
 
-          return  updateZone(environmentId,serverId,zoneId,data,requestOptions)
+          return  updateZone(environmentId,serverId,zoneId,data,headers,requestOptions)
         }
 
 
@@ -7590,11 +8625,11 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type UpdateZoneMutationResult = NonNullable<Awaited<ReturnType<typeof updateZone>>>
     export type UpdateZoneMutationBody = ZonePatch
-    export type UpdateZoneMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>
-    export type UpdateZoneMutationVariables = {environmentId: string;serverId: string;zoneId: string;data: ZonePatch}
+    export type UpdateZoneMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | ContentTooLargeResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>
+    export type UpdateZoneMutationVariables = {environmentId: string;serverId: string;zoneId: string;data: ZonePatch;headers: UpdateZoneHeaders}
 
     /** Update the zone kind using the choices advertised for the zone. The provider validates each transition against current upstream state. If an accepted update cannot be read back, return 502 (504 on timeout) rather than reporting that the update was rejected. Read the current zone state before deciding whether to retry. */
-export const useUpdateZone = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>,
+export const useUpdateZone = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | ContentTooLargeResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateZone>>, TError,UpdateZoneMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof updateZone>>,
@@ -7620,13 +8655,28 @@ export const getDeleteZoneUrl = (environmentId: string,
  */
 export const deleteZone = async (environmentId: string,
     serverId: string,
-    zoneId: string, options?: Parameters<typeof apiFetch>[1]): Promise<void> => {
+    zoneId: string,
+    headers: DeleteZoneHeaders, options?: Parameters<typeof apiFetch>[1]): Promise<void> => {
 
-  return apiFetch<void>(getDeleteZoneUrl(environmentId,serverId,zoneId),
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+return apiFetch<void>(getDeleteZoneUrl(environmentId,serverId,zoneId),
   {
     ...options,
-    method: 'DELETE'
-
+    method: 'DELETE',
+    headers: { ...headers, ...getHeaders(options?.headers) }
 
   }
 );}
@@ -7637,7 +8687,7 @@ export const deleteZone = async (environmentId: string,
 
 export const getDeleteZoneMutationKey = () => ['deleteZone'] as const;
 
-export const getDeleteZoneMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>,
+export const getDeleteZoneMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof deleteZone>>, TError,DeleteZoneMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof deleteZone>>, TError,DeleteZoneMutationVariables, TContext> => {
 
@@ -7652,9 +8702,9 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
 
       const mutationFn: MutationFunction<Awaited<ReturnType<typeof deleteZone>>, DeleteZoneMutationVariables> = (props) => {
-          const {environmentId,serverId,zoneId} = props ?? {};
+          const {environmentId,serverId,zoneId,headers} = props ?? {};
 
-          return  deleteZone(environmentId,serverId,zoneId,requestOptions)
+          return  deleteZone(environmentId,serverId,zoneId,headers,requestOptions)
         }
 
 
@@ -7666,11 +8716,11 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type DeleteZoneMutationResult = NonNullable<Awaited<ReturnType<typeof deleteZone>>>
 
-    export type DeleteZoneMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>
-    export type DeleteZoneMutationVariables = {environmentId: string;serverId: string;zoneId: string}
+    export type DeleteZoneMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>
+    export type DeleteZoneMutationVariables = {environmentId: string;serverId: string;zoneId: string;headers: DeleteZoneHeaders}
 
     /** Remove the selected-zone grants before deleting the zone. If the DNS provider returns an error, the grants stay removed. */
-export const useDeleteZone = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>,
+export const useDeleteZone = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof deleteZone>>, TError,DeleteZoneMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof deleteZone>>,
@@ -7720,7 +8770,7 @@ export const getGetZoneMetadataQueryKey = (environmentId: string,
     }
 
 
-export const getGetZoneMetadataQueryOptions = <TData = Awaited<ReturnType<typeof getZoneMetadata>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>>(environmentId: string,
+export const getGetZoneMetadataQueryOptions = <TData = Awaited<ReturnType<typeof getZoneMetadata>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>>(environmentId: string,
     serverId: string,
     zoneId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getZoneMetadata>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
 ) => {
@@ -7741,11 +8791,11 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 }
 
 export type GetZoneMetadataQueryResult = NonNullable<Awaited<ReturnType<typeof getZoneMetadata>>>
-export type GetZoneMetadataQueryError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>
+export type GetZoneMetadataQueryError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>
 
 
 /** Read a zone's current identity and signing configuration without fetching its records. */
-export function useGetZoneMetadata<TData = Awaited<ReturnType<typeof getZoneMetadata>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>>(
+export function useGetZoneMetadata<TData = Awaited<ReturnType<typeof getZoneMetadata>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>>(
  environmentId: string,
     serverId: string,
     zoneId: string, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getZoneMetadata>>, TError, TData>> & Pick<
@@ -7758,7 +8808,7 @@ export function useGetZoneMetadata<TData = Awaited<ReturnType<typeof getZoneMeta
  , queryClient?: QueryClient
   ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
 /** Read a zone's current identity and signing configuration without fetching its records. */
-export function useGetZoneMetadata<TData = Awaited<ReturnType<typeof getZoneMetadata>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>>(
+export function useGetZoneMetadata<TData = Awaited<ReturnType<typeof getZoneMetadata>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>>(
  environmentId: string,
     serverId: string,
     zoneId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getZoneMetadata>>, TError, TData>> & Pick<
@@ -7771,14 +8821,14 @@ export function useGetZoneMetadata<TData = Awaited<ReturnType<typeof getZoneMeta
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
 /** Read a zone's current identity and signing configuration without fetching its records. */
-export function useGetZoneMetadata<TData = Awaited<ReturnType<typeof getZoneMetadata>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>>(
+export function useGetZoneMetadata<TData = Awaited<ReturnType<typeof getZoneMetadata>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>>(
  environmentId: string,
     serverId: string,
     zoneId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getZoneMetadata>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
 /** Read a zone's current identity and signing configuration without fetching its records. */
-export function useGetZoneMetadata<TData = Awaited<ReturnType<typeof getZoneMetadata>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>>(
+export function useGetZoneMetadata<TData = Awaited<ReturnType<typeof getZoneMetadata>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>>(
  environmentId: string,
     serverId: string,
     zoneId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getZoneMetadata>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
@@ -7843,7 +8893,7 @@ return apiFetch<RRset>(getReplaceRRsetUrl(environmentId,serverId,zoneId),
 
 export const getReplaceRRsetMutationKey = () => ['replaceRRset'] as const;
 
-export const getReplaceRRsetMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | VersionMismatchResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>,
+export const getReplaceRRsetMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | VersionMismatchResponse | ContentTooLargeResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof replaceRRset>>, TError,ReplaceRRsetMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof replaceRRset>>, TError,ReplaceRRsetMutationVariables, TContext> => {
 
@@ -7872,10 +8922,10 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type ReplaceRRsetMutationResult = NonNullable<Awaited<ReturnType<typeof replaceRRset>>>
     export type ReplaceRRsetMutationBody = RRsetReplaceRequest
-    export type ReplaceRRsetMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | VersionMismatchResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>
+    export type ReplaceRRsetMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | VersionMismatchResponse | ContentTooLargeResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>
     export type ReplaceRRsetMutationVariables = {environmentId: string;serverId: string;zoneId: string;data: RRsetReplaceRequest;headers: ReplaceRRsetHeaders}
 
-    export const useReplaceRRset = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | VersionMismatchResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>,
+    export const useReplaceRRset = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | VersionMismatchResponse | ContentTooLargeResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof replaceRRset>>, TError,ReplaceRRsetMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof replaceRRset>>,
@@ -7934,7 +8984,7 @@ return apiFetch<RRset>(getPatchRRsetMembersUrl(environmentId,serverId,zoneId),
 
 export const getPatchRRsetMembersMutationKey = () => ['patchRRsetMembers'] as const;
 
-export const getPatchRRsetMembersMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | Problem | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>,
+export const getPatchRRsetMembersMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | Problem | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof patchRRsetMembers>>, TError,PatchRRsetMembersMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof patchRRsetMembers>>, TError,PatchRRsetMembersMutationVariables, TContext> => {
 
@@ -7963,11 +9013,11 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type PatchRRsetMembersMutationResult = NonNullable<Awaited<ReturnType<typeof patchRRsetMembers>>>
     export type PatchRRsetMembersMutationBody = RRsetMemberPatch
-    export type PatchRRsetMembersMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | Problem | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>
+    export type PatchRRsetMembersMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | Problem | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>
     export type PatchRRsetMembersMutationVariables = {environmentId: string;serverId: string;zoneId: string;data: RRsetMemberPatch;headers: PatchRRsetMembersHeaders}
 
     /** Change independent A or AAAA members while preserving other current members, TTL and comments. Never removes the last member. */
-export const usePatchRRsetMembers = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | Problem | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>,
+export const usePatchRRsetMembers = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | Problem | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof patchRRsetMembers>>, TError,PatchRRsetMembersMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof patchRRsetMembers>>,
@@ -8031,7 +9081,7 @@ return apiFetch<void>(getDeleteRRsetUrl(environmentId,serverId,zoneId,params),
 
 export const getDeleteRRsetMutationKey = () => ['deleteRRset'] as const;
 
-export const getDeleteRRsetMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | VersionMismatchResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>,
+export const getDeleteRRsetMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | VersionMismatchResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof deleteRRset>>, TError,DeleteRRsetMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof deleteRRset>>, TError,DeleteRRsetMutationVariables, TContext> => {
 
@@ -8060,10 +9110,10 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type DeleteRRsetMutationResult = NonNullable<Awaited<ReturnType<typeof deleteRRset>>>
 
-    export type DeleteRRsetMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | VersionMismatchResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>
+    export type DeleteRRsetMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | VersionMismatchResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>
     export type DeleteRRsetMutationVariables = {environmentId: string;serverId: string;zoneId: string;params: DeleteRRsetParams;headers: DeleteRRsetHeaders}
 
-    export const useDeleteRRset = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | VersionMismatchResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>,
+    export const useDeleteRRset = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | VersionMismatchResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof deleteRRset>>, TError,DeleteRRsetMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof deleteRRset>>,
@@ -8119,7 +9169,7 @@ return apiFetch<DNSRecord>(getCreateRecordUrl(environmentId,serverId,zoneId),
 
 export const getCreateRecordMutationKey = () => ['createRecord'] as const;
 
-export const getCreateRecordMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>,
+export const getCreateRecordMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | ContentTooLargeResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof createRecord>>, TError,CreateRecordMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof createRecord>>, TError,CreateRecordMutationVariables, TContext> => {
 
@@ -8148,10 +9198,10 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type CreateRecordMutationResult = NonNullable<Awaited<ReturnType<typeof createRecord>>>
     export type CreateRecordMutationBody = DNSRecordInput
-    export type CreateRecordMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>
+    export type CreateRecordMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | ContentTooLargeResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>
     export type CreateRecordMutationVariables = {environmentId: string;serverId: string;zoneId: string;data: DNSRecordInput;headers: CreateRecordHeaders}
 
-    export const useCreateRecord = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>,
+    export const useCreateRecord = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | ContentTooLargeResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof createRecord>>, TError,CreateRecordMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof createRecord>>,
@@ -8209,7 +9259,7 @@ return apiFetch<DNSRecord>(getUpdateRecordUrl(environmentId,serverId,zoneId,reco
 
 export const getUpdateRecordMutationKey = () => ['updateRecord'] as const;
 
-export const getUpdateRecordMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>,
+export const getUpdateRecordMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | ContentTooLargeResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateRecord>>, TError,UpdateRecordMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof updateRecord>>, TError,UpdateRecordMutationVariables, TContext> => {
 
@@ -8238,10 +9288,10 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type UpdateRecordMutationResult = NonNullable<Awaited<ReturnType<typeof updateRecord>>>
     export type UpdateRecordMutationBody = DNSRecordInput
-    export type UpdateRecordMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>
+    export type UpdateRecordMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | ContentTooLargeResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>
     export type UpdateRecordMutationVariables = {environmentId: string;serverId: string;zoneId: string;recordId: string;data: DNSRecordInput;headers: UpdateRecordHeaders}
 
-    export const useUpdateRecord = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>,
+    export const useUpdateRecord = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | ContentTooLargeResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateRecord>>, TError,UpdateRecordMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof updateRecord>>,
@@ -8298,7 +9348,7 @@ return apiFetch<void>(getDeleteRecordUrl(environmentId,serverId,zoneId,recordId)
 
 export const getDeleteRecordMutationKey = () => ['deleteRecord'] as const;
 
-export const getDeleteRecordMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>,
+export const getDeleteRecordMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof deleteRecord>>, TError,DeleteRecordMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof deleteRecord>>, TError,DeleteRecordMutationVariables, TContext> => {
 
@@ -8327,10 +9377,10 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type DeleteRecordMutationResult = NonNullable<Awaited<ReturnType<typeof deleteRecord>>>
 
-    export type DeleteRecordMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>
+    export type DeleteRecordMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>
     export type DeleteRecordMutationVariables = {environmentId: string;serverId: string;zoneId: string;recordId: string;headers: DeleteRecordHeaders}
 
-    export const useDeleteRecord = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>,
+    export const useDeleteRecord = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof deleteRecord>>, TError,DeleteRecordMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof deleteRecord>>,
@@ -8380,7 +9430,7 @@ export const getGetZoneSettingsQueryKey = (environmentId: string,
     }
 
 
-export const getGetZoneSettingsQueryOptions = <TData = Awaited<ReturnType<typeof getZoneSettings>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>>(environmentId: string,
+export const getGetZoneSettingsQueryOptions = <TData = Awaited<ReturnType<typeof getZoneSettings>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>>(environmentId: string,
     serverId: string,
     zoneId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getZoneSettings>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
 ) => {
@@ -8401,11 +9451,11 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 }
 
 export type GetZoneSettingsQueryResult = NonNullable<Awaited<ReturnType<typeof getZoneSettings>>>
-export type GetZoneSettingsQueryError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>
+export type GetZoneSettingsQueryError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>
 
 
 /** @summary Read connector-provided zone settings. */
-export function useGetZoneSettings<TData = Awaited<ReturnType<typeof getZoneSettings>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>>(
+export function useGetZoneSettings<TData = Awaited<ReturnType<typeof getZoneSettings>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>>(
  environmentId: string,
     serverId: string,
     zoneId: string, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getZoneSettings>>, TError, TData>> & Pick<
@@ -8418,7 +9468,7 @@ export function useGetZoneSettings<TData = Awaited<ReturnType<typeof getZoneSett
  , queryClient?: QueryClient
   ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
 /** @summary Read connector-provided zone settings. */
-export function useGetZoneSettings<TData = Awaited<ReturnType<typeof getZoneSettings>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>>(
+export function useGetZoneSettings<TData = Awaited<ReturnType<typeof getZoneSettings>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>>(
  environmentId: string,
     serverId: string,
     zoneId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getZoneSettings>>, TError, TData>> & Pick<
@@ -8431,14 +9481,14 @@ export function useGetZoneSettings<TData = Awaited<ReturnType<typeof getZoneSett
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
 /** @summary Read connector-provided zone settings. */
-export function useGetZoneSettings<TData = Awaited<ReturnType<typeof getZoneSettings>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>>(
+export function useGetZoneSettings<TData = Awaited<ReturnType<typeof getZoneSettings>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>>(
  environmentId: string,
     serverId: string,
     zoneId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getZoneSettings>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
 /** @summary Read connector-provided zone settings. */
-export function useGetZoneSettings<TData = Awaited<ReturnType<typeof getZoneSettings>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>>(
+export function useGetZoneSettings<TData = Awaited<ReturnType<typeof getZoneSettings>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>>(
  environmentId: string,
     serverId: string,
     zoneId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getZoneSettings>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
@@ -8474,7 +9524,8 @@ export const getPatchZoneSettingsUrl = (environmentId: string,
 export const patchZoneSettings = async (environmentId: string,
     serverId: string,
     zoneId: string,
-    zoneSettingsPatch: ZoneSettingsPatch, options?: Parameters<typeof apiFetch>[1]): Promise<ZoneSettings> => {
+    zoneSettingsPatch: ZoneSettingsPatch,
+    headers: PatchZoneSettingsHeaders, options?: Parameters<typeof apiFetch>[1]): Promise<ZoneSettings> => {
 
     const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
     if (!h) return {};
@@ -8494,7 +9545,7 @@ return apiFetch<ZoneSettings>(getPatchZoneSettingsUrl(environmentId,serverId,zon
   {
     ...options,
     method: 'PATCH',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: { 'Content-Type': 'application/json',...headers, ...getHeaders(options?.headers) },
     body: JSON.stringify(zoneSettingsPatch)
   }
 );}
@@ -8505,7 +9556,7 @@ return apiFetch<ZoneSettings>(getPatchZoneSettingsUrl(environmentId,serverId,zon
 
 export const getPatchZoneSettingsMutationKey = () => ['patchZoneSettings'] as const;
 
-export const getPatchZoneSettingsMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>,
+export const getPatchZoneSettingsMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | ContentTooLargeResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof patchZoneSettings>>, TError,PatchZoneSettingsMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof patchZoneSettings>>, TError,PatchZoneSettingsMutationVariables, TContext> => {
 
@@ -8520,9 +9571,9 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
 
       const mutationFn: MutationFunction<Awaited<ReturnType<typeof patchZoneSettings>>, PatchZoneSettingsMutationVariables> = (props) => {
-          const {environmentId,serverId,zoneId,data} = props ?? {};
+          const {environmentId,serverId,zoneId,data,headers} = props ?? {};
 
-          return  patchZoneSettings(environmentId,serverId,zoneId,data,requestOptions)
+          return  patchZoneSettings(environmentId,serverId,zoneId,data,headers,requestOptions)
         }
 
 
@@ -8534,11 +9585,11 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type PatchZoneSettingsMutationResult = NonNullable<Awaited<ReturnType<typeof patchZoneSettings>>>
     export type PatchZoneSettingsMutationBody = ZoneSettingsPatch
-    export type PatchZoneSettingsMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>
-    export type PatchZoneSettingsMutationVariables = {environmentId: string;serverId: string;zoneId: string;data: ZoneSettingsPatch}
+    export type PatchZoneSettingsMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | ContentTooLargeResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>
+    export type PatchZoneSettingsMutationVariables = {environmentId: string;serverId: string;zoneId: string;data: ZoneSettingsPatch;headers: PatchZoneSettingsHeaders}
 
     /** @summary Patch connector-provided zone settings. */
-export const usePatchZoneSettings = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>,
+export const usePatchZoneSettings = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | ContentTooLargeResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof patchZoneSettings>>, TError,PatchZoneSettingsMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof patchZoneSettings>>,
@@ -8585,7 +9636,7 @@ export const getGetDNSSECQueryKey = (environmentId: string,
     }
 
 
-export const getGetDNSSECQueryOptions = <TData = Awaited<ReturnType<typeof getDNSSEC>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>>(environmentId: string,
+export const getGetDNSSECQueryOptions = <TData = Awaited<ReturnType<typeof getDNSSEC>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>>(environmentId: string,
     serverId: string,
     zoneId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getDNSSEC>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
 ) => {
@@ -8606,10 +9657,10 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 }
 
 export type GetDNSSECQueryResult = NonNullable<Awaited<ReturnType<typeof getDNSSEC>>>
-export type GetDNSSECQueryError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>
+export type GetDNSSECQueryError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>
 
 
-export function useGetDNSSEC<TData = Awaited<ReturnType<typeof getDNSSEC>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>>(
+export function useGetDNSSEC<TData = Awaited<ReturnType<typeof getDNSSEC>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>>(
  environmentId: string,
     serverId: string,
     zoneId: string, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getDNSSEC>>, TError, TData>> & Pick<
@@ -8621,7 +9672,7 @@ export function useGetDNSSEC<TData = Awaited<ReturnType<typeof getDNSSEC>>, TErr
       >, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
   ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-export function useGetDNSSEC<TData = Awaited<ReturnType<typeof getDNSSEC>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>>(
+export function useGetDNSSEC<TData = Awaited<ReturnType<typeof getDNSSEC>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>>(
  environmentId: string,
     serverId: string,
     zoneId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getDNSSEC>>, TError, TData>> & Pick<
@@ -8633,13 +9684,13 @@ export function useGetDNSSEC<TData = Awaited<ReturnType<typeof getDNSSEC>>, TErr
       >, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-export function useGetDNSSEC<TData = Awaited<ReturnType<typeof getDNSSEC>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>>(
+export function useGetDNSSEC<TData = Awaited<ReturnType<typeof getDNSSEC>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>>(
  environmentId: string,
     serverId: string,
     zoneId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getDNSSEC>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-export function useGetDNSSEC<TData = Awaited<ReturnType<typeof getDNSSEC>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>>(
+export function useGetDNSSEC<TData = Awaited<ReturnType<typeof getDNSSEC>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>>(
  environmentId: string,
     serverId: string,
     zoneId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getDNSSEC>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
@@ -8672,7 +9723,8 @@ export const getUpdateDNSSECUrl = (environmentId: string,
 export const updateDNSSEC = async (environmentId: string,
     serverId: string,
     zoneId: string,
-    dNSSECPutRequest: DNSSECPutRequest, options?: Parameters<typeof apiFetch>[1]): Promise<Dnssec> => {
+    dNSSECPutRequest: DNSSECPutRequest,
+    headers: UpdateDNSSECHeaders, options?: Parameters<typeof apiFetch>[1]): Promise<Dnssec> => {
 
     const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
     if (!h) return {};
@@ -8692,7 +9744,7 @@ return apiFetch<Dnssec>(getUpdateDNSSECUrl(environmentId,serverId,zoneId),
   {
     ...options,
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: { 'Content-Type': 'application/json',...headers, ...getHeaders(options?.headers) },
     body: JSON.stringify(dNSSECPutRequest)
   }
 );}
@@ -8703,7 +9755,7 @@ return apiFetch<Dnssec>(getUpdateDNSSECUrl(environmentId,serverId,zoneId),
 
 export const getUpdateDNSSECMutationKey = () => ['updateDNSSEC'] as const;
 
-export const getUpdateDNSSECMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>,
+export const getUpdateDNSSECMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | ContentTooLargeResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateDNSSEC>>, TError,UpdateDNSSECMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof updateDNSSEC>>, TError,UpdateDNSSECMutationVariables, TContext> => {
 
@@ -8718,9 +9770,9 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
 
       const mutationFn: MutationFunction<Awaited<ReturnType<typeof updateDNSSEC>>, UpdateDNSSECMutationVariables> = (props) => {
-          const {environmentId,serverId,zoneId,data} = props ?? {};
+          const {environmentId,serverId,zoneId,data,headers} = props ?? {};
 
-          return  updateDNSSEC(environmentId,serverId,zoneId,data,requestOptions)
+          return  updateDNSSEC(environmentId,serverId,zoneId,data,headers,requestOptions)
         }
 
 
@@ -8732,10 +9784,10 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type UpdateDNSSECMutationResult = NonNullable<Awaited<ReturnType<typeof updateDNSSEC>>>
     export type UpdateDNSSECMutationBody = DNSSECPutRequest
-    export type UpdateDNSSECMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>
-    export type UpdateDNSSECMutationVariables = {environmentId: string;serverId: string;zoneId: string;data: DNSSECPutRequest}
+    export type UpdateDNSSECMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | ContentTooLargeResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>
+    export type UpdateDNSSECMutationVariables = {environmentId: string;serverId: string;zoneId: string;data: DNSSECPutRequest;headers: UpdateDNSSECHeaders}
 
-    export const useUpdateDNSSEC = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>,
+    export const useUpdateDNSSEC = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | ContentTooLargeResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateDNSSEC>>, TError,UpdateDNSSECMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof updateDNSSEC>>,
@@ -8748,23 +9800,47 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
 export const getRectifyZoneUrl = (environmentId: string,
     serverId: string,
-    zoneId: string,) => {
+    zoneId: string,
+    params?: RectifyZoneParams,) => {
+  const normalizedParams = new URLSearchParams();
 
+  Object.entries(params || {}).forEach(([key, value]) => {
 
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  });
 
+  const stringifiedParams = normalizedParams.toString();
 
-  return `/api/v1/environments/${encodeURIComponent(String(environmentId))}/servers/${encodeURIComponent(String(serverId))}/zones/${encodeURIComponent(String(zoneId))}/actions/rectify`
+  return stringifiedParams.length > 0 ? `/api/v1/environments/${encodeURIComponent(String(environmentId))}/servers/${encodeURIComponent(String(serverId))}/zones/${encodeURIComponent(String(zoneId))}/actions/rectify?${stringifiedParams}` : `/api/v1/environments/${encodeURIComponent(String(environmentId))}/servers/${encodeURIComponent(String(serverId))}/zones/${encodeURIComponent(String(zoneId))}/actions/rectify`
 }
 
 export const rectifyZone = async (environmentId: string,
     serverId: string,
-    zoneId: string, options?: Parameters<typeof apiFetch>[1]): Promise<ActionResult> => {
+    zoneId: string,
+    headers: RectifyZoneHeaders,
+    params?: RectifyZoneParams, options?: Parameters<typeof apiFetch>[1]): Promise<ActionResult> => {
 
-  return apiFetch<ActionResult>(getRectifyZoneUrl(environmentId,serverId,zoneId),
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+return apiFetch<ActionResult>(getRectifyZoneUrl(environmentId,serverId,zoneId,params),
   {
     ...options,
-    method: 'POST'
-
+    method: 'POST',
+    headers: { ...headers, ...getHeaders(options?.headers) }
 
   }
 );}
@@ -8775,7 +9851,7 @@ export const rectifyZone = async (environmentId: string,
 
 export const getRectifyZoneMutationKey = () => ['rectifyZone'] as const;
 
-export const getRectifyZoneMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>,
+export const getRectifyZoneMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof rectifyZone>>, TError,RectifyZoneMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof rectifyZone>>, TError,RectifyZoneMutationVariables, TContext> => {
 
@@ -8790,9 +9866,9 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
 
       const mutationFn: MutationFunction<Awaited<ReturnType<typeof rectifyZone>>, RectifyZoneMutationVariables> = (props) => {
-          const {environmentId,serverId,zoneId} = props ?? {};
+          const {environmentId,serverId,zoneId,headers,params} = props ?? {};
 
-          return  rectifyZone(environmentId,serverId,zoneId,requestOptions)
+          return  rectifyZone(environmentId,serverId,zoneId,headers,params,requestOptions)
         }
 
 
@@ -8804,10 +9880,10 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type RectifyZoneMutationResult = NonNullable<Awaited<ReturnType<typeof rectifyZone>>>
 
-    export type RectifyZoneMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>
-    export type RectifyZoneMutationVariables = {environmentId: string;serverId: string;zoneId: string}
+    export type RectifyZoneMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>
+    export type RectifyZoneMutationVariables = {environmentId: string;serverId: string;zoneId: string;headers: RectifyZoneHeaders;params?: RectifyZoneParams}
 
-    export const useRectifyZone = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>,
+    export const useRectifyZone = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof rectifyZone>>, TError,RectifyZoneMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof rectifyZone>>,
@@ -8820,23 +9896,47 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
 export const getNotifyZoneUrl = (environmentId: string,
     serverId: string,
-    zoneId: string,) => {
+    zoneId: string,
+    params?: NotifyZoneParams,) => {
+  const normalizedParams = new URLSearchParams();
 
+  Object.entries(params || {}).forEach(([key, value]) => {
 
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  });
 
+  const stringifiedParams = normalizedParams.toString();
 
-  return `/api/v1/environments/${encodeURIComponent(String(environmentId))}/servers/${encodeURIComponent(String(serverId))}/zones/${encodeURIComponent(String(zoneId))}/actions/notify`
+  return stringifiedParams.length > 0 ? `/api/v1/environments/${encodeURIComponent(String(environmentId))}/servers/${encodeURIComponent(String(serverId))}/zones/${encodeURIComponent(String(zoneId))}/actions/notify?${stringifiedParams}` : `/api/v1/environments/${encodeURIComponent(String(environmentId))}/servers/${encodeURIComponent(String(serverId))}/zones/${encodeURIComponent(String(zoneId))}/actions/notify`
 }
 
 export const notifyZone = async (environmentId: string,
     serverId: string,
-    zoneId: string, options?: Parameters<typeof apiFetch>[1]): Promise<ActionResult> => {
+    zoneId: string,
+    headers: NotifyZoneHeaders,
+    params?: NotifyZoneParams, options?: Parameters<typeof apiFetch>[1]): Promise<ActionResult> => {
 
-  return apiFetch<ActionResult>(getNotifyZoneUrl(environmentId,serverId,zoneId),
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+return apiFetch<ActionResult>(getNotifyZoneUrl(environmentId,serverId,zoneId,params),
   {
     ...options,
-    method: 'POST'
-
+    method: 'POST',
+    headers: { ...headers, ...getHeaders(options?.headers) }
 
   }
 );}
@@ -8847,7 +9947,7 @@ export const notifyZone = async (environmentId: string,
 
 export const getNotifyZoneMutationKey = () => ['notifyZone'] as const;
 
-export const getNotifyZoneMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>,
+export const getNotifyZoneMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof notifyZone>>, TError,NotifyZoneMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof notifyZone>>, TError,NotifyZoneMutationVariables, TContext> => {
 
@@ -8862,9 +9962,9 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
 
       const mutationFn: MutationFunction<Awaited<ReturnType<typeof notifyZone>>, NotifyZoneMutationVariables> = (props) => {
-          const {environmentId,serverId,zoneId} = props ?? {};
+          const {environmentId,serverId,zoneId,headers,params} = props ?? {};
 
-          return  notifyZone(environmentId,serverId,zoneId,requestOptions)
+          return  notifyZone(environmentId,serverId,zoneId,headers,params,requestOptions)
         }
 
 
@@ -8876,10 +9976,10 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type NotifyZoneMutationResult = NonNullable<Awaited<ReturnType<typeof notifyZone>>>
 
-    export type NotifyZoneMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>
-    export type NotifyZoneMutationVariables = {environmentId: string;serverId: string;zoneId: string}
+    export type NotifyZoneMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>
+    export type NotifyZoneMutationVariables = {environmentId: string;serverId: string;zoneId: string;headers: NotifyZoneHeaders;params?: NotifyZoneParams}
 
-    export const useNotifyZone = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>,
+    export const useNotifyZone = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof notifyZone>>, TError,NotifyZoneMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof notifyZone>>,
@@ -8892,23 +9992,47 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
 export const getAxfrZoneUrl = (environmentId: string,
     serverId: string,
-    zoneId: string,) => {
+    zoneId: string,
+    params?: AxfrZoneParams,) => {
+  const normalizedParams = new URLSearchParams();
 
+  Object.entries(params || {}).forEach(([key, value]) => {
 
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  });
 
+  const stringifiedParams = normalizedParams.toString();
 
-  return `/api/v1/environments/${encodeURIComponent(String(environmentId))}/servers/${encodeURIComponent(String(serverId))}/zones/${encodeURIComponent(String(zoneId))}/actions/axfr`
+  return stringifiedParams.length > 0 ? `/api/v1/environments/${encodeURIComponent(String(environmentId))}/servers/${encodeURIComponent(String(serverId))}/zones/${encodeURIComponent(String(zoneId))}/actions/axfr?${stringifiedParams}` : `/api/v1/environments/${encodeURIComponent(String(environmentId))}/servers/${encodeURIComponent(String(serverId))}/zones/${encodeURIComponent(String(zoneId))}/actions/axfr`
 }
 
 export const axfrZone = async (environmentId: string,
     serverId: string,
-    zoneId: string, options?: Parameters<typeof apiFetch>[1]): Promise<ActionResult> => {
+    zoneId: string,
+    headers: AxfrZoneHeaders,
+    params?: AxfrZoneParams, options?: Parameters<typeof apiFetch>[1]): Promise<ActionResult> => {
 
-  return apiFetch<ActionResult>(getAxfrZoneUrl(environmentId,serverId,zoneId),
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+return apiFetch<ActionResult>(getAxfrZoneUrl(environmentId,serverId,zoneId,params),
   {
     ...options,
-    method: 'POST'
-
+    method: 'POST',
+    headers: { ...headers, ...getHeaders(options?.headers) }
 
   }
 );}
@@ -8919,7 +10043,7 @@ export const axfrZone = async (environmentId: string,
 
 export const getAxfrZoneMutationKey = () => ['axfrZone'] as const;
 
-export const getAxfrZoneMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>,
+export const getAxfrZoneMutationOptions = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof axfrZone>>, TError,AxfrZoneMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof axfrZone>>, TError,AxfrZoneMutationVariables, TContext> => {
 
@@ -8934,9 +10058,9 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
 
       const mutationFn: MutationFunction<Awaited<ReturnType<typeof axfrZone>>, AxfrZoneMutationVariables> = (props) => {
-          const {environmentId,serverId,zoneId} = props ?? {};
+          const {environmentId,serverId,zoneId,headers,params} = props ?? {};
 
-          return  axfrZone(environmentId,serverId,zoneId,requestOptions)
+          return  axfrZone(environmentId,serverId,zoneId,headers,params,requestOptions)
         }
 
 
@@ -8948,10 +10072,10 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type AxfrZoneMutationResult = NonNullable<Awaited<ReturnType<typeof axfrZone>>>
 
-    export type AxfrZoneMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>
-    export type AxfrZoneMutationVariables = {environmentId: string;serverId: string;zoneId: string}
+    export type AxfrZoneMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>
+    export type AxfrZoneMutationVariables = {environmentId: string;serverId: string;zoneId: string;headers: AxfrZoneHeaders;params?: AxfrZoneParams}
 
-    export const useAxfrZone = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | UnprocessableEntityResponse | ProviderRateLimitedResponse | BadGatewayResponse | ServiceUnavailableResponse | GatewayTimeoutResponse>,
+    export const useAxfrZone = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ConflictResponse | VersionMismatchResponse | UnprocessableEntityResponse | VersionRequiredResponse | ProviderRateLimitedResponse | BadGatewayResponse | ProviderUnavailableResponse | GatewayTimeoutResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof axfrZone>>, TError,AxfrZoneMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof axfrZone>>,
@@ -9173,7 +10297,7 @@ export const getListSystemAuditEventsUrl = (params?: ListSystemAuditEventsParams
 }
 
 /**
- * Audit events across all environments. This endpoint is restricted to system administrators.
+ * Only system administrators can retrieve the system audit history. This includes events across all environments.
  * @summary List system-wide audit events
  */
 export const listSystemAuditEvents = async (params?: ListSystemAuditEventsParams, options?: Parameters<typeof apiFetch>[1]): Promise<AuditPage> => {
@@ -9221,7 +10345,7 @@ export type ListSystemAuditEventsQueryError = ErrorType<BadRequestResponse | Una
 
 
 /**
- * Audit events across all environments. This endpoint is restricted to system administrators.
+ * Only system administrators can retrieve the system audit history. This includes events across all environments.
  * @summary List system-wide audit events
  */
 export function useListSystemAuditEvents<TData = Awaited<ReturnType<typeof listSystemAuditEvents>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ServiceUnavailableResponse>>(
@@ -9235,7 +10359,7 @@ export function useListSystemAuditEvents<TData = Awaited<ReturnType<typeof listS
  , queryClient?: QueryClient
   ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
 /**
- * Audit events across all environments. This endpoint is restricted to system administrators.
+ * Only system administrators can retrieve the system audit history. This includes events across all environments.
  * @summary List system-wide audit events
  */
 export function useListSystemAuditEvents<TData = Awaited<ReturnType<typeof listSystemAuditEvents>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ServiceUnavailableResponse>>(
@@ -9249,7 +10373,7 @@ export function useListSystemAuditEvents<TData = Awaited<ReturnType<typeof listS
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
 /**
- * Audit events across all environments. This endpoint is restricted to system administrators.
+ * Only system administrators can retrieve the system audit history. This includes events across all environments.
  * @summary List system-wide audit events
  */
 export function useListSystemAuditEvents<TData = Awaited<ReturnType<typeof listSystemAuditEvents>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ServiceUnavailableResponse>>(
@@ -9257,7 +10381,7 @@ export function useListSystemAuditEvents<TData = Awaited<ReturnType<typeof listS
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
 /**
- * Audit events across all environments. This endpoint is restricted to system administrators.
+ * Only system administrators can retrieve the system audit history. This includes events across all environments.
  * @summary List system-wide audit events
  */
 export function useListSystemAuditEvents<TData = Awaited<ReturnType<typeof listSystemAuditEvents>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ServiceUnavailableResponse>>(
@@ -9420,22 +10544,21 @@ export const getListEnvironmentAuditFilterChoicesUrl = (environmentId: string,
 
 /**
  * Returns distinct choices from the complete authorized audit history,
- * independently of event pagination. The requested dimension ignores its own
- * active filter: actor ignores both actor and actor_kind; action ignores
- * action; server ignores the server_id query filter; status ignores status.
- * All other audit filters, including q, resource_type, zone_id and date
- * bounds, still apply.
- * Authorization is identical to the corresponding audit event list, including
- * bearer credential ceilings; whole-environment readers include detached-server
- * history, while server- or selected-zone readers are restricted to their live
- * authorized servers or zones.
- * Labels use the latest known safe historical audit snapshots, so deleted
- * actors and detached servers remain available without live directory joins.
- * Choices are ordered by their stable value, not by a mutable display label.
- * Cursor pages seek after the previous value; concurrent audit writes can
- * introduce new choices and no frozen snapshot is promised. A selected value
- * excluded by another active filter may be absent from this response; clients
- * retain that selection using its previous label or the stable value.
+ * independently of event pagination. Each dimension ignores its own
+ * filter and respects the others. Actor choices ignore both actor and
+ * actor_kind. Server choices ignore server_id.
+ * The same access rules apply as for the corresponding audit event list.
+ * Bearer credentials remain subject to their grant limits.
+ * Whole-environment readers can see detached server history. Readers
+ * with server or selected-zone access can see only their authorized
+ * live servers or zones.
+ * Actor labels use the latest safe historical snapshots so deleted actors
+ * remain identifiable without a live directory lookup.
+ * Server labels also use historical snapshots for detached servers.
+ * Choices are ordered by stable value. Cursor pages seek after the previous
+ * value and can include choices introduced by concurrent audit writes.
+ * If another active filter excludes a selected value, clients retain that
+ * selection using its previous label or the stable value.
  * @summary List contextual environment audit filter choices
  */
 export const listEnvironmentAuditFilterChoices = async (environmentId: string,
@@ -9487,22 +10610,21 @@ export type ListEnvironmentAuditFilterChoicesQueryError = ErrorType<BadRequestRe
 
 /**
  * Returns distinct choices from the complete authorized audit history,
- * independently of event pagination. The requested dimension ignores its own
- * active filter: actor ignores both actor and actor_kind; action ignores
- * action; server ignores the server_id query filter; status ignores status.
- * All other audit filters, including q, resource_type, zone_id and date
- * bounds, still apply.
- * Authorization is identical to the corresponding audit event list, including
- * bearer credential ceilings; whole-environment readers include detached-server
- * history, while server- or selected-zone readers are restricted to their live
- * authorized servers or zones.
- * Labels use the latest known safe historical audit snapshots, so deleted
- * actors and detached servers remain available without live directory joins.
- * Choices are ordered by their stable value, not by a mutable display label.
- * Cursor pages seek after the previous value; concurrent audit writes can
- * introduce new choices and no frozen snapshot is promised. A selected value
- * excluded by another active filter may be absent from this response; clients
- * retain that selection using its previous label or the stable value.
+ * independently of event pagination. Each dimension ignores its own
+ * filter and respects the others. Actor choices ignore both actor and
+ * actor_kind. Server choices ignore server_id.
+ * The same access rules apply as for the corresponding audit event list.
+ * Bearer credentials remain subject to their grant limits.
+ * Whole-environment readers can see detached server history. Readers
+ * with server or selected-zone access can see only their authorized
+ * live servers or zones.
+ * Actor labels use the latest safe historical snapshots so deleted actors
+ * remain identifiable without a live directory lookup.
+ * Server labels also use historical snapshots for detached servers.
+ * Choices are ordered by stable value. Cursor pages seek after the previous
+ * value and can include choices introduced by concurrent audit writes.
+ * If another active filter excludes a selected value, clients retain that
+ * selection using its previous label or the stable value.
  * @summary List contextual environment audit filter choices
  */
 export function useListEnvironmentAuditFilterChoices<TData = Awaited<ReturnType<typeof listEnvironmentAuditFilterChoices>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
@@ -9518,22 +10640,21 @@ export function useListEnvironmentAuditFilterChoices<TData = Awaited<ReturnType<
   ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
 /**
  * Returns distinct choices from the complete authorized audit history,
- * independently of event pagination. The requested dimension ignores its own
- * active filter: actor ignores both actor and actor_kind; action ignores
- * action; server ignores the server_id query filter; status ignores status.
- * All other audit filters, including q, resource_type, zone_id and date
- * bounds, still apply.
- * Authorization is identical to the corresponding audit event list, including
- * bearer credential ceilings; whole-environment readers include detached-server
- * history, while server- or selected-zone readers are restricted to their live
- * authorized servers or zones.
- * Labels use the latest known safe historical audit snapshots, so deleted
- * actors and detached servers remain available without live directory joins.
- * Choices are ordered by their stable value, not by a mutable display label.
- * Cursor pages seek after the previous value; concurrent audit writes can
- * introduce new choices and no frozen snapshot is promised. A selected value
- * excluded by another active filter may be absent from this response; clients
- * retain that selection using its previous label or the stable value.
+ * independently of event pagination. Each dimension ignores its own
+ * filter and respects the others. Actor choices ignore both actor and
+ * actor_kind. Server choices ignore server_id.
+ * The same access rules apply as for the corresponding audit event list.
+ * Bearer credentials remain subject to their grant limits.
+ * Whole-environment readers can see detached server history. Readers
+ * with server or selected-zone access can see only their authorized
+ * live servers or zones.
+ * Actor labels use the latest safe historical snapshots so deleted actors
+ * remain identifiable without a live directory lookup.
+ * Server labels also use historical snapshots for detached servers.
+ * Choices are ordered by stable value. Cursor pages seek after the previous
+ * value and can include choices introduced by concurrent audit writes.
+ * If another active filter excludes a selected value, clients retain that
+ * selection using its previous label or the stable value.
  * @summary List contextual environment audit filter choices
  */
 export function useListEnvironmentAuditFilterChoices<TData = Awaited<ReturnType<typeof listEnvironmentAuditFilterChoices>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
@@ -9549,22 +10670,21 @@ export function useListEnvironmentAuditFilterChoices<TData = Awaited<ReturnType<
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
 /**
  * Returns distinct choices from the complete authorized audit history,
- * independently of event pagination. The requested dimension ignores its own
- * active filter: actor ignores both actor and actor_kind; action ignores
- * action; server ignores the server_id query filter; status ignores status.
- * All other audit filters, including q, resource_type, zone_id and date
- * bounds, still apply.
- * Authorization is identical to the corresponding audit event list, including
- * bearer credential ceilings; whole-environment readers include detached-server
- * history, while server- or selected-zone readers are restricted to their live
- * authorized servers or zones.
- * Labels use the latest known safe historical audit snapshots, so deleted
- * actors and detached servers remain available without live directory joins.
- * Choices are ordered by their stable value, not by a mutable display label.
- * Cursor pages seek after the previous value; concurrent audit writes can
- * introduce new choices and no frozen snapshot is promised. A selected value
- * excluded by another active filter may be absent from this response; clients
- * retain that selection using its previous label or the stable value.
+ * independently of event pagination. Each dimension ignores its own
+ * filter and respects the others. Actor choices ignore both actor and
+ * actor_kind. Server choices ignore server_id.
+ * The same access rules apply as for the corresponding audit event list.
+ * Bearer credentials remain subject to their grant limits.
+ * Whole-environment readers can see detached server history. Readers
+ * with server or selected-zone access can see only their authorized
+ * live servers or zones.
+ * Actor labels use the latest safe historical snapshots so deleted actors
+ * remain identifiable without a live directory lookup.
+ * Server labels also use historical snapshots for detached servers.
+ * Choices are ordered by stable value. Cursor pages seek after the previous
+ * value and can include choices introduced by concurrent audit writes.
+ * If another active filter excludes a selected value, clients retain that
+ * selection using its previous label or the stable value.
  * @summary List contextual environment audit filter choices
  */
 export function useListEnvironmentAuditFilterChoices<TData = Awaited<ReturnType<typeof listEnvironmentAuditFilterChoices>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
@@ -9574,22 +10694,21 @@ export function useListEnvironmentAuditFilterChoices<TData = Awaited<ReturnType<
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
 /**
  * Returns distinct choices from the complete authorized audit history,
- * independently of event pagination. The requested dimension ignores its own
- * active filter: actor ignores both actor and actor_kind; action ignores
- * action; server ignores the server_id query filter; status ignores status.
- * All other audit filters, including q, resource_type, zone_id and date
- * bounds, still apply.
- * Authorization is identical to the corresponding audit event list, including
- * bearer credential ceilings; whole-environment readers include detached-server
- * history, while server- or selected-zone readers are restricted to their live
- * authorized servers or zones.
- * Labels use the latest known safe historical audit snapshots, so deleted
- * actors and detached servers remain available without live directory joins.
- * Choices are ordered by their stable value, not by a mutable display label.
- * Cursor pages seek after the previous value; concurrent audit writes can
- * introduce new choices and no frozen snapshot is promised. A selected value
- * excluded by another active filter may be absent from this response; clients
- * retain that selection using its previous label or the stable value.
+ * independently of event pagination. Each dimension ignores its own
+ * filter and respects the others. Actor choices ignore both actor and
+ * actor_kind. Server choices ignore server_id.
+ * The same access rules apply as for the corresponding audit event list.
+ * Bearer credentials remain subject to their grant limits.
+ * Whole-environment readers can see detached server history. Readers
+ * with server or selected-zone access can see only their authorized
+ * live servers or zones.
+ * Actor labels use the latest safe historical snapshots so deleted actors
+ * remain identifiable without a live directory lookup.
+ * Server labels also use historical snapshots for detached servers.
+ * Choices are ordered by stable value. Cursor pages seek after the previous
+ * value and can include choices introduced by concurrent audit writes.
+ * If another active filter excludes a selected value, clients retain that
+ * selection using its previous label or the stable value.
  * @summary List contextual environment audit filter choices
  */
 export function useListEnvironmentAuditFilterChoices<TData = Awaited<ReturnType<typeof listEnvironmentAuditFilterChoices>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
@@ -9628,20 +10747,18 @@ export const getListSystemAuditFilterChoicesUrl = (params: ListSystemAuditFilter
 
 /**
  * Returns distinct choices from the complete authorized audit history,
- * independently of event pagination. The requested dimension ignores its own
- * active filter: actor ignores both actor and actor_kind; action ignores
- * action; server ignores the server_id query filter; status ignores status.
- * All other audit filters, including q, resource_type, zone_id and date
- * bounds, still apply.
- * Authorization is identical to the corresponding audit event list, including
- * bearer credential ceilings; server history does not require a live server.
- * Labels use the latest known safe historical audit snapshots, so deleted
- * actors and detached servers remain available without live directory joins.
- * Choices are ordered by their stable value, not by a mutable display label.
- * Cursor pages seek after the previous value; concurrent audit writes can
- * introduce new choices and no frozen snapshot is promised. A selected value
- * excluded by another active filter may be absent from this response; clients
- * retain that selection using its previous label or the stable value.
+ * independently of event pagination. Each dimension ignores its own
+ * filter and respects the others. Actor choices ignore both actor and
+ * actor_kind. Server choices ignore server_id.
+ * The same access rules apply as for the corresponding audit event list.
+ * Bearer credentials remain subject to their grant limits.
+ * Actor labels use the latest safe historical snapshots so deleted actors
+ * remain identifiable without a live directory lookup.
+ * Server labels also use historical snapshots for detached servers.
+ * Choices are ordered by stable value. Cursor pages seek after the previous
+ * value and can include choices introduced by concurrent audit writes.
+ * If another active filter excludes a selected value, clients retain that
+ * selection using its previous label or the stable value.
  * @summary List contextual system audit filter choices
  */
 export const listSystemAuditFilterChoices = async (params: ListSystemAuditFilterChoicesParams, options?: Parameters<typeof apiFetch>[1]): Promise<AuditFilterChoicePage> => {
@@ -9690,20 +10807,18 @@ export type ListSystemAuditFilterChoicesQueryError = ErrorType<BadRequestRespons
 
 /**
  * Returns distinct choices from the complete authorized audit history,
- * independently of event pagination. The requested dimension ignores its own
- * active filter: actor ignores both actor and actor_kind; action ignores
- * action; server ignores the server_id query filter; status ignores status.
- * All other audit filters, including q, resource_type, zone_id and date
- * bounds, still apply.
- * Authorization is identical to the corresponding audit event list, including
- * bearer credential ceilings; server history does not require a live server.
- * Labels use the latest known safe historical audit snapshots, so deleted
- * actors and detached servers remain available without live directory joins.
- * Choices are ordered by their stable value, not by a mutable display label.
- * Cursor pages seek after the previous value; concurrent audit writes can
- * introduce new choices and no frozen snapshot is promised. A selected value
- * excluded by another active filter may be absent from this response; clients
- * retain that selection using its previous label or the stable value.
+ * independently of event pagination. Each dimension ignores its own
+ * filter and respects the others. Actor choices ignore both actor and
+ * actor_kind. Server choices ignore server_id.
+ * The same access rules apply as for the corresponding audit event list.
+ * Bearer credentials remain subject to their grant limits.
+ * Actor labels use the latest safe historical snapshots so deleted actors
+ * remain identifiable without a live directory lookup.
+ * Server labels also use historical snapshots for detached servers.
+ * Choices are ordered by stable value. Cursor pages seek after the previous
+ * value and can include choices introduced by concurrent audit writes.
+ * If another active filter excludes a selected value, clients retain that
+ * selection using its previous label or the stable value.
  * @summary List contextual system audit filter choices
  */
 export function useListSystemAuditFilterChoices<TData = Awaited<ReturnType<typeof listSystemAuditFilterChoices>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ServiceUnavailableResponse>>(
@@ -9718,20 +10833,18 @@ export function useListSystemAuditFilterChoices<TData = Awaited<ReturnType<typeo
   ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
 /**
  * Returns distinct choices from the complete authorized audit history,
- * independently of event pagination. The requested dimension ignores its own
- * active filter: actor ignores both actor and actor_kind; action ignores
- * action; server ignores the server_id query filter; status ignores status.
- * All other audit filters, including q, resource_type, zone_id and date
- * bounds, still apply.
- * Authorization is identical to the corresponding audit event list, including
- * bearer credential ceilings; server history does not require a live server.
- * Labels use the latest known safe historical audit snapshots, so deleted
- * actors and detached servers remain available without live directory joins.
- * Choices are ordered by their stable value, not by a mutable display label.
- * Cursor pages seek after the previous value; concurrent audit writes can
- * introduce new choices and no frozen snapshot is promised. A selected value
- * excluded by another active filter may be absent from this response; clients
- * retain that selection using its previous label or the stable value.
+ * independently of event pagination. Each dimension ignores its own
+ * filter and respects the others. Actor choices ignore both actor and
+ * actor_kind. Server choices ignore server_id.
+ * The same access rules apply as for the corresponding audit event list.
+ * Bearer credentials remain subject to their grant limits.
+ * Actor labels use the latest safe historical snapshots so deleted actors
+ * remain identifiable without a live directory lookup.
+ * Server labels also use historical snapshots for detached servers.
+ * Choices are ordered by stable value. Cursor pages seek after the previous
+ * value and can include choices introduced by concurrent audit writes.
+ * If another active filter excludes a selected value, clients retain that
+ * selection using its previous label or the stable value.
  * @summary List contextual system audit filter choices
  */
 export function useListSystemAuditFilterChoices<TData = Awaited<ReturnType<typeof listSystemAuditFilterChoices>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ServiceUnavailableResponse>>(
@@ -9746,20 +10859,18 @@ export function useListSystemAuditFilterChoices<TData = Awaited<ReturnType<typeo
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
 /**
  * Returns distinct choices from the complete authorized audit history,
- * independently of event pagination. The requested dimension ignores its own
- * active filter: actor ignores both actor and actor_kind; action ignores
- * action; server ignores the server_id query filter; status ignores status.
- * All other audit filters, including q, resource_type, zone_id and date
- * bounds, still apply.
- * Authorization is identical to the corresponding audit event list, including
- * bearer credential ceilings; server history does not require a live server.
- * Labels use the latest known safe historical audit snapshots, so deleted
- * actors and detached servers remain available without live directory joins.
- * Choices are ordered by their stable value, not by a mutable display label.
- * Cursor pages seek after the previous value; concurrent audit writes can
- * introduce new choices and no frozen snapshot is promised. A selected value
- * excluded by another active filter may be absent from this response; clients
- * retain that selection using its previous label or the stable value.
+ * independently of event pagination. Each dimension ignores its own
+ * filter and respects the others. Actor choices ignore both actor and
+ * actor_kind. Server choices ignore server_id.
+ * The same access rules apply as for the corresponding audit event list.
+ * Bearer credentials remain subject to their grant limits.
+ * Actor labels use the latest safe historical snapshots so deleted actors
+ * remain identifiable without a live directory lookup.
+ * Server labels also use historical snapshots for detached servers.
+ * Choices are ordered by stable value. Cursor pages seek after the previous
+ * value and can include choices introduced by concurrent audit writes.
+ * If another active filter excludes a selected value, clients retain that
+ * selection using its previous label or the stable value.
  * @summary List contextual system audit filter choices
  */
 export function useListSystemAuditFilterChoices<TData = Awaited<ReturnType<typeof listSystemAuditFilterChoices>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ServiceUnavailableResponse>>(
@@ -9768,20 +10879,18 @@ export function useListSystemAuditFilterChoices<TData = Awaited<ReturnType<typeo
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
 /**
  * Returns distinct choices from the complete authorized audit history,
- * independently of event pagination. The requested dimension ignores its own
- * active filter: actor ignores both actor and actor_kind; action ignores
- * action; server ignores the server_id query filter; status ignores status.
- * All other audit filters, including q, resource_type, zone_id and date
- * bounds, still apply.
- * Authorization is identical to the corresponding audit event list, including
- * bearer credential ceilings; server history does not require a live server.
- * Labels use the latest known safe historical audit snapshots, so deleted
- * actors and detached servers remain available without live directory joins.
- * Choices are ordered by their stable value, not by a mutable display label.
- * Cursor pages seek after the previous value; concurrent audit writes can
- * introduce new choices and no frozen snapshot is promised. A selected value
- * excluded by another active filter may be absent from this response; clients
- * retain that selection using its previous label or the stable value.
+ * independently of event pagination. Each dimension ignores its own
+ * filter and respects the others. Actor choices ignore both actor and
+ * actor_kind. Server choices ignore server_id.
+ * The same access rules apply as for the corresponding audit event list.
+ * Bearer credentials remain subject to their grant limits.
+ * Actor labels use the latest safe historical snapshots so deleted actors
+ * remain identifiable without a live directory lookup.
+ * Server labels also use historical snapshots for detached servers.
+ * Choices are ordered by stable value. Cursor pages seek after the previous
+ * value and can include choices introduced by concurrent audit writes.
+ * If another active filter excludes a selected value, clients retain that
+ * selection using its previous label or the stable value.
  * @summary List contextual system audit filter choices
  */
 export function useListSystemAuditFilterChoices<TData = Awaited<ReturnType<typeof listSystemAuditFilterChoices>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ServiceUnavailableResponse>>(

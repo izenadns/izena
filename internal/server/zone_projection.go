@@ -9,10 +9,25 @@ import (
 // ZoneCounts summarizes projected DNS records and RRsets for one zone after
 // deduplicating connector-published values against stored entries.
 type ZoneCounts struct {
-	RecordCount   int64
-	RRsetCount    *int64
 	RecordsByType map[string]int64
-	RRsetsByType  map[string]int64
+	RRsetsByType  map[string]int64 // nil for individual records; empty for a measured zero.
+}
+
+func total(byType map[string]int64) int64 {
+	var count int64
+	for _, n := range byType {
+		count += n
+	}
+	return count
+}
+
+func (z ZoneCounts) RecordCount() int64 { return total(z.RecordsByType) }
+
+func (z ZoneCounts) RRsetCount() *int64 {
+	if z.RRsetsByType == nil {
+		return nil
+	}
+	return new(total(z.RRsetsByType))
 }
 
 type projectedRecordIdentity struct {
@@ -39,32 +54,24 @@ func ProjectZoneCounts(
 	rrsets []connector.RRset,
 	records []connector.IndividualRecord,
 	published []connector.PublishedRRset,
-) ZoneCounts {
-	if model == "" {
-		model = connector.RecordModelRRsets
-	}
+) *ZoneCounts {
 	seen := make(map[projectedRecordIdentity]struct{})
 	recordsByType := make(map[string]int64)
 	var rrsetsByType map[string]int64
-	var recordTotal int64
-	var rrsetTotal int64
 
 	if model == connector.RecordModelIndividual {
 		for _, rec := range records {
 			seen[makeProjectedRecordIdentity(rec.Name, rec.Type, rec.Content)] = struct{}{}
 			typ := inventoryRecordType(rec.Type)
-			recordTotal++
 			recordsByType[typ]++
 		}
 	} else {
 		rrsetsByType = make(map[string]int64)
 		for _, rrset := range rrsets {
 			typ := inventoryRecordType(rrset.Type)
-			rrsetTotal++
 			rrsetsByType[typ]++
 			for _, rec := range rrset.Records {
 				seen[makeProjectedRecordIdentity(rrset.Name, rrset.Type, rec.Content)] = struct{}{}
-				recordTotal++
 				recordsByType[typ]++
 			}
 		}
@@ -84,23 +91,13 @@ func ProjectZoneCounts(
 			continue
 		}
 		typ := inventoryRecordType(pub.Type)
-		recordTotal += unseen
 		recordsByType[typ] += unseen
 		if model != connector.RecordModelIndividual {
-			rrsetTotal++
 			rrsetsByType[typ]++
 		}
 	}
 
-	result := ZoneCounts{
-		RecordCount:   recordTotal,
-		RecordsByType: recordsByType,
-		RRsetsByType:  rrsetsByType,
-	}
-	if model != connector.RecordModelIndividual {
-		result.RRsetCount = &rrsetTotal
-	}
-	return result
+	return &ZoneCounts{RecordsByType: recordsByType, RRsetsByType: rrsetsByType}
 }
 
 func inventoryRecordType(value string) string {

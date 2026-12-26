@@ -2,36 +2,19 @@ package main
 
 import (
 	"context"
-	"strings"
+	"time"
 
 	"github.com/google/uuid"
-	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/locking"
-	"github.com/izenadns/izena/internal/server"
 )
 
 type testDispatches struct{}
 
-func (testDispatches) BeginDNSDispatch(context.Context, uuid.UUID, uuid.UUID, db.DispatchKind, string) error {
-	return nil
-}
-func (testDispatches) SendDNSDeletion(context.Context, uuid.UUID) error { return nil }
-func (testDispatches) FinishDNSDispatch(ctx context.Context, _ uuid.UUID, _ db.DispatchOutcome, finalize func(context.Context) error) error {
-	return finalize(ctx)
+func (testDispatches) CheckDNSDispatch(context.Context, uuid.UUID, string) error { return nil }
+func (testDispatches) BeginDNSDispatch(context.Context, *db.DNSDispatch) error   { return nil }
+func (testDispatches) SendDNSDeletion(context.Context, db.DNSDispatch) error     { return nil }
+func (testDispatches) FinishDNSDispatch(ctx context.Context, _ db.DNSDispatch, _ bool, _ string, finalize func(context.Context) error) (time.Time, error) {
+	return time.Now(), finalize(ctx)
 }
 
-func (actionHandlerServerProvider) WithZoneWrite(ctx context.Context, _ authz.Principal, _, _ uuid.UUID, _ string, _ authz.Relation, run func(context.Context, server.WriteTarget) error) error {
-	return run(locking.WithMutationLock(ctx), server.WriteTarget{Binding: strings.Repeat("A", 43)})
-}
-func (actionHandlerServerProvider) InvalidateZoneReads(context.Context, uuid.UUID, string) {}
-
-func (budgetServerProvider) WithZoneWrite(ctx context.Context, _ authz.Principal, _, _ uuid.UUID, _ string, _ authz.Relation, run func(context.Context, server.WriteTarget) error) error {
-	return run(locking.WithMutationLock(ctx), server.WriteTarget{Binding: strings.Repeat("A", 43)})
-}
-func (budgetServerProvider) InvalidateZoneReads(context.Context, uuid.UUID, string) {}
-
-func (auditRRsetProvider) WithZoneWrite(ctx context.Context, _ authz.Principal, _, _ uuid.UUID, _ string, _ authz.Relation, run func(context.Context, server.WriteTarget) error) error {
-	return run(locking.WithMutationLock(ctx), server.WriteTarget{Binding: strings.Repeat("A", 43)})
-}
-func (auditRRsetProvider) InvalidateZoneReads(context.Context, uuid.UUID, string) {}
+const testZoneContext = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"

@@ -1,4 +1,7 @@
-import { ConfirmDialog } from '@/components/feedback/confirm-dialog'
+import {
+  ServerRemovalDialog,
+  type ServerRemoval,
+} from '../components/server-removal-dialog'
 import { ErrorState } from '@/components/feedback/error-state'
 import { ForbiddenState } from '@/components/feedback/forbidden-state'
 import { LoadingState } from '@/components/feedback/loading-state'
@@ -6,8 +9,6 @@ import { OperationalEmptyState } from '@/components/feedback/operational-empty-s
 import { DataPageShell } from '@/components/layout/data-page-shell'
 import { InspectorSection } from '@/components/layout/inspector-section'
 import { MetricCell, MetricStrip } from '@/components/data-display/metric-strip'
-import { RecentActivityEntry } from '@/components/data-display/recent-activity-entry'
-import { RecentActivityPanel } from '@/components/data-display/recent-activity-panel'
 import {
   ResourceIndex,
   ResourceIndexItem,
@@ -18,6 +19,7 @@ import {
   WorkbenchInspector,
   WorkbenchLayout,
   WorkbenchMain,
+  WorkbenchViewport,
 } from '@/components/layout/workbench-layout'
 import { Button } from '@/components/ui/button'
 import {
@@ -25,8 +27,7 @@ import {
   type DataTableColumnMeta,
 } from '@/components/collections/data-table'
 import { TableActions } from '@/components/ui/table'
-import { AuditTrailLink } from '@/features/audit/components/audit-trail-link'
-import { auditResourceLabel, auditStatusTone } from '@/features/audit/display'
+import { RecentAuditActivity } from '@/features/audit/components/recent-audit-activity'
 import { useServerAudit } from '@/features/audit/queries'
 import { useEnvironmentCatalog } from '@/features/environments/queries'
 import type { ServerSearch } from '@/features/servers/search'
@@ -65,13 +66,9 @@ import type { Server } from '../api'
 import { NoServersState } from '../components/no-servers-state'
 import { ServerActionButtons } from '../components/server-action-buttons'
 import { ServerConnectionSection } from '../components/server-connection-section'
+import { ServerRelationshipsSection } from '../components/server-relationships-section'
 import { ServerFormSheet } from '../components/server-form-sheet'
-import {
-  useDeleteServer,
-  useServerInventory,
-  useTestServer,
-  useTestServers,
-} from '../queries'
+import { useServerInventory, useTestServer, useTestServers } from '../queries'
 import {
   formatProbeAge,
   formatProbeDate,
@@ -102,16 +99,60 @@ type ServerLandingPageProps = {
 type ServerEditor = {
   environmentId: string
   server?: Server
+  manageEndpoints: boolean
   onSaved: () => void
 }
 
+function canConfigure(role: string | undefined) {
+  return role === 'owner' || role === 'admin'
+}
+
 export function ServerLandingPage(props: ServerLandingPageProps) {
+  const { environmentId } = useParams({ strict: false })
+  const serversQuery = useServerInventory(environmentId ?? '')
+  const catalog = useEnvironmentCatalog()
   const [editor, setEditor] = useState<ServerEditor | null>(null)
+  const [removal, setRemoval] = useState<ServerRemoval>()
+  // History navigation can leave a draft open for another environment.
+  const server =
+    environmentId === editor?.environmentId && serversQuery.data
+      ? serversQuery.data.items.find((s) => s.id === editor?.server?.id)
+      : editor?.server
+  const origin = catalog.data?.items.find((e) => e.id === editor?.environmentId)
+  if (
+    editor &&
+    ((catalog.isSuccess && !canConfigure(origin?.role)) ||
+      (editor.server && !canConfigure(server?.role)) ||
+      (editor.manageEndpoints && origin?.role !== 'owner'))
+  )
+    setEditor(null)
   return (
     <>
-      <ServerLandingContent {...props} onOpenEditor={setEditor} />
+      <ServerLandingContent
+        {...props}
+        serversQuery={serversQuery}
+        catalog={catalog}
+        onOpenEditor={setEditor}
+        onRemove={setRemoval}
+      />
+      {removal ? (
+        <ServerRemovalDialog
+          {...removal}
+          onClose={() => setRemoval(undefined)}
+        />
+      ) : null}
       {editor ? (
-        <ServerFormSheet {...editor} onClose={() => setEditor(null)} />
+        <ServerFormSheet
+          environmentId={editor.environmentId}
+          {...(server ? { server } : {})}
+          management={
+            editor.manageEndpoints && server ? (
+              <ServerRelationshipsSection server={server} />
+            ) : null
+          }
+          onSaved={editor.onSaved}
+          onClose={() => setEditor(null)}
+        />
       ) : null}
     </>
   )
@@ -119,11 +160,17 @@ export function ServerLandingPage(props: ServerLandingPageProps) {
 
 function ServerLandingContent({
   search: view,
+  serversQuery,
+  catalog,
   onSearchChange,
   onSelectedServerChange,
   onOpenEditor,
+  onRemove,
 }: ServerLandingPageProps & {
+  serversQuery: ReturnType<typeof useServerInventory>
+  catalog: ReturnType<typeof useEnvironmentCatalog>
   onOpenEditor: (editor: ServerEditor) => void
+  onRemove: (removal: ServerRemoval) => void
 }) {
   const { environmentId } = useParams({ strict: false })
   const selectedServerId = view.server
@@ -134,12 +181,6 @@ function ServerLandingContent({
   const zonePagination = tablePagination(view)
   const zoneSorting = tableSorting(view.sort)
   const now = useNow()
-  const [serverToRemove, setServerToRemove] = useState<{
-    server: Server
-    environmentId: string
-    environmentName: string
-    location: string
-  } | null>(null)
   const currentView = useRef<{
     environmentId: string | undefined
     selection: string | undefined
@@ -156,7 +197,6 @@ function ServerLandingContent({
     }
   }, [environmentId, selectedServerId, onSelectedServerChange])
 
-  const serversQuery = useServerInventory(environmentId ?? '')
   const servers = serversQuery.data?.items ?? []
   const serverQuery = serverSearch.trim().toLowerCase()
   const filteredServers = serverQuery
@@ -164,6 +204,7 @@ function ServerLandingContent({
         [
           server.name,
           ...Object.values(server.settings),
+          ...(server.endpoints?.map((endpoint) => endpoint.name) ?? []),
           server.discovered_version,
           server.discovered_daemon_type,
         ].some((value) => value?.toLowerCase().includes(serverQuery)),
@@ -172,7 +213,6 @@ function ServerLandingContent({
   const active = selectedServerId
     ? servers.find((server) => server.id === selectedServerId)
     : servers[0]
-  const catalog = useEnvironmentCatalog()
   const environment = catalog.data?.items.find(
     (entry) => entry.id === environmentId,
   )
@@ -194,19 +234,12 @@ function ServerLandingContent({
   const testAll = useTestServers()
   const testingAll = testAll.isPending
   const connectionCheckBusy = testingAll || test.isPending
-  const remove = useDeleteServer()
-  const canCreate =
-    environment?.role === 'owner' || environment?.role === 'admin'
-  const canManage = active?.role === 'owner' || active?.role === 'admin'
-  const manageableServers = servers.filter(
-    (server) => server.role === 'owner' || server.role === 'admin',
+  const canCreate = canConfigure(environment?.role)
+  const canManage = canConfigure(active?.role)
+  const manageableServers = servers.filter((server) =>
+    canConfigure(server.role),
   )
 
-  const auditForbidden =
-    auditQuery.isError &&
-    isApiError(auditQuery.error) &&
-    auditQuery.error.status === 403
-  const auditEvents = auditForbidden ? [] : (auditQuery.data?.items ?? [])
   const activeZones = zonesQuery.data ? zonePages.items : emptyZones
   const zonesIncomplete = zonePages.pagination.hasMore
   const zoneInventoryUnavailable =
@@ -410,6 +443,11 @@ function ServerLandingContent({
     onOpenEditor({
       environmentId,
       ...(server ? { server } : {}),
+      manageEndpoints: Boolean(
+        server &&
+        environment?.role === 'owner' &&
+        (server.shared_storage || server.transfers || server.endpoints?.length),
+      ),
       onSaved: () => test.reset(),
     })
 
@@ -512,26 +550,21 @@ function ServerLandingContent({
       ? testAll.data?.find(({ serverId }) => serverId === active.id)
       : undefined
   const testError = testBelongsToActive ? test.error : bulkProbeFailure?.error
-  const removeServer = async () => {
-    if (!serverToRemove) return
-    const target = serverToRemove
-    try {
-      await remove.mutateAsync({
-        environmentId: target.environmentId,
-        serverId: target.server.id,
-      })
-      setServerToRemove(null)
-      const view = currentView.current
-      if (
-        view?.environmentId === target.environmentId &&
-        view.selection === target.server.id &&
-        window.location.href === target.location
-      ) {
-        view.onSelectedServerChange(undefined)
-      }
-    } catch {
-      // Keep the confirmation open so a failed request remains actionable.
-    }
+  const openRemoval = () => {
+    const location = window.location.href
+    onRemove({
+      server: active,
+      environmentName: environment?.name ?? 'this environment',
+      onRetired: () => {
+        const view = currentView.current
+        if (
+          view?.environmentId === environmentId &&
+          view.selection === active.id &&
+          window.location.href === location
+        )
+          view.onSelectedServerChange(undefined)
+      },
+    })
   }
   const serverIndex = (
     <ResourceIndex
@@ -581,6 +614,7 @@ function ServerLandingContent({
           const connection = serverConnectionStatus(
             server.last_test_status,
             server.last_test_code,
+            server.degraded,
           )
           const checkAge = server.last_test_status
             ? formatProbeAge(server.last_tested_at, now)
@@ -597,6 +631,9 @@ function ServerLandingContent({
               detail={
                 <>
                   {server.provider_name ?? 'DNS provider'}
+                  {server.member_count && server.member_count > 1
+                    ? ` · ${server.member_count} endpoints`
+                    : null}
                   {server.discovered_version ? (
                     <>
                       {' '}
@@ -621,7 +658,7 @@ function ServerLandingContent({
   )
 
   return (
-    <section className="page-surface workbench-viewport">
+    <WorkbenchViewport>
       <WorkbenchLayout>
         {serverIndex}
         <WorkbenchMain>
@@ -690,7 +727,10 @@ function ServerLandingContent({
                 value: zoneKind,
                 options: [
                   { value: 'all', label: 'All types' },
-                  ...availableZoneKinds(activeZones, zoneKind),
+                  ...availableZoneKinds(
+                    activeZones.map((zone) => zone.kind),
+                    zoneKind,
+                  ),
                 ],
                 onValueChange: (value) => {
                   void onSearchChange({
@@ -791,35 +831,12 @@ function ServerLandingContent({
 
         <WorkbenchInspector>
           <ServerConnectionSection server={active} testError={testError} />
-          <RecentActivityPanel
-            action={
-              <AuditTrailLink
-                environmentId={environmentId}
-                serverId={active.id}
-                size="compact"
-                variant="outline"
-              />
-            }
-            isLoading={auditQuery.isPending}
-            isError={auditQuery.isError}
-            onRetry={() => void auditQuery.refetch()}
-            empty="No recorded activity."
-          >
-            {auditEvents.length > 0 ? (
-              <div>
-                {auditEvents.slice(0, 5).map((event) => (
-                  <RecentActivityEntry
-                    key={event.id}
-                    timestamp={event.created_at}
-                    action={event.action}
-                    resource={auditResourceLabel(event)}
-                    tone={auditStatusTone(event.status)}
-                  />
-                ))}
-              </div>
-            ) : null}
-          </RecentActivityPanel>
-          {canManage ? (
+          <RecentAuditActivity
+            query={auditQuery}
+            environmentId={environmentId}
+            serverId={active.id}
+          />
+          {active.can_remove ? (
             <InspectorSection title="Remove server">
               <p className="text-text-muted text-[11px] leading-relaxed">
                 Removes this connection from Izena. DNS zones remain at the
@@ -829,14 +846,7 @@ function ServerLandingContent({
                 <Button
                   width="full"
                   variant="outline-destructive"
-                  onClick={() =>
-                    setServerToRemove({
-                      server: active,
-                      environmentId,
-                      environmentName: environment?.name ?? 'this environment',
-                      location: window.location.href,
-                    })
-                  }
+                  onClick={openRemoval}
                 >
                   Remove server
                 </Button>
@@ -845,35 +855,6 @@ function ServerLandingContent({
           ) : null}
         </WorkbenchInspector>
       </WorkbenchLayout>
-
-      <ConfirmDialog
-        open={Boolean(serverToRemove)}
-        onOpenChange={(open) => {
-          if (!open && !remove.isPending) {
-            remove.reset()
-            setServerToRemove(null)
-          }
-        }}
-        title="Remove server?"
-        content={
-          <span className="[overflow-wrap:anywhere]">
-            This removes {serverToRemove?.server.name ?? 'this server'} from{' '}
-            {serverToRemove?.environmentName ?? 'its environment'}, including
-            its configuration and stored credentials. DNS zones are untouched.
-          </span>
-        }
-        confirmLabel="Remove server"
-        pendingLabel="Removing…"
-        pending={remove.isPending}
-        error={
-          remove.isError
-            ? isApiError(remove.error)
-              ? remove.error.message
-              : 'Refresh the server list and try again.'
-            : undefined
-        }
-        onConfirm={removeServer}
-      />
-    </section>
+    </WorkbenchViewport>
   )
 }

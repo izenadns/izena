@@ -6,21 +6,25 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/server"
 )
 
 // Snapshot combines live metadata with independently observed server counts.
 type Snapshot struct {
-	AsOf           time.Time
-	PublisherEpoch int64
-	AuditAsOf      time.Time
+	AsOf              time.Time
+	PublisherEpoch    int64
+	LogicalIncomplete bool
+	AuditAsOf         time.Time
 
 	Environments []Environment
 	Servers      []Server
 	Zones        []Zone
-	Records      []RecordCount
 	Audit        []AuditCount
-	AuditDays    []AuditDayCount
+
+	auditDays []db.DailyAuditEventCount
+	listeners []db.TransferListener
+	expiresAt *time.Time
 }
 
 // Environment is one administered environment.
@@ -37,33 +41,24 @@ type Server struct {
 	Name            string
 	Provider        string
 
-	DaemonType    string
-	TestStatus    string
-	TestCode      string
-	RecordModel   string
-	ZonesRead     bool
-	Incomplete    bool
-	ObservedAt    time.Time
-	RefreshFailed bool
-	Pending       bool
+	DaemonType     string
+	TestStatus     string
+	Degraded       bool
+	TestCode       string
+	RecordModel    string
+	ZonesRead      bool
+	Incomplete     bool
+	ObservedAt     time.Time
+	RefreshFailed  bool
+	Pending        bool
+	RefreshPending bool
+	storage        string
+	catalogGap     bool
+	expiresAt      time.Time
 }
 
 // Zone is one zone on a server.
 type Zone struct {
-	EnvironmentID     uuid.UUID
-	EnvironmentName   string
-	ServerID          uuid.UUID
-	ServerName        string
-	ZoneID            string
-	ZoneName          string
-	Provider          string
-	Kind              string
-	DNSSEC            string
-	RecordsIncomplete bool
-}
-
-// RecordCount is how many stored records or RRsets of one type a zone has.
-type RecordCount struct {
 	EnvironmentID   uuid.UUID
 	EnvironmentName string
 	ServerID        uuid.UUID
@@ -71,9 +66,13 @@ type RecordCount struct {
 	ZoneID          string
 	ZoneName        string
 	Provider        string
-	Model           string
-	Type            string
-	Count           int64
+	Kind            string
+	DNSSEC          string
+	Counts          *server.ObservedZoneCounts
+	identity        server.ZoneIdentity
+	serial          *int64
+	withdrawn       bool
+	disputed        bool
 }
 
 // AuditCount is a group of stored audit events.
@@ -86,21 +85,19 @@ type AuditCount struct {
 	Count           int64
 }
 
-// AuditDayCount is one UTC calendar day's stored audit events grouped by scope, resource type, and status.
-type AuditDayCount struct {
-	EnvironmentID   uuid.UUID
-	EnvironmentName string
-	ServerID        uuid.UUID
-	ZoneID          string
-	ResourceType    string
-	Day             string
-	Status          string
-	Count           int64
-}
-
-// Zone groups use the server package vocabulary.
+// Use the same signing states for inventory, summaries and metrics.
 const (
 	DNSSECSigned   = server.DNSSECSigned
 	DNSSECUnsigned = server.DNSSECUnsigned
 	DNSSECUnknown  = server.DNSSECUnknown
 )
+
+func environmentView(rows db.CensusRows) (Snapshot, map[uuid.UUID]string) {
+	view := Snapshot{AsOf: rows.Now, auditDays: rows.Days}
+	names := make(map[uuid.UUID]string, len(rows.Environments))
+	for _, e := range rows.Environments {
+		names[e.ID] = e.Name
+		view.Environments = append(view.Environments, Environment{ID: e.ID, Name: e.Name})
+	}
+	return view, names
+}

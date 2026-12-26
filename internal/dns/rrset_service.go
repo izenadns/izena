@@ -10,6 +10,7 @@ import (
 	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/audit"
 	"github.com/izenadns/izena/internal/authz"
+	"github.com/izenadns/izena/internal/db"
 )
 
 func (s *Service) ReplaceRRset(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID, expected string, input RRsetReplaceInput) (SavedRRset, error) {
@@ -40,18 +41,17 @@ func (s *Service) saveSet(ctx context.Context, actor authz.Principal, environmen
 	if validated.Type != "SOA" && !canCreateRecordType(validated.Type) {
 		return SavedRRset{}, ErrZoneUnsupported
 	}
-	op := s.mutation(ctx, actor, environmentID, serverID, audit.ActionRRsetReplace, rrsetAuditResourceID(validated.Name, validated.Type), zoneID, validated.Name, validated.Type, map[string]string{"rrset_name": validated.Name, "rrset_type": validated.Type, "zone_id": zoneID})
-	op.expected = expected
-	return runMutation(ctx, op, func(ctx context.Context) (SavedRRset, error) { return op.replaceRRset(ctx, validated, patch) })
+	op := s.mutation(actor, environmentID, serverID, zoneID, expected, db.CountDispatch)
+	event := rrsetAudit(audit.ActionRRsetReplace, zoneID, validated.Name, validated.Type)
+	return runMutation(ctx, op, event, func(ctx context.Context) (SavedRRset, error) {
+		return op.replaceRRset(ctx, validated, patch)
+	})
 }
 
 func (s *execution) replaceRRset(ctx context.Context, validated RRsetReplaceInput, patch *MemberPatch) (SavedRRset, error) {
-	zoneID := s.intent.ZoneID
-	mutator, err := s.zoneMutationClient(ctx)
-	if err != nil {
-		return SavedRRset{}, err
-	}
-	merged, err := s.checkSet(ctx, mutator, strings.HasPrefix(s.expected, "create."), patch)
+	zoneID := s.zoneID
+	mutator := s.client
+	merged, err := s.checkSet(ctx, mutator, validated.Name, validated.Type, strings.HasPrefix(s.expected, "create."), patch)
 	if err != nil {
 		return SavedRRset{}, err
 	}
@@ -76,7 +76,7 @@ func (s *execution) replaceRRset(ctx context.Context, validated RRsetReplaceInpu
 	if !sameSet(value, validated.Name, validated.Type) {
 		return SavedRRset{}, ErrZoneMutationUncertain
 	}
-	version, err := s.rrsetVersion(s.binding, value)
+	version, err := s.rrsetVersion(s.target.Binding, value)
 	if err != nil {
 		return SavedRRset{}, ErrZoneMutationUncertain
 	}
@@ -91,19 +91,15 @@ func (s *Service) DeleteRRset(ctx context.Context, actor authz.Principal, enviro
 	if err != nil {
 		return err
 	}
-	op := s.mutation(ctx, actor, environmentID, serverID, audit.ActionRRsetDelete, rrsetAuditResourceID(name, rrType), zoneID, name, rrType, map[string]string{"rrset_name": name, "rrset_type": rrType, "zone_id": zoneID})
-	op.expected = expected
-	return op.execute(ctx, op.deleteRRset)
+	op := s.mutation(actor, environmentID, serverID, zoneID, expected, db.CountDispatch)
+	event := rrsetAudit(audit.ActionRRsetDelete, zoneID, name, rrType)
+	return op.execute(ctx, event, func(ctx context.Context) error { return op.deleteRRset(ctx, name, rrType) })
 }
 
-func (s *execution) deleteRRset(ctx context.Context) error {
-	zoneID := s.intent.ZoneID
-	name, rrType := s.intent.RRsetName, s.intent.RRsetType
-	mutator, err := s.zoneMutationClient(ctx)
-	if err != nil {
-		return err
-	}
-	if _, err := s.checkSet(ctx, mutator, false, nil); err != nil {
+func (s *execution) deleteRRset(ctx context.Context, name, rrType string) error {
+	zoneID := s.zoneID
+	mutator := s.client
+	if _, err := s.checkSet(ctx, mutator, name, rrType, false, nil); err != nil {
 		return err
 	}
 	if err := s.guard(ctx); err != nil {
@@ -114,6 +110,14 @@ func (s *execution) deleteRRset(ctx context.Context) error {
 	}
 	s.completion = audit.Completion{Details: map[string]string{"rrset_name": name, "rrset_type": rrType, "zone_id": zoneID}}
 	return nil
+}
+
+func rrsetAudit(action audit.Action, zoneID, name, kind string) audit.Input {
+	return audit.Input{
+		Action: action, ResourceType: "rrset", ResourceID: rrsetAuditResourceID(name, kind),
+		RRsetName: name, RRsetType: kind,
+		Details: map[string]string{"rrset_name": name, "rrset_type": kind, "zone_id": zoneID},
+	}
 }
 
 // rrsetAuditResourceID keeps the convenient name/type identity for ordinary

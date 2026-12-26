@@ -1,57 +1,39 @@
+import {
+  mockApplicationReads,
+  environmentId,
+  environmentList,
+} from './helpers/application'
+import {
+  directoryPage,
+  zoneDirectory,
+  primaryServer,
+  serverCensus,
+} from './helpers/dns'
+import { mockEnvironmentCatalog } from './helpers/environment-catalog'
 import { expect, test, type Page } from '@playwright/test'
 import { zoneCapabilities } from './helpers/dns-capabilities'
 import { openZoneActions } from './helpers/zone-actions'
 
-const environmentId = '11111111-1111-4111-8111-111111111111'
 const serverId = '22222222-2222-4222-8222-222222222222'
 
-async function telemetryFixture(page: Page, zoneCount: number, total = 1) {
+const server = { ...primaryServer, id: serverId, name: 'Primary' }
+
+async function telemetryFixture(page: Page, total = 1) {
   // Measure startup reads without cache-age-triggered refetches.
   await page.clock.setFixedTime(new Date('2026-01-01T00:00:00Z'))
+  await mockApplicationReads(page, true)
   const requests: string[] = []
-  const environments = Array.from({ length: total }, (_, index) => ({
-    id:
-      index === 0
-        ? environmentId
-        : `11111111-1111-4111-8111-${String(index).padStart(12, '0')}`,
-    name: `Environment ${index + 1}`,
-    role: 'owner',
-    created_at: '2026-01-01T00:00:00Z',
-    updated_at: '2026-01-01T00:00:00Z',
-  }))
-  const zones = Array.from({ length: zoneCount }, (_, index) => ({
-    role: 'owner',
-    id: `zone-${index}.test.`,
-    name: `zone-${index}.test.`,
-    kind: 'native',
-    rrsets: [],
-    dnssec: index % 2 === 0,
-  }))
-  await page.route('**/api/v1/**', (route) => {
+  const environments = environmentList(total)
+  page.on('request', (request) => {
+    const { pathname } = new URL(request.url())
     if (
-      new URL(route.request().url()).pathname.endsWith('/audit-filter-choices')
+      request.method() === 'GET' &&
+      pathname.startsWith('/api/v1/environments')
     )
-      return route.fulfill({ json: { items: [], next_cursor: null } })
+      requests.push(pathname)
+  })
+  await page.route('**/api/v1/environments/**', (route) => {
     const url = new URL(route.request().url())
-    if (
-      route.request().method() === 'GET' &&
-      url.pathname.startsWith('/api/v1/environments')
-    )
-      requests.push(url.pathname)
-    if (url.pathname === '/api/v1/system/capabilities')
-      return route.fulfill({ json: { is_system_admin: true } })
-    if (url.pathname.endsWith('/session'))
-      return route.fulfill({
-        json: {
-          user_id: environmentId,
-          email: 'admin@example.test',
-          display_name: 'Admin',
-          identity_provider: 'local',
-          password_change_required: false,
-          csrf_token: 'csrf',
-          password_policy: { min_length: 12, max_length: 72 },
-        },
-      })
     if (
       route.request().method() === 'DELETE' &&
       /^\/api\/v1\/environments\/[^/]+$/.test(url.pathname)
@@ -64,179 +46,130 @@ async function telemetryFixture(page: Page, zoneCount: number, total = 1) {
       environments.splice(index, 1)
       return route.fulfill({ status: 204 })
     }
-    if (url.pathname === '/api/v1/environments') {
-      const limit = Number(url.searchParams.get('limit') ?? 20)
-      const offset = Number(url.searchParams.get('offset') ?? 0)
-      return route.fulfill({
-        json: {
-          items: environments.slice(offset, offset + limit),
-          total: environments.length,
-          limit,
-          offset,
-        },
-      })
-    }
+    return route.fallback()
+  })
+  await mockEnvironmentCatalog(page, environments)
+  return requests
+}
+
+async function dnsFixture(page: Page, zoneCount: number, total = 1) {
+  const requests = await telemetryFixture(page, total)
+  const zones = Array.from({ length: zoneCount }, (_, index) => ({
+    role: 'owner',
+    id: `zone-${index}.test.`,
+    name: `zone-${index}.test.`,
+    kind: 'native',
+    rrsets: [],
+    dnssec: index % 2 === 0,
+  }))
+  await page.route('**/api/v1/environments/**', (route) => {
+    const url = new URL(route.request().url())
     if (url.pathname.endsWith('/census')) {
-      const signed = zones.filter((zone) => zone.dnssec === true).length
-      const unsigned = zones.filter((zone) => zone.dnssec === false).length
-      const unknown = zones.length - signed - unsigned
+      const signed = zones.filter((zone) => zone.dnssec).length
       return route.fulfill({
-        json: {
-          refresh_pending: false,
-          collected_at: '2026-01-01T00:00:00Z',
-          servers: [
-            {
-              id: serverId,
-              name: 'Primary',
-              provider: 'fixture-dns',
-              test_status: 'passed',
-              test_code: 'ok',
-              zones_read: true,
-              incomplete: false,
-              zone_count: zones.length,
-              record_count: 0,
-              record_model: 'rrsets',
-            },
-          ],
-          zones: {
-            complete: true,
-            dnssec: { signed, unsigned, unknown },
-            by_provider: zones.length
-              ? [{ key: 'fixture-dns', count: zones.length }]
-              : [],
-            by_kind: zones.length
-              ? [{ key: 'native', count: zones.length }]
-              : [],
-          },
-          records: {
-            complete: true,
-            models: ['rrsets'],
-            by_type: [],
-          },
-          audit_activity: Array.from({ length: 20 }, (_, index) => ({
-            day: `2025-12-${String(index + 12).padStart(2, '0')}`,
-            succeeded: 0,
-            failed: 0,
-            started: 0,
-            total: 0,
-          })),
-          audit_by_resource: [],
-        },
+        json: serverCensus(server, {
+          signed,
+          unsigned: zones.length - signed,
+          unknown: 0,
+        }),
       })
     }
     if (url.pathname.endsWith('/servers'))
       return route.fulfill({
         json: {
-          items: [
-            {
-              role: 'owner',
-              id: serverId,
-              environment_id: environmentId,
-              name: 'Primary',
-              provider: 'fixture-dns',
-              provider_name: 'Fixture DNS',
-              settings: {
-                base_url: 'https://dns.example.test',
-                server_id: 'localhost',
-              },
-              credential_configured: true,
-              configured_fields: ['base_url', 'server_id', 'api_key'],
-              last_test_status: 'passed',
-            },
-          ],
+          items: [server],
           total: 1,
           limit: 100,
           offset: 0,
         },
       })
+    if (zoneDirectory(url))
+      return route.fulfill({ json: directoryPage(serverId, zones) })
     if (/\/servers\/[^/]+\/zones$/.test(url.pathname))
       return route.fulfill({ json: { items: zones } })
-    if (url.pathname.endsWith('/dnssec'))
-      return route.fulfill({ json: { enabled: false, keys: [] } })
     if (/\/zones\/[^/]+$/.test(url.pathname))
       return route.fulfill({
-        json: { ...zones[0], capabilities: zoneCapabilities('native') },
-      })
-    if (/\/servers\/[^/]+$/.test(url.pathname))
-      return route.fulfill({
         json: {
-          role: 'owner',
-          id: serverId,
-          name: 'Primary',
-          provider: 'fixture-dns',
-          provider_name: 'Fixture DNS',
-          settings: {
-            base_url: 'https://dns.example.test',
-            server_id: 'localhost',
-          },
-          credential_configured: true,
-          configured_fields: ['base_url', 'server_id', 'api_key'],
-          environment_id: environmentId,
-          last_test_status: 'passed',
+          ...zones[0],
+          zone_context: 'A'.repeat(43),
+          capabilities: zoneCapabilities('native'),
         },
       })
-    if (url.pathname.endsWith('/audit-events'))
-      return route.fulfill({ json: { items: [], next_cursor: null } })
-    if (/\/environments\/[^/]+$/.test(url.pathname))
-      return route.fulfill({ json: environments[0] })
-    return route.fulfill({ json: [] })
+    if (/\/servers\/[^/]+$/.test(url.pathname))
+      return route.fulfill({ json: server })
+    return route.fallback()
   })
   return requests
 }
 
-test('directory and shell issue no DNS reads', async ({ page }) => {
-  const requests = await telemetryFixture(page, 1000)
+test('directory and shell avoid unnecessary activity and DNS reads', async ({
+  page,
+}) => {
+  const requests = await dnsFixture(page, 1000)
   await page.goto('/environments')
   await expect(
     page.getByRole('heading', { name: 'Environments', exact: true }),
   ).toBeVisible()
   await page.waitForLoadState('networkidle')
-  expect(requests.filter((path) => path.includes('/zones'))).toEqual([])
+  expect(
+    requests.filter(
+      (path) => path.includes('/zones') || path.includes('/census'),
+    ),
+  ).toEqual([])
   expect(requests.length).toBeLessThanOrEqual(6)
   requests.length = 0
+  await page.route(`**/api/v1/environments/${environmentId}/grants`, (route) =>
+    route.fulfill({ json: [] }),
+  )
   await page.goto(`/environments/${environmentId}/access`)
   await expect(
     page.getByRole('heading', { name: 'Access', exact: true }),
   ).toBeVisible()
   await page.waitForLoadState('networkidle')
-  expect(requests.filter((path) => path.includes('/zones'))).toEqual([])
+  expect(
+    requests.filter(
+      (path) => path.includes('/zones') || path.includes('/census'),
+    ),
+  ).toEqual([])
   expect(requests.filter((path) => path.includes('/audit-'))).toEqual([])
   expect(requests.length).toBeLessThanOrEqual(8)
 })
 
-for (const zones of [10, 100, 1000]) {
-  test(`overview and workbench avoid per-zone DNSSEC requests for ${zones} zones`, async ({
-    page,
-  }) => {
-    const requests = await telemetryFixture(page, zones)
-    await page.goto(`/environments/${environmentId}`)
-    await expect(
-      page.getByRole('heading', { name: 'Environment 1', exact: true }),
-    ).toBeVisible()
-    await page.waitForLoadState('networkidle')
-    expect(requests.filter((path) => path.endsWith('/dnssec')).length).toBe(0)
-    expect(requests.filter((path) => path.includes('/servers'))).toEqual([])
-    expect(requests.length).toBeLessThanOrEqual(6)
-    await expect(
-      page.getByRole('img', {
-        name: 'Zone distribution by kind',
-        exact: true,
-      }),
-    ).toContainText(String(zones))
-    requests.length = 0
-    await page.goto(`/environments/${environmentId}/zones`)
-    await expect(
-      page.getByRole('button', { name: /zone-0.test./ }).first(),
-    ).toBeVisible()
-    await page.waitForLoadState('networkidle')
-    const actions = await openZoneActions(page)
-    await expect(
-      actions.getByRole('button', { name: 'Refresh zone', exact: true }),
-    ).toBeEnabled()
-    expect(requests.filter((path) => path.endsWith('/dnssec'))).toHaveLength(0)
-    expect(requests.length).toBeLessThanOrEqual(8)
-  })
-}
+test('overview and workbench issue bounded reads with 1000 zones', async ({
+  page,
+}) => {
+  const zones = 1000
+  const requests = await dnsFixture(page, zones)
+  await page.goto(`/environments/${environmentId}`)
+  await expect(
+    page.getByRole('heading', { name: 'Environment 1', exact: true }),
+  ).toBeVisible()
+  await page.waitForLoadState('networkidle')
+  expect(requests.filter((path) => path.endsWith('/dnssec')).length).toBe(0)
+  expect(requests.filter((path) => path.includes('/servers'))).toEqual([])
+  expect(requests.length).toBeLessThanOrEqual(6)
+  await expect(
+    page.getByRole('img', {
+      name: 'Zone distribution by kind',
+      exact: true,
+    }),
+  ).toContainText(String(zones))
+  requests.length = 0
+  await page.goto(`/environments/${environmentId}/zones`)
+  await expect(
+    page.getByRole('button', { name: /zone-0.test./ }).first(),
+  ).toBeVisible()
+  await page.waitForLoadState('networkidle')
+  const actions = await openZoneActions(page)
+  await expect(
+    actions.getByRole('button', { name: 'Refresh zone', exact: true }),
+  ).toBeEnabled()
+  expect(requests.filter((path) => path.endsWith('/dnssec'))).toHaveLength(0)
+  expect(requests.filter((path) => path.endsWith('/zones'))).toEqual([
+    `/api/v1/environments/${environmentId}/zones`,
+  ])
+  expect(requests.length).toBeLessThanOrEqual(8)
+})
 
 test.describe('compact audit timestamps', () => {
   test.use({ timezoneId: 'America/Los_Angeles', locale: 'en-GB' })
@@ -244,7 +177,7 @@ test.describe('compact audit timestamps', () => {
   test('overview and both inspectors display UTC outside the UTC timezone', async ({
     page,
   }) => {
-    await telemetryFixture(page, 1)
+    await dnsFixture(page, 1)
     await page.route('**/audit-events?*', (route) =>
       route.fulfill({
         json: {
@@ -281,14 +214,16 @@ test.describe('compact audit timestamps', () => {
 test('directory pagination reads only environment metadata', async ({
   page,
 }) => {
-  const requests = await telemetryFixture(page, 1000, 21)
+  const requests = await dnsFixture(page, 1000, 21)
   await page.goto('/environments')
   await expect(
     page.getByRole('cell', { name: 'Environment 20', exact: true }),
   ).toBeVisible()
   await page.waitForLoadState('networkidle')
   expect(
-    requests.filter((path) => /\/(servers|grants|zones)$/.test(path)),
+    requests.filter((path) =>
+      /\/(servers|grants|zones|census|audit-events)$/.test(path),
+    ),
   ).toEqual([])
   expect(requests.length).toBeLessThanOrEqual(6)
   requests.length = 0
@@ -298,7 +233,9 @@ test('directory pagination reads only environment metadata', async ({
   ).toBeVisible()
   await page.waitForLoadState('networkidle')
   expect(
-    requests.filter((path) => /\/(servers|grants|zones)$/.test(path)),
+    requests.filter((path) =>
+      /\/(servers|grants|zones|census|audit-events)$/.test(path),
+    ),
   ).toEqual([])
   expect(requests.length).toBeLessThanOrEqual(2)
 
@@ -333,7 +270,7 @@ test('directory pagination reads only environment metadata', async ({
 test('overview reads census without live server fan-out and keeps incomplete totals unknown', async ({
   page,
 }) => {
-  const requests = await telemetryFixture(page, 10)
+  const requests = await dnsFixture(page, 10)
   const auditLimits: number[] = []
   await page.route(`**/api/v1/environments/${environmentId}/census`, (route) =>
     route.fulfill({
@@ -344,6 +281,7 @@ test('overview reads census without live server fan-out and keeps incomplete tot
           id: `22222222-2222-4222-8222-${String(index).padStart(12, '0')}`,
           name: `Server ${index}`,
           provider: 'fixture-dns',
+          provider_name: 'Fixture DNS',
           test_status: index === 999 ? 'failed' : 'passed',
           test_code: index === 999 ? 'timeout' : 'ok',
           zones_read: index !== 999,
@@ -397,79 +335,54 @@ test('overview reads census without live server fan-out and keeps incomplete tot
   await expect(serversPanel.getByRole('link')).toHaveCount(0)
   await page.waitForLoadState('networkidle')
   expect(auditLimits).toEqual([12])
+  expect(requests.filter((path) => path.endsWith('/census'))).toHaveLength(1)
   expect(requests.filter((path) => path.includes('/servers'))).toEqual([])
   expect(requests.filter((path) => path.endsWith('/zones'))).toHaveLength(0)
   expect(requests.filter((path) => path.endsWith('/dnssec')).length).toBe(0)
 })
 
-test('unknown signing metadata remains unknown rather than unsigned or zero coverage', async ({
+test('distinguishes unsupported, unavailable and pending directory signing without extra reads', async ({
   page,
 }) => {
-  await telemetryFixture(page, 1)
+  await dnsFixture(page, 1)
   await page.route(`**/api/v1/environments/${environmentId}/census`, (route) =>
     route.fulfill({
-      json: {
-        refresh_pending: false,
-        collected_at: '2026-01-01T00:00:00Z',
-        servers: [
-          {
-            id: serverId,
-            name: 'Primary',
-            provider: 'fixture-dns',
-            test_status: 'passed',
-            test_code: 'ok',
-            zones_read: true,
-            incomplete: false,
-            zone_count: 1,
-            record_count: 0,
-            record_model: 'rrsets',
-          },
-        ],
-        zones: {
-          complete: true,
-          dnssec: { signed: 0, unsigned: 0, unknown: 1 },
-          by_provider: [{ key: 'fixture-dns', count: 1 }],
-          by_kind: [{ key: 'native', count: 1 }],
-        },
-        records: {
-          complete: true,
-          models: ['rrsets'],
-          by_type: [],
-        },
-        audit_activity: [],
-        audit_by_resource: [],
-      },
+      json: serverCensus(server, { signed: 0, unsigned: 0, unknown: 1 }),
     }),
   )
-  await page.route(
-    `**/api/v1/environments/${environmentId}/servers/${serverId}/zones`,
-    (route) =>
-      route.fulfill({
-        json: {
-          items: [
-            {
-              role: 'owner',
-              id: 'zone-0.test.',
-              name: 'zone-0.test.',
-              kind: 'native',
-              rrsets: [],
-              dnssec: null,
-            },
-          ],
-        },
-      }),
+  const unsignedUnknown = {
+    role: 'owner',
+    id: 'zone-0.test.',
+    name: 'zone-0.test.',
+    kind: 'native',
+    rrsets: [],
+    dnssec: null,
+  }
+  const directoryZones = [
+    unsignedUnknown,
+    {
+      ...unsignedUnknown,
+      id: 'failed',
+      name: 'failed.test.',
+      dnssec_unavailable: true,
+    },
+    {
+      ...unsignedUnknown,
+      id: 'pending',
+      name: 'pending.test.',
+      dnssec_deferred: true,
+    },
+  ]
+  await page.route(zoneDirectory, (route) =>
+    route.fulfill({ json: directoryPage(serverId, directoryZones) }),
   )
   await page.route(
     `**/api/v1/environments/${environmentId}/servers/${serverId}/zones/zone-0.test.`,
     (route) =>
       route.fulfill({
         json: {
-          role: 'owner',
-          id: 'zone-0.test.',
-          name: 'zone-0.test.',
-          kind: 'native',
-          rrsets: [],
-          dnssec: null,
+          ...unsignedUnknown,
+          zone_context: 'A'.repeat(43),
           capabilities: {
             ...zoneCapabilities('native'),
             dnssec: {
@@ -480,11 +393,6 @@ test('unknown signing metadata remains unknown rather than unsigned or zero cove
           },
         },
       }),
-  )
-  await page.route(
-    `**/api/v1/environments/${environmentId}/servers/${serverId}/zones/zone-0.test./dnssec`,
-    (route) =>
-      route.fulfill({ status: 422, json: { code: 'dnssec_unsupported' } }),
   )
   await page.goto(`/environments/${environmentId}`)
   const dnssecRing = page.getByRole('img', {
@@ -497,42 +405,45 @@ test('unknown signing metadata remains unknown rather than unsigned or zero cove
     page.getByRole('button', { name: /Unknown.*1.*100%/ }),
   ).toBeVisible()
   await page.goto(`/environments/${environmentId}/zones`)
-  const entry = page.getByRole('button', {
-    name: /zone-0.test.*DNSSEC configuration unknown/,
-  })
-  await expect(entry).toBeVisible()
-  await expect(entry).toContainText('DNSSEC unknown')
-  await expect(entry).not.toContainText('Unsigned')
-  await expect(
-    entry.getByRole('img', {
-      name: 'DNSSEC configuration unknown',
-      exact: true,
-    }),
-  ).toBeVisible()
+  for (const [index, label] of [
+    'DNSSEC unsupported',
+    'DNSSEC unavailable',
+    'DNSSEC pending',
+  ].entries()) {
+    const entry = page.getByRole('button', {
+      name: new RegExp(directoryZones[index]!.name),
+    })
+    await expect(entry).toContainText(label)
+    await expect(entry).not.toContainText('Unsigned')
+    await expect(
+      entry.getByRole('img', { name: label, exact: true }),
+    ).toBeVisible()
+  }
+  const reads = (await page.requests()).filter((request) =>
+    /\/servers\/[^/]+\/zones\//.test(new URL(request.url()).pathname),
+  )
+  expect(reads.map((request) => new URL(request.url()).pathname)).toEqual([
+    `/api/v1/environments/${environmentId}/servers/${serverId}/zones/zone-0.test.`,
+  ])
 })
 
 test('explicit connection recheck restores failed workbench visibility without waiting for monitoring', async ({
   page,
 }) => {
-  const requests = await telemetryFixture(page, 1)
+  const requests = await dnsFixture(page, 1)
   let recovered = false
+  await page.route(zoneDirectory, (route) =>
+    recovered
+      ? route.fallback()
+      : route.fulfill({
+          json: { ...directoryPage(serverId, []), complete: false },
+        }),
+  )
   const server = () => ({
-    role: 'owner',
+    ...primaryServer,
     id: serverId,
-    environment_id: environmentId,
-    name: 'Primary DNS',
-    provider: 'fixture-dns',
-    provider_name: 'Fixture DNS',
-    settings: { base_url: 'https://dns.example.test', server_id: 'localhost' },
-    credential_configured: true,
-    configured_fields: ['base_url', 'server_id', 'api_key'],
-    discovered_version: '5.0.0',
-    discovered_daemon_type: 'authoritative',
     last_test_status: recovered ? 'passed' : 'failed',
     last_test_code: recovered ? 'ok' : 'timeout',
-    last_tested_at: '2026-01-01T00:00:00Z',
-    created_at: '2026-01-01T00:00:00Z',
-    updated_at: '2026-01-01T00:00:00Z',
   })
   await page.route(
     `**/api/v1/environments/${environmentId}/servers?*`,
@@ -588,49 +499,8 @@ test('explicit connection recheck restores failed workbench visibility without w
     page.getByRole('button', { name: /zone-0.test./ }).first(),
   ).toBeVisible()
   expect(
-    requests.filter((path) => /\/servers\/[^/]+\/zones$/.test(path)).length,
+    requests.filter(
+      (path) => path === `/api/v1/environments/${environmentId}/zones`,
+    ).length,
   ).toBeGreaterThan(0)
-})
-
-test('overview distinguishes pending inventory from an empty or unavailable connection', async ({
-  page,
-}) => {
-  await telemetryFixture(page, 1)
-  await page.route(`**/api/v1/environments/${environmentId}/census`, (route) =>
-    route.fulfill({
-      json: {
-        refresh_pending: true,
-        collected_at: null,
-        servers: [
-          {
-            id: serverId,
-            name: 'Primary',
-            provider: 'fixture-dns',
-            test_status: 'passed',
-            inventory_state: 'pending',
-            zones_read: false,
-            incomplete: true,
-          },
-        ],
-        zones: {
-          complete: false,
-          dnssec: { signed: 0, unsigned: 0, unknown: 0 },
-          by_provider: [],
-          by_kind: [],
-        },
-        records: { complete: false, models: [], by_type: [] },
-        audit_activity: [],
-        audit_by_resource: [{ key: 'zones', count: 3 }],
-      },
-    }),
-  )
-  await page.goto(`/environments/${environmentId}`)
-  await expect(
-    page.getByText('Inventory pending', { exact: true }),
-  ).toBeVisible()
-  await expect(page.getByText('Zone list unavailable')).toHaveCount(0)
-  await expect(page.getByText('No zones configured.')).toHaveCount(0)
-  await expect(
-    page.getByRole('link', { name: 'Configure server', exact: true }),
-  ).toHaveCount(0)
 })

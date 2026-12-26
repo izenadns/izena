@@ -1,4 +1,4 @@
-// Package jobs coordinates DNS work on the shared application database.
+// Package jobs schedules control plane maintenance and DNS work on the shared database.
 package jobs
 
 import (
@@ -15,35 +15,24 @@ import (
 	"github.com/izenadns/izena/internal/census"
 	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/observability"
+	"github.com/izenadns/izena/internal/secrets"
 	"github.com/izenadns/izena/internal/server"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 )
 
 const (
-	sweepInterval          = 5 * time.Second
-	authenticationInterval = 15 * time.Second
-	controlQueue           = "izena_control_v1"
+	sweepInterval = 5 * time.Second
+	controlQueue  = "izena_control_v1"
 )
 
 var errWork = errors.New("DNS background work failed")
 
 type providerService interface {
-	ReadServerInventory(context.Context, db.ServerRecord) (server.ServerInventory, error)
+	flushService
+	ReadServerInventory(context.Context, db.ServerRecord, server.InventoryProgress) (server.ServerInventory, error)
 	ProbeHealth(context.Context, db.ServerRecord, time.Duration) server.TestResult
 	PersistHealth(context.Context, db.ServerRecord, server.TestResult) error
-}
-
-var errAuthentication = errors.New("authentication cleanup failed")
-
-type authenticationArgs struct{}
-
-func (authenticationArgs) Kind() string { return "izena_authentication_cleanup_v1" }
-
-type authenticationWorker struct {
-	river.WorkerDefaults[authenticationArgs]
-	pool  *db.Pool
-	queue *db.JobQueue
 }
 
 type sweepArgs struct{}
@@ -81,21 +70,32 @@ type sweepWorker struct {
 type Config struct {
 	Providers     []string
 	HealthTimeout time.Duration
+	ActionTimeout time.Duration
+	Key           secrets.MasterKey
 	Metrics       *observability.Metrics
 }
 
+// Queue runs background jobs and coalesces cache maintenance per process.
+type Queue struct {
+	*db.JobQueue
+	key     secrets.MasterKey
+	flushes flushWindows
+}
+
 // New gives each connector its own share of the four background reactor slots.
-func New(pool *db.Pool, service providerService, reports *census.Reports, config Config) *db.JobQueue {
+func New(pool *db.Pool, service providerService, reports *census.Reports, config Config) *Queue {
 	workers := river.NewWorkers()
 	sweep := &sweepWorker{pool: pool, providers: config.Providers}
 	river.AddWorker(workers, sweep)
 	cleanup := &authenticationWorker{pool: pool}
 	river.AddWorker(workers, cleanup)
 	river.AddWorker(workers, &serverWorker{pool: pool, service: service, reports: reports, healthTimeout: config.HealthTimeout})
+	river.AddWorker(workers, &flushWorker{pool: pool, key: config.Key, servers: service, actionTimeout: config.ActionTimeout})
 	queues := map[string]river.QueueConfig{controlQueue: {MaxWorkers: 1}}
 	for _, provider := range config.Providers {
 		queues[queueName(db.HealthWork, provider)] = river.QueueConfig{MaxWorkers: 1}
 		queues[queueName(db.InventoryWork, provider)] = river.QueueConfig{MaxWorkers: 3}
+		queues[queueName("flush", provider)] = river.QueueConfig{MaxWorkers: 1}
 	}
 	periodic := river.NewPeriodicJob(river.PeriodicInterval(sweepInterval), func() (river.JobArgs, *river.InsertOpts) {
 		return sweepArgs{}, &river.InsertOpts{Queue: controlQueue, MaxAttempts: 1}
@@ -122,7 +122,7 @@ func New(pool *db.Pool, service providerService, reports *census.Reports, config
 	})}
 	sweep.queue = db.NewJobQueue(pool, settings)
 	cleanup.queue = sweep.queue
-	return sweep.queue
+	return &Queue{JobQueue: sweep.queue, key: config.Key}
 }
 
 func (w *sweepWorker) Work(ctx context.Context, _ *river.Job[sweepArgs]) (err error) {
@@ -150,22 +150,6 @@ func (w *sweepWorker) Work(ctx context.Context, _ *river.Job[sweepArgs]) (err er
 		return err
 	}
 	return w.pool.ExpireReports(ctx)
-}
-
-func authenticationCleanup() *river.PeriodicJob {
-	return river.NewPeriodicJob(river.PeriodicInterval(authenticationInterval), func() (river.JobArgs, *river.InsertOpts) {
-		// A leadership change may schedule the same tick again.
-		return authenticationArgs{}, &river.InsertOpts{Queue: controlQueue, MaxAttempts: 1, UniqueOpts: river.UniqueOpts{ByPeriod: authenticationInterval}}
-	}, &river.PeriodicJobOpts{ID: authenticationArgs{}.Kind(), RunOnStart: true})
-}
-
-func (w *authenticationWorker) Work(ctx context.Context, _ *river.Job[authenticationArgs]) (err error) {
-	defer sanitizeFailure(&err, errAuthentication)
-	return w.pool.CleanupAuthenticationMetadata(ctx, func(ctx context.Context) error {
-		// A continuation must not collide with the running periodic job.
-		_, err := w.queue.Insert(ctx, authenticationArgs{}, river.InsertOpts{Queue: controlQueue, MaxAttempts: 1})
-		return err
-	})
 }
 
 // River persists worker errors and panics. Never copy a dependency's message

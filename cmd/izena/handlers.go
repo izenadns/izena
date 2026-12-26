@@ -35,16 +35,12 @@ type environmentService interface {
 	Delete(context.Context, authz.Principal, uuid.UUID) error
 }
 
-type environmentCensusService interface {
-	Environment(context.Context, authz.Principal, uuid.UUID) (census.EnvironmentSummary, error)
-}
-
 type apiHandler struct {
 	users          *identity.UserService
 	servers        *server.Service
 	zones          *dns.Service
 	environments   environmentService
-	census         environmentCensusService
+	census         *census.Service
 	audits         *audit.Service
 	globalAccounts *serviceaccount.GlobalService
 	personalTokens *serviceaccount.PersonalTokenService

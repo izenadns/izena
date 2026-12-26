@@ -1,28 +1,38 @@
-import { useEnvironmentZoneWorkspace } from './use-environment-zone-workspace'
+import { useServerInventory } from '@/features/servers/queries'
+import { isServerReadEligible } from '@/features/servers/status'
+import { combineZonePagination, useZonePages } from './use-zone-pages'
 
-/** Shared authorized choices for access and credential editors. */
+/** Access and token pickers always address physical provider zones. */
 export function useAuthorizedZoneCatalog(
   environmentId: string,
   enabled = true,
 ) {
-  const workspace = useEnvironmentZoneWorkspace(enabled ? environmentId : '')
-  const pending = workspace.serversQuery.isPending || workspace.zonesPending
-  const error = workspace.serversQuery.error ?? workspace.zonesError
+  const active = enabled && Boolean(environmentId)
+  const inventory = useServerInventory(active ? environmentId : '')
+  const servers = inventory.data?.items ?? []
+  const readable = servers.filter((server) =>
+    isServerReadEligible(server.last_test_status),
+  )
+  const pages = useZonePages(environmentId, readable)
+  const failed = inventory.isError || pages.some(({ first }) => first.isError)
   return {
-    items: workspace.entries.map(({ server, zone }) => ({
-      server_id: server.id,
-      server_name: server.name,
-      zone,
-    })),
-    servers: workspace.servers,
-    isPending: enabled && Boolean(environmentId) && pending,
-    isError: enabled && Boolean(error),
-    partial: workspace.zonesPartial,
-    pagination: workspace.pagination(),
+    items: pages.flatMap(({ id, items }, index) =>
+      items.map((zone) => ({
+        server_id: id,
+        server_name: readable[index]!.name,
+        zone,
+      })),
+    ),
+    servers,
+    isPending:
+      active &&
+      (inventory.isPending || pages.some(({ first }) => first.isPending)),
+    isError: active && failed,
+    partial: failed || readable.length !== servers.length,
+    pagination: combineZonePagination(pages.map((page) => page.pagination)),
     retry: () => {
-      if (workspace.serversQuery.isError) void workspace.serversQuery.refetch()
-      for (const query of workspace.zoneQueries)
-        if (query.isError) void query.refetch()
+      if (inventory.isError) void inventory.refetch()
+      for (const { first } of pages) if (first.isError) void first.refetch()
     },
   }
 }

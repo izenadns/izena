@@ -1,5 +1,5 @@
 // Package audit owns the secret-free administrative audit boundary.
-// It accepts typed event inputs and a small allowlist of display metadata; it
+// It accepts typed event inputs and a small allowlist of display metadata. It
 // never serializes request bodies, credentials, or upstream responses.
 package audit
 
@@ -97,7 +97,7 @@ var detailFields = []string{
 	"user_id", "user_email", "display_name", "user_name",
 	"actor_id", "actor_name", "actor_email", "service_account_name", "service_account_id", "token_id",
 	"group_id", "group_name",
-	"server_id", "server_name", "server_provider",
+	"server_id", "server_name", "server_provider", "endpoint_id", "operation", "storage_confirmed",
 	"resource_name", "zone_name", "zone_kind", "zone_id", "rrset_name", "rrset_type", "record_id", "record_name", "record_type",
 	"enabled", "status", "outcome", "error_code", "error_detail", "upstream_status", "test_code",
 }
@@ -179,8 +179,8 @@ type Handle struct {
 	RequestID string
 }
 
-// Completion supplies outcome details and scope identifiers learned after an
-// operation starts. Already captured scope identifiers remain unchanged.
+// Completion supplies outcome details and identifiers learned after an
+// operation starts. Previously captured identifiers remain unchanged.
 type Completion struct {
 	EnvironmentID *uuid.UUID
 	ServerID      *uuid.UUID
@@ -193,7 +193,13 @@ type requestMarkerKey struct{}
 
 type requestMarker struct {
 	recorded    atomic.Bool
+	target      atomic.Pointer[requestTarget]
 	errorDetail atomic.Pointer[string]
+}
+
+type requestTarget struct {
+	resourceID, zoneID, rrsetName, rrsetType string
+	details                                  Details
 }
 
 // WithRequestMarker attaches a marker used by transport middleware to avoid
@@ -219,6 +225,30 @@ func MarkRequestRecorded(ctx context.Context) {
 func RequestRecorded(ctx context.Context) bool {
 	marker, ok := ctx.Value(requestMarkerKey{}).(*requestMarker)
 	return ok && marker.recorded.Load()
+}
+
+// SetRequestTarget preserves only the validated DNS identifiers for a failed
+// request that did not reach the DNS service audit.
+func SetRequestTarget(ctx context.Context, intent Input) {
+	if marker, ok := ctx.Value(requestMarkerKey{}).(*requestMarker); ok {
+		details := make(Details)
+		for _, key := range []string{"zone_id", "zone_name", "record_id", "record_name", "record_type", "rrset_name", "rrset_type"} {
+			if value, ok := intent.Details[key]; ok {
+				details[key] = value
+			}
+		}
+		marker.target.Store(&requestTarget{intent.ResourceID, intent.ZoneID, intent.RRsetName, intent.RRsetType, details})
+	}
+}
+
+func (input *Input) ApplyRequestTarget(ctx context.Context) {
+	if marker, ok := ctx.Value(requestMarkerKey{}).(*requestMarker); ok {
+		if target := marker.target.Load(); target != nil {
+			input.ResourceID, input.ZoneID = target.resourceID, target.zoneID
+			input.RRsetName, input.RRsetType = target.rrsetName, target.rrsetType
+			input.Details = target.details
+		}
+	}
 }
 
 // SetRequestErrorDetail stores the published problem detail for fallback auditing.
@@ -299,8 +329,8 @@ func (w *Writer) BeginLockedTransaction(ctx context.Context) (*db.Transaction, e
 	return w.store.BeginLocked(ctx)
 }
 
-// snapshotInput captures historical identifiers and display metadata while
-// preserving explicit request scope. Server metadata stays in that environment.
+// snapshotInput preserves the names of actors and targets even after deletion.
+// Server metadata stays within the requested environment.
 func snapshotInput(ctx context.Context, resolver Store, input Input) (Input, error) {
 	details := make(map[string]string, len(input.Details)+12)
 	for key, value := range input.Details {
@@ -317,7 +347,7 @@ func snapshotInput(ctx context.Context, resolver Store, input Input) (Input, err
 			resourceKind = ""
 		}
 	case "service_account_token":
-		// Creation identifies the owning account; later token operations carry
+		// Creation identifies the owning account. Later token operations carry
 		// the token ID and provide its account in the selected request details.
 		if resourceErr == nil && resourceID != uuid.Nil {
 			resourceKind = "service_account"

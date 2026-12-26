@@ -23,22 +23,7 @@ type serverWork struct {
 	ServerID      uuid.UUID `bun:",pk"`
 	Kind          WorkKind  `bun:",pk"`
 	JobID         int64
-	Generation    int64
-	DueAt         int64
-	PeriodicAt    int64
-	LastEnd       int64
-	DirtySince    int64
-	Failures      int
-	RetryAt       int64
-	LeaseUntil    int64
 	Running       bool
-}
-
-func (p *Pool) clockMicros() bun.Safe {
-	if p.engine == engineSQLite {
-		return sqliteAdmissionClock
-	}
-	return bun.Safe("CAST(EXTRACT(EPOCH FROM statement_timestamp()) * 1000000 AS bigint)")
 }
 
 func (p *Pool) createServerWork(ctx context.Context, id uuid.UUID) error {
@@ -55,14 +40,20 @@ func (p *Pool) createServerWork(ctx context.Context, id uuid.UUID) error {
 }
 
 // A reservation and its River job commit together. The job ID identifies a
-// single attempt even when two successive reads have the same generation.
+// single attempt. A superseding structural change clears that ID.
 type ServerAttempt struct {
-	ServerID   uuid.UUID
-	Kind       WorkKind
-	JobID      int64
-	Generation int64
-	StartedAt  int64
-	Failures   int
+	ServerID  uuid.UUID
+	Kind      WorkKind
+	JobID     int64
+	Revision  int64
+	StartedAt int64
+	Failures  int
+	// Captured at claim, before any provider observations.
+	Requested    int64
+	ListingOnly  bool
+	Checkpoint   []byte
+	RetryAfter   time.Duration
+	ConfiguredAt time.Time
 }
 
 const activeTarget = `SELECT 1 FROM dns_dispatch_targets d
@@ -70,9 +61,9 @@ const activeTarget = `SELECT 1 FROM dns_dispatch_targets d
 
 // Notify and rectify suppress zone reuse, but leave census and browser
 // inventory revisions alone.
-const pendingTargetWrite = "EXISTS (" + activeTarget + `
-	AND NOT EXISTS (SELECT 1 FROM audit_events a
-		WHERE a.id = d.id AND a.action IN ('zone.notify', 'zone.rectify')))`
+const inventoryWrite = "d.effect <> 'maintenance'"
+const pendingTargetWrite = "EXISTS (" + activeTarget + " AND " + inventoryWrite + ")"
+const pendingCatalogWrite = "EXISTS (" + activeTarget + " AND d.effect NOT IN ('counts', 'maintenance'))"
 
 func (p *Pool) ReserveServerWork(ctx context.Context, kind WorkKind, provider string, enqueue func(context.Context, uuid.UUID, int64) (int64, error)) error {
 	return p.InTransaction(ctx, func(ctx context.Context) error {
@@ -99,9 +90,9 @@ func (p *Pool) ReserveServerWork(ctx context.Context, kind WorkKind, provider st
 			OrderExpr("(job_id > 0) DESC").Order("due_at", "server_id").Limit(maxOutstanding)
 		if kind == InventoryWork {
 			selectDue.Where("s.target_key <> '' AND s.last_test_status IS DISTINCT FROM 'failed'").
-				Where("NOT "+pendingTargetWrite, p.clockMicros()).
-				Where(`(mutation_id IS NOT NULL OR due_at <= ? OR (dirty_since = 0 AND NOT EXISTS
-					(SELECT 1 FROM server_reports r WHERE r.server_id = server_work.server_id)))`, p.clockMicros())
+				Where("NOT "+pendingCatalogWrite, p.clockMicros()).
+				Where(`(requested > 0 OR due_at <= ? OR NOT EXISTS
+					(SELECT 1 FROM server_reports r WHERE r.server_id = server_work.server_id))`, p.clockMicros())
 		} else {
 			selectDue.Where("due_at <= ?", p.clockMicros())
 		}
@@ -138,11 +129,7 @@ func (p *Pool) ReserveServerWork(ctx context.Context, kind WorkKind, provider st
 			if err != nil {
 				return err
 			}
-			// A writer that exited without replying left only an expired
-			// inventory lease. Replace the stale report on this normal sweep.
 			_, err = queries.NewUpdate().Model((*serverWork)(nil)).
-				Set("generation = generation + CASE WHEN mutation_id IS NULL THEN 0 ELSE 1 END, mutation_id = NULL").
-				Set("due_at = CASE WHEN mutation_id IS NULL THEN due_at ELSE 0 END").
 				Set("job_id = ?, running = FALSE, lease_until = ? + ?", id, p.clockMicros(), WorkLease.Microseconds()).
 				Where("server_id = ? AND kind = ?", row.ServerID, kind).Exec(ctx)
 			if err != nil {
@@ -162,7 +149,7 @@ func (p *Pool) ClaimServerWork(ctx context.Context, id uuid.UUID, kind WorkKind,
 	err = queries.NewUpdate().Model((*serverWork)(nil)).
 		Set("running = TRUE, lease_until = ? + ?", p.clockMicros(), WorkLease.Microseconds()).
 		Where("server_id = ? AND kind = ? AND job_id = ? AND job_id > 0 AND NOT running", id, kind, jobID).
-		Returning("generation, failures, ? AS started_at", p.clockMicros()).Scan(ctx, &attempt)
+		Returning("revision, requested, failures, ? AS started_at, due_at > ? AS listing_only", p.clockMicros(), p.clockMicros()).Scan(ctx, &attempt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ServerAttempt{}, false, nil
 	}
@@ -174,8 +161,20 @@ func (p *Pool) ClaimServerWork(ctx context.Context, id uuid.UUID, kind WorkKind,
 
 func (p *Pool) currentAttempt(queries bun.IDB, a ServerAttempt) *bun.UpdateQuery {
 	return queries.NewUpdate().Model((*serverWork)(nil)).
-		Where("server_id = ? AND kind = ? AND job_id = ? AND generation = ?", a.ServerID, a.Kind, a.JobID, a.Generation).
+		Where("server_id = ? AND kind = ? AND job_id = ?", a.ServerID, a.Kind, a.JobID).
 		Where("running AND lease_until > ?", p.clockMicros())
+}
+
+// InventoryBusyKeys names dispatches still in flight before counting.
+// Dispatches beginning after the claim also carry newer per-key marks.
+func (p *Pool) InventoryBusyKeys(ctx context.Context, id uuid.UUID) ([]string, error) {
+	q, err := p.queries(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var keys []string
+	err = p.activeDispatches(q, id).Column("d.zone_key").Where(inventoryWrite).Scan(ctx, &keys)
+	return keys, queryError("check inventory dispatches", err)
 }
 
 func (p *Pool) RenewServerWork(ctx context.Context, a ServerAttempt) (bool, error) {
@@ -191,7 +190,7 @@ func (p *Pool) RenewServerWork(ctx context.Context, a ServerAttempt) (bool, erro
 	return n == 1, queryError("renew DNS work", err)
 }
 
-// CompleteServerWork publishes only while the attempt still owns this generation.
+// CompleteServerWork publishes only while the attempt still holds its lease.
 // The publication and the next due time roll back together.
 func (p *Pool) CompleteServerWork(ctx context.Context, a ServerAttempt, delay time.Duration, failed bool, publish func(context.Context) error) error {
 	return p.InTransaction(ctx, func(ctx context.Context) error {
@@ -199,7 +198,11 @@ func (p *Pool) CompleteServerWork(ctx context.Context, a ServerAttempt, delay ti
 		if err != nil {
 			return err
 		}
-		if p.engine == enginePostgres {
+		if a.Kind == HealthWork {
+			if err := p.lockStorageAliases(ctx, a.ServerID); err != nil {
+				return err
+			}
+		} else if p.engine == enginePostgres {
 			// Registration changes lock the parent before updating its work rows.
 			var id uuid.UUID
 			err := queries.NewSelect().Table("servers").Column("id").Where("id = ?", a.ServerID).For("NO KEY UPDATE").Scan(ctx, &id)
@@ -212,17 +215,32 @@ func (p *Pool) CompleteServerWork(ctx context.Context, a ServerAttempt, delay ti
 		}
 		end := p.clockMicros()
 		finish := p.currentAttempt(queries, a).
-			Set("running = FALSE, job_id = 0, lease_until = 0, last_end = ?", end)
+			Set("running = FALSE, job_id = 0, lease_until = 0")
+		if !a.ConfiguredAt.IsZero() {
+			finish.Where("EXISTS (SELECT 1 FROM servers s WHERE s.id = server_work.server_id AND s.configuration_updated_at = ?)", p.dbTime(a.ConfiguredAt))
+		}
+		if a.Checkpoint != nil && !failed {
+			finish.Where("EXISTS (SELECT 1 FROM server_reports r WHERE r.server_id = server_work.server_id AND r.nonce = ? AND r.job_id = ?)", a.Checkpoint, a.JobID)
+		}
 		switch {
 		case failed:
-			finish.Set("failures = failures + 1, retry_at = ? + ?", end, delay.Microseconds())
+			finish.Set("retry_at = ? + ?", end, delay.Microseconds())
+			if a.Checkpoint == nil {
+				finish.Set("failures = failures + 1")
+			}
 		case a.Kind == HealthWork:
 			// Stay on the nominal cadence after slow probes, skipping missed slots.
 			period := delay.Microseconds()
 			finish.Set(`due_at = CASE WHEN due_at = 0 THEN ? + ? ELSE due_at + ((? - due_at) / ? + 1) * ? END`, end, period, end, period, period)
 		default:
-			finish.Set("due_at = ? + ?, periodic_at = ? + ?", end, delay.Microseconds(), end, delay.Microseconds()).
-				Set("dirty_since = 0, failures = 0, retry_at = 0, report_hidden_by = NULL")
+			// Only a completed periodic pass advances the sampling deadline.
+			// Listing requests that arrived after the claim remain outstanding.
+			finish.Set("due_at = ? + ?, failures = 0", end, delay.Microseconds())
+			if a.RetryAfter > 0 {
+				finish.Set("retry_at = ? + ?", end, a.RetryAfter.Microseconds())
+			} else {
+				finish.Set("retry_at = 0")
+			}
 		}
 		res, err := finish.Exec(ctx)
 		if err != nil {
@@ -243,7 +261,7 @@ func (p *Pool) CompleteServerWork(ctx context.Context, a ServerAttempt, delay ti
 // Routine renewal, job replacement and lease extension leave it stable.
 type InventoryRevision struct {
 	ServerID   uuid.UUID
-	Generation int64
+	Revision   int64
 	Suppressed bool
 }
 
@@ -253,10 +271,10 @@ func (p *Pool) InventoryRevisions(ctx context.Context, ids []uuid.UUID) (map[uui
 		return nil, err
 	}
 	var rows []InventoryRevision
-	err = q.NewSelect().Table("server_work").Column("server_id", "generation").
-		Join("JOIN servers s ON s.id = server_work.server_id").
-		ColumnExpr("(mutation_id IS NOT NULL OR "+pendingTargetWrite+") AS suppressed", p.clockMicros()).
-		Where("kind = ? AND server_id IN (?)", InventoryWork, bun.List(ids)).Scan(ctx, &rows)
+	err = q.NewSelect().TableExpr("server_work w").Column("w.server_id", "w.revision").
+		Join("JOIN servers s ON s.id = w.server_id").
+		ColumnExpr("("+pendingTargetWrite+") AS suppressed", p.clockMicros()).
+		Where("w.kind = ? AND w.server_id IN (?)", InventoryWork, bun.List(ids)).Scan(ctx, &rows)
 	if err != nil {
 		return nil, queryError("read inventory revisions", err)
 	}
@@ -276,4 +294,20 @@ func (p *Pool) DeferServerWork(ctx context.Context, a ServerAttempt, delay time.
 	}
 	_, err = p.currentAttempt(q, a).Set("running = FALSE, job_id = 0, lease_until = 0, retry_at = ? + ?", p.clockMicros(), delay.Microseconds()).Exec(ctx)
 	return queryError("defer DNS work", err)
+}
+
+// Yield the superseded detail pass for a newer explicit request. When a
+// different registration is waiting, only the newest detail pass yields.
+func (p *Pool) YieldInventory(ctx context.Context, provider string, a ServerAttempt) (bool, error) {
+	q, err := p.queries(ctx)
+	if err != nil {
+		return false, err
+	}
+	var yield bool
+	err = q.NewSelect().TableExpr("server_work w").Join("JOIN servers s ON s.id = w.server_id").
+		Where("w.kind = ? AND w.job_id > 0 AND s.provider_id = ?", InventoryWork, provider).
+		ColumnExpr(`COUNT(*) FILTER (WHERE w.job_id = ? AND w.requested > 0) > 0
+			OR (COALESCE(MAX(w.job_id) FILTER (WHERE w.running) = ?, FALSE)
+			AND COUNT(*) FILTER (WHERE NOT w.running) > 0)`, a.JobID, a.JobID).Scan(ctx, &yield)
+	return yield, queryError("check waiting inventory listings", err)
 }

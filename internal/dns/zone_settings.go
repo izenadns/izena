@@ -12,6 +12,7 @@ import (
 	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/audit"
 	"github.com/izenadns/izena/internal/authz"
+	"github.com/izenadns/izena/internal/db"
 )
 
 var zoneSettingKey = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
@@ -26,22 +27,22 @@ func (s *Service) GetZoneSettings(ctx context.Context, actor authz.Principal, en
 	return settings, mapZoneReadError(err)
 }
 
-func (s *Service) PatchZoneSettings(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string, patch connector.ZoneSettingsPatch) (connector.ZoneSettings, error) {
+func (s *Service) PatchZoneSettings(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID, expected string, patch connector.ZoneSettingsPatch) (connector.ZoneSettings, error) {
 	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidZoneID(zoneID) || !validZoneSettingsPatch(patch) {
 		return connector.ZoneSettings{}, ErrZoneInput
 	}
 	keys := append(slices.Collect(maps.Keys(patch.Set)), patch.Reset...)
 	slices.Sort(keys)
-	op := s.mutation(ctx, actor, environmentID, serverID, audit.ActionZoneUpdate, zoneID, zoneID, "", "", map[string]string{"zone_id": zoneID, "setting_keys": strings.Join(keys, ",")})
-	return runMutation(ctx, op, func(ctx context.Context) (connector.ZoneSettings, error) { return op.patchZoneSettings(ctx, patch) })
+	op := s.mutation(actor, environmentID, serverID, zoneID, expected, db.MembershipDispatch)
+	event := audit.Input{Action: audit.ActionZoneUpdate, ResourceType: "zone", ResourceID: zoneID, Details: map[string]string{"zone_id": zoneID, "setting_keys": strings.Join(keys, ",")}}
+	return runMutation(ctx, op, event, func(ctx context.Context) (connector.ZoneSettings, error) {
+		return op.patchZoneSettings(ctx, patch)
+	})
 }
 
 func (s *execution) patchZoneSettings(ctx context.Context, patch connector.ZoneSettingsPatch) (connector.ZoneSettings, error) {
-	zoneID := s.intent.ZoneID
-	client, err := s.zoneAdministrationClient(ctx)
-	if err != nil {
-		return connector.ZoneSettings{}, err
-	}
+	zoneID := s.zoneID
+	client := s.client
 	settings, ok := client.(connector.ZoneSettingsOperations)
 	if !ok {
 		return connector.ZoneSettings{}, ErrZoneUnsupported

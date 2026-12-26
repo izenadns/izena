@@ -22,6 +22,8 @@ only offer what that connector reports for a connection.
 - PostgreSQL or SQLite for application state (one Izena process per SQLite
   directory)
 - Shared health checks and inventory across PostgreSQL replicas
+- Automatic discovery of zone transfers and failover through one group
+  of management endpoints per shared DNS store
 
 ## Install
 
@@ -63,9 +65,13 @@ Use the same database, release, public URL, encryption key and identity
 settings on every replica. Each replica needs access to all DNS providers.
 
 - Use direct or session-pooled connections. Budget 26 connections per replica
-  by default (12 for Izena, 8 for OpenFGA, 5 for Dex and 1 River listener).
+  by default (12 for Izena, 8 for OpenFGA, 5 for Dex and 1 listener).
   `IZENA_DATABASE_MAX_CONNS` changes the Izena pool only.
+- Drain all old replicas before starting a new release. Finish outstanding DNS
+  work or let its deadlines expire before configuring shared storage.
 - Keep a single writable primary during failover.
+- Allow up to `IZENA_DNS_HEALTH_TIMEOUT` per shared registration when
+  sizing startup probes. Izena checks these routes before serving traffic.
 - Disable automatic retries for DNS writes in clients and proxies.
 
 ## Configuration
@@ -79,7 +85,8 @@ Required:
   (`openssl rand -base64 32`)
 
 Back up the encryption key with the database and reuse it on restart.
-Database backups can contain encrypted zone records from the ten-second cache.
+Backups can contain encrypted zone names, identifiers and transfer addresses
+from the 30-minute inventory cache and records from the ten-second detail cache.
 `IZENA_HTTP_ADDR` defaults to `:8080`.
 
 ### Bootstrap
@@ -158,12 +165,13 @@ current resource state before repeating an operation.
 
 ### Provider request limits
 
-Each connector shares **100 requests per second per origin, with a burst of 20**
-across replicas by default. Set lower limits for quota-bound providers.
-When `burst` exceeds 1, ordinary reads leave one credit for writes.
+Replicas share each connector's request limit per origin. Connectors can
+set their own defaults. The fallback is 100 requests per second with a burst
+of 20. When `burst` exceeds 1, ordinary reads leave one credit for writes.
 
-Set `IZENA_DNS_PROVIDER_LIMITS` identically on all replicas. Use `*` for
-defaults and lowercase origins without paths or default ports for overrides.
+Set `IZENA_DNS_PROVIDER_LIMITS` identically on all replicas to override these
+limits. An exact origin takes precedence over `*`, which overrides every
+connector default. Use lowercase origins without paths or default ports.
 Both `rate` and `burst` accept integers from 1 to 10,000.
 
 ```sh
@@ -225,6 +233,9 @@ and provide bootstrap credentials for a new installation.
   including when local sign-in is disabled. Supplying a database URL or a
   service account secret disables seeding.
   Demo directory users and mappings use only the disposable identity providers.
+  With PowerDNS, Production demonstrates transfers in both directions and
+  a relay. Staging shares one database across `pdns` and `pdns-peer`.
+  Stop either process in the dev console to test failover.
 - **Cloudflare seeding writes to your real account.** Select Cloudflare in
   the picker or start with `make dev DNS_PROVIDERS=cloudflare`. Use a dedicated
   test zone. In the terminal where you run `make dev-seed`, export

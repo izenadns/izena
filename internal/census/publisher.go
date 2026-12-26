@@ -3,8 +3,6 @@ package census
 import (
 	"context"
 	"log/slog"
-	"maps"
-	"slices"
 	"sync/atomic"
 	"time"
 
@@ -22,24 +20,11 @@ type published struct {
 	until time.Time
 }
 
-type metricReports struct {
-	byJob          map[int64]metricReport
-	zones, records int
-}
-
-type metricReport struct {
-	binding       string
-	version       uint8
-	nonce         string
-	pendingLabels bool
-	data          reportData
-}
-
-// Only the publisher goroutine reuses decoded reports. Observable metric
+// Only the publisher retains decoded reports between refreshes. Observable metric
 // callbacks see an immutable view and overview requests always go through SQL.
 type Publisher struct {
 	reports   *Reports
-	cache     metricReports
+	cache     publications
 	owner     uuid.UUID
 	epoch     int64
 	current   atomic.Pointer[published]
@@ -55,9 +40,6 @@ func NewPublisher(reports *Reports) *Publisher {
 }
 
 func (p *Publisher) Start(ctx context.Context) error {
-	if !p.reports.labels {
-		return nil
-	}
 	ctx, p.cancel = context.WithCancel(ctx)
 	p.done = make(chan struct{})
 	go func() {
@@ -108,7 +90,7 @@ func (p *Publisher) refresh(ctx context.Context) {
 	epoch, err := p.reports.pool.TakePublisherLease(ctx, p.owner, p.epoch)
 	if err != nil || epoch == 0 {
 		p.current.Store(nil)
-		p.cache = metricReports{}
+		p.cache = nil
 		p.epoch = 0
 		p.audit, p.auditAt, p.nextAudit = nil, time.Time{}, time.Time{}
 		if err != nil && ctx.Err() == nil {
@@ -117,15 +99,15 @@ func (p *Publisher) refresh(ctx context.Context) {
 		return
 	}
 	if epoch != p.epoch {
-		p.cache = metricReports{}
+		p.cache = nil
 	}
 	p.epoch = epoch
-	rows, err := p.reports.pool.ReadMetricCensus(ctx, slices.Collect(maps.Keys(p.cache.byJob)))
+	rows, err := p.reports.pool.ReadCensus(ctx, uuid.Nil, nil, 0, p.cache.nonces()...)
 	if err != nil {
 		slog.Default().Warn("metric census unavailable")
 		return
 	}
-	view, names := p.reports.project(ctx, rows, nil, &p.cache)
+	view, names := p.reports.project(ctx, rows, nil, &p.cache, metricView)
 	view.PublisherEpoch = epoch
 	if !rows.Now.Before(p.nextAudit) {
 		p.nextAudit = rows.Now.Add(DefaultInterval)

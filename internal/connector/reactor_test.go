@@ -19,11 +19,59 @@ import (
 	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/connectortest"
 	"github.com/izenadns/izena/internal/locking"
+	"github.com/izenadns/izena/internal/providerlimit"
 	"github.com/izenadns/izena/internal/requestcontext"
 )
 
+func TestSharedActionStopsAfterOptionalTransportLoss(t *testing.T) {
+	provider := startedFixture(t)
+	provider.pool.options.Admission = &testBudget{}
+	for _, status := range []int{0, http.StatusForbidden, http.StatusTooManyRequests} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			var sends atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost:
+					sends.Add(1)
+				case status == 0:
+					panic(http.ErrAbortHandler)
+				default:
+					w.WriteHeader(status)
+				}
+				_, _ = fmt.Fprint(w, `{}`)
+			}))
+			defer upstream.Close()
+			client, err := provider.Connect(connector.ConnectionConfig{Settings: map[string]string{"endpoint": upstream.URL}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := requestcontext.WithSharedRoute(t.Context())
+			err = client.NotifyZone(ctx, "zone")
+			if requestcontext.SharedRouteLost(ctx) != (status == 0) {
+				t.Fatal("transport evidence was lost or confused with provider response")
+			}
+			var deferred *providerlimit.Deferred
+			var attempt interface{ MutationAttempted() bool }
+			switch status {
+			case 0:
+				if !errors.Is(err, connector.ErrUnavailable) || !errors.As(err, &attempt) || attempt.MutationAttempted() || sends.Load() != 0 {
+					t.Fatalf("lost connection: %v, sends=%d", err, sends.Load())
+				}
+			case http.StatusForbidden:
+				if err != nil || sends.Load() != 1 {
+					t.Fatalf("optional lookup refused: %v, sends=%d", err, sends.Load())
+				}
+			case http.StatusTooManyRequests:
+				if !errors.As(err, &deferred) || sends.Load() != 0 {
+					t.Fatalf("deferred lookup: %v, sends=%d", err, sends.Load())
+				}
+			}
+		})
+	}
+}
+
 func TestReactorUsesBoundHostTransport(t *testing.T) {
-	key := randomFixtureKey(t)
+	key := randomFixtureKey()
 	var requests atomic.Int32
 	var deletes, transfers atomic.Int32
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -243,6 +291,35 @@ func checkReactorCapacity(t *testing.T, writers int) {
 	}
 }
 
+func TestZoneFeaturesExpireDuringAdmission(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Has("features") {
+			t.Error("expired features reached the connector")
+		}
+		_, _ = fmt.Fprint(w, `{"Value":{"ID":"zone","BackendFeatures":{"enabled":true}}}`)
+	}))
+	defer upstream.Close()
+	provider := startedFixture(t)
+	budget := &testBudget{}
+	provider.pool.options.Admission = budget
+	client, err := provider.Connect(connector.ConnectionConfig{ConnectionID: "a", Settings: map[string]string{"endpoint": upstream.URL}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := requestcontext.WithZoneFeatures(t.Context(), "v1")
+	if _, err := client.GetZone(ctx, "zone"); err != nil {
+		t.Fatal(err)
+	}
+	// Leave less time on the hint than the next admission wait.
+	budget.refill = 100 * time.Millisecond
+	provider.pool.mu.Lock()
+	provider.pool.entries["a"].observed = time.Now().Add(-featureLifetime + budget.refill/2)
+	provider.pool.mu.Unlock()
+	if _, err := client.GetZone(ctx, "zone"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestReactorReservesCapacityForTheMutationLockHolder(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/get_zone_metadata/example.test." {
@@ -259,6 +336,16 @@ func TestReactorReservesCapacityForTheMutationLockHolder(t *testing.T) {
 	}
 	for range cap(provider.runtime.slots) {
 		provider.runtime.slots <- struct{}{}
+	}
+	// A local wait that never entered Wasm is not a provider timeout.
+	original := provider.runtime.timeout
+	provider.runtime.timeout = time.Millisecond
+	shared := requestcontext.WithSharedRoute(t.Context())
+	_, err = client.GetZoneMetadata(shared, "example.test.")
+	provider.runtime.timeout = original
+	var local *connector.Error
+	if !errors.As(err, &local) || !errors.Is(err, connector.ErrTimeout) || local.Code != "connector_interrupted" || requestcontext.SharedRouteLost(shared) || shared.Err() != nil {
+		t.Fatalf("slot wait classified as transport failure: %v", err)
 	}
 	// The lock holder also needs read operations, for example during deletion.
 	ctx, cancel := context.WithTimeout(locking.WithMutationLock(t.Context()), 2*time.Second)
@@ -313,7 +400,7 @@ func TestBackgroundProbeGetsFullTimeoutAfterAdmission(t *testing.T) {
 }
 
 func TestReactorRejectsRedirectAndDoesNotDiscloseCredentials(t *testing.T) {
-	key := randomFixtureKey(t) + `"-quoted`
+	key := randomFixtureKey() + `"-quoted`
 	var redirected atomic.Int32
 	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		redirected.Add(1)
@@ -357,12 +444,9 @@ func startedFixtureWithWriters(t *testing.T, writers int) *Provider {
 	return provider
 }
 
-func randomFixtureKey(t *testing.T) string {
-	t.Helper()
+func randomFixtureKey() string {
 	var key [16]byte
-	if _, err := rand.Read(key[:]); err != nil {
-		t.Fatal(err)
-	}
+	rand.Read(key[:])
 	return hex.EncodeToString(key[:])
 }
 
@@ -431,6 +515,10 @@ func TestRecordContinuationAndSizeFallback(t *testing.T) {
 					return
 				}
 			}
+		case "/list_records_page/throttled":
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
 		case "/get_zone_inventory":
 			switch q.Get("id") {
 			case "first":
@@ -472,6 +560,7 @@ func TestRecordContinuationAndSizeFallback(t *testing.T) {
 	t.Cleanup(upstream.Close)
 	provider := startedFixture(t)
 	provider.manifest.Inventory = true
+	provider.pool.options.Admission = &testBudget{}
 	client, err := provider.Connect(connector.ConnectionConfig{Settings: map[string]string{"endpoint": upstream.URL}})
 	if err != nil {
 		t.Fatal(err)
@@ -481,10 +570,17 @@ func TestRecordContinuationAndSizeFallback(t *testing.T) {
 	if err != nil || len(detail) != 1 || detail[0].ID != "restarted" {
 		t.Fatalf("detail restart = %+v, %v", detail, err)
 	}
-	for _, id := range []string{"paged", "first", "later", "broken", "missing"} {
+	for _, id := range []string{"paged", "first", "later", "broken", "missing", "throttled"} {
 		zone, records, err := reader.GetZoneInventory(t.Context(), id)
 		if zone.DNSSEC == nil || !*zone.DNSSEC {
 			t.Fatalf("%s lost signing on record read: %v", id, err)
+		}
+		if id == "throttled" {
+			var deferred *providerlimit.Deferred
+			if !errors.As(err, &deferred) || deferred.RetryAfter != time.Minute || len(records) != 0 {
+				t.Fatalf("deferred inventory = %v, %v", records, err)
+			}
+			continue
 		}
 		if id == "broken" || id == "missing" {
 			if !errors.Is(err, connector.ErrMalformed) || len(records) != 0 {

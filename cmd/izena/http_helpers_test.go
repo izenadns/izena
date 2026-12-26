@@ -24,7 +24,10 @@ import (
 	"github.com/izenadns/izena/internal/server"
 )
 
-type actionHandlerServerProvider struct{ err error }
+type actionHandlerServerProvider struct {
+	err     error
+	mutator connector.ZoneMutator
+}
 
 const (
 	securityNativeProof = "native-session-proof"
@@ -165,9 +168,18 @@ func newSessionTestUsers(t *testing.T, locker locking.Locker) *identity.UserServ
 	return users
 }
 
-func (p actionHandlerServerProvider) PrepareZoneLifecycle(context.Context, authz.Principal, uuid.UUID, uuid.UUID, bool) (server.ZoneLifecycle, error) {
-	return server.ZoneLifecycle{}, p.err
+func (p actionHandlerServerProvider) WithZoneWrite(ctx context.Context, _ authz.Principal, env, id uuid.UUID, zone string, _ authz.Relation, run func(context.Context, server.WriteTarget) error) error {
+	if p.err != nil {
+		return p.err
+	}
+	return run(ctx, server.WriteTarget{Record: db.ServerRecord{ID: id, EnvironmentID: env}, ZoneKey: zone, Binding: testZoneContext,
+		Client: func(db.ServerEndpoint) (connector.ZoneMutator, error) { return p.mutator, nil },
+	})
 }
+func (actionHandlerServerProvider) MarkTransportLoss(context.Context, db.ServerRecord, uuid.UUID) error {
+	return nil
+}
+func (actionHandlerServerProvider) InvalidateZoneReads(context.Context, uuid.UUID, string) {}
 
 func (actionHandlerServerProvider) GetZoneSettings(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (connector.ZoneSettings, error) {
 	return connector.ZoneSettings{}, connector.ErrUnsupported
@@ -175,14 +187,6 @@ func (actionHandlerServerProvider) GetZoneSettings(context.Context, authz.Princi
 
 func (p actionHandlerServerProvider) GetDNSSEC(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (connector.DNSSEC, error) {
 	return connector.DNSSEC{}, p.err
-}
-
-func (p actionHandlerServerProvider) ClientForZoneMutation(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (connector.ZoneMutator, error) {
-	return nil, p.err
-}
-
-func (p actionHandlerServerProvider) ClientForZoneAdministration(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (connector.ZoneMutator, error) {
-	return nil, p.err
 }
 
 func (p actionHandlerServerProvider) GetZone(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string, bool) (server.Zone, error) {

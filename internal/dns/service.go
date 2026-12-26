@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -52,12 +53,10 @@ type Comment = connector.Comment
 
 type serverClientProvider interface {
 	WithZoneWrite(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string, authz.Relation, func(context.Context, server.WriteTarget) error) error
+	MarkTransportLoss(context.Context, db.ServerRecord, uuid.UUID) error
 	InvalidateZoneReads(context.Context, uuid.UUID, string)
-	PrepareZoneLifecycle(context.Context, authz.Principal, uuid.UUID, uuid.UUID, bool) (server.ZoneLifecycle, error)
 	GetDNSSEC(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (connector.DNSSEC, error)
 	GetZoneSettings(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (connector.ZoneSettings, error)
-	ClientForZoneMutation(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (connector.ZoneMutator, error)
-	ClientForZoneAdministration(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (connector.ZoneMutator, error)
 	ListZones(context.Context, authz.Principal, uuid.UUID, uuid.UUID, connector.PageInput) (server.ZonePage, error)
 	GetZone(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string, bool) (server.Zone, error)
 	GetZoneMetadata(context.Context, authz.Principal, uuid.UUID, uuid.UUID, string) (server.Zone, error)
@@ -70,10 +69,13 @@ type ZoneGrantCleaner interface {
 // DispatchStore commits a guard before a possible send and resolves it with
 // the original audit event. It never stores the provider command.
 type DispatchStore interface {
-	BeginDNSDispatch(context.Context, uuid.UUID, uuid.UUID, db.DispatchKind, string) error
-	SendDNSDeletion(context.Context, uuid.UUID) error
-	FinishDNSDispatch(context.Context, uuid.UUID, db.DispatchOutcome, func(context.Context) error) error
+	CheckDNSDispatch(context.Context, uuid.UUID, string) error
+	BeginDNSDispatch(context.Context, *db.DNSDispatch) error
+	SendDNSDeletion(context.Context, db.DNSDispatch) error
+	FinishDNSDispatch(context.Context, db.DNSDispatch, bool, string, func(context.Context) error) (time.Time, error)
 }
+
+type FlushFunc func(context.Context, string, uuid.UUID, int64, string, time.Time)
 
 type Service struct {
 	editKey       secrets.MasterKey
@@ -82,10 +84,14 @@ type Service struct {
 	actionTimeout time.Duration
 	audit         *audit.Writer
 	dispatches    DispatchStore
+	rotation      atomic.Uint64
+	flush         FlushFunc
+	workKey       secrets.MasterKey
 }
 
 type Options struct {
-	EditKey secrets.MasterKey
+	EditKey, WorkKey secrets.MasterKey
+	Flush            FlushFunc
 	// ActionTimeout bounds every synchronous multi-request upstream DNS operation,
 	// including zone actions and DNSSEC mutation readback.
 	ActionTimeout time.Duration
@@ -105,7 +111,7 @@ func NewService(servers serverClientProvider, opts Options) (*Service, error) {
 	if opts.ActionTimeout <= 0 {
 		opts.ActionTimeout = defaultActionTimeout
 	}
-	return &Service{editKey: opts.EditKey, servers: servers, zoneGrants: opts.ZoneGrantCleaner, actionTimeout: opts.ActionTimeout, audit: opts.Audit, dispatches: opts.Dispatches}, nil
+	return &Service{editKey: opts.EditKey, workKey: opts.WorkKey, flush: opts.Flush, servers: servers, zoneGrants: opts.ZoneGrantCleaner, actionTimeout: opts.ActionTimeout, audit: opts.Audit, dispatches: opts.Dispatches}, nil
 }
 
 func (s *execution) finalizer(err error) func(context.Context) error {
@@ -125,26 +131,16 @@ func (s *execution) finalizer(err error) func(context.Context) error {
 			completion.Details["upstream_status"] = strconv.Itoa(statusCode)
 		}
 	}
-	finalize := func(ctx context.Context) error {
-		return s.audit.Finalize(ctx, s.handle, status, code, completion)
-	}
-	if !s.dispatched {
-		return finalize
-	}
-	outcome := db.DispatchApplied
-	if errors.Is(err, ErrZoneMutationUncertain) {
-		outcome = db.DispatchUncertain
-	} else if err != nil {
-		outcome = db.DispatchRejected
-	}
 	return func(ctx context.Context) error {
-		return s.dispatches.FinishDNSDispatch(ctx, s.handle.ID, outcome, finalize)
+		return s.audit.Finalize(ctx, s.handle, status, code, completion)
 	}
 }
 
 func auditErrorCode(err error) string {
 	var deferred *providerlimit.Deferred
 	switch {
+	case errors.Is(err, ErrZoneInput):
+		return "invalid_request"
 	case errors.Is(err, ErrVersionRequired):
 		return "dns_version_required"
 	case errors.Is(err, ErrVersionMismatch):
@@ -184,19 +180,6 @@ func auditErrorCode(err error) string {
 		return "service_unavailable"
 	default:
 		return "dns_provider_failed"
-	}
-}
-
-func actionResourceType(action audit.Action) string {
-	switch action {
-	case audit.ActionDNSSECUpdate:
-		return "dnssec"
-	case audit.ActionRRsetReplace, audit.ActionRRsetDelete:
-		return "rrset"
-	case audit.ActionRecordCreate, audit.ActionRecordUpdate, audit.ActionRecordDelete:
-		return "record"
-	default:
-		return "zone"
 	}
 }
 
@@ -259,20 +242,18 @@ func (s *Service) GetDNSSEC(ctx context.Context, actor authz.Principal, environm
 	return status, nil
 }
 
-func (s *Service) UpdateDNSSEC(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string, enabled bool) (DNSSEC, error) {
+func (s *Service) UpdateDNSSEC(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID, expected string, enabled bool) (DNSSEC, error) {
 	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidZoneID(zoneID) {
 		return DNSSEC{}, ErrZoneInput
 	}
-	op := s.mutation(ctx, actor, environmentID, serverID, audit.ActionDNSSECUpdate, zoneID, zoneID, "", "", map[string]string{"enabled": fmt.Sprint(enabled), "zone_id": zoneID})
-	return runMutation(ctx, op, func(ctx context.Context) (DNSSEC, error) { return op.updateDNSSEC(ctx, enabled) })
+	op := s.mutation(actor, environmentID, serverID, zoneID, expected, db.SigningDispatch)
+	event := audit.Input{Action: audit.ActionDNSSECUpdate, ResourceType: "dnssec", ResourceID: zoneID, Details: map[string]string{"enabled": fmt.Sprint(enabled), "zone_id": zoneID}}
+	return runMutation(ctx, op, event, func(ctx context.Context) (DNSSEC, error) { return op.updateDNSSEC(ctx, enabled) })
 }
 
 func (s *execution) updateDNSSEC(ctx context.Context, enabled bool) (DNSSEC, error) {
-	zoneID := s.intent.ZoneID
-	mutator, err := s.zoneAdministrationClient(ctx)
-	if err != nil {
-		return DNSSEC{}, err
-	}
+	zoneID := s.zoneID
+	mutator := s.client
 	if err := s.guard(ctx); err != nil {
 		return DNSSEC{}, err
 	}
@@ -303,27 +284,37 @@ func (s *Service) CreateZone(ctx context.Context, actor authz.Principal, environ
 		return Zone{}, ErrZoneInput
 	}
 	input.Name = name
-	op := s.mutation(ctx, actor, environmentID, serverID, audit.ActionZoneCreate, input.Name, "", "", "", map[string]string{"zone_name": input.Name, "zone_kind": input.Kind})
-	return runMutation(ctx, op, func(ctx context.Context) (Zone, error) { return op.createZone(ctx, input) })
+	op := s.mutation(actor, environmentID, serverID, "", "", db.CreateDispatch)
+	event := audit.Input{Action: audit.ActionZoneCreate, ResourceType: "zone", ResourceID: input.Name, Details: map[string]string{"zone_name": input.Name, "zone_kind": input.Kind}}
+	identity, err := server.InventoryIdentity(s.workKey, "", input.Name, "", nil)
+	if err != nil {
+		return Zone{}, ErrZoneDependency
+	}
+	op.dispatch.Apex = identity.Apex
+	return runMutation(ctx, op, event, func(ctx context.Context) (Zone, error) { return op.createZone(ctx, input) })
 }
 
 func (s *execution) createZone(ctx context.Context, input ZoneCreateInput) (Zone, error) {
-	lifecycle, err := s.startZoneLifecycle(ctx)
-	if err != nil {
-		return Zone{}, err
-	}
 	if err := s.guard(ctx); err != nil {
 		return Zone{}, err
 	}
-	zone, err := lifecycle.Client.CreateZone(ctx, input)
+	zone, err := s.client.CreateZone(ctx, input)
 	if err != nil {
 		return Zone{}, mapMutationError(err)
 	}
+	if !authz.ValidZoneID(zone.ID) {
+		return Zone{}, mapMutationError(connector.ErrMalformed)
+	}
+	s.createdKey, err = server.ZoneKey(s.workKey, zone.ID)
+	if err != nil {
+		return Zone{}, ErrZoneMutationUncertain
+	}
+	s.cacheApex = zone.CacheApex
 	s.completion = audit.Completion{ZoneID: zone.ID, Details: map[string]string{"zone_name": zone.Name, "zone_kind": zone.Kind, "zone_id": zone.ID}}
 	return Zone{Zone: zone}, nil
 }
 
-func (s *Service) UpdateZone(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string, input ZoneUpdateInput) (Zone, error) {
+func (s *Service) UpdateZone(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID, expected string, input ZoneUpdateInput) (Zone, error) {
 	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidZoneID(zoneID) {
 		return Zone{}, ErrZoneInput
 	}
@@ -331,25 +322,26 @@ func (s *Service) UpdateZone(ctx context.Context, actor authz.Principal, environ
 		return Zone{}, ErrZoneInput
 	}
 	details := map[string]string{"zone_id": zoneID}
-	op := s.mutation(ctx, actor, environmentID, serverID, audit.ActionZoneUpdate, zoneID, zoneID, "", "", details)
-	return runMutation(ctx, op, func(ctx context.Context) (Zone, error) {
+	op := s.mutation(actor, environmentID, serverID, zoneID, expected, db.MembershipDispatch)
+	event := audit.Input{Action: audit.ActionZoneUpdate, ResourceType: "zone", ResourceID: zoneID, Details: details}
+	return runMutation(ctx, op, event, func(ctx context.Context) (Zone, error) {
 		return op.updateZone(ctx, connector.ZoneUpdateInput{Kind: input.Kind})
 	})
 }
 
 func (s *execution) updateZone(ctx context.Context, updateInput connector.ZoneUpdateInput) (Zone, error) {
-	zoneID := s.intent.ZoneID
+	zoneID := s.zoneID
 	details := map[string]string{"zone_id": zoneID}
-	mutator, err := s.zoneAdministrationClient(ctx)
-	if err != nil {
-		return Zone{}, err
-	}
+	mutator := s.client
 	if err := s.guard(ctx); err != nil {
 		return Zone{}, err
 	}
 	s.completion.Details = details
 	update, err := mutator.UpdateZone(ctx, zoneID, updateInput)
 	if update.Previous != nil {
+		if update.Attempted {
+			s.cacheApex = update.Previous.CacheApex
+		}
 		details["zone_name"], details["zone_kind"] = update.Previous.Name, update.Previous.Kind
 	}
 	if err != nil {
@@ -368,33 +360,14 @@ func (s *execution) updateZone(ctx context.Context, updateInput connector.ZoneUp
 		return Zone{}, mapped
 	}
 	details["zone_name"], details["zone_kind"] = zone.Name, zone.Kind
+	if update.Attempted && zone.CacheApex != "" {
+		s.cacheApex = zone.CacheApex
+	}
 	if !update.Attempted && zone.Kind != updateInput.Kind {
 		return Zone{}, ErrZoneConflict
 	}
 	details["zone_id"] = zone.ID
 	return Zone{Zone: zone}, nil
-}
-
-func (s *execution) startZoneLifecycle(ctx context.Context) (server.ZoneLifecycle, error) {
-	intent := s.intent
-	lifecycle, err := s.servers.PrepareZoneLifecycle(ctx, intent.Actor, *intent.EnvironmentID, *intent.ServerID, intent.Action == audit.ActionZoneDelete)
-	if err != nil {
-		return server.ZoneLifecycle{}, mapServerError(err)
-	}
-	if lifecycle.Client == nil {
-		return server.ZoneLifecycle{}, ErrZoneDependency
-	}
-	return lifecycle, nil
-}
-
-func (s *execution) zoneMutationClient(ctx context.Context) (connector.ZoneMutator, error) {
-	mutator, err := s.servers.ClientForZoneMutation(ctx, s.intent.Actor, *s.intent.EnvironmentID, *s.intent.ServerID, s.intent.ZoneID)
-	return mutator, mapServerError(err)
-}
-
-func (s *execution) zoneAdministrationClient(ctx context.Context) (connector.ZoneMutator, error) {
-	mutator, err := s.servers.ClientForZoneAdministration(ctx, s.intent.Actor, *s.intent.EnvironmentID, *s.intent.ServerID, s.intent.ZoneID)
-	return mutator, mapServerError(err)
 }
 
 func canonicalZoneName(value string) (string, error) {
@@ -459,7 +432,7 @@ func mapMutationError(err error) error {
 	case errors.Is(err, connector.ErrAuthentication):
 		return preserveConnectorError(ErrZoneAuthentication, err)
 	case errors.As(err, &attempt) && !attempt.MutationAttempted():
-		return ErrNotDispatched
+		return preserveConnectorError(ErrNotDispatched, err)
 	case errors.Is(err, connector.ErrMalformed), errors.Is(err, connector.ErrResponseTooLarge):
 		return preserveConnectorError(errors.Join(ErrZoneMutationUncertain, ErrZoneMalformed), err)
 	case errors.Is(err, connector.ErrTimeout):
@@ -482,7 +455,7 @@ func (e *preservedConnectorError) Unwrap() error { return errors.Join(e.kind, e.
 
 func preserveConnectorError(kind, cause error) error {
 	var upstream *connector.Error
-	if !errors.As(cause, &upstream) {
+	if !errors.As(cause, &upstream) && !server.TransportFailure(cause) {
 		return kind
 	}
 	return &preservedConnectorError{kind: kind, cause: cause}
@@ -517,8 +490,10 @@ func mapReaderError(err error) error {
 	case errors.Is(err, connector.ErrAuthentication):
 		return ErrZoneAuthentication
 	case errors.Is(err, connector.ErrTimeout):
-		return ErrZoneTimeout
-	case errors.Is(err, connector.ErrUnavailable), errors.Is(err, connector.ErrTLS), errors.Is(err, connector.ErrRedirect):
+		return errors.Join(ErrZoneTimeout, err)
+	case errors.Is(err, connector.ErrUnavailable):
+		return errors.Join(ErrZoneUnavailable, err)
+	case errors.Is(err, connector.ErrTLS), errors.Is(err, connector.ErrRedirect):
 		return ErrZoneUnavailable
 	default:
 		return ErrZoneDependency

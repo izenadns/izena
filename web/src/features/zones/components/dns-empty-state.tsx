@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react'
 import { OperationalEmptyState } from '@/components/feedback/operational-empty-state'
 import { Button } from '@/components/ui/button'
 import { NoServersState } from '@/features/servers/components/no-servers-state'
@@ -6,19 +7,23 @@ import { Link } from '@tanstack/react-router'
 export function DnsEmptyState({
   variant,
   partial = false,
+  notice,
   canCreateZone,
   canConfigureServer = false,
   environmentId,
   onNewZone,
   onRetry,
+  refreshPending,
 }: {
   variant: 'unconfigured' | 'unavailable' | 'empty'
   partial?: boolean
+  notice?: ReactNode
   canCreateZone: boolean
   canConfigureServer?: boolean
   environmentId: string
   onNewZone: () => void
   onRetry?: () => void
+  refreshPending?: boolean
 }) {
   if (variant === 'unconfigured')
     return (
@@ -86,11 +91,7 @@ export function DnsEmptyState({
   return (
     <OperationalEmptyState
       title={title}
-      description={
-        partial
-          ? 'Some DNS connections could not be read; this list may be incomplete.'
-          : undefined
-      }
+      description={unavailable ? undefined : notice}
       blocked={blocked}
       steps={steps}
       actions={
@@ -106,25 +107,17 @@ export function DnsEmptyState({
               </Link>
             </Button>
           </>
-        ) : partial ? (
-          <>
-            {onRetry ? (
-              <Button onClick={onRetry}>Refresh zone list</Button>
-            ) : null}
-            {canCreateZone ? (
-              <Button onClick={onNewZone}>+ New zone</Button>
-            ) : null}
-            <Button asChild variant="outline">
-              <Link
-                to="/environments/$environmentId/servers"
-                params={{ environmentId }}
-              >
-                Review connections
-              </Link>
-            </Button>
-          </>
         ) : (
           <>
+            {onRetry ? (
+              <Button
+                variant={canCreateZone ? 'secondary' : 'default'}
+                onClick={onRetry}
+                disabled={refreshPending}
+              >
+                Refresh zone list
+              </Button>
+            ) : null}
             {canCreateZone ? (
               <Button onClick={onNewZone}>+ New zone</Button>
             ) : null}

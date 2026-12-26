@@ -1,5 +1,11 @@
 import type { ReactNode } from 'react'
 
+export function WorkbenchViewport({ children }: { children: ReactNode }) {
+  return (
+    <section className="page-surface workbench-viewport">{children}</section>
+  )
+}
+
 /** Shared three-pane frame for workbenches with an index and inspector. */
 export function WorkbenchLayout({ children }: { children: ReactNode }) {
   return (

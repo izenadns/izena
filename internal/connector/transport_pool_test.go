@@ -18,6 +18,24 @@ import (
 	"github.com/izenadns/izena-connector-interface/connector"
 )
 
+func TestEndpointFeatures(t *testing.T) {
+	pool := newTransportPool(HTTPOptions{}, 2, 1)
+	endpoint := &pooledTransport{pool: pool, key: "a"}
+	pool.entries["a"] = &transportEntry{}
+	other := &pooledTransport{pool: pool, key: "b"}
+	const flags = `{"enabled":true}`
+	now := time.Now()
+	endpoint.storeFeatures("v1", now, []byte(flags))
+	endpoint.storeFeatures("v1", now.Add(-time.Second), []byte("{}"))
+	if string(endpoint.features("v1", now)) != flags {
+		t.Fatal("late discovery replaced newer features")
+	}
+	if other.features("v1", now) != nil || endpoint.features("v2", now) != nil ||
+		endpoint.features("", now) != nil || endpoint.features("v1", now.Add(featureLifetime)) != nil {
+		t.Fatal("features escaped their endpoint, revision or lifetime")
+	}
+}
+
 func TestTransportPoolReusesConnectionsWithFreshCredentials(t *testing.T) {
 	var connections atomic.Int32
 	var wanted atomic.Value

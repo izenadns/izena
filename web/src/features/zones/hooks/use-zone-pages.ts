@@ -1,10 +1,10 @@
 import { useQueries, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
-import { isApiError } from '@/lib/api/errors'
+import { isApiError, isReadDenied } from '@/lib/api/errors'
 import { queryKeys } from '@/lib/query/query-keys'
 import type { Server } from '@/features/servers/api'
 
-import { zoneReadUnavailable, zonesQueryOptions } from '../queries'
+import { zonesQueryOptions } from '../queries'
 import type { Zone } from '../api'
 
 export type ZonePagination = {
@@ -23,10 +23,7 @@ export function useZonePages(
   registrations: Pick<Server, 'id' | 'scope_revision' | 'inventory_revision'>[],
 ) {
   const client = useQueryClient()
-  const scope = JSON.stringify([
-    environmentId,
-    registrations.map((s) => s.id).sort(),
-  ])
+  const scope = environmentId
   const [requested, setRequested] = useState<{
     scope: string
     chains: Record<string, PageChain>
@@ -47,7 +44,7 @@ export function useZonePages(
         inventory_revision,
       ])
       const chain = requested.scope === scope ? requested.chains[id] : undefined
-      const scopeLost = zoneReadUnavailable(first.error)
+      const scopeLost = isReadDenied(first.error)
       return {
         id,
         first,
@@ -72,14 +69,19 @@ export function useZonePages(
 
   let offset = 0
   const servers = []
+  const restarts = []
   const denied = []
   for (const { id, first, generation, cursors, scopeLost } of chains) {
     const following = continuation.slice(offset, offset + cursors.length)
     offset += cursors.length
     const last = following.at(-1)
-    const continuationDenied = zoneReadUnavailable(last?.error)
-    if (continuationDenied) denied.push(id)
-    const readable = !scopeLost && !continuationDenied
+    const continuationDenied = isReadDenied(last?.error)
+    const restartRequired =
+      continuationDenied ||
+      (isApiError(last?.error) && last.error.status === 409)
+    if (restartRequired) restarts.push(id)
+    if (scopeLost || continuationDenied) denied.push(id)
+    const readable = !scopeLost && !restartRequired
     const rows = new Map<string, Zone>()
     for (const page of readable ? [first, ...following] : []) {
       for (const zone of page.data?.items ?? []) rows.set(zone.id, zone)
@@ -134,15 +136,23 @@ export function useZonePages(
     })
   }
 
-  // A continuation can discover that an earlier page no longer has the same
-  // authorization. Drop the cached first page and re-evaluate the scope once.
-  const deniedConnections = denied.join(',')
+  // A lost route or access scope invalidates only this traversal. Never
+  // combine an earlier page with a continuation from another endpoint.
+  const restartConnections = restarts.join(',')
   useEffect(() => {
-    if (!deniedConnections) return
-    for (const id of deniedConnections.split(','))
+    if (!restartConnections) return
+    for (const id of restartConnections.split(','))
       void client.resetQueries({
         queryKey: queryKeys.zones.all(environmentId, id),
         exact: true,
+      })
+  }, [client, restartConnections, environmentId])
+
+  const deniedConnections = denied.join(',')
+  useEffect(() => {
+    if (deniedConnections)
+      void client.invalidateQueries({
+        queryKey: queryKeys.servers.catalog(environmentId),
       })
   }, [client, deniedConnections, environmentId])
 

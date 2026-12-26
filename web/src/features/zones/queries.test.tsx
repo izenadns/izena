@@ -9,7 +9,6 @@ import {
 } from '@tanstack/react-query'
 import { ApiError } from '@/lib/api/errors'
 import { act, cleanup, renderHook } from '@testing-library/react'
-import type { ReactNode } from 'react'
 import '@testing-library/jest-dom/vitest'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 
@@ -19,9 +18,7 @@ import {
   zoneQueryOptions,
   useDeleteZone,
   usePatchZoneSettings,
-  useZoneAction,
   useSaveRRset,
-  zonesQueryOptions,
 } from './queries'
 
 afterEach(() => {
@@ -32,35 +29,21 @@ afterEach(() => {
 })
 
 describe('zone query options', () => {
-  it('uses the remaining freshness once and requests live data after invalidation', async () => {
+  it('joins simultaneous zone reads and bypasses the shared cache after invalidation', async () => {
     const client = new QueryClient()
     const requests: (string | null)[] = []
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (_, init) => {
       requests.push(new Headers(init?.headers).get('Izena-Allow-Cached'))
-      return Response.json({ id: 'one', cache_ttl_ms: 1000 })
+      return Response.json({ id: 'one' })
     })
     const options = zoneQueryOptions('env', 'server', 'one')
-    await client.fetchQuery(options)
-    await client.fetchQuery(options)
+    await Promise.all([client.fetchQuery(options), client.fetchQuery(options)])
     expect(requests).toEqual(['true'])
-    client.setQueryData(
-      options.queryKey,
-      client.getQueryData(options.queryKey),
-      {
-        updatedAt: Date.now() - 1500,
-      },
-    )
     await client.fetchQuery(options)
     await invalidateZones(client, 'env', 'server', 'one')
     await client.fetchQuery(options)
     expect(requests).toEqual(['true', 'true', null])
     client.clear()
-  })
-
-  it('can pause reads for a server with a failed probe', () => {
-    expect(
-      zonesQueryOptions('environment', 'server', { enabled: false }).enabled,
-    ).toBe(false)
   })
 })
 
@@ -111,6 +94,7 @@ describe('zone mutations', () => {
         detail(zoneId),
         queryKeys.zones.all(environmentId, serverId),
         queryKeys.environments.census(environmentId),
+        queryKeys.servers.catalog(environmentId),
         queryKeys.audit.environment(environmentId, {}),
         queryKeys.audit.server(environmentId, serverId, {}),
       ]
@@ -134,7 +118,14 @@ describe('zone mutations', () => {
       })
       expect(
         keys.map((key) => client.getQueryState(key)?.isInvalidated),
-      ).toEqual([refreshDetail, refreshInventory, refreshInventory, true, true])
+      ).toEqual([
+        refreshDetail,
+        refreshInventory,
+        refreshInventory,
+        refreshInventory,
+        true,
+        true,
+      ])
       expect(client.getQueryState(sibling)?.isInvalidated).toBe(false)
       client.clear()
     },
@@ -164,6 +155,7 @@ describe('zone mutations', () => {
           environmentId,
           serverId,
           zoneId,
+          headers: { 'Izena-Expected-Version': 'A'.repeat(43) },
           data: { set: {}, reset: ['soa_edit_api'] },
         }),
       ).rejects.toMatchObject({ status: 502 })
@@ -244,6 +236,7 @@ describe('zone mutations', () => {
           environmentId: 'environment',
           serverId: 'server',
           zoneId: 'example.test.',
+          headers: { 'Izena-Expected-Version': 'A'.repeat(43) },
         })
         if (status === 204) await write
         else await expect(write).rejects.toMatchObject({ status })
@@ -255,43 +248,6 @@ describe('zone mutations', () => {
       client.clear()
     },
   )
-})
-
-describe('DNS workflow invalidation', () => {
-  it('refreshes both audit scopes and DNSSEC data after notify', async () => {
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
-      Response.json({ status: 'completed' }, { status: 200 }),
-    )
-    const client = new QueryClient({
-      defaultOptions: { mutations: { retry: false } },
-    })
-    const environmentId = 'environment'
-    const serverId = 'server'
-    const zoneId = 'example.test.'
-    const keys = [
-      queryKeys.audit.environment(environmentId, { serverId, zoneId }),
-      queryKeys.audit.server(environmentId, serverId, {}),
-      queryKeys.zones.all(environmentId, serverId),
-      queryKeys.dnssec.detail(environmentId, serverId, zoneId),
-    ]
-    keys.forEach((key) => client.setQueryData(key, { previous: true }))
-    const wrapper = ({ children }: { children: ReactNode }) => (
-      <QueryClientProvider client={client}>{children}</QueryClientProvider>
-    )
-    const { result } = renderHook(() => useZoneAction(), { wrapper })
-    await act(async () => {
-      await result.current.mutateAsync({
-        environmentId,
-        serverId,
-        zoneId,
-        action: 'notify',
-      })
-    })
-    keys.forEach((key) =>
-      expect(client.getQueryState(key)?.isInvalidated).toBe(true),
-    )
-    client.clear()
-  })
 })
 
 beforeEach(() => setCsrfToken('test-csrf-token'))

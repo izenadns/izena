@@ -2,30 +2,19 @@ package server
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/requestcontext"
 	"github.com/izenadns/izena/internal/secrets"
 )
 
 func zoneBinding(row db.ZoneRead) []byte {
 	return fmt.Appendf(nil, "izena:zone:v2:%s:%s:%s:%s:%d", row.ServerID, row.ZoneKey,
-		row.Revision, row.ID, row.StartedAt)
-}
-
-func (m *Service) zoneKey(id string) (string, error) {
-	digest, err := m.workKey.KeyedDigest("zone-id-v1", []byte(id))
-	if err != nil {
-		return "", err
-	}
-	return base64.RawURLEncoding.EncodeToString(digest), nil
+		row.Revision, row.ID, row.ExpiresAt)
 }
 
 func waitForFill(ctx context.Context, delay time.Duration) time.Duration {
@@ -36,139 +25,152 @@ func waitForFill(ctx context.Context, delay time.Duration) time.Duration {
 	return min(delay*2, 250*time.Millisecond)
 }
 
-func (m *Service) liveZone(ctx context.Context, r read, zone *Zone) error {
-	release, err := m.acquire(ctx, m.slots[r.Provider].reads)
-	if err != nil {
-		return err
-	}
-	defer release()
-	row, _, err := m.recheckRead(ctx, &r)
-	if err != nil {
-		return err
-	}
-	client, err := m.clientFromRecord(row)
-	if err != nil {
-		return err
-	}
-	value, err := loadZone(ctx, client, r.ZoneID)
-	if err != nil {
-		return err
-	}
-	if value.ID != r.ZoneID {
-		return connector.ErrMalformed
-	}
-	*zone = value
-	return nil
+// A hit borrows an existing value. A fill owns only the empty reservation
+// until its result has passed the same delivery checks as a live read.
+type zoneRead struct {
+	Zone
+	entry                db.ZoneRead
+	key, stamp, revision string
+	detail               *zoneDetail
 }
 
-func (m *Service) readZone(ctx context.Context, r read, zone *Zone) error {
-
-	key, err := m.zoneKey(r.ZoneID)
-	if err != nil || !m.HasProvider(r.Provider) {
+func (s *Service) readZone(ctx context.Context, r read, z *zoneRead) error {
+	provider := s.registry.provider(r.Provider)
+	if provider == nil {
 		return ErrInvalidServer
 	}
-	claim := db.ZoneRead{
-		ID: uuid.New(), ServerID: r.ServerID, ZoneKey: key,
-		Revision: r.CacheRevision, Refreshing: !r.AllowCached,
+	var build [32]byte
+	if p, ok := provider.(interface{ CacheRevision() [32]byte }); ok {
+		build = p.CacheRevision()
 	}
-	// Allow one replacement for a disconnected owner. Never queue a burst
-	// of callers behind a succession of failed or unshareable reads.
-	var owner uuid.UUID
-	var replaced bool
-	start := time.Now()
-	delay := time.Duration(25+claim.ID[0]%10) * time.Millisecond
-	for ctx.Err() == nil {
-		var row db.ZoneRead
-		if r.AllowCached {
-			row, err = m.store.FindZoneRead(ctx, r.ServerID, claim.ZoneKey, claim.Revision)
-			if err != nil {
-				return err
-			}
-		}
-		if row.Ciphertext == nil && (time.Since(start) >= db.ZoneReadLifetime || (replaced && row.ID != owner)) {
-			return db.ErrZoneReadBusy
-		}
-		if row.ID == uuid.Nil {
-			row, err = m.store.ClaimZoneRead(ctx, claim)
-			if errors.Is(err, db.ErrZoneReadBusy) {
-				// Give an in-flight write a chance to finish before deferring
-				// the burst. Explicit refreshes never join another refresh.
-				if r.AllowCached && time.Since(start) < time.Second {
-					delay = waitForFill(ctx, delay)
-					continue
-				}
-				return db.ErrZoneReadBusy
-			}
-			if err != nil {
-				return err
-			}
-		}
-		switch {
-		case row.ID == uuid.Nil:
-			return m.liveZone(ctx, r, zone)
-		case row.ID == claim.ID:
-			return m.fillZone(ctx, r, zone, row)
-		case row.Ciphertext == nil:
-			if row.ID != owner {
-				replaced = owner != uuid.Nil
-				owner = row.ID
-			}
-			delay = waitForFill(ctx, delay)
-		default:
-			envelope := secrets.Envelope{Version: secrets.CurrentEnvelopeVersion, Nonce: row.Nonce, Ciphertext: row.Ciphertext}
-			plain, err := m.workKey.Decrypt(envelope, zoneBinding(row))
-			if err != nil || json.Unmarshal(plain, zone) != nil || zone.ID != r.ZoneID {
-				// Retire only the damaged entry. Competing callers can share its replacement.
-				if _, err := m.store.ReleaseZoneRead(ctx, row.ID); err != nil {
-					return err
-				}
-				*zone = Zone{}
-				continue
-			}
-			zone.ReadID = row.ID
-			return nil
-		}
-	}
-	return ctx.Err()
-}
-
-func (m *Service) fillZone(ctx context.Context, r read, zone *Zone, row db.ZoneRead) error {
-	err := m.liveZone(ctx, r, zone)
-	if err == nil {
-		var published bool
-		published, err = m.publishZone(ctx, zone, row)
-		if published && err == nil {
-			zone.ReadID = row.ID
-			return nil
-		}
-	}
-	cleanup, cancel := requestcontext.Cleanup(ctx, time.Second)
-	defer cancel()
-	removed, releaseErr := m.store.ReleaseZoneRead(cleanup, row.ID)
+	binding, err := s.revision("zone-read-v1", r.EnvironmentID, r.ServerID, r.Provider, r.Configuration, build)
 	if err != nil {
 		return err
 	}
-	if releaseErr != nil {
-		return releaseErr
+	z.revision = binding
+	key, err := ZoneKey(s.workKey, r.ZoneID)
+	if err != nil {
+		return err
 	}
-	if !removed {
+	stamp, pending, err := s.store.ZoneState(ctx, r.ServerID, key)
+	if err != nil {
+		return err
+	}
+	z.key, z.stamp = key, stamp
+	if !pending {
+		z.entry, err = s.joinZoneRead(ctx, r, z)
+		if err != nil {
+			return err
+		}
+	}
+	if z.entry.Ciphertext == nil {
+		err = s.liveZone(ctx, r, z)
+		z.EditPending = pending
+	}
+	current, editPending, check := s.store.ZoneState(ctx, r.ServerID, key)
+	if check != nil {
+		return check
+	}
+	if stamp != current || pending != editPending {
 		return ErrServerChanged
 	}
-	return nil
+	return err
 }
 
-func (m *Service) publishZone(ctx context.Context, zone *Zone, row db.ZoneRead) (bool, error) {
-	if zone.RecordInventoryIncomplete || zone.DNSSECUnavailable {
-		return false, nil
+// The database expires each fill. Waiters can join any live replacement
+// within the request deadline, but may not start a third fill.
+type zoneDetail struct {
+	allowCached bool
+	owner       uuid.UUID
+	replaced    bool
+}
+
+func (w *zoneDetail) next(ctx context.Context, pool Store, claim db.ZoneRead) (db.ZoneRead, error) {
+	if claim.Refreshing {
+		return pool.ClaimZoneRead(ctx, claim)
 	}
-	data, err := json.Marshal(zone)
+	row, err := pool.FindZoneRead(ctx, claim.ServerID, claim.ZoneKey, claim.Revision)
+	if err != nil || row.Ciphertext != nil {
+		return row, err
+	}
+	if row.ID == uuid.Nil {
+		if w.replaced {
+			return db.ZoneRead{}, db.ErrZoneReadBusy
+		}
+		// Another reader may win between the lookup and the claim.
+		row, err = pool.ClaimZoneRead(ctx, claim)
+	}
+	if row.ID != uuid.Nil && row.ID != w.owner {
+		w.replaced = w.owner != uuid.Nil
+		w.owner = row.ID
+	}
+	return row, err
+}
+
+func (s *Service) joinZoneRead(ctx context.Context, r read, z *zoneRead) (db.ZoneRead, error) {
+	claim := db.ZoneRead{
+		ID: uuid.New(), ServerID: r.ServerID, ZoneKey: z.key,
+		Revision: z.revision + z.stamp, Refreshing: !z.detail.allowCached,
+	}
+	var busySince time.Time
+	delay := time.Duration(25+claim.ID[0]%10) * time.Millisecond
+	for ctx.Err() == nil {
+		row, err := z.detail.next(ctx, s.store, claim)
+		if errors.Is(err, db.ErrDispatchBusy) {
+			// A prolonged dispatch permits a live read without publication.
+			if busySince.IsZero() {
+				busySince = time.Now()
+			} else if time.Since(busySince) >= time.Second {
+				return db.ZoneRead{}, nil
+			}
+			delay = waitForFill(ctx, delay)
+			continue
+		}
+		if err != nil {
+			return db.ZoneRead{}, err
+		}
+		if row.ID == uuid.Nil || row.ID == claim.ID {
+			return row, nil
+		}
+		busySince = time.Time{}
+		if row.Ciphertext == nil {
+			delay = waitForFill(ctx, delay)
+			continue
+		}
+		envelope := secrets.Envelope{Version: secrets.CurrentEnvelopeVersion, Nonce: row.Nonce, Ciphertext: row.Ciphertext}
+		plain, err := s.workKey.Decrypt(envelope, zoneBinding(row))
+		if err == nil && json.Unmarshal(plain, &z.Zone) == nil && z.ID == r.ZoneID {
+			return row, nil
+		}
+		if _, err := s.store.ReleaseZoneRead(ctx, row.ID); err != nil {
+			return db.ZoneRead{}, err
+		}
+		z.Zone = Zone{}
+	}
+	return db.ZoneRead{}, ctx.Err()
+}
+
+func (s *Service) publishZone(ctx context.Context, z *zoneRead) error {
+	if z.RecordInventoryIncomplete || z.DNSSECUnavailable {
+		return nil
+	}
+	data, err := json.Marshal(&z.Zone)
 	if err != nil || len(data) > db.MaxZoneBytes {
-		return false, nil
+		return nil
 	}
-	envelope, err := m.workKey.Encrypt(data, zoneBinding(row))
+	row := z.entry
+	envelope, err := s.workKey.Encrypt(data, zoneBinding(row))
 	if err != nil {
-		return false, err
+		return err
 	}
 	row.Nonce, row.Ciphertext = envelope.Nonce, envelope.Ciphertext
-	return m.store.PublishZoneRead(ctx, row)
+	err = s.store.PublishZoneRead(ctx, row, z.EndpointID, z.RouteRevision)
+	if errors.Is(err, db.ErrZoneReadBusy) {
+		// Expired or at capacity. Only the owner may use this result.
+		return nil
+	}
+	if err == nil {
+		z.entry = row
+	}
+	return err
 }

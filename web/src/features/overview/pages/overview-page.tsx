@@ -1,231 +1,18 @@
 import { useEnvironmentCatalog } from '@/features/environments/queries'
 import { Link } from '@tanstack/react-router'
 
-import { RecentActivityEntry } from '@/components/data-display/recent-activity-entry'
-import { RecentActivityPanel } from '@/components/data-display/recent-activity-panel'
 import { EmptyState } from '@/components/feedback/empty-state'
 import { ErrorState } from '@/components/feedback/error-state'
 import { ForbiddenState } from '@/components/feedback/forbidden-state'
 import { LoadingState } from '@/components/feedback/loading-state'
-import { StatusIndicator } from '@/components/feedback/status-mark'
-import { DashboardLayout } from '@/components/layout/dashboard-layout'
-import { DashboardGrid } from '@/components/layout/dashboard-section'
-import { HatchSeparator } from '@/components/layout/hatch-separator'
-import { Alert, AlertDescription } from '@/components/ui/alert'
-import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { AuditTrailLink } from '@/features/audit/components/audit-trail-link'
-import { auditResourceLabel, auditStatusTone } from '@/features/audit/display'
 import { useSystemAccess } from '@/features/auth/queries'
 import { NoEnvironmentsState } from '@/features/environments/components/no-environments-state'
 import { useContext } from 'react'
 import { SelectedEnvironmentContext } from '@/contexts/selected-environment'
-import type { EnvironmentSummary } from '@/features/environments/context'
-import { NoServersState } from '@/features/servers/components/no-servers-state'
-import { useNow } from '@/hooks/use-now'
 import { isApiError } from '@/lib/api/errors'
-import type { EnvironmentCensus } from '../api'
-import { formatMetricsFreshness } from '../census-summary'
-import { AuditActivityPanel } from '../components/audit-activity-panel'
-import { AuditByResourcePanel } from '../components/audit-by-resource-panel'
-import { RecordsByTypePanel } from '../components/records-by-type-panel'
-import { ZonePosturePanel } from '../components/zone-posture-panel'
-import { ZonesByServerPanel } from '../components/zones-by-server-panel'
+import { OverviewContent } from '../components/overview-content'
 import { useEnvironmentOverviewData } from '../hooks/use-environment-overview-data'
-
-function MetricsFreshnessBadge({
-  collectedAt,
-  pending,
-}: {
-  collectedAt: string | null | undefined
-  pending: boolean
-}) {
-  const now = useNow()
-  const freshness = formatMetricsFreshness(collectedAt, now, pending)
-  if (!pending && !collectedAt) {
-    return (
-      <span className="text-text-muted text-[12px]">Inventory unavailable</span>
-    )
-  }
-  const indicatorLabel =
-    freshness.tone === 'warning'
-      ? 'Metrics stale'
-      : freshness.tone === 'success'
-        ? 'Metrics current'
-        : undefined
-
-  return (
-    <span
-      className="text-text-muted inline-flex items-center gap-1.5 text-[12px]"
-      title={freshness.fullTimestamp}
-    >
-      <StatusIndicator
-        tone={freshness.tone}
-        size="small"
-        {...(indicatorLabel ? { label: indicatorLabel } : {})}
-      />
-      <span>{freshness.statusLabel}</span>
-    </span>
-  )
-}
-
-function OverviewContent({
-  environment,
-  census,
-  auditQuery,
-  refreshFailed = false,
-  onRetryRefresh,
-}: {
-  environment: EnvironmentSummary
-  census: EnvironmentCensus
-  auditQuery: ReturnType<typeof useEnvironmentOverviewData>['auditQuery']
-  refreshFailed?: boolean
-  onRetryRefresh?: () => void
-}) {
-  const canManage = environment.role === 'owner' || environment.role === 'admin'
-  const servers = census.servers
-
-  if (servers.length === 0) {
-    return (
-      <NoServersState
-        canManage={canManage}
-        action={
-          <Button asChild>
-            <Link
-              to="/environments/$environmentId/servers"
-              params={{ environmentId: environment.id }}
-            >
-              Configure server
-            </Link>
-          </Button>
-        }
-        readOnlyAction={
-          !environment.role ? (
-            <Button asChild variant="outline">
-              <Link
-                to="/environments/$environmentId/zones"
-                params={{ environmentId: environment.id }}
-              >
-                Open DNS workbench
-              </Link>
-            </Button>
-          ) : undefined
-        }
-      />
-    )
-  }
-
-  const events = auditQuery.data?.items ?? []
-  const hasReadableServer = servers.some((server) => server.zones_read)
-
-  return (
-    <DashboardLayout
-      inspector={
-        <RecentActivityPanel
-          action={
-            <AuditTrailLink
-              environmentId={environment.id}
-              size="compact"
-              variant="outline"
-            />
-          }
-          isLoading={auditQuery.isPending}
-          isError={auditQuery.isError}
-          onRetry={() => void auditQuery.refetch()}
-          empty="No activity recorded in this environment yet."
-        >
-          {events.length > 0 ? (
-            <div>
-              {events.map((event) => (
-                <RecentActivityEntry
-                  key={event.id}
-                  timestamp={event.created_at}
-                  action={event.action}
-                  resource={auditResourceLabel(event)}
-                  tone={auditStatusTone(event.status)}
-                />
-              ))}
-            </div>
-          ) : null}
-        </RecentActivityPanel>
-      }
-    >
-      <div className="border-border px-page-gutter relative overflow-hidden border-b py-7 md:py-9">
-        <div className="gridlines pointer-events-none absolute inset-0 opacity-40" />
-        <div className="relative">
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-            <Badge>{environment.role ?? 'Scoped access'}</Badge>
-            <MetricsFreshnessBadge
-              pending={census.refresh_pending}
-              collectedAt={census.collected_at}
-            />
-          </div>
-          <h1 className="font-display mt-3 text-[34px] leading-[1.04] font-semibold tracking-[-0.02em] wrap-anywhere md:text-[46px] md:leading-[1.02]">
-            {environment.name}
-          </h1>
-          <div className="mt-5 flex flex-wrap items-center gap-2">
-            <Button asChild>
-              <Link
-                to="/environments/$environmentId/zones"
-                params={{ environmentId: environment.id }}
-              >
-                Open DNS workbench
-              </Link>
-            </Button>
-            <Button asChild variant="outline">
-              <Link
-                to="/environments/$environmentId/servers"
-                params={{ environmentId: environment.id }}
-              >
-                Configured servers
-              </Link>
-            </Button>
-          </div>
-          {refreshFailed ? (
-            <div className="mt-4">
-              <Alert variant="warn">
-                <AlertDescription>
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <span>
-                      Metrics refresh failed — showing the last available
-                      snapshot.
-                    </span>
-                    {onRetryRefresh ? (
-                      <Button
-                        variant="outline"
-                        size="compact"
-                        onClick={onRetryRefresh}
-                      >
-                        Retry
-                      </Button>
-                    ) : null}
-                  </div>
-                </AlertDescription>
-              </Alert>
-            </div>
-          ) : null}
-        </div>
-      </div>
-
-      <div className="bg-border grid grid-cols-1 gap-px">
-        <ZonesByServerPanel servers={servers} />
-        <DashboardGrid>
-          <AuditActivityPanel days={census.audit_activity} />
-          <AuditByResourcePanel byResource={census.audit_by_resource} />
-        </DashboardGrid>
-        <DashboardGrid variant="wide">
-          <RecordsByTypePanel
-            records={census.records}
-            hasReadableServer={hasReadableServer}
-          />
-          <ZonePosturePanel zones={census.zones} />
-        </DashboardGrid>
-      </div>
-
-      <HatchSeparator />
-    </DashboardLayout>
-  )
-}
 
 export function OverviewPage({
   environmentId,
@@ -242,6 +29,10 @@ export function OverviewPage({
   const overview = useEnvironmentOverviewData(
     environment ? selectedEnvironmentId : undefined,
   )
+  const retryOverview = () => {
+    void overview.censusQuery.refetch()
+    if (!overview.auditQuery.data) void overview.auditQuery.refetch()
+  }
 
   if (catalog.isPending && !catalog.data)
     return <LoadingState title="Loading environment overview…" />
@@ -266,7 +57,7 @@ export function OverviewPage({
       isApiError(overview.auditQuery.error) &&
       overview.auditQuery.error.status === 403)
   ) {
-    return <ForbiddenState />
+    return <ForbiddenState retry={retryOverview} />
   }
   if (
     selectedEnvironmentId &&
@@ -274,12 +65,7 @@ export function OverviewPage({
     !overview.censusQuery.isError
   )
     return <LoadingState title="Loading environment overview…" />
-  if (
-    overview.censusQuery.isError &&
-    (!overview.censusQuery.data ||
-      (isApiError(overview.censusQuery.error) &&
-        overview.censusQuery.error.status === 404))
-  ) {
+  if (overview.censusQuery.isError && !overview.censusQuery.data) {
     return (
       <ErrorState
         title="Environment overview could not be loaded"
@@ -288,7 +74,7 @@ export function OverviewPage({
             ? overview.censusQuery.error.message
             : 'Metrics could not be loaded for this environment.'
         }
-        retry={() => void overview.censusQuery.refetch()}
+        retry={retryOverview}
       />
     )
   }
@@ -319,7 +105,7 @@ export function OverviewPage({
       census={overview.censusQuery.data}
       auditQuery={overview.auditQuery}
       refreshFailed={overview.censusQuery.isError}
-      onRetryRefresh={() => void overview.censusQuery.refetch()}
+      onRetryRefresh={overview.censusQuery.refetch}
     />
   )
 }

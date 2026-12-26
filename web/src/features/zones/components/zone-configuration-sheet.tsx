@@ -19,25 +19,26 @@ import type { Server } from '@/features/servers/api'
 import { DnsChangeNotice } from './dns-change-notice'
 import { usePatchZoneSettings, useZoneSettings } from '../queries'
 
-export type ZoneConfigurationTarget = {
-  environmentId: string
-  server: Server
-  zoneId: string
-  zoneName: string
-  fields: ZoneSettingField[]
-  canManage: boolean
-}
-
 export function ZoneConfigurationSheet({
+  rechecking,
   environmentId,
   server,
   inventoryChanged,
   zoneId,
+  context,
   zoneName,
   fields,
   canManage,
   onClose,
-}: ZoneConfigurationTarget & {
+}: {
+  environmentId: string
+  server: Server
+  zoneId: string
+  context: string | undefined
+  zoneName: string
+  fields: ZoneSettingField[]
+  canManage: boolean
+  rechecking: boolean
   onClose: () => void
   inventoryChanged: boolean
 }) {
@@ -47,7 +48,7 @@ export function ZoneConfigurationSheet({
   const form = useAppForm({
     defaultValues: { changes: {} as Record<string, RecordOptionValue | null> },
     onSubmit: async ({ value }) => {
-      if (!canManage || !settings.isSuccess) return
+      if (!context || !canManage || !settings.isSuccess) return
       const set: Record<string, RecordOptionValue> = {}
       const reset: string[] = []
       for (const field of fields) {
@@ -63,6 +64,7 @@ export function ZoneConfigurationSheet({
             environmentId,
             serverId: server.id,
             zoneId,
+            headers: { 'Izena-Expected-Version': context },
             data: { set, reset },
           }),
         onClose,
@@ -76,6 +78,7 @@ export function ZoneConfigurationSheet({
     if (!pending) onClose()
   }
 
+  if (rechecking) return null
   return (
     <FormSheet
       title={canManage ? `Configure ${zoneName}` : `Settings for ${zoneName}`}
@@ -172,6 +175,7 @@ export function ZoneConfigurationSheet({
           {canManage ? (
             <Button
               type="submit"
+              aria-busy={pending || undefined}
               disabled={
                 pending ||
                 !settings.isSuccess ||

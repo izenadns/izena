@@ -15,6 +15,8 @@ import type {
 export function ConnectionForm({
   provider,
   server,
+  visible,
+  attachTo,
   picker,
   fieldErrors,
   pending,
@@ -22,7 +24,9 @@ export function ConnectionForm({
   onSave,
 }: {
   provider: ServerProvider
-  server: Server | undefined
+  visible: boolean
+  attachTo: string | undefined
+  server: Pick<Server, 'name' | 'settings' | 'configured_fields'> | undefined
   picker: ReactNode
   fieldErrors: Readonly<Record<string, string>> | undefined
   pending: boolean
@@ -40,6 +44,7 @@ export function ConnectionForm({
   const form = useAppForm({
     defaultValues: {
       name: server?.name ?? '',
+      confirmed: false,
       fields: Object.fromEntries(
         visibleFields.map((field) => [
           field.key,
@@ -52,6 +57,7 @@ export function ConnectionForm({
       clear: {} as Record<string, boolean>,
     },
     onSubmit: async ({ value, formApi }) => {
+      if (attachTo && !value.confirmed) return
       const settings: Record<string, string> = {}
       const secrets: Record<string, string> = {}
       for (const field of visibleFields) {
@@ -81,6 +87,8 @@ export function ConnectionForm({
     },
   })
 
+  // Keep the draft when changing tabs without duplicating endpoint field IDs.
+  if (!visible) return null
   return (
     <FormSheetForm autoComplete="off" onSubmit={() => form.handleSubmit()}>
       <form.AppForm>
@@ -219,6 +227,26 @@ export function ConnectionForm({
                 </form.AppField>
               )
             })}
+            {attachTo ? (
+              <form.Field name="confirmed">
+                {(field) => (
+                  <label className="secondary-note flex items-start gap-2">
+                    <input
+                      type="checkbox"
+                      className="accent-primary-deep mt-1"
+                      checked={field.state.value}
+                      onChange={(event) =>
+                        field.handleChange(event.target.checked)
+                      }
+                    />
+                    I confirm this endpoint and {attachTo} use one writable
+                    store, see writes immediately and cannot write to
+                    independent copies. Each transfer address reaches the same
+                    supplier from every endpoint.
+                  </label>
+                )}
+              </form.Field>
+            ) : null}
           </FormSheetBody>
           <SheetFooter>
             <Button
@@ -229,9 +257,17 @@ export function ConnectionForm({
             >
               Cancel
             </Button>
-            <form.SubmitButton>
-              {editing ? 'Save connection' : 'Add connection'}
-            </form.SubmitButton>
+            <form.Subscribe selector={(state) => state.values.confirmed}>
+              {(confirmed) => (
+                <form.SubmitButton disabled={Boolean(attachTo && !confirmed)}>
+                  {attachTo
+                    ? 'Add endpoint'
+                    : editing
+                      ? 'Save connection'
+                      : 'Add connection'}
+                </form.SubmitButton>
+              )}
+            </form.Subscribe>
           </SheetFooter>
         </form.FormFields>
       </form.AppForm>

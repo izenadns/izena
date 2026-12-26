@@ -369,7 +369,7 @@ func TestProviderLimits(t *testing.T) {
 		return loadDNS(func(key string) (string, bool) { return value, key == EnvDNSProviderLimits })
 	}
 	cfg, err := read(`{"*":{"rate":7,"burst":12},"https://dns.test":{"rate":2,"burst":8},"http://pdns_primary:8081":{"rate":1,"burst":1},"https://ns--prod.test":{"rate":1,"burst":1},"http://[fe80::1%25Local]:8081":{"rate":1,"burst":1}}`)
-	if err != nil || cfg.ProviderLimits.For("https://dns.test").Rate != 2 || cfg.ProviderLimits.For("https://other.test").Rate != 7 {
+	if err != nil || cfg.ProviderLimits.For("https://dns.test", nil).Rate != 2 || cfg.ProviderLimits.For("https://other.test", nil).Rate != 7 {
 		t.Fatalf("limits: %v %v", cfg.ProviderLimits, err)
 	}
 	for _, value := range []string{`null`, `{"http://test/path":{"rate":1,"burst":1}}`, `{"https://test:443":{"rate":1,"burst":1}}`, `{"*":{"rate":1}}`, `{"*":{"rate":0,"burst":1}}`, `{"*":{"rate":1,"burst":1,"unknown":2}}`} {

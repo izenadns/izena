@@ -4,7 +4,7 @@ import type { StatusTone } from '@/components/feedback/status-tone'
 import { DashboardSection } from '@/components/layout/dashboard-section'
 import { cn } from '@/lib/utils'
 import type { EnvironmentCensusServer } from '../api'
-import { deriveServerIssue, formatProviderLabel } from '../census-summary'
+import { deriveServerIssue } from '../census-summary'
 
 const maxRenderedServers = 60
 
@@ -121,7 +121,7 @@ export function ZonesByServerPanel({
                         threeColumn && 'xl:hidden 2xl:inline',
                       )}
                     >
-                      {formatProviderLabel(server.provider)}
+                      {server.provider_name}
                     </span>
                   </div>
                   <div className="shrink-0 text-right">

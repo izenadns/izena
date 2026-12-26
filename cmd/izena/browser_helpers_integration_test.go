@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/cookiejar"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -160,6 +161,14 @@ func (b integrationBrowser) discardCookie(name string) {
 func (b integrationBrowser) session() api.Session {
 	b.t.Helper()
 	return decodeResponse[api.Session](b.t, b.request(http.MethodGet, "/api/v1/session", nil, "", http.StatusOK))
+}
+
+func apiResponse(t *testing.T, res *httptest.ResponseRecorder, status int) []byte {
+	t.Helper()
+	if res.Code != status {
+		t.Fatalf("HTTP %d, want %d", res.Code, status)
+	}
+	return res.Body.Bytes()
 }
 
 func decodeResponse[T any](t *testing.T, body []byte) T {

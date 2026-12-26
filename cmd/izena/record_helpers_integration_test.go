@@ -24,8 +24,9 @@ import (
 
 const recordFixtureZoneID = "opaque/record-zone"
 
-func testIndividualRecordHTTP(t *testing.T, fixture *environmentHTTPFixture, provider *individualRecordFixture) {
-	t.Helper()
+func TestIndividualRecordHTTP(t *testing.T) {
+	provider := &individualRecordFixture{records: make(map[string]connector.IndividualRecord)}
+	fixture := newEnvironmentHTTPFixture(t, provider)
 	viewer := authz.User(fixture.member.ID)
 	request := func(method, path, body string, expected int, version ...string) *httptest.ResponseRecorder {
 		t.Helper()
@@ -44,7 +45,7 @@ func testIndividualRecordHTTP(t *testing.T, fixture *environmentHTTPFixture, pro
 	zonePath := serverPath + "/zones/" + url.PathEscape(recordFixtureZoneID)
 	readZone := func() api.Zone {
 		t.Helper()
-		return decodeResponse[api.Zone](t, connectorResponse(t, fixture.cachedZone(fixture.adminPrincipal, zonePath), http.StatusOK))
+		return decodeResponse[api.Zone](t, apiResponse(t, fixture.cachedZone(fixture.adminPrincipal, zonePath), http.StatusOK))
 	}
 	discovery := decodeResponse[api.ServerCapabilities](t, request(http.MethodGet, serverPath+"/capabilities", "", http.StatusOK).Body.Bytes())
 	if discovery.RecordModel == nil || *discovery.RecordModel != api.ServerCapabilitiesRecordModelRecords {

@@ -17,6 +17,7 @@ export function projectZoneRRsets(
   zone: ZoneRecords & Pick<Zone, 'published_rrsets'>,
 ): ProjectedRRset[] {
   const stored = zoneRecordRows(zone)
+  if (!zone.published_rrsets?.length) return [...stored]
   const key = (name: string, type: string, content: string) =>
     JSON.stringify([name.toLowerCase(), type.toUpperCase(), content])
   const seen = new Set(
@@ -25,7 +26,7 @@ export function projectZoneRRsets(
     ),
   )
   const individual = zone.capabilities?.record_model === 'records'
-  const published = (zone.published_rrsets ?? []).flatMap(
+  const published = zone.published_rrsets.flatMap(
     ({ name, type, ttl, records }) => {
       const values = records.flatMap((content) => {
         const identity = key(name, type, content)
@@ -34,33 +35,19 @@ export function projectZoneRRsets(
         return [{ content }]
       })
       if (!values.length) return []
-      if (individual) {
-        return values.map((value) => ({
-          name,
-          type,
-          ttl: ttl ?? null,
-          records: [value],
-          comments: [],
-          published: true as const,
-        }))
+      const row = {
+        name,
+        type,
+        ttl: ttl ?? null,
+        comments: [],
+        published: true as const,
       }
-      return [
-        {
-          name,
-          type,
-          ttl: ttl ?? null,
-          records: values,
-          comments: [],
-          published: true as const,
-        },
-      ]
+      return individual
+        ? values.map((value) => ({ ...row, records: [value] }))
+        : [{ ...row, records: values }]
     },
   )
   return [...stored, ...published]
-}
-
-export function countRecordValues(rows: ProjectedRRset[]): number {
-  return rows.reduce((total, row) => total + row.records.length, 0)
 }
 
 /** The workbench presents each individual record as its own one-value row. */

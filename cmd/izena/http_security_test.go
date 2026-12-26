@@ -410,6 +410,9 @@ func TestOpenAPIValidationRejectsRequestsOutsideTheContract(t *testing.T) {
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
 			request := httptest.NewRequestWithContext(t.Context(), test.method, test.path, strings.NewReader(test.body))
+			if test.method == http.MethodPatch && test.path == zonePath {
+				request.Header.Set("Izena-Expected-Version", testZoneContext)
+			}
 			if test.body != "" {
 				request.Header.Set("Content-Type", "application/json")
 			}

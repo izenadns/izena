@@ -59,8 +59,7 @@ func newDependencies(cfg *config.Config, ctx context.Context, telemetry *observa
 	}
 
 	upstreamHTTP := connectorhost.HTTPOptions{
-		MutationSlots: server.MutationSlots(pool.DNSWriteCapacity()),
-		Admission:     pool, Limits: cfg.DNS.ProviderLimits,
+		Admission: pool, Limits: cfg.DNS.ProviderLimits, MutationSlots: server.MutationSlots(pool.DNSWriteCapacity()),
 		Timeout: cfg.UpstreamHTTP.Timeout, ActionTimeout: cfg.DNS.MutationTimeout,
 		MaxIdleConns: cfg.UpstreamHTTP.MaxIdleConns, MaxIdleConnsPerHost: cfg.UpstreamHTTP.MaxIdleConnsPerHost,
 	}
@@ -152,21 +151,23 @@ func newDependencies(cfg *config.Config, ctx context.Context, telemetry *observa
 			}); err != nil {
 				return app.Services{}, fmt.Errorf("clear disconnected directory memberships: %w", err)
 			}
-			reports := census.NewReports(pool, database.workKey, cfg.Telemetry.Metrics.Enabled || cfg.Telemetry.Prometheus.Enabled)
+			reports := census.NewReports(pool, database.workKey)
 			serverService, err := server.NewService(pool, requestAuthorizer, relationships, mutationLocker, masterKey, database.workKey, dnsProviders, reports)
 			if err != nil {
 				return app.Services{}, err
 			}
-
-			publisher := census.NewPublisher(reports)
+			shared, err := pool.ActiveSharedServers(bindingContext)
+			if err != nil {
+				return app.Services{}, err
+			}
+			if err := serverService.RevalidateRoutes(ctx, shared, cfg.DNS.HealthTimeout); err != nil {
+				return app.Services{}, fmt.Errorf("revalidate shared DNS routes: %w", err)
+			}
 			var providerIDs []string
 			for _, provider := range serverService.ProviderDescriptions() {
 				providerIDs = append(providerIDs, provider.ID)
 			}
-			if err := telemetry.RegisterCensus(publisher); err != nil {
-				return app.Services{}, err
-			}
-			censusService, err := census.NewService(reports, pool, censusAccess{requestAuthorizer, sessions}, relationships)
+			censusService, err := census.NewService(reports, pool, censusAccess{requestAuthorizer, sessions}, relationships.ListEnvironmentPaths, mutationLocker)
 			if err != nil {
 				return app.Services{}, err
 			}
@@ -199,30 +200,42 @@ func newDependencies(cfg *config.Config, ctx context.Context, telemetry *observa
 			if err != nil {
 				return app.Services{}, err
 			}
-			bootstrap, err := identity.NewBootstrapper(
-				pool, authentication, relationships, cfg.Bootstrap,
-				cfg.BootstrapAdminPassword(), cfg.BootstrapServiceAccountSecret(), cfg.Database.StartupTimeout, providers,
-			)
-			if err != nil {
-				return app.Services{}, err
-			}
-			zoneService, err := dns.NewService(serverService, dns.Options{EditKey: masterKey, ActionTimeout: cfg.DNS.MutationTimeout, Audit: auditService.Writer(), ZoneGrantCleaner: relationships, Dispatches: pool})
+			password := cfg.BootstrapAdminPassword()
+			defer clear(password)
+			machineSecret := cfg.BootstrapServiceAccountSecret()
+			defer clear(machineSecret)
+			bootstrap, err := identity.NewBootstrapper(pool, authentication, relationships, cfg.Bootstrap, password, machineSecret, cfg.Database.StartupTimeout, providers)
 			if err != nil {
 				return app.Services{}, err
 			}
 			queue := jobs.New(pool, serverService, reports, jobs.Config{
-				Providers: providerIDs, HealthTimeout: cfg.DNS.HealthTimeout, Metrics: metrics,
+				Providers: providerIDs, ActionTimeout: cfg.DNS.MutationTimeout, HealthTimeout: cfg.DNS.HealthTimeout, Key: database.workKey, Metrics: metrics,
 			})
+			zoneService, err := dns.NewService(serverService, dns.Options{
+				EditKey: masterKey, WorkKey: database.workKey, ActionTimeout: cfg.DNS.MutationTimeout, Audit: auditService.Writer(),
+				ZoneGrantCleaner: relationships, Dispatches: pool, Flush: queue.EnqueueFlush,
+			})
+			if err != nil {
+				return app.Services{}, err
+			}
+			components := []app.Component{bootstrap, queue}
+			if cfg.Telemetry.Metrics.Enabled || cfg.Telemetry.Prometheus.Enabled {
+				publisher := census.NewPublisher(reports)
+				if err := telemetry.RegisterCensus(publisher); err != nil {
+					return app.Services{}, err
+				}
+				components = append(components, publisher)
+			}
 			accessService, err := access.NewService(requestAuthorizer, relationships, pool, mutationLocker, serverService, reports)
 			if err != nil {
 				return app.Services{}, err
 			}
 			readiness := observability.NewReadiness(queue.Ready, authorization.Ready)
-			authenticationAdmission, err := admission.NewLimiter(pool, masterKey)
+			dexHandler, err := authentication.Handler()
 			if err != nil {
 				return app.Services{}, err
 			}
-			dexHandler, err := authentication.Handler()
+			authenticationAdmission, err := admission.NewLimiter(pool, masterKey)
 			if err != nil {
 				return app.Services{}, err
 			}
@@ -248,7 +261,7 @@ func newDependencies(cfg *config.Config, ctx context.Context, telemetry *observa
 			})
 
 			return app.Services{
-				Components:   []app.Component{bootstrap, queue, publisher},
+				Components:   components,
 				DrainWorkers: queue.Drain,
 				Readiness:    readiness,
 				HTTP:         server,
@@ -262,7 +275,8 @@ type censusAccess struct {
 	*session.Service
 }
 
-// migratedDatabase prepares Izena storage before Dex or OpenFGA starts.
+// migratedDatabase prepares application and River tables before either
+// embedded store starts and before any queue begins to consume work.
 type migratedDatabase struct {
 	*db.Pool
 	masterKey secrets.MasterKey

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { queryKeys } from '@/lib/query/query-keys'
+import { createAppQueryClient } from '@/lib/query/query-client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
 import type { ReactNode } from 'react'
@@ -15,7 +16,7 @@ function requestURL(input: RequestInfo | URL) {
       : input instanceof URL
         ? input.href
         : input.url,
-    'https://izena.test',
+    'https://app.test',
   )
 }
 
@@ -161,7 +162,39 @@ it('requires a new continuation after an inventory refresh or scope change', asy
   )
 })
 
-it.each([401, 403, 404])(
+it('keeps a denied first page hidden through a failed retry before the catalog updates', async () => {
+  const client = createAppQueryClient()
+  const queryKey = queryKeys.zones.all('environment', 'server')
+  client.setQueryDefaults(queryKey, { retryDelay: 0 })
+  let status = 200
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+    Response.json(status === 200 ? { items: [{ id: 'zone' }] } : {}, {
+      status,
+    }),
+  )
+  const { result } = renderHook(
+    () => useZonePages('environment', [{ id: 'server' }])[0]!,
+    {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    },
+  )
+  await waitFor(() => expect(result.current.items).toHaveLength(1))
+  for (const failure of [403, 503]) {
+    status = failure
+    await client.invalidateQueries({ queryKey })
+    await waitFor(() =>
+      expect(result.current.first.error).toMatchObject({ status }),
+    )
+    expect(result.current.items).toHaveLength(0)
+  }
+  status = 200
+  await client.invalidateQueries({ queryKey })
+  await waitFor(() => expect(result.current.items).toHaveLength(1))
+})
+
+it.each([401, 403, 404, 409])(
   'clears prior rows and restarts the first page when continuation returns %i',
   async (status) => {
     let releaseRefresh!: () => void

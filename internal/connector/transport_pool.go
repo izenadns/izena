@@ -6,16 +6,20 @@ import (
 	"io"
 	"net/http"
 	"sync"
+	"time"
 
+	"github.com/izenadns/izena-connector-interface/abi"
 	"github.com/izenadns/izena-connector-interface/connector"
+	"github.com/izenadns/izena/internal/requestcontext"
 )
 
 const (
 	transportPoolCapacity = 32
 	maxConcurrentRequests = 64
+	featureLifetime       = 3 * time.Second
 )
 
-// transportPool shares only transport policy and connections, never client
+// transportPool shares endpoint features and connections, never client
 // credentials or authorization decisions. Clients still receive freshly loaded
 // keys. The LRU bounds retained idle transports; slots bound active response
 // bodies across all connections, including evicted or replaced transports.
@@ -45,6 +49,9 @@ type transportEntry struct {
 	retired   bool
 	active    int
 	drained   chan struct{}
+	revision  string
+	observed  time.Time
+	flags     []byte
 }
 
 func newTransportPool(options HTTPOptions, capacity, concurrency int) *transportPool {
@@ -100,6 +107,27 @@ type pooledTransport struct {
 	template *http.Transport
 }
 
+// Keep one immutable set of connector flags per endpoint. Eviction or a
+// registration change causes live discovery, as does a forced refresh.
+func (t *pooledTransport) features(revision string, now time.Time) []byte {
+	t.pool.mu.Lock()
+	defer t.pool.mu.Unlock()
+	entry := t.pool.entries[t.key]
+	if entry == nil || entry.settings != t.settings || entry.revision != revision || now.Sub(entry.observed) >= featureLifetime {
+		return nil
+	}
+	return entry.flags
+}
+
+func (t *pooledTransport) storeFeatures(revision string, started time.Time, flags []byte) {
+	t.pool.mu.Lock()
+	defer t.pool.mu.Unlock()
+	entry := t.pool.entries[t.key]
+	if entry != nil && entry.settings == t.settings && started.After(entry.observed) {
+		entry.revision, entry.observed, entry.flags = revision, started, flags
+	}
+}
+
 func (t *pooledTransport) RoundTrip(request *http.Request) (*http.Response, error) {
 	p := t.pool
 	select {
@@ -122,6 +150,16 @@ func (t *pooledTransport) RoundTrip(request *http.Request) (*http.Response, erro
 		}
 		p.mu.Unlock()
 		<-p.slots
+	}
+	ctx := request.Context()
+	if call, ok := ctx.Value(callKey{}).(*invocation); ok && call.request.Operation == abi.InvalidateZoneCache {
+		if !requestcontext.AdmitCache(ctx) {
+			release()
+			if request.Body != nil {
+				_ = request.Body.Close()
+			}
+			return nil, connector.ErrUnavailable
+		}
 	}
 	response, err := entry.transport.RoundTrip(request)
 	if err != nil || response.Body == nil {

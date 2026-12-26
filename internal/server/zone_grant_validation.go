@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena-connector-interface/connector"
@@ -64,7 +63,7 @@ func (s *Service) ValidateZoneTargets(ctx context.Context, actor authz.Principal
 		}
 		seen := make(map[string]struct{}, len(records))
 		for _, record := range records {
-			if record.TargetKey == "" {
+			if record.InvalidBinding || record.TargetKey == "" {
 				return connector.ErrInvalidServerURL
 			}
 			key := zoneGrantRevisionKey(record.ProviderID, record.TargetKey)
@@ -83,14 +82,9 @@ func (s *Service) ValidateZoneTargets(ctx context.Context, actor authz.Principal
 		return nil, err
 	}
 
-	type connectionRevision struct {
-		provider  string
-		targetKey string
-		updatedAt time.Time
-	}
-	configurations := make(map[uuid.UUID]connectionRevision, len(records))
+	configurations := make(map[uuid.UUID]db.ServerRecord, len(records))
 	for _, record := range records {
-		configurations[record.ID] = connectionRevision{provider: record.ProviderID, targetKey: record.TargetKey, updatedAt: record.ConfigurationUpdatedAt}
+		configurations[record.ID] = record
 	}
 
 	checks, checkContext := errgroup.WithContext(ctx)
@@ -103,28 +97,28 @@ func (s *Service) ValidateZoneTargets(ctx context.Context, actor authz.Principal
 				}
 				cfg := configurations[serverID]
 				var row db.ServerRecord
-				err := s.locker.WithDNSAccess(checkContext, actor, func(ctx context.Context) error {
+				return s.probe(checkContext, actor, cfg.ProviderID, func(ctx context.Context) error {
 					if err := s.authorizeEnvironmentManager(ctx, actor, role, environmentID); err != nil {
 						return err
 					}
-					var err error
-					row, err = s.serverRecord(ctx, environmentID, serverID)
+					current, err := s.serverRecord(ctx, environmentID, serverID)
 					if err != nil {
 						return err
 					}
-					if row.ProviderID != cfg.provider || !row.ConfigurationUpdatedAt.Equal(cfg.updatedAt) {
+					if current.ProviderID != cfg.ProviderID || !current.ConfigurationUpdatedAt.Equal(cfg.ConfigurationUpdatedAt) {
 						return ErrServerChanged
 					}
+					row = current
 					return nil
+				}, func() error {
+					_, err := readMember(checkContext, s, row, uuid.Nil, func(_ uuid.UUID, client connector.Client) (struct{}, error) {
+						return struct{}{}, client.CheckZoneExists(checkContext, zoneID)
+					})
+					if errors.Is(err, connector.ErrAuthentication) {
+						s.InvalidateZoneReads(checkContext, serverID, "")
+					}
+					return err
 				})
-				if err != nil {
-					return err
-				}
-				client, err := s.clientFromRecord(row)
-				if err != nil {
-					return err
-				}
-				return client.CheckZoneExists(checkContext, zoneID)
 			})
 		}
 	}
@@ -151,7 +145,7 @@ func (s *Service) ValidateZoneTargets(ctx context.Context, actor authz.Principal
 		}
 		for _, record := range current {
 			previous, exists := configurations[record.ID]
-			if !exists || previous.targetKey != record.TargetKey || !previous.updatedAt.Equal(record.ConfigurationUpdatedAt) {
+			if !exists || previous.TargetKey != record.TargetKey || !previous.ConfigurationUpdatedAt.Equal(record.ConfigurationUpdatedAt) {
 				return false, nil
 			}
 		}

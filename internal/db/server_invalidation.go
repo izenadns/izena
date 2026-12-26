@@ -2,7 +2,6 @@ package db
 
 import (
 	"context"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/uptrace/bun"
@@ -12,42 +11,23 @@ import (
 // supersedes only inventory. Neither should inherit the previous retry floor.
 func resetServerWork(ctx context.Context, queries bun.IDB, id uuid.UUID, inventoryOnly bool) error {
 	update := queries.NewUpdate().Model((*serverWork)(nil)).
-		Set("generation = generation + 1, job_id = 0, running = FALSE, lease_until = 0").
-		Set("due_at = 0, periodic_at = 0, dirty_since = 0, last_end = 0, failures = 0, retry_at = 0").
+		Set("revision = revision + 1, job_id = 0, running = FALSE, lease_until = 0").
+		Set("failures = 0, retry_at = 0").
 		Where("server_id = ?", id)
 	if inventoryOnly {
-		// A diagnostics update during an in-flight write cannot unpause a walk.
-		update.Where("kind = ? AND mutation_id IS NULL", InventoryWork)
+		update.Where("kind = ?", InventoryWork)
 	} else {
-		update.Set("mutation_id = NULL")
-	}
-	if _, err := queries.NewDelete().Model((*ZoneRead)(nil)).Where("server_id = ?", id).Exec(ctx); err != nil {
-		return queryError("clear old connection reads", err)
+		update.Set("due_at = 0")
 	}
 	if _, err := update.Exec(ctx); err != nil {
 		return queryError("reschedule DNS work", err)
 	}
+	if _, err := queries.NewDelete().Model((*ZoneRead)(nil)).Where("server_id = ?", id).Exec(ctx); err != nil {
+		return queryError("clear old connection reads", err)
+	}
 	// A different connection must never inherit the old observation.
 	_, err := queries.NewDelete().Model((*ServerReport)(nil)).Where("server_id = ?", id).Exec(ctx)
 	return queryError("clear old inventory", err)
-}
-
-func (p *Pool) invalidateInventory(ctx context.Context, update *bun.UpdateQuery) error {
-	const quiet, burst, cooldown = 5 * time.Second, 30 * time.Second, 15 * time.Second
-	least, greatest := bun.Safe("LEAST"), bun.Safe("GREATEST")
-	if p.engine == engineSQLite {
-		least, greatest = "min", "max"
-	}
-	// The first dirty time caps debounce across a burst. Periodic work can
-	// satisfy the same demand earlier. A failed walk retains its retry floor.
-	now := p.clockMicros()
-	_, err := update.
-		Set("generation = generation + 1, job_id = 0, running = FALSE, lease_until = 0, mutation_id = NULL").
-		Set("dirty_since = COALESCE(NULLIF(dirty_since, 0), ?)", now).
-		Set(`due_at = ?(periodic_at, ?(last_end + ?, ?(? + ?, COALESCE(NULLIF(dirty_since, 0), ?) + ?)))`,
-			least, greatest, cooldown.Microseconds(), least, now, quiet.Microseconds(), now, burst.Microseconds()).
-		Where("kind = ?", InventoryWork).Exec(ctx)
-	return queryError("invalidate provider inventory", err)
 }
 
 // Wait for any publisher before checking the report ID. On PostgreSQL a
@@ -64,15 +44,38 @@ func (p *Pool) withInventoryLock(ctx context.Context, id uuid.UUID, run func(con
 	})
 }
 
-// RefreshMissingZone only supersedes the exact report used for the grant hint.
-func (p *Pool) RefreshMissingZone(ctx context.Context, id uuid.UUID, jobID int64) error {
-	return p.withInventoryLock(ctx, id, func(ctx context.Context, q bun.Tx) error {
-		ids := q.NewSelect().TableExpr("server_reports r").Column("r.server_id").
-			Where("r.server_id = ? AND r.job_id = ?", id, jobID)
-		if err := p.invalidateInventory(ctx, q.NewUpdate().Model((*serverWork)(nil)).Where("mutation_id IS NULL AND server_id IN (?)", ids)); err != nil {
-			return err
-		}
-		// A report known to omit a newly granted zone cannot describe its scope.
-		return p.DiscardReport(ctx, id, jobID)
-	})
+// A trusted survivor keeps the last catalog. Retire stored results, but keep
+// empty claims so a live read can fail over. Publication rechecks the
+// selected route under the registration lock.
+func recheckServerWork(ctx context.Context, q bun.IDB, id uuid.UUID) error {
+	if _, err := q.NewUpdate().Model((*serverWork)(nil)).
+		Set("job_id = 0, running = FALSE, lease_until = 0").
+		Where("server_id = ? AND kind = ?", id, InventoryWork).Exec(ctx); err != nil {
+		return queryError("cancel affected inventory", err)
+	}
+	_, err := q.NewDelete().Model((*ZoneRead)(nil)).Where("server_id = ? AND ciphertext IS NOT NULL", id).Exec(ctx)
+	return queryError("retire affected zone results", err)
+}
+
+// RequestZoneRefresh leaves retry floors and running walks intact. Requests
+// preceding the same claim share one listing, including after worker loss.
+// A nil selection denotes whole-environment access, as in ReadCensus.
+func (p *Pool) RequestZoneRefresh(ctx context.Context, env uuid.UUID, ids []uuid.UUID) error {
+	if ids != nil && len(ids) == 0 {
+		return nil
+	}
+	q, err := p.queries(ctx)
+	if err != nil {
+		return err
+	}
+	// Offline registrations retain demand. Only the scheduler decides
+	// whether a validated route can perform the requested listing.
+	targets := q.NewSelect().Table("servers").Column("id").Where("environment_id = ?", env)
+	if ids != nil {
+		targets.Where("id IN (?)", bun.List(ids))
+	}
+	_, err = q.NewUpdate().Model((*serverWork)(nil)).
+		Set("requested = requested + 1").
+		Where("kind = ? AND server_id IN (?)", InventoryWork, targets).Exec(ctx)
+	return queryError("request zone refresh", err)
 }

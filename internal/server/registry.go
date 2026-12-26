@@ -32,8 +32,8 @@ func (r *Registry) provider(id string) connector.Provider {
 	return r.providers[id]
 }
 
-func (s *Service) HasProvider(id string) bool {
-	return s.registry.provider(id) != nil
+func (s *Service) ProviderName(id string) string {
+	return s.providerDescription(id).Name
 }
 
 func (s *Service) ProviderDescriptions() []connector.Description {

@@ -3,8 +3,7 @@ package main
 import (
 	"context"
 	"errors"
-	"strings"
-	"unicode/utf8"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/api"
@@ -15,18 +14,18 @@ import (
 )
 
 func (h apiHandler) GetEnvironmentCensus(ctx context.Context, request api.GetEnvironmentCensusRequestObject) (api.GetEnvironmentCensusResponseObject, error) {
-	if h.census == nil {
-		return nil, problemError(503, "census_service_unavailable", "Environment metrics are temporarily unavailable")
+	if h.census == nil || h.servers == nil {
+		return nil, environmentCensusError(census.ErrUnavailable)
 	}
 	principal, _ := requestPrincipal(ctx)
 	summary, err := h.census.Environment(ctx, principal, uuid.UUID(request.EnvironmentId))
 	if err != nil {
 		return nil, environmentCensusError(err)
 	}
-	return api.GetEnvironmentCensus200JSONResponse(environmentCensusResponse(summary)), nil
+	return api.GetEnvironmentCensus200JSONResponse(environmentCensusResponse(summary, h.servers.ProviderName)), nil
 }
 
-func environmentCensusResponse(summary census.EnvironmentSummary) api.EnvironmentCensus {
+func environmentCensusResponse(summary census.EnvironmentSummary, providerName func(string) string) api.EnvironmentCensus {
 	servers := make([]api.EnvironmentCensusServer, 0, len(summary.Servers))
 	for _, item := range summary.Servers {
 		var recordModel *api.EnvironmentCensusServerRecordModel
@@ -38,34 +37,29 @@ func environmentCensusResponse(summary census.EnvironmentSummary) api.Environmen
 			testStatus = api.EnvironmentCensusServerTestStatusUnknown
 		}
 		state := api.EnvironmentCensusServerInventoryState(item.InventoryState)
+		var observed *time.Time
+		if !item.ObservedAt.IsZero() {
+			observed = &item.ObservedAt
+		}
 		servers = append(servers, api.EnvironmentCensusServer{
-			InventoryState: &state, ObservedAt: item.ObservedAt, RefreshFailed: &item.RefreshFailed,
-			Id:          openapi_types.UUID(item.ID),
-			Name:        item.Name,
-			Provider:    item.Provider,
-			TestStatus:  testStatus,
-			TestCode:    boundedCensusStringPointer(item.TestCode, 100),
-			ZonesRead:   item.ZonesRead,
-			Incomplete:  item.Incomplete,
-			ZoneCount:   item.ZoneCount,
-			RecordCount: item.RecordCount,
-			RecordModel: recordModel,
+			Degraded: &item.Degraded, InventoryState: &state, ObservedAt: observed, RefreshFailed: &item.RefreshFailed,
+			Id:           openapi_types.UUID(item.ID),
+			Name:         item.Name,
+			Provider:     item.Provider,
+			ProviderName: providerName(item.Provider),
+			TestStatus:   testStatus,
+			TestCode:     optionalStringPointer(item.TestCode),
+			ZonesRead:    item.ZonesRead,
+			Incomplete:   item.Incomplete,
+			ZoneCount:    item.ZoneCount,
+			RecordCount:  item.RecordCount,
+			RecordModel:  recordModel,
 		})
-	}
-
-	byProvider := make([]api.EnvironmentCensusCount, 0, len(summary.Zones.ByProvider))
-	for _, item := range summary.Zones.ByProvider {
-		byProvider = append(byProvider, api.EnvironmentCensusCount{Key: item.Key, Count: item.Count})
-	}
-
-	byKind := make([]api.EnvironmentCensusCount, 0, len(summary.Zones.ByKind))
-	for _, item := range summary.Zones.ByKind {
-		byKind = append(byKind, api.EnvironmentCensusCount{Key: item.Key, Count: item.Count})
 	}
 
 	byType := make([]api.EnvironmentCensusRecordType, 0, len(summary.Records.ByType))
 	for _, item := range summary.Records.ByType {
-		byType = append(byType, api.EnvironmentCensusRecordType{Type: item.Type, Count: item.Count})
+		byType = append(byType, api.EnvironmentCensusRecordType{Type: item.Key, Count: item.Count})
 	}
 
 	models := make([]api.EnvironmentCensusRecordsModels, 0, len(summary.Records.Models))
@@ -86,13 +80,8 @@ func environmentCensusResponse(summary census.EnvironmentSummary) api.Environmen
 		})
 	}
 
-	auditByResource := make([]api.EnvironmentCensusCount, 0, len(summary.AuditByResource))
-	for _, item := range summary.AuditByResource {
-		auditByResource = append(auditByResource, api.EnvironmentCensusCount{Key: item.Key, Count: item.Count})
-	}
-
 	return api.EnvironmentCensus{
-		CollectedAt:    summary.CollectedAt,
+		ExpiresAt: summary.ExpiresAt, CollectedAt: summary.CollectedAt,
 		RefreshPending: summary.RefreshPending,
 		Servers:        servers,
 		Zones: api.EnvironmentCensusZones{
@@ -102,8 +91,8 @@ func environmentCensusResponse(summary census.EnvironmentSummary) api.Environmen
 				Unsigned: summary.Zones.DNSSEC.Unsigned,
 				Unknown:  summary.Zones.DNSSEC.Unknown,
 			},
-			ByProvider: byProvider,
-			ByKind:     byKind,
+			ByProvider: censusCounts(summary.Zones.ByProvider),
+			ByKind:     censusCounts(summary.Zones.ByKind),
 		},
 		Records: api.EnvironmentCensusRecords{
 			Complete: summary.Records.Complete,
@@ -111,20 +100,16 @@ func environmentCensusResponse(summary census.EnvironmentSummary) api.Environmen
 			ByType:   byType,
 		},
 		AuditActivity:   auditActivity,
-		AuditByResource: auditByResource,
+		AuditByResource: censusCounts(summary.AuditByResource),
 	}
 }
 
-func boundedCensusStringPointer(value string, maxRunes int) *string {
-	trimmed := strings.TrimSpace(value)
-	if trimmed == "" {
-		return nil
+func censusCounts(items []census.BucketCount) []api.EnvironmentCensusCount {
+	counts := make([]api.EnvironmentCensusCount, len(items))
+	for i, item := range items {
+		counts[i] = api.EnvironmentCensusCount{Key: item.Key, Count: item.Count}
 	}
-	if utf8.RuneCountInString(trimmed) > maxRunes {
-		runes := []rune(trimmed)
-		trimmed = string(runes[:maxRunes])
-	}
-	return &trimmed
+	return counts
 }
 
 func environmentCensusError(err error) error {

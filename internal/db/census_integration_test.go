@@ -3,9 +3,9 @@
 package db_test
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"testing"
 	"time"
 
@@ -14,80 +14,82 @@ import (
 	"github.com/izenadns/izena/internal/dbtest"
 )
 
+func TestPublisherLeaseFencesFormerOwner(t *testing.T) {
+	ctx := t.Context()
+	pool := repository(t)
+	a, b := uuid.New(), uuid.New()
+	first, err := pool.TakePublisherLease(ctx, a, 0)
+	if err != nil || first < 1 {
+		t.Fatalf("first lease %d %v", first, err)
+	}
+	defer func() { _ = pool.ReleasePublisherLease(ctx, a, first) }()
+	if epoch, err := pool.TakePublisherLease(ctx, a, first); err != nil || epoch != first {
+		t.Fatalf("renewal %d %v", epoch, err)
+	}
+	if epoch, err := pool.TakePublisherLease(ctx, b, 0); err != nil || epoch != 0 {
+		t.Fatalf("competing lease %d %v", epoch, err)
+	}
+	if _, err := pool.Exec(ctx, "UPDATE census_publisher SET expires_at = 1 WHERE owner = ?", a); err != nil {
+		t.Fatal(err)
+	}
+	second, err := pool.TakePublisherLease(ctx, b, 0)
+	if err != nil || second <= first {
+		t.Fatalf("handover %d %v", second, err)
+	}
+	defer func() { _ = pool.ReleasePublisherLease(ctx, b, second) }()
+	if epoch, err := pool.TakePublisherLease(ctx, a, first); err != nil || epoch != 0 {
+		t.Fatalf("stale renewal %d %v", epoch, err)
+	}
+	if err := pool.ReleasePublisherLease(ctx, a, first); err != nil {
+		t.Fatal(err)
+	}
+	if epoch, err := pool.TakePublisherLease(ctx, b, second); err != nil || epoch != second {
+		t.Fatalf("lost current lease %d %v", epoch, err)
+	}
+}
+
 func TestCensusScopesDailyAuditCounts(t *testing.T) {
 	pool := dbtest.Open(t, db.TestDatabaseURL(t), 4)
-	ctx := context.WithoutCancel(t.Context())
-	first, second := uuid.New(), uuid.New()
-	createdAt := time.Now().UTC()
-	for _, id := range []uuid.UUID{first, second} {
-		if _, err := pool.CreateEnvironment(ctx, db.EnvironmentRecord{ID: id, Name: id.String(), CreatedAt: createdAt, UpdatedAt: createdAt}); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = pool.DeleteEnvironment(context.Background(), id) })
-	}
+	ctx := t.Context()
+	row := registerForWork(t, pool, "audit-scope", uuid.NewString())
+	other := registerForWork(t, pool, "audit-scope", uuid.NewString())
 	now, err := pool.DatabaseTime(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	today := now.UTC().Truncate(24 * time.Hour)
-	baseDay, nextDay := today.Add(-5*time.Minute), today.Add(5*time.Minute)
-	preWindow := today.Add(-72 * time.Hour)
-	nonExistentEnv := uuid.New()
-	scopedServerID, scopedActorID := uuid.New(), uuid.New()
-	scopedZoneID := "scoped.example."
-
-	seedEvents := []db.AuditEventRecord{
-		{
-			ID: uuid.New(), EnvironmentID: &first, ActorKind: "system", Action: "zone.create", ResourceType: "zone",
-			Status: "succeeded", RequestID: uuid.NewString(), Details: json.RawMessage(`{}`),
-			CreatedAt: baseDay, CompletedAt: &baseDay,
-		},
-		{
-			ID: uuid.New(), EnvironmentID: &first, ServerID: &scopedServerID, ZoneID: &scopedZoneID,
-			ActorKind: "user", ActorID: &scopedActorID, Action: "rrset.replace", ResourceType: "rrset",
-			Status: "succeeded", RequestID: uuid.NewString(), Details: json.RawMessage(`{}`),
-			CreatedAt: nextDay, CompletedAt: &nextDay,
-		},
-		// Connection health tests (server.test) must be excluded from the daily census.
-		{
-			ID: uuid.New(), EnvironmentID: &first, ServerID: &scopedServerID,
-			ActorKind: "user", ActorID: &scopedActorID, Action: "server.test", ResourceType: "server",
-			Status: "succeeded", RequestID: uuid.NewString(), Details: json.RawMessage(`{}`),
-			CreatedAt: nextDay, CompletedAt: &nextDay,
-		},
-		// Pre-window (< since) events must be excluded from the daily census.
-		{
-			ID: uuid.New(), EnvironmentID: &first, ActorKind: "system", Action: "zone.delete", ResourceType: "zone",
-			Status: "succeeded", RequestID: uuid.NewString(), Details: json.RawMessage(`{}`),
-			CreatedAt: preWindow, CompletedAt: &preWindow,
-		},
-		// Global (nil environment) events must be excluded from the daily census.
-		{
-			ID: uuid.New(), EnvironmentID: nil, ActorKind: "system", Action: "user.create", ResourceType: "user",
-			Status: "succeeded", RequestID: uuid.NewString(), Details: json.RawMessage(`{}`),
-			CreatedAt: nextDay, CompletedAt: &nextDay,
-		},
-		// Unverified/deleted environment IDs must be excluded from the daily census.
-		{
-			ID: uuid.New(), EnvironmentID: &nonExistentEnv, ActorKind: "user", ActorID: &scopedActorID, Action: "environment.update", ResourceType: "environment",
-			Status: "failed", RequestID: uuid.NewString(), Details: json.RawMessage(`{}`),
-			CreatedAt: nextDay, CompletedAt: &nextDay,
-		},
-	}
-	other := seedEvents[0]
-	other.ID, other.EnvironmentID, other.RequestID = uuid.New(), &second, uuid.NewString()
-	for _, ev := range append(seedEvents, other) {
-		if _, err := pool.CreateAuditEvent(ctx, ev); err != nil {
+	today := now.Truncate(24 * time.Hour)
+	yesterday := today.Add(-5 * time.Minute)
+	env, detached, missing := row.EnvironmentID, uuid.New(), uuid.New()
+	add := func(environment, server *uuid.UUID, zone *string, action, resource, status string, at time.Time) {
+		t.Helper()
+		_, err := pool.CreateAuditEvent(ctx, db.AuditEventRecord{
+			ID: uuid.New(), EnvironmentID: environment, ServerID: server, ZoneID: zone,
+			ActorKind: "system", Action: action, ResourceType: resource, Status: status,
+			RequestID: uuid.NewString(), Details: json.RawMessage(`{}`), CreatedAt: at, CompletedAt: &at,
+		})
+		if err != nil {
 			t.Fatal(err)
 		}
 	}
+	add(&env, nil, nil, "zone.create", "zone", "succeeded", yesterday)
+	add(&env, &row.ID, nil, "server.update", "server", "succeeded", today)
+	add(&env, &row.ID, new("allowed"), "rrset.replace", "rrset", "succeeded", today)
+	add(&env, &row.ID, new("allowed"), "dnssec.update", "dnssec", "failed", today)
+	add(&env, &row.ID, new("hidden"), "rrset.replace", "rrset", "succeeded", today)
+	add(&env, &detached, new("allowed"), "rrset.replace", "rrset", "succeeded", today)
+	add(&env, &row.ID, nil, "server.test", "server", "succeeded", today)
+	add(&env, &row.ID, nil, "server.update", "server", "succeeded", today.AddDate(0, 0, -3))
+	add(&env, &row.ID, nil, "server.update", "server", "succeeded", today.AddDate(0, 0, 1))
+	add(&missing, nil, nil, "environment.update", "environment", "failed", today)
+	add(nil, nil, nil, "user.create", "user", "succeeded", today)
+	add(&other.EnvironmentID, nil, nil, "zone.create", "zone", "succeeded", yesterday)
 	counts, err := pool.CountAuditEvents(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var matched int64
 	for _, count := range counts {
-		if count.EnvironmentID != nil && *count.EnvironmentID == first && count.Action == "zone.create" && count.Status == "succeeded" {
+		if count.EnvironmentID != nil && *count.EnvironmentID == env && count.Action == "zone.create" && count.Status == "succeeded" {
 			matched += count.Count
 		}
 	}
@@ -95,27 +97,27 @@ func TestCensusScopesDailyAuditCounts(t *testing.T) {
 		t.Fatalf("audit counts = %+v", counts)
 	}
 
-	if missing, err := pool.ReadCensus(ctx, nonExistentEnv, nil, 3); err != nil || len(missing.Days) != 0 {
-		t.Fatalf("deleted environment returned %d days: %v", len(missing.Days), err)
-	}
-	view, err := pool.ReadCensus(ctx, first, nil, 3)
-	if err != nil {
-		t.Fatal(err)
-	}
-	byDay := map[string]int64{}
-	var scoped int64
-	for _, item := range view.Days {
-		if item.EnvironmentID == nil || *item.EnvironmentID != first {
-			t.Fatalf("unexpected environment: %+v", item)
+	check := func(environment uuid.UUID, targets db.EnvironmentTargets, want map[string]int64) {
+		t.Helper()
+		view, err := pool.ReadCensus(ctx, environment, targets, 3)
+		if err != nil {
+			t.Fatal(err)
 		}
-		byDay[item.Day] += item.Count
-		if item.ServerID != nil && *item.ServerID == scopedServerID && item.ZoneID != nil && *item.ZoneID == scopedZoneID {
-			scoped += item.Count
+		got := make(map[string]int64)
+		for _, item := range view.Days {
+			got[item.Day+" "+item.ResourceType+" "+item.Status] += item.Count
+		}
+		if !maps.Equal(got, want) {
+			t.Fatalf("scope %v: got %v, want %v", targets, got, want)
 		}
 	}
-	if len(byDay) != 2 || byDay[baseDay.Format(time.DateOnly)] != 1 || byDay[nextDay.Format(time.DateOnly)] != 1 || scoped != 1 {
-		t.Fatalf("daily counts %v, scoped %d, want one event each on %s and %s and one scoped", byDay, scoped, baseDay, nextDay)
-	}
+	day := today.Format(time.DateOnly)
+	check(env, nil, map[string]int64{yesterday.Format(time.DateOnly) + " zone succeeded": 1, day + " server succeeded": 1, day + " rrset succeeded": 3, day + " dnssec failed": 1})
+	check(env, db.EnvironmentTargets{row.ID: nil, detached: nil}, map[string]int64{day + " server succeeded": 1, day + " rrset succeeded": 2, day + " dnssec failed": 1})
+	check(env, db.EnvironmentTargets{row.ID: {"allowed": true}, other.ID: {"hidden": true}}, map[string]int64{day + " rrset succeeded": 1, day + " dnssec failed": 1})
+	check(env, db.EnvironmentTargets{detached: nil}, nil)
+	check(env, db.EnvironmentTargets{}, nil)
+	check(missing, nil, nil)
 }
 
 func TestScopedAuditQueriesScalePastSQLiteExpressionDepthLimit(t *testing.T) {

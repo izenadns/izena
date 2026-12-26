@@ -1,4 +1,5 @@
 import { ErrorState } from '@/components/feedback/error-state'
+import { useReadDenied } from '@/hooks/use-read-denied'
 import { LoadingState } from '@/components/feedback/loading-state'
 import { OperationalEmptyState } from '@/components/feedback/operational-empty-state'
 import { DataPageShell } from '@/components/layout/data-page-shell'
@@ -7,6 +8,7 @@ import {
   WorkbenchInspector,
   WorkbenchLayout,
   WorkbenchMain,
+  WorkbenchViewport,
 } from '@/components/layout/workbench-layout'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
@@ -32,19 +34,15 @@ import {
 } from '@/components/ui/sheet'
 import { TableActions } from '@/components/ui/table'
 import { useEnvironmentAudit } from '@/features/audit/queries'
-import type { DNSSEC } from '@/features/dnssec/api'
 import { DNSSECKeyDetails } from '@/features/dnssec/components/dnssec-key-details'
-import { useEnvironmentCatalog } from '@/features/environments/queries'
+import { zonePermissions } from '../zone-actions'
 import { isServerReadEligible } from '@/features/servers/status'
 import type { Server } from '@/features/servers/api'
 import { serverChange } from '@/features/servers/queries'
 import { DnsEmptyState } from '@/features/zones/components/dns-empty-state'
 import { availableZoneKinds } from '../zone-kinds'
 import { ZoneIndex } from '@/features/zones/components/zone-index'
-import {
-  ZoneConfigurationSheet,
-  type ZoneConfigurationTarget,
-} from '@/features/zones/components/zone-configuration-sheet'
+import { ZoneCopies } from '../components/zone-copies'
 import { ZoneInspector } from '@/features/zones/components/zone-inspector'
 import type { DnsSearch } from '@/features/zones/search'
 import {
@@ -87,12 +85,7 @@ import {
   useEnvironmentZoneWorkspace,
   type ZoneEntry,
 } from '../hooks/use-environment-zone-workspace'
-import { useZoneRRsets } from '../hooks/use-zone-rrsets'
-import {
-  invalidateZones,
-  zoneQueryOptions,
-  zoneReadUnavailable,
-} from '../queries'
+import { invalidateZones, useZone, zoneQueryOptions } from '../queries'
 import {
   isLegacyRRType,
   isManagedRRType,
@@ -101,9 +94,7 @@ import {
 } from '../record-types'
 import { compareRRsetOwners, compareRRTypes } from '../rrset-order'
 import { rrsetOwnerDisplay } from '../rrset-owner-display'
-import { countRecordValues, type ProjectedRRset } from '../rrset-projection'
-
-type ListedRRset = ProjectedRRset
+import { projectZoneRRsets, type ProjectedRRset } from '../rrset-projection'
 
 const rrsetTableFeatures = tableFeatures({
   cellSpanningFeature,
@@ -114,7 +105,10 @@ const rrsetTableFeatures = tableFeatures({
   paginatedRowModel: createPaginatedRowModel(),
 })
 
-const rrsetColumn = createColumnHelper<typeof rrsetTableFeatures, ListedRRset>()
+const rrsetColumn = createColumnHelper<
+  typeof rrsetTableFeatures,
+  ProjectedRRset
+>()
 
 function normalizeRRsetSorting(sorting: SortingState): SortingState {
   const primary = sorting[0]
@@ -138,28 +132,40 @@ type DnsWorkbenchProps = {
 }
 
 export function DnsWorkbenchPage(props: DnsWorkbenchProps) {
-  const workspace = useEnvironmentZoneWorkspace(props.environmentId)
-  const servers = useMemo(
-    () => new Map(workspace.servers.map((server) => [server.id, server])),
-    [workspace.servers],
+  const workspace = useEnvironmentZoneWorkspace(
+    props.environmentId,
+    props.search,
   )
+  const servers = workspace.serversById
   const change = (server: Server) =>
-    workspace.serversQuery.data
-      ? serverChange(server, servers.get(server.id))
-      : undefined
+    workspace.denied
+      ? 'scope'
+      : workspace.serversQuery.data
+        ? serverChange(server, servers.get(server.id))
+        : undefined
   const previous = useRef(servers)
   useLayoutEffect(() => {
     const id = props.search.server
     const prior = id && previous.current.get(id)
-    if (prior && change(prior) === 'scope')
+    if (prior && change(prior) === 'scope' && !servers.has(prior.id))
       void props.onSearchChange({ server: '', zone: '', page: 1 })
     previous.current = servers
   })
-  const operations = useDnsWorkbenchOperations({ ...props, servers }, change)
-  const [configuration, setConfiguration] =
-    useState<ZoneConfigurationTarget | null>(null)
-  const changed = configuration && change(configuration.server)
-  if (changed === 'scope') setConfiguration(null)
+  const operations = useDnsWorkbenchOperations(
+    { ...props, servers, ownsEnvironment: workspace.ownsEnvironment },
+    change,
+  )
+  if (workspace.denied)
+    return (
+      <>
+        <ErrorState
+          title="Zone access changed"
+          description="Check your access again to reload zones and records."
+          retry={() => void workspace.directory.refetch()}
+        />
+        {operations.overlays}
+      </>
+    )
   return (
     <>
       <DnsWorkbenchContent
@@ -172,16 +178,7 @@ export function DnsWorkbenchPage(props: DnsWorkbenchProps) {
         {...props}
         operations={operations}
         change={change}
-        onConfigure={setConfiguration}
       />
-      {configuration ? (
-        <ZoneConfigurationSheet
-          {...configuration}
-          server={servers.get(configuration.server.id) ?? configuration.server}
-          inventoryChanged={changed === 'inventory'}
-          onClose={() => setConfiguration(null)}
-        />
-      ) : null}
       {operations.overlays}
     </>
   )
@@ -195,21 +192,16 @@ function DnsWorkbenchContent({
   onSelectionChange,
   operations,
   change,
-  onConfigure,
 }: DnsWorkbenchProps & {
   workspace: ReturnType<typeof useEnvironmentZoneWorkspace>
   operations: DnsWorkbenchOperations
   change: (server: Server) => ReturnType<typeof serverChange>
-  onConfigure: (target: ZoneConfigurationTarget) => void
 }) {
   const selectedServerId = view.server
   const selectedZoneKey =
     view.server && view.zone ? `${view.server}:${view.zone}` : undefined
   const queryClient = useQueryClient()
-  const catalog = useEnvironmentCatalog()
-  const environmentRole =
-    catalog.data?.items.find((environment) => environment.id === environmentId)
-      ?.role ?? undefined
+  const { catalog, environmentRole, ownsEnvironment } = workspace
   const zoneSearch = view.zoneQ
   const serverFilter = view.serverFilter
   const kindFilter = view.kind
@@ -219,38 +211,10 @@ function DnsWorkbenchContent({
   const rrsetPagination = tablePagination(view)
   const { pageIndex: rrsetPageIndex, pageSize: rrsetPageSize } = rrsetPagination
   const rrsetSorting = normalizeRRsetSorting(tableSorting(view.sort))
-  const [preview, setPreview] = useState<
-    | { server: Server; zone: Zone; kind: 'bind' }
-    | { server: Server; zoneName: string; dnssec: DNSSEC; kind: 'dnssec' }
-    | null
-  >(null)
-  if (preview && change(preview.server)) setPreview(null)
-  const bindPreview = preview?.kind === 'bind' ? preview.zone : undefined
-  const dnssecDetails = preview?.kind === 'dnssec' ? preview : undefined
-
-  const filteredEntries = useMemo(() => {
-    const query = zoneSearch.trim().toLowerCase()
-    return workspace.entries.filter((entry) => {
-      if (query && !entry.zone.name.toLowerCase().includes(query)) return false
-      if (serverFilter !== 'all' && entry.server.id !== serverFilter)
-        return false
-      if (kindFilter !== 'all' && entry.zone.kind !== kindFilter) return false
-      return true
-    })
-  }, [kindFilter, serverFilter, workspace.entries, zoneSearch])
-  const listedSelection = useMemo(() => {
-    const bySearch = selectedZoneKey
-      ? workspace.entries.find((entry) => entry.key === selectedZoneKey)
-      : undefined
-    if (bySearch || selectedZoneKey) return bySearch
-    if (selectedServerId)
-      return workspace.entries.find(
-        (entry) => entry.server.id === selectedServerId,
-      )
-    return filteredEntries[0] ?? workspace.entries[0]
-  }, [filteredEntries, selectedServerId, selectedZoneKey, workspace.entries])
+  const listedSelection = workspace.selection?.entry
+  const group = workspace.selection?.group
   const creationServers = workspace.availableServers.filter(
-    (server) => environmentRole === 'owner' && server.role === 'owner',
+    (server) => ownsEnvironment && server.role === 'owner',
   )
   const canCreateZone = creationServers.length > 0
 
@@ -263,33 +227,95 @@ function DnsWorkbenchContent({
             isServerReadEligible(server.last_test_status),
         )
       : undefined)
-  const detailTarget =
-    listedSelection?.zone ?? (view.zone ? { id: view.zone } : undefined)
-  const {
-    zoneQuery,
-    rrsets: listedRRsets,
-    projectionReady,
-  } = useZoneRRsets(
+  const detailZoneId = listedSelection?.zone.id ?? view.zone ?? ''
+  const zoneQuery = useZone(
     environmentId,
     detailServer?.id ?? '',
-    detailTarget,
+    detailZoneId,
     detailServer,
   )
+  const listedRRsets = useMemo(
+    () => (zoneQuery.data ? projectZoneRRsets(zoneQuery.data) : []),
+    [zoneQuery.data],
+  )
+  const projectionReady =
+    zoneQuery.isSuccess && !zoneQuery.data.record_inventory_incomplete
+  // An exact read can contradict a group even on first open. Hold its
+  // links back while the directory resolves the relationship again.
+  const contradicted =
+    listedSelection &&
+    zoneQuery.data &&
+    (listedSelection.zone.kind !== zoneQuery.data.kind ||
+      listedSelection.zone.name.toLowerCase() !==
+        zoneQuery.data.name.toLowerCase())
+  // A secondary can change supplier without changing its public zone fields.
+  // Only the scoped directory can confirm those links after an exact read.
+  const linkedRead =
+    listedSelection?.transfer_role === 'secondary' &&
+    (listedSelection.suppliers?.length || (group?.copies.length ?? 0) > 1) &&
+    zoneQuery.isSuccess
+      ? `${listedSelection.key}:${zoneQuery.dataUpdatedAt}`
+      : undefined
+  const [checkedRead, setCheckedRead] = useState<string>()
+  const hideLinks =
+    contradicted ||
+    (linkedRead && (checkedRead !== linkedRead || workspace.directory.isError))
+  const { refetch: refetchDirectory } = workspace.directory
+  useEffect(() => {
+    if (!contradicted && !linkedRead) return
+    let active = true
+    void refetchDirectory().then(() => {
+      if (active) setCheckedRead(linkedRead)
+    })
+    return () => {
+      active = false
+    }
+  }, [contradicted, linkedRead, refetchDirectory])
   const zoneReadError = isApiError(zoneQuery.error)
     ? zoneQuery.error
     : undefined
-  const zoneUnavailable = zoneReadUnavailable(zoneReadError)
+  const zoneUnavailable = useReadDenied(zoneQuery)
+  const [preview, setPreview] = useState<{
+    server: Server
+    zone: Zone
+    kind: 'bind' | 'dnssec'
+  } | null>(null)
+  if (
+    preview &&
+    (zoneUnavailable ||
+      change(preview.server) ||
+      preview.zone !== zoneQuery.data)
+  )
+    setPreview(null)
+  const bindPreview = preview?.kind === 'bind' ? preview.zone : undefined
+  const dnssecDetails =
+    preview?.kind === 'dnssec' ? preview.zone.dnssec_details : undefined
+  useLayoutEffect(() => {
+    if (!selectedZoneKey && listedSelection && !zoneUnavailable)
+      void onSearchChange({
+        server: listedSelection.server.id,
+        zone: listedSelection.zone.id,
+      })
+    if (selectedZoneKey && zoneReadError?.kind === 'forbidden')
+      void onSearchChange({ server: '', zone: '', page: 1 })
+  }, [
+    listedSelection,
+    selectedZoneKey,
+    zoneReadError,
+    zoneUnavailable,
+    onSearchChange,
+  ])
   const selected =
     listedSelection ??
     (detailServer && selectedZoneKey && zoneQuery.data && !zoneUnavailable
       ? { key: selectedZoneKey, server: detailServer, zone: zoneQuery.data }
       : undefined)
-  const selectedRole = zoneQuery.data?.role ?? selected?.zone.role
-  const canOperate =
-    zoneQuery.isSuccess &&
-    (selectedRole === 'owner' ||
-      selectedRole === 'admin' ||
-      selectedRole === 'operator')
+  const { canOperate, canManage, canDelete } = zonePermissions(
+    zoneQuery.isSuccess && zoneQuery.data.zone_context
+      ? zoneQuery.data
+      : undefined,
+    ownsEnvironment,
+  )
   const individual = zoneQuery.data?.capabilities?.record_model === 'records'
   const recordLabel = individual ? 'records' : 'RRsets'
   const canWriteRecords =
@@ -298,9 +324,6 @@ function DnsWorkbenchContent({
       ? zoneQuery.data?.capabilities?.write_records === true
       : zoneQuery.data?.capabilities?.write_rrsets === true)
   const managedRecordTypes = zoneQuery.data?.capabilities?.managed_record_types
-  const canManage =
-    zoneQuery.isSuccess &&
-    (selectedRole === 'owner' || selectedRole === 'admin')
 
   const {
     dnssecMutation,
@@ -314,22 +337,22 @@ function DnsWorkbenchContent({
   const auditQuery = useEnvironmentAudit(
     selected ? environmentId : '',
     selected
-      ? { serverId: selected.server.id, zoneId: selected.zone.id, limit: 5 }
-      : { limit: 5 },
+      ? { serverId: selected.server.id, zoneId: selected.zone.id, limit: 4 }
+      : {},
   )
 
   const hasServingState = listedRRsets.some((rrset) =>
     rrset.records.some((record) => record.disabled !== undefined),
   )
   const rrStateFilter = hasServingState ? view.state : 'all'
+  const query = rrSearch.trim().toLowerCase()
   const filteredRRsets = listedRRsets.filter((rrset) => {
     const type = rrset.type.toUpperCase()
     if (rrTypeFilter !== 'all' && type !== rrTypeFilter) return false
     if (rrCategoryFilter !== 'all' && rrCategory(type) !== rrCategoryFilter)
       return false
-    const state = rrsetState(rrset)
-    if (rrStateFilter !== 'all' && state !== rrStateFilter) return false
-    const query = rrSearch.trim().toLowerCase()
+    if (rrStateFilter !== 'all' && rrsetState(rrset) !== rrStateFilter)
+      return false
     return (
       !query ||
       rrset.name.toLowerCase().includes(query) ||
@@ -578,44 +601,40 @@ function DnsWorkbenchContent({
     Math.max(0, rrsetTable.getPageCount() - 1),
   )
   useEffect(() => {
-    if (
-      zoneQuery.isSuccess &&
-      projectionReady &&
-      currentRRsetPageIndex !== rrsetPageIndex
-    )
+    if (projectionReady && currentRRsetPageIndex !== rrsetPageIndex)
       void onSearchChange({ page: currentRRsetPageIndex + 1 })
-  }, [
-    zoneQuery.isSuccess,
-    projectionReady,
-    currentRRsetPageIndex,
-    rrsetPageIndex,
-    onSearchChange,
-  ])
+  }, [projectionReady, currentRRsetPageIndex, rrsetPageIndex, onSearchChange])
   const openNewZone = () =>
     operations.openNewZone(environmentId, creationServers)
 
   const retryWorkspaceReads = () => {
     void catalog.refetch()
     void workspace.serversQuery.refetch()
-    for (const query of workspace.zoneQueries) void query.refetch()
+    workspace.refresh()
   }
 
   const selectZone = (entry: ZoneEntry) => {
     onSelectionChange(entry.server.id, entry.zone.id)
   }
-  const pagination = workspace.pagination(
-    serverFilter === 'all' ? undefined : serverFilter,
-  )
+  const pagination = workspace.pagination
+  const progress = workspace.zonesRefreshing ? (
+    <span role="status">Refreshing zone list…</span>
+  ) : null
+  const copies = !hideLinks && group?.copies
   const zoneIndex = (
     <ZoneIndex
-      entries={filteredEntries}
-      total={workspace.entries.length}
-      incomplete={workspace.zonesPartial || workspace.pagination().hasMore}
+      groups={
+        hideLinks && group
+          ? workspace.groups.filter((row) => row !== group)
+          : workspace.groups
+      }
+      selectedGroup={group}
+      incomplete={
+        Boolean(hideLinks) || workspace.zonesPartial || pagination.hasMore
+      }
+      onRetry={workspace.refreshFailed ? workspace.refresh : undefined}
       pagination={pagination}
-      kinds={availableZoneKinds(
-        workspace.entries.map(({ zone }) => zone),
-        kindFilter,
-      )}
+      kinds={availableZoneKinds(workspace.kinds, kindFilter)}
       servers={workspace.servers}
       zoneSearch={zoneSearch}
       setZoneSearch={(value) => onSearchChange({ zoneQ: value })}
@@ -628,7 +647,6 @@ function DnsWorkbenchContent({
       onClearFilters={() =>
         void onSearchChange({ zoneQ: '', serverFilter: 'all', kind: 'all' })
       }
-      selectedKey={selected?.key ?? ''}
       onSelect={selectZone}
       onNewZone={openNewZone}
       canCreateZone={canCreateZone}
@@ -672,16 +690,14 @@ function DnsWorkbenchContent({
       <DnsEmptyState
         variant="unconfigured"
         canCreateZone={canCreateZone}
-        canConfigureServer={
-          environmentRole === 'owner' || environmentRole === 'admin'
-        }
+        canConfigureServer={ownsEnvironment || environmentRole === 'admin'}
         environmentId={environmentId}
         onNewZone={openNewZone}
       />
     )
   if (
     detailServer &&
-    detailTarget &&
+    detailZoneId &&
     (zoneQuery.isPending ||
       (zoneQuery.isError && (!zoneQuery.data || zoneUnavailable)))
   ) {
@@ -711,6 +727,37 @@ function DnsWorkbenchContent({
       </section>
     )
   }
+  if (
+    !selected &&
+    (zoneSearch || kindFilter !== 'all' || serverFilter !== 'all')
+  )
+    return (
+      <section className="page-surface">
+        <WorkbenchLayout>
+          {zoneIndex}
+          <WorkbenchMain layout="span-inspector">
+            {workspace.zonesPending ? (
+              <LoadingState title="Reading zones…" />
+            ) : workspace.zonesPartial || pagination.hasMore ? (
+              <OperationalEmptyState
+                title="No matching zones loaded"
+                description="The zone list is incomplete. More zones may match these filters."
+                actions={
+                  <Button onClick={retryWorkspaceReads}>
+                    Refresh zone list
+                  </Button>
+                }
+              />
+            ) : (
+              <OperationalEmptyState
+                title="No matching zones"
+                description="Change the filters to see other zones."
+              />
+            )}
+          </WorkbenchMain>
+        </WorkbenchLayout>
+      </section>
+    )
   if (!selected && workspace.zonesPending)
     return <LoadingState title="Reading zones…" />
   if (!selected && pagination.hasMore) {
@@ -728,7 +775,7 @@ function DnsWorkbenchContent({
       </section>
     )
   }
-  if (!selected && selectedServerId && workspace.entries.length > 0) {
+  if (!selected && selectedServerId && workspace.groups.length > 0) {
     const readable = workspace.availableServers.some(
       (server) => server.id === selectedServerId,
     )
@@ -739,7 +786,11 @@ function DnsWorkbenchContent({
           <WorkbenchMain layout="span-inspector">
             {readable ? (
               <OperationalEmptyState
-                title="No zones on this server"
+                title={
+                  workspace.zonesPartial
+                    ? 'No zones loaded on this server'
+                    : 'No zones on this server'
+                }
                 description="Select another zone from the index."
                 actions={
                   <Button onClick={retryWorkspaceReads}>
@@ -760,22 +811,28 @@ function DnsWorkbenchContent({
     )
   }
   if (!selected && !workspace.zonesPending) {
-    const readableServers = workspace.availableServers.length
-    const unavailable =
-      readableServers === 0 &&
-      (workspace.unreachableServers.length > 0 ||
-        workspace.zoneQueries.some((query) => query.error))
+    const unavailable = workspace.availableServers.length === 0
+    const canRetry =
+      unavailable || workspace.canRefresh || workspace.directory.isError
     return (
-      <>
-        <DnsEmptyState
-          variant={unavailable ? 'unavailable' : 'empty'}
-          partial={workspace.zonesPartial}
-          canCreateZone={canCreateZone}
-          environmentId={environmentId}
-          onNewZone={openNewZone}
-          onRetry={retryWorkspaceReads}
-        />
-      </>
+      <DnsEmptyState
+        variant={unavailable ? 'unavailable' : 'empty'}
+        partial={workspace.zonesPartial || !!workspace.refreshFailed}
+        notice={
+          workspace.skippedServers
+            ? 'Some DNS connections could not be read.'
+            : workspace.refreshFailed
+              ? 'Zone list refresh failed.'
+              : progress
+        }
+        canCreateZone={canCreateZone}
+        environmentId={environmentId}
+        onNewZone={openNewZone}
+        refreshPending={workspace.refreshRequestPending}
+        {...(canRetry && !workspace.zonesRefreshing
+          ? { onRetry: retryWorkspaceReads }
+          : {})}
+      />
     )
   }
 
@@ -786,9 +843,7 @@ function DnsWorkbenchContent({
   const presentTypes = [
     ...new Set(listedRRsets.map((rrset) => rrset.type.toUpperCase())),
   ].sort()
-  const presentCategories = [
-    ...new Set(listedRRsets.map((rrset) => rrCategory(rrset.type))),
-  ].sort()
+  const presentCategories = [...new Set(presentTypes.map(rrCategory))].sort()
   const soa = listedRRsets.find(
     (rrset) =>
       rrset.type.toUpperCase() === 'SOA' &&
@@ -802,7 +857,7 @@ function DnsWorkbenchContent({
   const canCreateRRset = creatableRecordTypes(capabilities).length > 0
 
   return (
-    <section className="page-surface workbench-viewport">
+    <WorkbenchViewport>
       <WorkbenchLayout>
         {zoneIndex}
         <WorkbenchMain surface="canvas">
@@ -814,10 +869,15 @@ function DnsWorkbenchContent({
                 <ZoneActionsMenu
                   key={`${server.id}:${zone.id}`}
                   actions={canOperate ? (capabilities?.actions ?? []) : []}
-                  refreshing={zoneQuery.isFetching || auditQuery.isFetching}
+                  refreshing={
+                    workspace.refreshRequestPending ||
+                    zoneQuery.isFetching ||
+                    auditQuery.isFetching
+                  }
                   canExport={zoneQuery.isSuccess}
                   actionPending={actionMutation.isPending}
                   onRefresh={() => {
+                    workspace.refresh()
                     void invalidateZones(
                       queryClient,
                       environmentId,
@@ -834,14 +894,10 @@ function DnsWorkbenchContent({
                   <Button
                     variant="secondary"
                     onClick={() =>
-                      onConfigure({
-                        environmentId,
-                        server,
-                        zoneId: zone.id,
-                        zoneName: zone.name,
-                        fields: settings,
-                        canManage: canConfigure,
-                      })
+                      operations.edit(
+                        target,
+                        canConfigure ? 'settings' : 'view-settings',
+                      )
                     }
                   >
                     {canConfigure ? 'Configure' : 'View settings'}
@@ -868,10 +924,8 @@ function DnsWorkbenchContent({
                   label={individual ? 'Records' : 'RRsets'}
                   value={
                     projectionReady
-                      ? individual
-                        ? (zoneQuery.data?.record_count ??
-                          countRecordValues(listedRRsets))
-                        : (zoneQuery.data?.rrset_count ?? listedRRsets.length)
+                      ? ((individual ? zone.record_count : zone.rrset_count) ??
+                        listedRRsets.length)
                       : '—'
                   }
                   compact
@@ -891,16 +945,15 @@ function DnsWorkbenchContent({
             }
             notices={
               <>
-                {workspace.zonesPartial ? (
+                {workspace.skippedServers ? (
                   <div className="m-5">
                     <Alert variant="warn">
                       <AlertTitle>
                         Some server zones could not be read
                       </AlertTitle>
                       <AlertDescription>
-                        The workbench is showing zones returned by reachable DNS
-                        connections. Other connections could not be read, so
-                        this list may be incomplete.
+                        One or more connections failed their last check, so this
+                        list may be incomplete.
                         <div className="mt-3">
                           <Button
                             size="compact"
@@ -913,6 +966,8 @@ function DnsWorkbenchContent({
                       </AlertDescription>
                     </Alert>
                   </div>
+                ) : progress ? (
+                  <p className="secondary-note m-5">{progress}</p>
                 ) : null}
                 {zoneQuery.isError ? (
                   <div className="m-5">
@@ -1033,14 +1088,23 @@ function DnsWorkbenchContent({
         <WorkbenchInspector>
           <ZoneInspector
             environmentId={environmentId}
-            entry={{ ...selected, zone }}
-            canManage={canManage}
-            canDelete={
-              environmentRole === 'owner' &&
-              selectedRole === 'owner' &&
-              zoneQuery.isSuccess &&
-              capabilities?.delete_zone === true
+            entry={
+              hideLinks
+                ? { key: selected.key, server, zone }
+                : { ...selected, zone }
             }
+            copies={
+              copies &&
+              copies.length > 1 && (
+                <ZoneCopies
+                  copies={copies}
+                  selectedKey={selected.key}
+                  onSelect={selectZone}
+                />
+              )
+            }
+            canManage={canManage}
+            canDelete={canDelete}
             onRetryDNSSEC={() =>
               void queryClient.invalidateQueries({
                 queryKey: zoneQueryOptions(
@@ -1058,12 +1122,7 @@ function DnsWorkbenchContent({
             }
             onViewDNSSEC={() => {
               if (zone.dnssec_details)
-                setPreview({
-                  kind: 'dnssec',
-                  server,
-                  zoneName: zone.name,
-                  dnssec: zone.dnssec_details,
-                })
+                setPreview({ kind: 'dnssec', server, zone })
             }}
             soa={soa}
             soaValues={soaValues}
@@ -1072,16 +1131,7 @@ function DnsWorkbenchContent({
                 ? undefined
                 : () => operations.edit(target, soa ?? 'soa-new')
             }
-            auditItems={
-              auditQuery.isError &&
-              isApiError(auditQuery.error) &&
-              auditQuery.error.status === 403
-                ? []
-                : (auditQuery.data?.items ?? [])
-            }
-            auditLoading={auditQuery.isPending}
-            auditError={auditQuery.isError}
-            onRetryActivity={() => void auditQuery.refetch()}
+            auditQuery={auditQuery}
             onDeleteZone={() =>
               operations.confirm({ ...target, kind: 'zone-delete' })
             }
@@ -1131,12 +1181,12 @@ function DnsWorkbenchContent({
       >
         <SheetContent>
           <SheetHeader>
-            <SheetTitle>DNSSEC details — {dnssecDetails?.zoneName}</SheetTitle>
+            <SheetTitle>DNSSEC details — {zone.name}</SheetTitle>
           </SheetHeader>
           <SheetBody>
             <div className="px-5 py-4">
               {dnssecDetails ? (
-                <DNSSECKeyDetails dnssec={dnssecDetails.dnssec} />
+                <DNSSECKeyDetails dnssec={dnssecDetails} />
               ) : null}
             </div>
           </SheetBody>
@@ -1151,7 +1201,7 @@ function DnsWorkbenchContent({
           </SheetFooter>
         </SheetContent>
       </Sheet>
-    </section>
+    </WorkbenchViewport>
   )
 }
 

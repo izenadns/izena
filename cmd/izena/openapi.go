@@ -65,7 +65,7 @@ func openAPIValidationMiddlewareWithSpec(next http.Handler, spec *openapi3.T) ht
 				status = http.StatusRequestEntityTooLarge
 			case errors.As(err, &requestErr):
 				if requestErr.Parameter != nil && requestErr.Parameter.Name == "Izena-Expected-Version" && request.Header.Get("Izena-Expected-Version") == "" {
-					httpserver.WriteError(writer, request, problemError(428, "dns_version_required", "Supply the original DNS record version or creation condition"))
+					httpserver.WriteError(writer, request, problemError(428, "dns_version_required", "Supply the original zone or record edit condition"))
 					return
 				}
 				status = http.StatusBadRequest

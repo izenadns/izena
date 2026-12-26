@@ -12,166 +12,85 @@ import (
 	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/secrets"
 	"github.com/izenadns/izena/internal/server"
+	"golang.org/x/sync/singleflight"
 )
 
 const maxReportBytes = 16 << 20
 
 var errInvalidReport = errors.New("invalid census report")
 
-// Reports is the shared source for the overview and installation metrics.
-// Only the count projection crosses the persistence boundary.
+// Reports stores an encrypted directory and aggregates. No record contents,
+// permissions or credentials belong in the shared observation.
 type Reports struct {
-	pool   *db.Pool
-	key    secrets.MasterKey
-	labels bool
+	pool     *db.Pool
+	key      secrets.MasterKey
+	inflight singleflight.Group
 }
 
-func NewReports(pool *db.Pool, key secrets.MasterKey, labels bool) *Reports {
-	return &Reports{pool: pool, key: key, labels: labels}
+func NewReports(pool *db.Pool, key secrets.MasterKey) *Reports {
+	return &Reports{pool: pool, key: key}
 }
 
 type reportData struct {
-	Model  string
-	Labels bool
-	Zones  []reportZone
+	Model string
+	Zones []reportZone
 }
 
 type reportZone struct {
-	Key        string
-	ID         string `json:",omitempty"`
-	Name       string `json:",omitempty"`
-	Kind       string
-	DNSSEC     string
-	Incomplete bool
-	Counts     []reportCount
+	Identity         server.ZoneIdentity
+	ID, Name, DNSSEC string
+	Serial           *int64                     `json:",omitempty"`
+	Counts           *server.ObservedZoneCounts `json:",omitempty"`
+	CountsStale      bool                       `json:",omitempty"`
 }
 
-type reportCount struct {
-	Model string
-	Type  string
-	Count int64
+func (z reportZone) counts(mark db.InventoryMark, now time.Time) *server.ObservedZoneCounts {
+	if z.CountsStale || mark.Revision != 0 {
+		return nil
+	}
+	return z.observation(now)
 }
 
-func (r *Reports) zoneKey(id uuid.UUID, zone string) (string, error) {
-	mac, err := r.key.KeyedDigest("inventory-zone-v1", append(id[:], zone...))
-	if err != nil {
-		return "", err
+func (z reportZone) observation(now time.Time) *server.ObservedZoneCounts {
+	if z.Counts == nil || !z.Counts.ExpiresAt().After(now) {
+		return nil
 	}
-	return base64.RawURLEncoding.EncodeToString(mac), nil
-}
-
-// AddZoneCounts decorates only the authorized live page. An absent or changing
-// report leaves counts unknown without preventing access to the zones.
-func (r *Reports) AddZoneCounts(ctx context.Context, env, id uuid.UUID, zones []server.Zone) {
-	rows, err := r.pool.ReadServerReports(ctx, env, []uuid.UUID{id})
-	if err != nil || len(rows) != 1 {
-		return
-	}
-	row := rows[0]
-	data, err := r.open(row.ServerReport, row.ConfigurationUpdatedAt)
-	if err != nil {
-		return
-	}
-	changed, err := r.pool.SupersededReports(ctx, env, rows)
-	if err != nil || changed[id] {
-		return
-	}
-	r.applyZoneCounts(zones, row.ServerReport, data)
-}
-
-func (r *Reports) applyZoneCounts(zones []server.Zone, report db.ServerReport, data reportData) {
-	page := make(map[string]*server.Zone, len(zones))
-	for i := range zones {
-		key, err := r.zoneKey(report.ServerID, zones[i].ID)
-		if err != nil {
-			return
-		}
-		page[key] = &zones[i]
-	}
-	for _, observed := range data.Zones {
-		zone := page[observed.Key]
-		if zone == nil || observed.Incomplete {
-			continue
-		}
-		counts := &server.ObservedZoneCounts{
-			ObservedAt: time.UnixMicro(report.ObservedAt).UTC(),
-			ExpiresAt:  time.UnixMicro(report.CompletedAt).UTC().Add(db.ReportLifetime),
-		}
-		var sets int64
-		for _, count := range observed.Counts {
-			switch count.Model {
-			case "records":
-				counts.RecordCount += count.Count
-			case "rrsets":
-				sets += count.Count
-			}
-		}
-		if data.Model == "rrsets" {
-			counts.RRsetCount = &sets
-		}
-		zone.ObservedCounts = counts
-	}
+	return z.Counts
 }
 
 func reportBinding(report db.ServerReport, configuredAt time.Time) []byte {
-	return fmt.Appendf(nil, "izena:inventory:v1:%s:%d:%d:%d:%d:%d", report.ServerID, configuredAt.UnixMicro(),
-		report.Generation, report.JobID, report.ObservedAt, report.CompletedAt)
+	return fmt.Appendf(nil, "izena:inventory:v2:%s:%d:%d:%d:%d:%d", report.ServerID, configuredAt.UnixMicro(),
+		report.Revision, report.JobID, report.ObservedAt, report.CompletedAt)
 }
 
-// Publish does the expensive encoding outside the short completion transaction.
-func (r *Reports) Publish(ctx context.Context, a db.ServerAttempt, configuredAt time.Time, inventory server.ServerInventory) error {
-	now, err := r.pool.DatabaseTime(ctx)
-	if err != nil {
-		return err
-	}
-	writer := *r
-	if !writer.labels {
-		writer.labels, err = r.pool.MetricLabelsNeeded(ctx)
-		if err != nil {
-			return err
-		}
-	}
-	report, err := writer.seal(a, configuredAt, now, inventory)
-	if err != nil {
-		return err
-	}
-	return r.pool.CompleteServerWork(ctx, a, DefaultInterval, false, func(ctx context.Context) error {
-		return r.pool.SaveServerReport(ctx, report)
-	})
-}
-
-func (r *Reports) seal(a db.ServerAttempt, configuredAt, completedAt time.Time, inventory server.ServerInventory) (db.ServerReport, error) {
+func (r *Reports) directory(inventory server.ServerInventory) (reportData, error) {
 	if inventory.RecordModel != "records" && inventory.RecordModel != "rrsets" {
-		return db.ServerReport{}, errInvalidReport
+		return reportData{}, errInvalidReport
 	}
-	data := reportData{Model: inventory.RecordModel, Labels: r.labels, Zones: make([]reportZone, len(inventory.Zones))}
-	index := make(map[string]int, len(inventory.Zones))
+	data := reportData{Model: inventory.RecordModel, Zones: make([]reportZone, len(inventory.Zones))}
 	for i, zone := range inventory.Zones {
-		if _, duplicate := index[zone.ID]; duplicate || zone.ID == "" {
-			return db.ServerReport{}, errInvalidReport
+		if zone.ID == "" {
+			return reportData{}, errInvalidReport
 		}
-		index[zone.ID] = i
-		key, err := r.zoneKey(a.ServerID, zone.ID)
+		identity, err := server.InventoryIdentity(r.key, zone.ID, zone.Name, zone.Kind, zone.Transfer)
 		if err != nil {
-			return db.ServerReport{}, err
+			return reportData{}, err
 		}
-		data.Zones[i] = reportZone{Key: key, Kind: zone.Kind, DNSSEC: zone.DNSSEC, Incomplete: zone.RecordsIncomplete}
-		if r.labels {
-			data.Zones[i].ID, data.Zones[i].Name = zone.ID, zone.Name
-		}
+		data.Zones[i] = reportZone{Identity: identity, ID: zone.ID, Name: zone.Name, DNSSEC: zone.DNSSEC, Serial: zone.Serial}
 	}
-	for _, count := range inventory.Records {
-		i, ok := index[count.ZoneID]
-		if !ok || count.Count <= 0 || (count.Model != "records" && count.Model != "rrsets") || count.Type == "" {
-			return db.ServerReport{}, errInvalidReport
-		}
-		data.Zones[i].Counts = append(data.Zones[i].Counts, reportCount{Model: count.Model, Type: count.Type, Count: count.Count})
-	}
+	return data, nil
+}
+
+var errReportTooLarge = errors.New("inventory exceeds cache capacity")
+
+func (r *Reports) seal(report db.ServerReport, configuredAt time.Time, data reportData) (db.ServerReport, error) {
 	plain, err := json.Marshal(data)
-	if err != nil || len(plain) > maxReportBytes {
+	if err != nil {
 		return db.ServerReport{}, errInvalidReport
 	}
-	report := db.ServerReport{ServerID: a.ServerID, JobID: a.JobID, Generation: a.Generation, ObservedAt: a.StartedAt, CompletedAt: completedAt.UnixMicro()}
+	if len(plain) > maxReportBytes {
+		return db.ServerReport{}, errReportTooLarge
+	}
 	envelope, err := r.key.Encrypt(plain, reportBinding(report, configuredAt))
 	if err != nil {
 		return db.ServerReport{}, err
@@ -180,11 +99,23 @@ func (r *Reports) seal(a db.ServerAttempt, configuredAt, completedAt time.Time, 
 	return report, nil
 }
 
+// Concurrent consumers may share the decode of an immutable publication.
+// Each caller projects its own authorization, marks and expiration afterward.
 func (r *Reports) open(report db.ServerReport, configuredAt time.Time) (reportData, error) {
-	if report.JobID <= 0 || report.Generation <= 0 || report.ObservedAt <= 0 || report.CompletedAt < report.ObservedAt || len(report.Ciphertext) > maxReportBytes+16 {
+	binding := reportBinding(report, configuredAt)
+	key := string(binding) + ":" + string([]byte{report.Version}) + string(report.Nonce)
+	data, err, _ := r.inflight.Do(key, func() (any, error) { return r.decode(report, binding) })
+	if err != nil {
+		return reportData{}, err
+	}
+	return data.(reportData), nil
+}
+
+func (r *Reports) decode(report db.ServerReport, binding []byte) (reportData, error) {
+	if report.JobID <= 0 || report.Revision <= 0 || report.ObservedAt <= 0 || report.CompletedAt < report.ObservedAt || len(report.Ciphertext) > maxReportBytes+16 {
 		return reportData{}, errInvalidReport
 	}
-	plain, err := r.key.Decrypt(secrets.Envelope{Version: report.Version, Nonce: report.Nonce, Ciphertext: report.Ciphertext}, reportBinding(report, configuredAt))
+	plain, err := r.key.Decrypt(secrets.Envelope{Version: report.Version, Nonce: report.Nonce, Ciphertext: report.Ciphertext}, binding)
 	if err != nil {
 		return reportData{}, errInvalidReport
 	}
@@ -193,14 +124,127 @@ func (r *Reports) open(report db.ServerReport, configuredAt time.Time) (reportDa
 		return reportData{}, errInvalidReport
 	}
 	for _, zone := range data.Zones {
-		if zone.Key == "" || data.Labels != (zone.ID != "") || !data.Labels && zone.Name != "" {
+		if zone.Identity.Object == "" || zone.ID == "" {
 			return reportData{}, errInvalidReport
 		}
-		for _, count := range zone.Counts {
-			if count.Count <= 0 || count.Type == "" || count.Model != "records" && count.Model != "rrsets" {
+		if counts := zone.Counts; counts != nil {
+			if counts.ObservedAt.IsZero() || counts.RecordsByType == nil || (counts.RRsetsByType != nil) != (data.Model == "rrsets") {
 				return reportData{}, errInvalidReport
+			}
+			for _, byType := range []map[string]int64{counts.RecordsByType, counts.RRsetsByType} {
+				for typ, count := range byType {
+					if typ == "" || count <= 0 {
+						return reportData{}, errInvalidReport
+					}
+				}
 			}
 		}
 	}
 	return data, nil
+}
+
+func (r *Reports) evidence(z server.ZoneIdentity) (db.InventoryIdentity, error) {
+	encoded, err := json.Marshal(z)
+	if err != nil {
+		return db.InventoryIdentity{}, err
+	}
+	digest, err := r.key.KeyedDigest("inventory-comparison-v1", encoded)
+	return db.InventoryIdentity{Digest: base64.RawURLEncoding.EncodeToString(digest), Apex: z.Apex}, err
+}
+
+// A page and an exact read use the same live evidence. The absence of a
+// zone on a page says nothing. Only an exact lookup can confirm a deletion.
+func (r *Reports) ObserveZone(ctx context.Context, record db.ServerRecord, id string, owner uuid.UUID, zone *server.Zone) error {
+	_, _, err := r.observe(ctx, record, owner, map[string]liveZone{id: {zone: zone}})
+	return err
+}
+
+func (r *Reports) ObservePage(ctx context.Context, record db.ServerRecord, zones []server.Zone) error {
+	live := make(map[string]liveZone, len(zones))
+	for i := range zones {
+		live[zones[i].ID] = liveZone{zone: &zones[i]}
+	}
+	row, matches, err := r.observe(ctx, record, uuid.Nil, live)
+	if err != nil || len(matches) == 0 {
+		return err
+	}
+	now, stale, err := r.pool.CurrentSamples(ctx, row)
+	if err != nil || now.IsZero() {
+		return err
+	}
+	for id, z := range matches {
+		if !stale[z.Identity.Object] {
+			live[id].zone.ObservedCounts = z.counts(db.InventoryMark{}, now)
+		}
+	}
+	return nil
+}
+
+type liveZone struct {
+	zone     *server.Zone
+	identity server.ZoneIdentity
+}
+
+func (r *Reports) observe(ctx context.Context, record db.ServerRecord, owner uuid.UUID, live map[string]liveZone) (db.ObservedServer, map[string]*reportZone, error) {
+	fresh := make(map[string]db.InventoryIdentity, len(live))
+	for id, z := range live {
+		var metadata server.Zone
+		if z.zone != nil {
+			metadata = *z.zone
+		}
+		identity, err := server.InventoryIdentity(r.key, id, metadata.Name, metadata.Kind, metadata.Transfer)
+		if err != nil {
+			return db.ObservedServer{}, nil, err
+		}
+		z.identity = identity
+		live[id] = z
+		var evidence db.InventoryIdentity
+		if z.zone != nil {
+			evidence, err = r.evidence(identity)
+			if err != nil {
+				return db.ObservedServer{}, nil, err
+			}
+		}
+		fresh[z.identity.Object] = evidence
+	}
+	var origin db.ObservedServer
+	var samples map[string]*reportZone
+	err := r.pool.CompareZones(ctx, record, fresh, owner, func(row db.ObservedServer) (db.ZoneComparison, error) {
+		data, err := r.open(row.ServerReport, row.ConfigurationUpdatedAt)
+		if err != nil {
+			return db.ZoneComparison{}, r.pool.DiscardReport(ctx, row.ServerReport)
+		}
+		disputed, matched := data.compare(live)
+		if row.ID == record.ID {
+			origin, samples = row, matched
+		}
+		return disputed, nil
+	})
+	return origin, samples, err
+}
+
+func (data reportData) compare(live map[string]liveZone) (db.ZoneComparison, map[string]*reportZone) {
+	matched := make(map[string]*reportZone, len(live))
+	for i := range data.Zones {
+		z := &data.Zones[i]
+		if _, ok := live[z.ID]; ok {
+			matched[z.ID] = z
+		}
+	}
+	var changes db.ZoneComparison
+	for id, z := range live {
+		old := matched[id]
+		switch {
+		case old == nil && z.zone == nil:
+			continue
+		case old == nil || z.zone == nil || !old.Identity.Equal(z.identity):
+			changes.Membership = append(changes.Membership, z.identity.Object)
+		case server.SerialChanged(old.Serial, z.zone.Serial):
+			changes.Counts = append(changes.Counts, z.identity.Object)
+		case server.SameSerial(old.Serial, z.zone.Serial):
+			continue
+		}
+		delete(matched, id)
+	}
+	return changes, matched
 }

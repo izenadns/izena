@@ -399,7 +399,9 @@ Quick and mechanical. Hover ≈ 100ms; control border/background ≈ 120ms. Live
 
 **Record-type labels.** Mono mnemonic + category color via `rrColor`. Unknown `TYPE####` uses `{colors.record-unknown}` and shows the numeric type.
 
-**Indexes and inspectors.** Selection: canvas row, 3px primary edge, primary text; health square stays separate. Inspectors use `InspectorSection` bands on a light surface rail — not floating cards. DNS zone inspector order: Server connection → SOA → Signing → Recent activity → Delete zone (omit unread sections).
+**Indexes and inspectors.** Selection: canvas row, 3px primary edge, primary text; health square stays separate. Inspectors use `InspectorSection` bands on a light surface rail — not floating cards. The DNS inspector orders Server connection → Zone role → Zone copies → SOA → Signing → Recent activity → Delete zone. Omit unread sections. List unresolved copies separately with their server and view. Show Zone copies when two or more authorized copies are loaded. Keep the concrete selection through grouping and count refreshes. Switching copies requires an explicit action. Access and token pickers always list concrete targets.
+
+**Server relationships.** Owners manage endpoints and exclusive transfer addresses under Configure. Show the health of each managed endpoint and mark a reachable server with a failed member as Degraded. Require explicit selection for an endpoint-specific action. When adding an endpoint, require confirmation that it shares the server’s writable store. Manage independent registrations separately.
 
 **Empty states.** Shared operational empty state: two action-oriented steps, hairline connector, square markers, primary CTA (“Configure server” for first connection).
 
@@ -426,8 +428,9 @@ Quick and mechanical. Hover ≈ 100ms; control border/background ≈ 120ms. Live
 - **Pending forms.** Disable editable controls together and preserve the draft on failure. Keep the submit button in place, mark it busy and show “Saving…” with a wait cursor. Preserve search focus and typed text while list filters settle.
 - **Confirmations.** Block dismissal and repeat submission while working. Keep errors in the dialog. Use “Access change unconfirmed” when the outcome of an authorization write is unknown.
 - **Empty / unavailable:** operational empty state or restrained hatch; unknown values as em dash, never zero.
-- **Error:** recoverable errors at the action boundary; confirmation/request errors stay inside the open dialog. Background telemetry or activity poll failures retain the last loaded snapshot with an inline retry notice unless authorization was revoked (`403`).
+- **Telemetry errors.** Keep the last telemetry or activity snapshot during transient failures. If environment access is denied, withdraw both overview panels until fresh reads succeed. `Try again` rechecks access.
 - **Toasts.** Keep completion notices within the viewport and wrap long names. Clear notices when switching between authenticated and standalone layouts.
+- **Server retirement.** If a server retires with grant cleanup pending, keep the confirmation open after its row disappears. State that the server is retired and offer a retry for cleanup only.
 - **Directory tabs.** Keep each count inside its tab. Stack the count below the label on narrow screens and place them side by side from 40rem.
 - **Personal token search.** Match each token name, displayed state label and API state value separately. Also match the displayed permission summary as a separate field. Keep the selected state filter active while searching. Hide the result count when the list fails to load.
 - **Token changes.** If the token list fails to refresh, keep the draft open, offer “Refresh tokens” in the sheet and block submission until the list is current.

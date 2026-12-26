@@ -24,6 +24,9 @@ func (e preflightError) Unwrap() error         { return e.error }
 func (preflightError) MutationAttempted() bool { return false }
 
 func invoke[T any](ctx context.Context, host *reactor, transport *httpConnection, request abi.Request) (value T, err error) {
+	if canMutate(request.Operation) && requestcontext.SharedRouteLost(ctx) {
+		return value, preflightError{connector.ErrUnavailable}
+	}
 	call, err := host.run(ctx, transport, request)
 	if call != nil && call.wrote {
 		// The host records the write attempt even if the guest traps or fails
@@ -32,19 +35,39 @@ func invoke[T any](ctx context.Context, host *reactor, transport *httpConnection
 			defer func() { update.Attempted = true }()
 		}
 	}
-	if call != nil && call.deferred != nil {
-		if call.wrote {
-			return value, connector.ErrUnavailable
-		}
-		return value, call.deferred
-	}
-	if err == nil {
+	// Inventory may already have read the zone before the records request
+	// was deferred. The host's cooldown still takes precedence below.
+	if err == nil && (call.deferred == nil || request.Operation == abi.GetZoneInventory) {
 		value, err = decodeResult[T](call.output, transport)
+	}
+	if call != nil {
+		err = call.resultError(err)
+	}
+	if detail, ok := any(&value).(*abi.ZoneDetail); ok && err == nil && call.endpoint != nil && len(call.request.Input) == 0 {
+		flags := detail.BackendFeatures
+		if len(flags) > 0 && len(flags) <= 512 && !transport.containsCredential(flags) {
+			call.endpoint.storeFeatures(requestcontext.ZoneFeaturesRevision(ctx), call.featureStart, flags)
+		}
 	}
 	if err != nil && canMutate(request.Operation) && (call == nil || !call.wrote) {
 		err = preflightError{err}
 	}
 	return value, err
+}
+
+// A post-write verification failure leaves the outcome uncertain. Only a
+// lost connection should take a shared endpoint out of service.
+func (call *invocation) resultError(err error) error {
+	if call.deferred != nil {
+		if call.wrote {
+			return &connector.Error{Kind: connector.ErrUnavailable, Code: "readback_deferred"}
+		}
+		return call.deferred
+	}
+	if call.transportLoss != nil && (!call.wrote || errors.Is(err, connector.ErrUnavailable)) {
+		return call.transportLoss
+	}
+	return err
 }
 
 func decodeResult[T any](output []byte, transport *httpConnection) (value T, err error) {
@@ -57,7 +80,8 @@ func decodeResult[T any](output []byte, transport *httpConnection) (value T, err
 			return value, connector.ErrMalformed
 		}
 	} else if err := json.Unmarshal(result.Value, &value); err != nil {
-		return value, connector.ErrMalformed
+		var zero T
+		return zero, connector.ErrMalformed
 	}
 	if result.Error != nil && transport != nil {
 		if transport.containsCredential([]byte(result.Error.Detail)) {
@@ -101,7 +125,8 @@ func (c *wasmClient) ListZonesPage(ctx context.Context, input connector.PageInpu
 }
 
 func (c *wasmClient) GetZone(ctx context.Context, id string) (connector.Zone, error) {
-	return invoke[connector.Zone](ctx, c.reactor, c.transport, abi.Request{Operation: abi.GetZone, ZoneID: id})
+	detail, err := invoke[abi.ZoneDetail](ctx, c.reactor, c.transport, abi.Request{Operation: abi.GetZone, ZoneID: id})
+	return detail.Zone, err
 }
 
 func (c *wasmClient) GetZoneMetadata(ctx context.Context, id string) (connector.ZoneMetadata, error) {
@@ -242,6 +267,15 @@ func (c *wasmClient) AxfrZone(ctx context.Context, id string) error {
 	return c.action(ctx, abi.AxfrZone, id)
 }
 
+func (c *wasmClient) InvalidateZoneCache(ctx context.Context, apex string) error {
+	if !c.transport.zoneCache {
+		return connector.ErrUnsupported
+	}
+	_, err := invoke[struct{}](requestcontext.WithBackgroundWork(ctx), c.reactor, c.transport,
+		abi.Request{Operation: abi.InvalidateZoneCache, Name: apex})
+	return err
+}
+
 func (c *wasmClient) action(ctx context.Context, op abi.Operation, id string) error {
 	_, err := invoke[struct{}](ctx, c.reactor, c.transport, abi.Request{Operation: op, ZoneID: id})
 	return err
@@ -252,4 +286,5 @@ var (
 	_ connector.IndividualRecordOperations = (*wasmClient)(nil)
 	_ connector.PaginatedReadOperations    = (*wasmClient)(nil)
 	_ connector.ZoneSettingsOperations     = (*wasmClient)(nil)
+	_ connector.ZoneCacheInvalidator       = (*wasmClient)(nil)
 )

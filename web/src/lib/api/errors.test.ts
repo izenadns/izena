@@ -7,7 +7,7 @@ describe('api errors', () => {
     const error = normalizeApiError(
       { status: 400 },
       {
-        type: 'https://izena.invalid/problems/validation',
+        type: 'https://app.invalid/problems/validation',
         title: 'Validation failed',
         status: 400,
         detail: 'Review the highlighted fields.',
