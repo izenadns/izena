@@ -5,11 +5,12 @@ import (
 	"errors"
 
 	"github.com/google/uuid"
+	openapi_types "github.com/oapi-codegen/runtime/types"
+
 	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/serviceaccount"
-	openapi_types "github.com/oapi-codegen/runtime/types"
 )
 
 func (h apiHandler) ListGlobalServiceAccounts(ctx context.Context, request api.ListGlobalServiceAccountsRequestObject) (api.ListGlobalServiceAccountsResponseObject, error) {

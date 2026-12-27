@@ -8,34 +8,18 @@ import {
   DialogTitle,
   DialogTrigger,
 } from '@/components/ui/dialog'
-import type { EnvironmentGrantCreateRequest } from '../api'
+import { grantRoleOptions } from '../grant-draft'
+import { grantCatalog } from '../product-grants'
 
-type Role = EnvironmentGrantCreateRequest['role']
-
-const grantRoles: Array<{ role: Role; grants: string; scope: string }> = [
-  {
-    role: 'owner',
-    grants:
-      'Manage the environment, including ownership and deletion. Create and delete zones.',
-    scope: 'Environment-wide',
-  },
-  {
-    role: 'admin',
-    grants:
-      'Manage DNSSEC and SOA for granted zones. Environment-wide admins can also rename the environment and manage server connections and non-owner grants.',
-    scope: 'All zones or selected zones',
-  },
-  {
-    role: 'operator',
-    grants: 'Read and write DNS records on existing zones.',
-    scope: 'All zones or selected zones',
-  },
-  {
-    role: 'viewer',
-    grants: 'Read zones, servers, and activity without mutation access.',
-    scope: 'All zones or selected zones',
-  },
-]
+const { selection } = grantCatalog
+const roleGuide = {
+  owner: 'Manage the environment, including ownership and deletion.',
+  admin:
+    'Environment-wide admins can rename the environment and manage non-owner grants.',
+  operator: 'Read activity and, with environment-wide access, view grants.',
+  viewer:
+    'Read activity without making changes. Environment-wide viewers can also view grants.',
+}
 
 export function GrantRoleGuide() {
   return (
@@ -75,13 +59,20 @@ export function GrantRoleGuide() {
         </DialogHeader>
         <DialogBody>
           <dl className="divide-border divide-y">
-            {grantRoles.map(({ role, grants, scope }) => (
+            {grantRoleOptions(true).map(({ value: role }) => (
               <div key={role} className="py-3 first:pt-0 last:pb-0">
                 <dt className="flex flex-wrap items-center gap-x-3 gap-y-1">
                   <Badge>{role}</Badge>
-                  <span className="label">{scope}</span>
+                  {role === 'owner' ? (
+                    <span className="label">Environment-wide</span>
+                  ) : selection ? (
+                    <span className="label">{`All ${selection.item}s or selected ${selection.item}s`}</span>
+                  ) : null}
                 </dt>
-                <dd className="secondary-note mt-2">{grants}</dd>
+                <dd className="secondary-note mt-2">
+                  {roleGuide[role]}
+                  {selection && ` ${selection.roleDetails[role]}`}
+                </dd>
               </div>
             ))}
           </dl>

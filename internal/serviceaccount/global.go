@@ -34,9 +34,8 @@ type GlobalServiceAccountPage struct {
 	Offset int
 }
 
-// GlobalRepository is the persistence boundary for directory
-// service-account metadata. Global accounts deliberately have no environment
-// owner; grants are held in OpenFGA.
+// GlobalRepository persists metadata for accounts without an environment
+// owner. OpenFGA stores their grants.
 type GlobalRepository interface {
 	CreateGlobalServiceAccount(context.Context, db.ServiceAccountRecord) (db.ServiceAccountRecord, error)
 	GlobalServiceAccountByID(context.Context, uuid.UUID) (db.ServiceAccountRecord, error)

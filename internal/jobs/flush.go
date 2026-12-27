@@ -114,7 +114,7 @@ func (w *Queue) EnqueueFlush(ctx context.Context, provider string, serverID uuid
 	}
 	submit, cancel := context.WithTimeout(ctx, flushInterval)
 	defer cancel()
-	ok, err := w.SubmitCacheMaintenance(submit, queueName("flush", provider), args)
+	ok, err := w.SubmitCacheMaintenance(submit, QueueName("flush", provider), args)
 	if err != nil || !ok {
 		w.flushes.release(args.Key)
 		slog.WarnContext(ctx, "DNS cache maintenance dropped", "server_id", serverID, "queue_full", err == nil)
@@ -166,7 +166,7 @@ func (w *flushWorker) deadline(ctx context.Context, end time.Time) (time.Time, e
 func (w *flushWorker) Work(ctx context.Context, job *river.Job[flushArgs]) (err error) {
 	defer sanitizeFailure(&err, errWork)
 	scope, err := job.Args.open(w.key)
-	if err != nil || job.Queue != queueName("flush", scope.Provider) {
+	if err != nil || job.Queue != QueueName("flush", scope.Provider) {
 		return errWork
 	}
 	k := job.Args.Key

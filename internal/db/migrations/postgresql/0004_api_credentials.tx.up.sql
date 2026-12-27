@@ -14,13 +14,8 @@ create table api_tokens (
     constraint api_tokens_one_owner check ((service_account_id is null) <> (user_id is null))
 );
 
-create index api_tokens_user_id_idx on api_tokens (user_id, id)
+create index api_tokens_user_status_idx on api_tokens (user_id, status)
     where user_id is not null;
 
-create index api_tokens_service_account_active_idx
-    on api_tokens (service_account_id)
-    where service_account_id is not null and status = 'active';
-
-create index api_tokens_user_active_idx
-    on api_tokens (user_id)
-    where user_id is not null and status = 'active';
+create index api_tokens_service_account_status_idx on api_tokens (service_account_id, status)
+    where service_account_id is not null;

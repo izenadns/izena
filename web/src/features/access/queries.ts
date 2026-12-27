@@ -50,7 +50,7 @@ export async function invalidateAuthorizationQueries(client: QueryClient) {
     client.invalidateQueries({ queryKey: queryKeys.users.all }),
     client.invalidateQueries({
       queryKey: queryKeys.environments.all,
-      predicate: (query) => query.meta?.zoneContinuation !== true,
+      predicate: (query) => query.meta?.isContinuation !== true,
     }),
     client.invalidateQueries({ queryKey: queryKeys.identities.all }),
   ])

@@ -4,21 +4,19 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"time"
 
 	"github.com/google/uuid"
+
 	"github.com/izenadns/izena/internal/access"
 	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/audit"
+	"github.com/izenadns/izena/internal/auth/session"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/census"
-	"github.com/izenadns/izena/internal/dns"
 	"github.com/izenadns/izena/internal/environment"
 	"github.com/izenadns/izena/internal/group"
 	"github.com/izenadns/izena/internal/httpserver"
 	"github.com/izenadns/izena/internal/identity"
-	"github.com/izenadns/izena/internal/providerlimit"
-	"github.com/izenadns/izena/internal/server"
 	"github.com/izenadns/izena/internal/serviceaccount"
 )
 
@@ -36,11 +34,11 @@ type environmentService interface {
 }
 
 type apiHandler struct {
-	users          *identity.UserService
-	servers        *server.Service
-	zones          *dns.Service
+	resourceHandlers
 	environments   environmentService
 	census         *census.Service
+	sessions       *session.Service
+	users          *identity.UserService
 	audits         *audit.Service
 	globalAccounts *serviceaccount.GlobalService
 	personalTokens *serviceaccount.PersonalTokenService
@@ -95,17 +93,11 @@ func problemError(status int, code, detail string) *httpserver.ProblemError {
 	return &httpserver.ProblemError{Status: status, Code: code, Detail: detail}
 }
 
-// Keep session and provider deferral details when an operation would
-// otherwise report a generic service outage.
 func preserveSessionError(err, fallback error) error {
-	var deferred *providerlimit.Deferred
-	if errors.As(err, &deferred) {
-		problem := problemError(503, "provider_busy", "The provider request was deferred. Try again later.")
-		if deferred.Upstream {
-			problem = problemError(429, "provider_rate_limited", "The DNS provider rate limit was reached. Try again later.")
+	if resources.serviceProblem != nil {
+		if p := resources.serviceProblem(err); p != nil {
+			return p
 		}
-		problem.RetryAfter = max(1, int((deferred.RetryAfter-1)/time.Second)+1)
-		return problem
 	}
 	var sessionErr mutationSessionError
 	if errors.As(err, &sessionErr) {

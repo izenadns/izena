@@ -17,12 +17,10 @@ import (
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/census"
 	"github.com/izenadns/izena/internal/config"
-	"github.com/izenadns/izena/internal/dns"
 	"github.com/izenadns/izena/internal/group"
 	"github.com/izenadns/izena/internal/httpserver"
 	"github.com/izenadns/izena/internal/identity"
 	"github.com/izenadns/izena/internal/observability"
-	"github.com/izenadns/izena/internal/server"
 	"github.com/izenadns/izena/internal/serviceaccount"
 	"github.com/izenadns/izena/internal/webassets"
 )
@@ -36,6 +34,7 @@ func (w serverErrorLog) Write(message []byte) (int, error) {
 }
 
 type httpDependencies struct {
+	resourceHandlers
 	Telemetry        *observability.Telemetry
 	Authentication   http.Handler
 	Readiness        *observability.Readiness
@@ -43,8 +42,6 @@ type httpDependencies struct {
 	Users            *identity.UserService
 	Environments     environmentService
 	Census           *census.Service
-	Servers          *server.Service
-	Zones            *dns.Service
 	Audits           *audit.Service
 	Groups           *group.Service
 	GlobalAccounts   *serviceaccount.GlobalService
@@ -61,18 +58,18 @@ func newHTTPServer(cfg *config.Config, ctx context.Context, dependencies httpDep
 	router := chi.NewRouter()
 	router.Use(observability.RouteScope)
 	strictHandler := apiHandler{
-		users:          dependencies.Users,
-		servers:        dependencies.Servers,
-		zones:          dependencies.Zones,
-		environments:   dependencies.Environments,
-		census:         dependencies.Census,
-		audits:         dependencies.Audits,
-		groups:         dependencies.Groups,
-		globalAccounts: dependencies.GlobalAccounts,
-		personalTokens: dependencies.PersonalTokens,
-		access:         dependencies.Access,
-		authorizer:     dependencies.Authorizer,
-		passwordPolicy: dependencies.PasswordPolicy,
+		resourceHandlers: dependencies.resourceHandlers,
+		sessions:         dependencies.Sessions,
+		users:            dependencies.Users,
+		environments:     dependencies.Environments,
+		census:           dependencies.Census,
+		audits:           dependencies.Audits,
+		groups:           dependencies.Groups,
+		globalAccounts:   dependencies.GlobalAccounts,
+		personalTokens:   dependencies.PersonalTokens,
+		access:           dependencies.Access,
+		authorizer:       dependencies.Authorizer,
+		passwordPolicy:   dependencies.PasswordPolicy,
 	}
 	strictMiddlewares := []api.StrictMiddlewareFunc{strictSessionMiddleware(dependencies.Sessions, cfg.PublicURL, dependencies.Bearer, dependencies.Telemetry.Tracer())}
 	if dependencies.Audits != nil {

@@ -1,5 +1,6 @@
+import { serverParent } from '@/features/servers/server-parent'
 import * as generated from '@/lib/api/openapi.gen'
-import { isApiError } from '@/lib/api/errors'
+import { isApiError, isReadDenied } from '@/lib/api/errors'
 import { collectPaginatedItems } from '@/lib/api/pagination'
 import {
   useMutation,
@@ -17,7 +18,7 @@ const serverStatusRefreshIntervalMs = 60_000
 export const serverQueryOptions = (environmentId: string, serverId: string) =>
   generated.getGetServerQueryOptions(environmentId, serverId, {
     query: {
-      queryKey: queryKeys.servers.detail(environmentId, serverId),
+      queryKey: queryKeys.parents.detail(environmentId, serverParent(serverId)),
       enabled: Boolean(environmentId && serverId),
       staleTime: 15_000,
       refetchInterval: serverStatusRefreshIntervalMs,
@@ -36,7 +37,10 @@ export function useServerCapabilities(environmentId: string, serverId: string) {
   return useQuery(
     generated.getGetServerCapabilitiesQueryOptions(environmentId, serverId, {
       query: {
-        queryKey: queryKeys.servers.capabilities(environmentId, serverId),
+        queryKey: [
+          ...queryKeys.parents.detail(environmentId, serverParent(serverId)),
+          'capabilities',
+        ],
         enabled: Boolean(environmentId && serverId),
         staleTime: 15_000,
       },
@@ -52,7 +56,7 @@ export function serverChange(before: Server, after: Server | undefined) {
 /** Reuse the catalog request to invalidate only changed connections. */
 export function useServerInventory(environmentId: string) {
   const client = useQueryClient()
-  const queryKey = queryKeys.servers.catalog(environmentId)
+  const queryKey = queryKeys.parents.catalog(environmentId)
   return useQuery({
     queryKey,
     queryFn: async ({ signal }) => {
@@ -66,7 +70,7 @@ export function useServerInventory(environmentId: string) {
             void refreshServerSubtree(client, environmentId, before.id, change)
         }
         void client.invalidateQueries({
-          queryKey: queryKeys.zones.directory(environmentId),
+          queryKey: queryKeys.items.directory(environmentId),
         })
       }
       try {
@@ -77,11 +81,7 @@ export function useServerInventory(environmentId: string) {
         if (!signal.aborted) reconcile(items)
         return { items }
       } catch (error) {
-        if (
-          !signal.aborted &&
-          isApiError(error) &&
-          [401, 403, 404].includes(error.status)
-        ) {
+        if (!signal.aborted && isReadDenied(error)) {
           reconcile([])
           client.setQueryData(queryKey, { items: [] })
         }
@@ -103,7 +103,7 @@ async function invalidateServerQueries(
 ) {
   await Promise.all([
     queryClient.invalidateQueries({
-      queryKey: queryKeys.servers.catalog(environmentId),
+      queryKey: queryKeys.parents.catalog(environmentId),
     }),
     queryClient.invalidateQueries({
       queryKey: queryKeys.environments.census(environmentId),
@@ -123,18 +123,21 @@ async function refreshServerSubtree(
   serverId: string,
   change?: 'scope' | 'inventory',
 ): Promise<void> {
-  const queryKey = queryKeys.servers.detail(environmentId, serverId)
+  const queryKey = queryKeys.parents.detail(
+    environmentId,
+    serverParent(serverId),
+  )
   void queryClient.cancelQueries({ queryKey })
   queryClient.removeQueries({
     queryKey,
     predicate: (query) =>
-      query.meta?.zoneContinuation === true ||
+      query.meta?.isContinuation === true ||
       (change !== undefined && query.meta?.zoneRevision === true),
   })
   if (change === 'scope') return queryClient.resetQueries({ queryKey })
   return queryClient.invalidateQueries({
     queryKey,
-    predicate: (query) => query.meta?.zoneContinuation !== true,
+    predicate: (query) => query.meta?.isContinuation !== true,
   })
 }
 
@@ -176,7 +179,10 @@ export function useDeleteServer() {
         const retired = !error || serverCleanupPending(error)
         if (retired)
           queryClient.removeQueries({
-            queryKey: queryKeys.servers.detail(environmentId, serverId),
+            queryKey: queryKeys.parents.detail(
+              environmentId,
+              serverParent(serverId),
+            ),
           })
         return invalidateServerQueries(
           queryClient,
@@ -234,7 +240,10 @@ export function useServerRelationships(
 ) {
   return generated.useGetServerRelationships(environmentId, serverId, {
     query: {
-      queryKey: queryKeys.servers.relationships(environmentId, serverId),
+      queryKey: [
+        ...queryKeys.parents.detail(environmentId, serverParent(serverId)),
+        'relationships',
+      ],
       refetchInterval: serverStatusRefreshIntervalMs,
       gcTime: 0,
       retry: false,
@@ -253,10 +262,16 @@ function useRefreshRelationships() {
     Promise.all([
       invalidateServerQueries(client, environmentId),
       client.invalidateQueries({
-        queryKey: queryKeys.servers.relationships(environmentId, serverId),
+        queryKey: [
+          ...queryKeys.parents.detail(environmentId, serverParent(serverId)),
+          'relationships',
+        ],
       }),
       client.invalidateQueries({
-        queryKey: queryKeys.audit.serverAll(environmentId, serverId),
+        queryKey: queryKeys.audit.parentAll(
+          environmentId,
+          serverParent(serverId),
+        ),
       }),
     ])
 }

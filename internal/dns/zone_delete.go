@@ -14,17 +14,17 @@ import (
 var ErrZoneGrantsRemoved = errors.New("selected zone grants were removed")
 
 func (s *Service) DeleteZone(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID, expected string) error {
-	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidZoneID(zoneID) {
+	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidItemID(zoneID) {
 		return ErrZoneInput
 	}
 	op := s.mutation(actor, environmentID, serverID, zoneID, expected, db.DeleteDispatch)
-	event := audit.Input{Action: audit.ActionZoneDelete, ResourceType: "zone", ResourceID: zoneID, Details: map[string]string{"zone_id": zoneID}}
+	event := audit.Input{Action: audit.ActionZoneDelete, ResourceType: "zone", ResourceID: zoneID, Details: map[string]string{"item_id": zoneID}}
 	return op.execute(ctx, event, op.deleteZone)
 }
 
 func (s *execution) deleteZone(ctx context.Context) error {
 	zoneID := s.zoneID
-	details := map[string]string{"zone_id": zoneID}
+	details := map[string]string{"item_id": zoneID}
 	s.completion.Details = details
 	metadata, err := s.client.GetZoneMetadata(ctx, zoneID)
 	if err != nil && !errors.Is(err, connector.ErrNotFound) {
@@ -32,7 +32,7 @@ func (s *execution) deleteZone(ctx context.Context) error {
 	}
 	if err == nil {
 		s.cacheApex = metadata.CacheApex
-		details["zone_name"], details["zone_kind"] = metadata.Name, metadata.Kind
+		details["item_name"], details["zone_kind"] = metadata.Name, metadata.Kind
 		if !metadata.DeleteZone {
 			return unavailableZoneMutation(metadata)
 		}
@@ -51,7 +51,7 @@ func (s *execution) deleteZone(ctx context.Context) error {
 	}
 	resources := make([]authz.Resource, 0, len(s.target.Registrations))
 	for _, registration := range s.target.Registrations {
-		resources = append(resources, authz.Zone(registration.EnvironmentID, authz.ZoneTarget{ServerID: registration.ID, ZoneID: zoneID}))
+		resources = append(resources, authz.Item(registration.EnvironmentID, authz.ResourceTarget{Parent: db.ServerParent(registration.ID), ItemID: zoneID}))
 	}
 	removed, err := s.zoneGrants.DeleteResourceGrants(ctx, resources...)
 	if err != nil {

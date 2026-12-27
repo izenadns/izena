@@ -1,3 +1,4 @@
+import { serverParent } from '@/features/servers/server-parent'
 import { useQueries, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
 import { isApiError, isReadDenied } from '@/lib/api/errors'
@@ -143,7 +144,7 @@ export function useZonePages(
     if (!restartConnections) return
     for (const id of restartConnections.split(','))
       void client.resetQueries({
-        queryKey: queryKeys.zones.all(environmentId, id),
+        queryKey: queryKeys.items.all(environmentId, serverParent(id)),
         exact: true,
       })
   }, [client, restartConnections, environmentId])
@@ -152,7 +153,7 @@ export function useZonePages(
   useEffect(() => {
     if (deniedConnections)
       void client.invalidateQueries({
-        queryKey: queryKeys.servers.catalog(environmentId),
+        queryKey: queryKeys.parents.catalog(environmentId),
       })
   }, [client, deniedConnections, environmentId])
 

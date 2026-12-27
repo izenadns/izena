@@ -20,7 +20,7 @@ import (
 )
 
 func TestMissingConnectorDoesNotServeZoneData(t *testing.T) {
-	f := newEnvironmentHTTPFixture(t)
+	f := newDNSHTTPFixture(t)
 	record, base := dispatchTarget(t, f, &stubDNS{})
 	path := base + "/zones/example.test."
 	apiResponse(t, f.cachedZone(f.adminPrincipal, path), http.StatusServiceUnavailable)
@@ -32,7 +32,7 @@ func TestMissingConnectorDoesNotServeZoneData(t *testing.T) {
 
 func TestUnconfirmedMutationBlocksOnlyAffectedZoneUntilDeadline(t *testing.T) {
 	provider := &stubDNS{}
-	f := newEnvironmentHTTPFixture(t, provider)
+	f := newDNSHTTPFixture(t, provider)
 
 	server, base := dispatchTarget(t, f, provider)
 	alias := server
@@ -86,7 +86,7 @@ func TestReadRequiresALiveSessionAtDelivery(t *testing.T) {
 	for _, path := range []string{"/zones", "/capabilities"} {
 		t.Run(path[1:], func(t *testing.T) {
 			provider := &stubDNS{}
-			f := newEnvironmentHTTPFixture(t, provider)
+			f := newDNSHTTPFixture(t, provider)
 			logout := func(ctx context.Context) error { return f.pool.DeleteUserSessions(ctx, f.adminPrincipal.ID) }
 			provider.onList, provider.onCapabilities = logout, logout
 
@@ -101,7 +101,7 @@ func TestReadRequiresALiveSessionAtDelivery(t *testing.T) {
 
 func TestLocalMutationRechecksSessionBeforeDispatch(t *testing.T) {
 	provider := &stubDNS{readback: true}
-	f := newEnvironmentHTTPFixture(t, provider)
+	f := newDNSHTTPFixture(t, provider)
 	server, base := dispatchTarget(t, f, provider)
 	f.dnsAccess.after = func(ctx context.Context) error {
 		f.dnsAccess.after = nil
@@ -120,7 +120,7 @@ func TestLocalMutationRechecksSessionBeforeDispatch(t *testing.T) {
 
 func TestLocalMutationKeepsKnownResultAndGuardAfterAuditFailure(t *testing.T) {
 	provider := &stubDNS{readback: true}
-	f := newEnvironmentHTTPFixture(t, provider)
+	f := newDNSHTTPFixture(t, provider)
 	server, base := dispatchTarget(t, f, provider)
 	t.Cleanup(func() { expireDispatch(t, f, server.ID) })
 	writer, err := audit.NewWriter(auditFinalizeFailureStore{f.pool})
@@ -134,8 +134,8 @@ func TestLocalMutationKeepsKnownResultAndGuardAfterAuditFailure(t *testing.T) {
 		t.Fatalf("confirmed change: HTTP %d, sends %d", res.Code, provider.writes.Load())
 	}
 	var unfinished int
-	err = f.auditDB.QueryRowContext(f.ctx, `SELECT COUNT(*) FROM audit_events e JOIN dns_dispatch_targets d ON e.id = d.id JOIN server_work w ON e.server_id = w.server_id
-		WHERE e.server_id = $1 AND e.status = 'started' AND w.kind = 'inventory' AND w.revision = 2`, server.ID).Scan(&unfinished)
+	err = f.auditDB.QueryRowContext(f.ctx, `SELECT COUNT(*) FROM audit_events e JOIN dns_dispatch_targets d ON e.id = d.id JOIN server_work w ON e.parent_kind='dns.server' AND e.parent_id = w.server_id
+		WHERE e.parent_id = $1 AND e.status = 'started' AND w.kind = 'inventory' AND w.revision = 2`, server.ID).Scan(&unfinished)
 	if err != nil || unfinished != 1 || writer.FinalizationFailureCount() != 1 {
 		t.Fatalf("missing audit failure or inventory invalidation: %d, %v", unfinished, err)
 	}
@@ -155,7 +155,7 @@ func TestConcurrentZoneRefresh(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			entered, resume := make(chan struct{}), make(chan struct{})
 			provider := &stubDNS{}
-			f := newEnvironmentHTTPFixture(t, provider)
+			f := newDNSHTTPFixture(t, provider)
 
 			peer := peerFixture(t, f, provider)
 			registration, base := dispatchTarget(t, f, provider)
@@ -248,7 +248,7 @@ func TestZoneUnshareableBurst(t *testing.T) {
 	provider := &stubDNS{onZone: func(_ context.Context, z *connector.Zone) {
 		z.RecordInventoryIncomplete = true
 	}}
-	f := newEnvironmentHTTPFixture(t, provider)
+	f := newDNSHTTPFixture(t, provider)
 
 	_, base := dispatchTarget(t, f, provider)
 	const readers = 12
@@ -281,7 +281,7 @@ func TestZoneUnshareableBurst(t *testing.T) {
 
 func TestZoneExpiresDuringSessionCheck(t *testing.T) {
 	provider := &stubDNS{}
-	f := newEnvironmentHTTPFixture(t, provider)
+	f := newDNSHTTPFixture(t, provider)
 	server, base := dispatchTarget(t, f, provider)
 	path := base + "/zones/example.test."
 	expire := func(ctx context.Context) error {
@@ -372,10 +372,10 @@ func TestZoneExpiresDuringSessionCheck(t *testing.T) {
 
 func TestMutationReloadsTheActiveBearer(t *testing.T) {
 	provider := &stubDNS{readback: true}
-	f := newEnvironmentHTTPFixture(t, provider)
+	f := newDNSHTTPFixture(t, provider)
 
 	record, base := dispatchTarget(t, f, provider)
-	actor := f.scopedAdmin(t, db.CredentialGrant{EnvironmentID: record.EnvironmentID, ServerID: &record.ID, ZoneID: new("example.test."), Role: string(authz.RelationAdmin)})
+	actor := f.scopedAdmin(t, db.CredentialGrant{EnvironmentID: record.EnvironmentID, Parent: new(db.ServerParent(record.ID)), ItemID: new("example.test."), Role: string(authz.RelationAdmin)})
 	send := func(zone string) int {
 		return f.doAs(actor, http.MethodPut, base+"/zones/"+zone+"/dnssec", `{"enabled":true}`, dispatchCondition(t, f, record, zone)).Code
 	}

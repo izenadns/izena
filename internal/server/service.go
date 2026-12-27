@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena-connector-interface/connector"
+	"github.com/izenadns/izena/internal/access"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/locking"
@@ -136,12 +137,12 @@ type authorizer interface {
 	Admit(context.Context, authz.Principal) (context.Context, error)
 	Authorize(context.Context, authz.Principal, authz.Relation, authz.Resource) error
 	AuthorizeHidden(context.Context, authz.Principal, authz.Relation, authz.Resource) error
-	AuthorizeZoneRead(context.Context, authz.Principal, uuid.UUID, authz.ZoneTarget) (authz.Relation, error)
+	AuthorizeItemRead(context.Context, authz.Principal, uuid.UUID, authz.ResourceTarget) (authz.Relation, error)
 }
 
 type accessLocker interface {
 	locking.Locker
-	WithDNSAccess(context.Context, authz.Principal, func(context.Context) error) error
+	WithResourceAccess(context.Context, authz.Principal, func(context.Context) error) error
 }
 
 type Service struct {
@@ -250,11 +251,7 @@ func (s *Service) authorizeEnvironmentManager(ctx context.Context, actor authz.P
 	if role != authz.RelationOwner && role != authz.RelationAdmin {
 		return authz.ErrForbidden
 	}
-	if err := s.authorizer.Authorize(ctx, actor, role, authz.Environment(environmentID)); err != nil {
-		return err
-	}
-	_, err := s.store.EnvironmentByID(ctx, environmentID)
-	return err
+	return access.AuthorizeEnvironment(ctx, actor, role, environmentID, s.authorizer.Authorize, s.store.EnvironmentByID)
 }
 
 func (s *Service) insert(ctx context.Context, record db.ServerRecord) (Server, error) {
@@ -413,7 +410,7 @@ func (s *Service) Test(ctx context.Context, actor authz.Principal, environmentID
 		return s.serverRecord(ctx, environmentID, id)
 	}
 	var record db.ServerRecord
-	if err := s.locker.WithDNSAccess(ctx, actor, func(ctx context.Context) error {
+	if err := s.locker.WithResourceAccess(ctx, actor, func(ctx context.Context) error {
 		var err error
 		record, err = load(ctx)
 		return err
@@ -530,7 +527,7 @@ func (s *Service) detach(ctx context.Context, actor authz.Principal, environment
 	if !missing && (record.EnvironmentID != environmentID || record.ID != id) {
 		return ErrServerNotFound
 	}
-	resource := authz.Server(environmentID, id)
+	resource := authz.Parent(environmentID, db.ServerParent(id))
 	authorize := resource
 	if missing {
 		// Server permissions require a live registration. An environment
@@ -772,7 +769,7 @@ func cloneTime(value *time.Time) *time.Time {
 // readScope resolves effective model decisions for hierarchy visibility and
 // zone collection reads. Mutations authorize their resource separately.
 type readScope struct {
-	ceilings      map[uuid.UUID][]string
+	ceilings      map[db.ParentRef][]string
 	environmentID uuid.UUID
 	role          authz.Relation
 	servers       map[uuid.UUID]struct{}
@@ -783,7 +780,7 @@ func (s *Service) readServer(ctx context.Context, actor authz.Principal, environ
 	if environmentID == uuid.Nil || serverID == uuid.Nil {
 		return db.ServerRecord{}, readScope{}, ErrServerInput
 	}
-	scope, err := s.readScope(ctx, actor, authz.Server(environmentID, serverID))
+	scope, err := s.readScope(ctx, actor, authz.Parent(environmentID, db.ServerParent(serverID)))
 	if err != nil {
 		return db.ServerRecord{}, readScope{}, err
 	}
@@ -804,10 +801,7 @@ func (s *Service) readScope(ctx context.Context, actor authz.Principal, resource
 		return readScope{}, err
 	}
 	scope := readScope{environmentID: resource.EnvironmentID, role: role, ceilings: authz.CredentialCeilings(ctx, actor, resource.EnvironmentID)}
-	// OpenFGA resolves the credential ceiling on the requested server.
-	// Discover narrower roles when they can add visibility or raise a role.
-	needsServerRoles := resource.Kind == authz.ResourceEnvironment && actor.UsesPersonalCredential()
-	if role == authz.RelationOwner || role == authz.RelationAdmin && !needsServerRoles {
+	if !role.NeedsResourcePaths(actor, resource.Kind) {
 		return scope, nil
 	}
 	scope.roles, err = s.relationships.ListEnvironmentPaths(ctx, actor, resource.EnvironmentID)
@@ -819,7 +813,9 @@ func (s *Service) readScope(ctx context.Context, actor authz.Principal, resource
 	}
 	scope.servers = make(map[uuid.UUID]struct{})
 	for path := range scope.roles {
-		scope.servers[path.ServerID] = struct{}{}
+		if path.Parent.Kind == db.ServerKind {
+			scope.servers[path.Parent.ID] = struct{}{}
+		}
 	}
 	return scope, nil
 }
@@ -830,5 +826,5 @@ func (scope readScope) serverVisible(serverID uuid.UUID) bool {
 }
 
 func (scope readScope) serverRole(serverID uuid.UUID) authz.Relation {
-	return cmp.Or(scope.roles[authz.Server(scope.environmentID, serverID)], scope.role)
+	return cmp.Or(scope.roles[authz.Parent(scope.environmentID, db.ServerParent(serverID))], scope.role)
 }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -19,7 +20,7 @@ import (
 )
 
 func TestAuditFilterChoicesHistoryAndContext(t *testing.T) {
-	pool := dbtest.Open(t, db.TestDatabaseURL(t), 4)
+	pool := dbtest.OpenWithParents(t, db.TestDatabaseURL(t), 4)
 	tx, err := pool.Begin(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -33,9 +34,10 @@ func TestAuditFilterChoicesHistoryAndContext(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	serverA, serverB := uuid.New(), uuid.New()
-	for _, id := range []uuid.UUID{serverA, serverB} {
-		if _, err := pool.CreateServer(ctx, db.ServerRecord{ID: id, EnvironmentID: environmentID, Name: id.String(), ProviderID: "fixture-rrsets", TargetKey: "fixture", Settings: map[string]string{"base_url": "http://127.0.0.1", "server_id": "localhost"}, EncryptedSecrets: map[string]db.ServerSecret{"api_key": {Version: 1, Nonce: []byte{1}, Ciphertext: []byte{1}}}, CreatedAt: now, UpdatedAt: now, ConfigurationUpdatedAt: now}); err != nil {
+	parentA := testParent()
+	parentB := db.ParentRef{Kind: "alternate", ID: parentA.ID}
+	for _, ref := range []db.ParentRef{parentA, parentB} {
+		if err := pool.RegisterTestParent(ctx, ref, environmentID, ref.Kind); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -56,42 +58,50 @@ func TestAuditFilterChoicesHistoryAndContext(t *testing.T) {
 		t.Fatal(err)
 	}
 	needle := "needle-" + uuid.NewString()
-	zoneOne, zoneTwo := "one.example.", "two.example."
-	actorName, detachedServerName, liveServerName := strings.Repeat("界", 200), strings.Repeat("🟢", 200), strings.Repeat("測", 200)
-	seed(db.AuditEventRecord{EnvironmentID: &environmentID, ActorKind: "user", ActorID: &actorID, ServerID: &serverA, Action: "rrset.replace", ResourceType: "rrset", Status: "succeeded", ZoneID: &zoneOne, CreatedAt: now.Add(-2 * time.Hour)}, map[string]string{"resource_name": needle, "actor_name": "Early actor", "actor_email": "old@example.test", "server_id": serverA.String(), "server_name": "Old primary"})
-	seed(db.AuditEventRecord{EnvironmentID: &environmentID, ActorKind: "user", ActorID: &actorID, ServerID: &serverB, Action: "zone.create", Status: "failed", ResourceType: "zone", ZoneID: &zoneTwo, CreatedAt: now.Add(-time.Hour)}, map[string]string{"actor_name": actorName, "actor_email": "new@example.test", "server_id": serverB.String(), "server_name": "Secondary"})
+	itemOne, itemTwo := "one.example.", "two.example."
+	actorName, detachedParentName, liveParentName := strings.Repeat("界", 200), strings.Repeat("🟢", 200), strings.Repeat("測", 200)
+	seed(db.AuditEventRecord{EnvironmentID: &environmentID, ActorKind: "user", ActorID: &actorID, Parent: &parentA, Action: "item.update", ResourceType: "item", Status: "succeeded", ItemID: &itemOne, CreatedAt: now.Add(-2 * time.Hour)}, map[string]string{"resource_name": needle, "actor_name": "Early actor", "actor_email": "old@example.test", "parent_id": parentA.ID.String(), "parent_name": "Old parent"})
+	seed(db.AuditEventRecord{EnvironmentID: &environmentID, ActorKind: "user", ActorID: &actorID, Parent: &parentB, Action: "child.create", Status: "failed", ResourceType: "child", ItemID: &itemTwo, CreatedAt: now.Add(-time.Hour)}, map[string]string{"actor_name": actorName, "actor_email": "new@example.test", "parent_id": parentB.ID.String(), "parent_name": "Alternate"})
 	// The same UUID in another actor namespace must remain a different choice.
-	seed(db.AuditEventRecord{EnvironmentID: &environmentID, ActorKind: "service_account", ActorID: &actorID, ServerID: &serverA, Action: "rrset.replace", ResourceType: "rrset", Status: "failed", ZoneID: &zoneOne, CreatedAt: now.Add(-90 * time.Minute)}, map[string]string{"resource_name": needle, "actor_name": "Historical automation", "server_id": serverA.String(), "server_name": detachedServerName})
-	seed(db.AuditEventRecord{EnvironmentID: &environmentID, ActorKind: "system", ServerID: &serverB, Action: "server.test", Status: "succeeded", ResourceType: "server", CreatedAt: now.Add(-30 * time.Minute)}, map[string]string{"resource_name": needle, "server_id": serverB.String(), "server_name": liveServerName})
-	seed(db.AuditEventRecord{EnvironmentID: &otherEnvironmentID, ActorKind: "user", ActorID: &actorID, Action: "rrset.replace", ResourceType: "rrset", Status: "succeeded", CreatedAt: now}, map[string]string{"actor_name": "Another environment label", "resource_name": needle})
+	seed(db.AuditEventRecord{EnvironmentID: &environmentID, ActorKind: "service_account", ActorID: &actorID, Parent: &parentA, Action: "item.update", ResourceType: "item", Status: "failed", ItemID: &itemOne, CreatedAt: now.Add(-90 * time.Minute)}, map[string]string{"resource_name": needle, "actor_name": "Historical automation", "parent_id": parentA.ID.String(), "parent_name": detachedParentName})
+	seed(db.AuditEventRecord{EnvironmentID: &environmentID, ActorKind: "system", Parent: &parentB, Action: "parent.test", Status: "succeeded", ResourceType: "parent", CreatedAt: now.Add(-30 * time.Minute)}, map[string]string{"resource_name": needle, "parent_id": parentB.ID.String(), "parent_name": liveParentName})
+	seed(db.AuditEventRecord{EnvironmentID: &otherEnvironmentID, ActorKind: "user", ActorID: &actorID, Action: "item.update", ResourceType: "item", Status: "succeeded", CreatedAt: now}, map[string]string{"actor_name": "Another environment label", "resource_name": needle})
 	if err := pool.DeleteUser(ctx, actorID); err != nil {
 		t.Fatal(err)
 	}
-	if err := pool.DeleteServer(ctx, environmentID, serverA); err != nil {
+	if err := pool.DetachTestParent(ctx, parentA); err != nil {
 		t.Fatal(err)
 	}
 	admin := authz.User(uuid.New())
 	from, to := now.Add(-3*time.Hour), now.Add(time.Minute)
-	base := Filter{ActorID: &actorID, ActorKind: "user", ServerID: &serverA, Action: "rrset.replace", Status: "succeeded", ZoneID: zoneOne, ResourceType: "rrset", Query: needle, CreatedAfter: &from, CreatedBefore: &to}
+	base := Filter{ActorID: &actorID, ActorKind: "user", Parent: &parentA, Action: "item.update", Status: "succeeded", ItemID: itemOne, ResourceType: "item", Query: needle, CreatedAfter: &from, CreatedBefore: &to}
 	check := func(dimension ChoiceDimension, filter Filter, want []string) FilterChoicePage {
 		t.Helper()
 		page, err := service.FilterChoices(ctx, admin, environmentID, ChoiceFilter{Dimension: dimension, Filter: filter})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(page.Items) != len(want) {
+		values := func(p FilterChoicePage) []string {
+			result := make([]string, len(p.Items))
+			for n, item := range p.Items {
+				result[n] = item.Value
+			}
+			return result
+		}
+		if !slices.Equal(values(page), want) {
 			t.Fatalf("dimension=%s got=%+v want=%v", dimension, page.Items, want)
 		}
-		for i, value := range want {
-			if page.Items[i].Value != value {
-				t.Fatalf("dimension=%s got=%+v want=%v", dimension, page.Items, want)
+		if filter.Parent != nil && dimension != ChoiceParent {
+			global, err := service.SystemFilterChoices(ctx, admin, ChoiceFilter{Dimension: dimension, Filter: filter})
+			if err != nil || !slices.Equal(values(global), want) {
+				t.Fatalf("system dimension=%s got=%+v want=%v err=%v", dimension, global.Items, want, err)
 			}
 		}
 		return page
 	}
-	for _, test := range []struct{ kind, status, label, originalName, originalEmail, serverName string }{
-		{"user", "succeeded", actorName + " (new@example.test)", "Early actor", "old@example.test", "Old primary"},
-		{"service_account", "failed", "Historical automation", "Historical automation", "", detachedServerName},
+	for _, test := range []struct{ kind, status, label, originalName, originalEmail, parentName string }{
+		{"user", "succeeded", actorName + " (new@example.test)", "Early actor", "old@example.test", "Old parent"},
+		{"service_account", "failed", "Historical automation", "Historical automation", "", detachedParentName},
 	} {
 		filter := base
 		filter.Status = test.status
@@ -112,49 +122,49 @@ func TestAuditFilterChoicesHistoryAndContext(t *testing.T) {
 		if event.Details["actor_name"] != test.originalName || event.Details["actor_email"] != test.originalEmail {
 			t.Fatalf("actor kind=%q lost its original display snapshot: %#v", test.kind, event.Details)
 		}
-		if event.EnvironmentID == nil || *event.EnvironmentID != environmentID || event.ServerID == nil || *event.ServerID != serverA || event.Details["server_name"] != test.serverName {
-			t.Fatalf("actor kind=%q lost its historical server scope: %#v", test.kind, event)
+		if event.EnvironmentID == nil || *event.EnvironmentID != environmentID || event.Parent == nil || *event.Parent != parentA || event.Details["parent_name"] != test.parentName {
+			t.Fatalf("actor kind=%q lost its historical parent scope: %#v", test.kind, event)
 		}
 	}
 	actionFilter := base
-	actionFilter.Action = "zone.create"
-	check(ChoiceAction, actionFilter, []string{"rrset.replace"})
-	serverFilter := base
-	serverFilter.ServerID = &serverB
-	serverPage := check(ChoiceServer, serverFilter, []string{serverA.String()})
-	if serverPage.Items[0].Label != detachedServerName {
-		t.Fatalf("detached server lost its latest historical label: %+v", serverPage)
+	actionFilter.Action = "child.create"
+	check(ChoiceAction, actionFilter, []string{"item.update"})
+	parentFilter := base
+	parentFilter.Parent = &parentB
+	parentPage := check(ChoiceParent, parentFilter, []string{parentA.Kind + ":" + parentA.ID.String()})
+	if parentPage.Items[0].Label != detachedParentName {
+		t.Fatalf("detached parent lost its latest historical label: %+v", parentPage)
 	}
-	liveServerPage := check(ChoiceServer, Filter{ActorKind: "system", Action: "server.test", Query: needle}, []string{serverB.String()})
-	if liveServerPage.Items[0].Label != liveServerName {
-		t.Fatalf("live server lost its latest historical label: %+v", liveServerPage)
+	liveParentPage := check(ChoiceParent, Filter{ActorKind: "system", Action: "parent.test", Query: needle}, []string{parentB.Kind + ":" + parentB.ID.String()})
+	if liveParentPage.Items[0].Label != liveParentName {
+		t.Fatalf("live parent lost its latest historical label: %+v", liveParentPage)
 	}
 	statusFilter := base
 	statusFilter.Status = "failed"
 	check(ChoiceStatus, statusFilter, []string{"succeeded"})
 	for _, exclude := range []Filter{
-		{Query: "absent-" + needle}, {Query: needle, ZoneID: "absent.example."},
+		{Query: "absent-" + needle}, {Query: needle, ItemID: "absent.example."},
 		{Query: needle, ResourceType: "absent"}, {Query: needle, CreatedAfter: &to},
 	} {
 		check(ChoiceActor, exclude, nil)
 	}
-	check(ChoiceActor, Filter{ActorKind: "system", Action: "server.test", Query: needle}, []string{"system"})
-	createdServerID := uuid.New()
-	creationName := "Created server " + uuid.NewString()
+	check(ChoiceActor, Filter{ActorKind: "system", Action: "parent.test", Query: needle}, []string{"system"})
+	createdParent := testParent()
+	creationName := "Created parent " + uuid.NewString()
 	handle, err := service.Writer().Start(ctx, Input{
 		EnvironmentID: &environmentID, Actor: authz.Principal{Kind: authz.PrincipalSystem},
-		Action: ActionServerCreate, ResourceType: "server", RequestID: uuid.NewString(),
+		Action: ActionEnvironmentGrantCreate, ResourceType: "parent", RequestID: uuid.NewString(),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	started, err := service.List(ctx, admin, environmentID, Filter{Action: string(ActionServerCreate)})
-	if err != nil || len(started.Items) != 1 || started.Items[0].ServerID != nil || started.Items[0].Details["server_id"] != "" {
-		t.Fatalf("creation before its result = %+v, err=%v; want no server identity yet", started, err)
+	started, err := service.List(ctx, admin, environmentID, Filter{Action: string(ActionEnvironmentGrantCreate)})
+	if err != nil || len(started.Items) != 1 || started.Items[0].Parent != nil || started.Items[0].Details["parent_id"] != "" {
+		t.Fatalf("creation before its result = %+v, err=%v; want no parent identity yet", started, err)
 	}
 	failedHandle, err := service.Writer().Start(ctx, Input{
 		EnvironmentID: &environmentID, Actor: authz.Principal{Kind: authz.PrincipalSystem},
-		Action: ActionServerCreate, ResourceType: "server", RequestID: uuid.NewString(),
+		Action: ActionEnvironmentGrantCreate, ResourceType: "parent", RequestID: uuid.NewString(),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -162,36 +172,36 @@ func TestAuditFilterChoicesHistoryAndContext(t *testing.T) {
 	if err := service.Writer().Finalize(ctx, failedHandle, StatusFailed, "operation_failed", Completion{}); err != nil {
 		t.Fatal(err)
 	}
-	failed, err := service.List(ctx, admin, environmentID, Filter{Action: string(ActionServerCreate), Status: string(StatusFailed)})
-	if err != nil || len(failed.Items) != 1 || failed.Items[0].ServerID != nil || failed.Items[0].Details["server_id"] != "" {
-		t.Fatalf("failed creation = %+v, err=%v; want no unknown server identity", failed, err)
+	failed, err := service.List(ctx, admin, environmentID, Filter{Action: string(ActionEnvironmentGrantCreate), Status: string(StatusFailed)})
+	if err != nil || len(failed.Items) != 1 || failed.Items[0].Parent != nil || failed.Items[0].Details["parent_id"] != "" {
+		t.Fatalf("failed creation = %+v, err=%v; want no unknown parent identity", failed, err)
 	}
-	if _, err := pool.CreateServer(ctx, db.ServerRecord{ID: createdServerID, EnvironmentID: environmentID, Name: creationName, ProviderID: "fixture-rrsets", TargetKey: "fixture", Settings: map[string]string{"base_url": "http://127.0.0.1", "server_id": "localhost"}, EncryptedSecrets: map[string]db.ServerSecret{"api_key": {Version: 1, Nonce: []byte{1}, Ciphertext: []byte{1}}}, CreatedAt: now, UpdatedAt: now, ConfigurationUpdatedAt: now}); err != nil {
+	if err := pool.RegisterTestParent(ctx, createdParent, environmentID, creationName); err != nil {
 		t.Fatal(err)
 	}
 	if err := service.Writer().Finalize(ctx, handle, StatusSucceeded, "", Completion{
-		ServerID: &createdServerID, Details: map[string]string{"server_id": createdServerID.String(), "server_name": creationName},
+		Parent: &createdParent, Details: map[string]string{"parent_id": createdParent.ID.String(), "parent_name": creationName},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := pool.DeleteServer(ctx, environmentID, createdServerID); err != nil {
+	if err := pool.DetachTestParent(ctx, createdParent); err != nil {
 		t.Fatal(err)
 	}
-	resourceID, unrelatedActorID := createdServerID.String(), uuid.New()
+	resourceID, unrelatedActorID := createdParent.ID.String(), uuid.New()
 	seed(db.AuditEventRecord{EnvironmentID: &environmentID, ActorKind: "user", ActorID: &unrelatedActorID, Action: string(ActionUserUpdate), ResourceType: "user", ResourceID: &resourceID, Status: "failed", CreatedAt: now}, map[string]string{"resource_name": creationName})
-	created, err := service.List(ctx, admin, environmentID, Filter{ServerID: &createdServerID})
+	created, err := service.List(ctx, admin, environmentID, Filter{Parent: &createdParent})
 	if err != nil || len(created.Items) != 1 || created.Items[0].ID != handle.ID {
-		t.Fatalf("created-server filter = %+v, err=%v; want only its creation, not a same-id user resource", created, err)
+		t.Fatalf("created-parent filter = %+v, err=%v; want only its creation, not a same-id user resource", created, err)
 	}
-	if created.Items[0].ServerID == nil || *created.Items[0].ServerID != createdServerID || created.Items[0].Details["server_id"] != createdServerID.String() || created.Items[0].Details["server_name"] != creationName {
+	if created.Items[0].Parent == nil || *created.Items[0].Parent != createdParent || created.Items[0].Details["parent_id"] != createdParent.ID.String() || created.Items[0].Details["parent_name"] != creationName {
 		t.Fatalf("creation lost its finalized identity after deletion: %#v", created.Items[0])
 	}
-	createdChoice := check(ChoiceServer, Filter{Action: string(ActionServerCreate)}, []string{createdServerID.String()})
+	createdChoice := check(ChoiceParent, Filter{Action: string(ActionEnvironmentGrantCreate)}, []string{createdParent.Kind + ":" + createdParent.ID.String()})
 	if createdChoice.Items[0].Label != creationName {
-		t.Fatalf("created-server choice = %+v; want its finalized name", createdChoice)
+		t.Fatalf("created-parent choice = %+v; want its finalized name", createdChoice)
 	}
-	check(ChoiceAction, Filter{ServerID: &createdServerID}, []string{string(ActionServerCreate)})
-	check(ChoiceActor, Filter{ServerID: &createdServerID}, []string{"system"})
+	check(ChoiceAction, Filter{Parent: &createdParent}, []string{string(ActionEnvironmentGrantCreate)})
+	check(ChoiceActor, Filter{Parent: &createdParent}, []string{"system"})
 	verifyHistoricalChoiceLabels(t, pool, ctx, service, now, seed)
 	verifyHistoricalChoicePagination(t, ctx, service, now, seed)
 }
@@ -275,7 +285,7 @@ func verifyHistoricalChoicePagination(t *testing.T, ctx context.Context, service
 
 func TestScopedAuditEventsAndChoicesUseRealOpenFGAGrants(t *testing.T) {
 	databaseURL := db.TestDatabaseURL(t)
-	pool := dbtest.Open(t, databaseURL, 4)
+	pool := dbtest.OpenWithParents(t, databaseURL, 4)
 	runtime, err := authz.NewRuntime(pool, databaseURL, 20*time.Second, allowEnvironmentChecker{})
 	if err != nil {
 		t.Fatal(err)
@@ -305,18 +315,12 @@ func TestScopedAuditEventsAndChoicesUseRealOpenFGAGrants(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = pool.DeleteEnvironment(context.Background(), environmentID) })
 
-	serverA, serverB := uuid.New(), uuid.New()
-	for _, id := range []uuid.UUID{serverA, serverB} {
-		if _, err := pool.CreateServer(ctx, db.ServerRecord{
-			ID: id, EnvironmentID: environmentID, Name: id.String(), ProviderID: "fixture-rrsets",
-			TargetKey: "fixture-" + id.String(), Settings: map[string]string{"base_url": "http://127.0.0.1", "server_id": "localhost"},
-			EncryptedSecrets: map[string]db.ServerSecret{"api_key": {Version: 1, Nonce: []byte{1}, Ciphertext: []byte{1}}},
-			CreatedAt:        now, UpdatedAt: now, ConfigurationUpdatedAt: now,
-		}); err != nil {
+	parentA := testParent()
+	parentB := db.ParentRef{Kind: "alternate", ID: parentA.ID}
+	for _, ref := range []db.ParentRef{parentA, parentB} {
+		if err := pool.RegisterTestParent(ctx, ref, environmentID, ref.Kind); err != nil {
 			t.Fatal(err)
 		}
-		serverID := id
-		t.Cleanup(func() { _ = pool.DeleteServer(context.Background(), environmentID, serverID) })
 	}
 
 	actorID, ownerID, scopedUserID := uuid.New(), uuid.New(), uuid.New()
@@ -329,13 +333,13 @@ func TestScopedAuditEventsAndChoicesUseRealOpenFGAGrants(t *testing.T) {
 		t.Cleanup(func() { _ = pool.DeleteUser(context.Background(), userID) })
 	}
 
-	allowedZone, hiddenZone, otherServerZone := "allowed.example.", "hidden.example.", "other.example."
-	seed := func(serverID *uuid.UUID, zoneID *string, action string, resourceType string, offset time.Duration, details map[string]string) {
+	allowedItem, hiddenItem, otherParentItem := "allowed.example.", "hidden.example.", "allowed.example."
+	seed := func(parent *db.ParentRef, itemID *string, action string, resourceType string, offset time.Duration, details map[string]string) {
 		t.Helper()
 		encoded, _ := json.Marshal(details)
 		createdAt := now.Add(offset)
 		if _, err := pool.CreateAuditEvent(ctx, db.AuditEventRecord{
-			ID: uuid.New(), EnvironmentID: &environmentID, ServerID: serverID, ZoneID: zoneID,
+			ID: uuid.New(), EnvironmentID: &environmentID, Parent: parent, ItemID: itemID,
 			ActorKind: "user", ActorID: &actorID, Action: action, ResourceType: resourceType,
 			Status: "succeeded", RequestID: uuid.NewString(), Details: encoded,
 			CreatedAt: createdAt, CompletedAt: &createdAt,
@@ -343,40 +347,40 @@ func TestScopedAuditEventsAndChoicesUseRealOpenFGAGrants(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	seed(&serverA, &allowedZone, "rrset.replace", "rrset", -4*time.Minute, map[string]string{"actor_name": "Allowed snapshot", "server_name": "Primary A"})
-	seed(&serverA, &hiddenZone, "zone.update", "zone", -3*time.Minute, map[string]string{"actor_name": "Hidden zone snapshot", "server_name": "Primary A"})
-	seed(&serverA, nil, "server.test", "server", -2*time.Minute, map[string]string{"actor_name": "Server snapshot", "server_name": "Primary A"})
-	seed(&serverB, &otherServerZone, "rrset.delete", "rrset", -time.Minute, map[string]string{"actor_name": "Other server snapshot", "server_name": "Secondary B"})
+	seed(&parentA, &allowedItem, "item.update", "item", -4*time.Minute, map[string]string{"actor_name": "Allowed snapshot", "parent_name": "Parent A"})
+	seed(&parentA, &hiddenItem, "child.update", "child", -3*time.Minute, map[string]string{"actor_name": "Hidden item snapshot", "parent_name": "Parent A"})
+	seed(&parentA, nil, "parent.test", "parent", -2*time.Minute, map[string]string{"actor_name": "Parent snapshot", "parent_name": "Parent A"})
+	seed(&parentB, &otherParentItem, "item.delete", "item", -time.Minute, map[string]string{"actor_name": "Other parent snapshot", "parent_name": "Alternate B"})
 	seed(nil, nil, "access.grant.create", "grant", 0, map[string]string{"actor_name": "Environment snapshot"})
 
 	scopedPrincipal := authz.User(scopedUserID)
-	target := authz.ZoneTarget{ServerID: serverA, ZoneID: allowedZone}
-	if err := authorization.ChangeEnvironmentGrant(ctx, scopedPrincipal, "", authz.RelationViewer, environmentID, nil, []authz.ZoneTarget{target}); err != nil {
+	target := authz.ResourceTarget{Parent: parentA, ItemID: allowedItem}
+	if err := authorization.ChangeEnvironmentGrant(ctx, scopedPrincipal, "", authz.RelationViewer, environmentID, nil, []authz.ResourceTarget{target}); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_ = authorization.ChangeEnvironmentGrant(context.Background(), scopedPrincipal, authz.RelationViewer, "", environmentID, []authz.ZoneTarget{target}, nil)
+		_ = authorization.ChangeEnvironmentGrant(context.Background(), scopedPrincipal, authz.RelationViewer, "", environmentID, []authz.ResourceTarget{target}, nil)
 	})
 
 	events, err := service.List(ctx, scopedPrincipal, environmentID, Filter{Limit: 20})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(events.Items) != 1 || events.Items[0].Action != "rrset.replace" || events.Items[0].ZoneID != allowedZone {
-		t.Fatalf("selected-zone audit events = %+v, want only allowed.example. rrset.replace", events.Items)
+	if len(events.Items) != 1 || events.Items[0].Action != "item.update" || events.Items[0].ItemID != allowedItem {
+		t.Fatalf("selected-item audit events = %+v, want only allowed.example. item.update", events.Items)
 	}
 
-	serverChoices, err := service.FilterChoices(ctx, scopedPrincipal, environmentID, ChoiceFilter{Dimension: ChoiceServer})
-	if err != nil || len(serverChoices.Items) != 1 || serverChoices.Items[0].Value != serverA.String() {
-		t.Fatalf("selected-zone server choices = %+v, %v; want only serverA", serverChoices, err)
+	parentChoices, err := service.FilterChoices(ctx, scopedPrincipal, environmentID, ChoiceFilter{Dimension: ChoiceParent})
+	if err != nil || len(parentChoices.Items) != 1 || parentChoices.Items[0].Value != parentA.Kind+":"+parentA.ID.String() {
+		t.Fatalf("selected-item parent choices = %+v, %v; want only parentA", parentChoices, err)
 	}
 	actionChoices, err := service.FilterChoices(ctx, scopedPrincipal, environmentID, ChoiceFilter{Dimension: ChoiceAction})
-	if err != nil || len(actionChoices.Items) != 1 || actionChoices.Items[0].Value != "rrset.replace" {
-		t.Fatalf("selected-zone action choices = %+v, %v; want only rrset.replace", actionChoices, err)
+	if err != nil || len(actionChoices.Items) != 1 || actionChoices.Items[0].Value != "item.update" {
+		t.Fatalf("selected-item action choices = %+v, %v; want only item.update", actionChoices, err)
 	}
 	actorChoices, err := service.FilterChoices(ctx, scopedPrincipal, environmentID, ChoiceFilter{Dimension: ChoiceActor})
 	if err != nil || len(actorChoices.Items) != 1 || actorChoices.Items[0].Label != "Allowed snapshot" {
-		t.Fatalf("selected-zone actor choice = %+v, %v; want label from authorized zone snapshot only", actorChoices, err)
+		t.Fatalf("selected-item actor choice = %+v, %v; want label from authorized item snapshot only", actorChoices, err)
 	}
 
 	// An owner’s token cannot exceed its own scope, even after its grants change.
@@ -388,8 +392,8 @@ func TestScopedAuditEventsAndChoicesUseRealOpenFGAGrants(t *testing.T) {
 		_ = authorization.ChangeEnvironmentGrant(context.Background(), ownerPrincipal, authz.RelationOwner, "", environmentID, nil, nil)
 	})
 	tokenID := uuid.New()
-	serverToken := ownerPrincipal
-	serverToken.CredentialID = tokenID
+	parentToken := ownerPrincipal
+	parentToken.CredentialID = tokenID
 	if err := pool.CreateAPIToken(ctx, db.APITokenRecord{
 		ID: tokenID, UserID: ownerID, Name: "scoped", Status: db.APITokenActive, CreatedAt: now,
 		Grants: []db.CredentialGrant{{EnvironmentID: uuid.New(), Role: string(authz.RelationViewer)}},
@@ -398,31 +402,54 @@ func TestScopedAuditEventsAndChoicesUseRealOpenFGAGrants(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = pool.DeleteAPIToken(context.Background(), tokenID) })
 
-	if _, err := service.FilterChoices(ctx, serverToken, environmentID, ChoiceFilter{Dimension: ChoiceServer}); !errors.Is(err, authz.ErrForbidden) {
-		t.Fatalf("token for another environment read choices: %v", err)
+	assertHidden := func() {
+		t.Helper()
+		if _, err := service.FilterChoices(ctx, parentToken, environmentID, ChoiceFilter{Dimension: ChoiceActor}); !errors.Is(err, authz.ErrForbidden) {
+			t.Fatalf("out-of-scope token read choices: %v", err)
+		}
+		if _, err := service.List(ctx, parentToken, environmentID, Filter{}); !errors.Is(err, authz.ErrForbidden) {
+			t.Fatalf("out-of-scope token read events: %v", err)
+		}
 	}
-	if _, err := service.List(ctx, serverToken, environmentID, Filter{}); !errors.Is(err, authz.ErrForbidden) {
-		t.Fatalf("token for another environment read events: %v", err)
+	assertHidden()
+	grant := db.CredentialGrant{EnvironmentID: environmentID, Role: string(authz.RelationViewer)}
+	itemOnly := grant
+	itemOnly.Parent = &db.ParentRef{Kind: "fixture", ID: uuid.New()}
+	itemOnly.ItemID = new("selected")
+	if _, err := pool.ReplaceAPITokenGrants(ctx, tokenID, []db.CredentialGrant{itemOnly}); err != nil {
+		t.Fatal(err)
 	}
-	grants := []db.CredentialGrant{{EnvironmentID: environmentID, ServerID: &serverA, Role: string(authz.RelationViewer)}}
+	assertHidden()
+	if _, err := pool.ReplaceAPITokenGrants(ctx, tokenID, []db.CredentialGrant{grant}); err != nil {
+		t.Fatal(err)
+	}
+	environmentEvents, err := service.List(ctx, parentToken, environmentID, Filter{Limit: 20})
+	if err != nil || len(environmentEvents.Items) != 5 || environmentEvents.Items[0].Action != "access.grant.create" {
+		t.Fatalf("environment token events = %+v, %v", environmentEvents.Items, err)
+	}
+	environmentChoices, err := service.FilterChoices(ctx, parentToken, environmentID, ChoiceFilter{Dimension: ChoiceActor})
+	if err != nil || len(environmentChoices.Items) != 1 || environmentChoices.Items[0].Value != "user:"+actorID.String() {
+		t.Fatalf("environment token choices = %+v, %v", environmentChoices.Items, err)
+	}
+	grants := []db.CredentialGrant{{EnvironmentID: environmentID, Parent: &parentA, Role: string(authz.RelationViewer)}}
 	if _, err := pool.ReplaceAPITokenGrants(ctx, tokenID, grants); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.SystemFilterChoices(ctx, serverToken, ChoiceFilter{Dimension: ChoiceServer}); !errors.Is(err, authz.ErrForbidden) {
+	if _, err := service.SystemFilterChoices(ctx, parentToken, ChoiceFilter{Dimension: ChoiceParent}); !errors.Is(err, authz.ErrForbidden) {
 		t.Fatalf("scoped token read global choices: %v", err)
 	}
-	choices, err := service.FilterChoices(ctx, serverToken, environmentID, ChoiceFilter{Dimension: ChoiceServer})
-	if err != nil || len(choices.Items) != 1 || choices.Items[0].Value != serverA.String() {
-		t.Fatalf("server-scoped token choices = %+v, %v", choices.Items, err)
+	choices, err := service.FilterChoices(ctx, parentToken, environmentID, ChoiceFilter{Dimension: ChoiceParent})
+	if err != nil || len(choices.Items) != 1 || choices.Items[0].Value != parentA.Kind+":"+parentA.ID.String() {
+		t.Fatalf("parent-scoped token choices = %+v, %v", choices.Items, err)
 	}
-	serverEvents, err := service.List(ctx, serverToken, environmentID, Filter{Limit: 20})
-	if err != nil || len(serverEvents.Items) != 3 {
-		t.Fatalf("server-scoped token events = %+v, %v; want 3 serverA events", serverEvents.Items, err)
+	parentEvents, err := service.List(ctx, parentToken, environmentID, Filter{Limit: 20})
+	if err != nil || len(parentEvents.Items) != 3 {
+		t.Fatalf("parent-scoped token events = %+v, %v; want 3 parentA events", parentEvents.Items, err)
 	}
-	if err := pool.DeleteServer(ctx, environmentID, serverA); err != nil {
+	if err := pool.DetachTestParent(ctx, parentA); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.List(ctx, serverToken, environmentID, Filter{Limit: 20}); !errors.Is(err, authz.ErrForbidden) {
-		t.Fatalf("detached server token list = %v, want forbidden", err)
+	if _, err := service.List(ctx, parentToken, environmentID, Filter{Limit: 20}); !errors.Is(err, authz.ErrForbidden) {
+		t.Fatalf("detached parent token list = %v, want forbidden", err)
 	}
 }

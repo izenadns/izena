@@ -11,10 +11,10 @@ func TestScopedGrantsRemainManageableBeyondOneThousandTuples(t *testing.T) {
 	environmentID := uuid.New()
 	a := newTestAdapter(t, activeTestPrincipals{})
 	ctx := t.Context()
-	serverID := uuid.New()
-	targets := make([]ZoneTarget, 100)
+	parentID := uuid.New()
+	targets := make([]ResourceTarget, 100)
 	for i := range targets {
-		targets[i] = ZoneTarget{ServerID: serverID, ZoneID: fmt.Sprintf("zone-%d.example.", i)}
+		targets[i] = ResourceTarget{Parent: testParent(parentID), ItemID: fmt.Sprintf("item-%d", i)}
 	}
 	for i := range 11 {
 		if err := a.ChangeEnvironmentGrant(ctx, User(testID(fmt.Sprintf("reader-%d", i))), "", RelationViewer, environmentID, nil, targets); err != nil {

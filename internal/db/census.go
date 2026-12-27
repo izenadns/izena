@@ -10,16 +10,16 @@ import (
 type CensusRows struct {
 	Now          time.Time
 	Environments []EnvironmentRecord
-	Servers      []ObservedServer
 	Days         []DailyAuditEventCount
-	Listeners    []TransferListener
 }
 
-// ReadCensus reads names, diagnostics, reports and activity at a single point
-// in time. A nil server list includes every registration in the environment.
+// ReadCensus reads environment names and activity at a single point in time.
 // Only the installation metric publisher requests all environments.
-// A known nonce omits only its ciphertext, never current metadata or marks.
-func (p *Pool) ReadCensus(ctx context.Context, environmentID uuid.UUID, targets EnvironmentTargets, days int, known ...[]byte) (CensusRows, error) {
+func (p *Pool) ReadCensus(ctx context.Context, environmentID uuid.UUID, targets EnvironmentTargets, days int) (CensusRows, error) {
+	return p.readCensus(ctx, environmentID, targets, days, nil)
+}
+
+func (p *Pool) readCensus(ctx context.Context, environmentID uuid.UUID, targets EnvironmentTargets, days int, readInventory func(context.Context) error) (CensusRows, error) {
 	var view CensusRows
 	err := p.InTransaction(ctx, func(ctx context.Context) error {
 		queries := p.transaction(ctx).sql
@@ -40,8 +40,10 @@ func (p *Pool) ReadCensus(ctx context.Context, environmentID uuid.UUID, targets 
 		if err := environments.Scan(ctx, &view.Environments); err != nil {
 			return queryError("read census environments", err)
 		}
-		if err := p.readServerReports(ctx, environmentID, targets.ServerIDs(), &view, known); err != nil {
-			return err
+		if readInventory != nil {
+			if err := readInventory(ctx); err != nil {
+				return err
+			}
 		}
 		if environmentID != uuid.Nil && days > 0 {
 			until := now.Truncate(24*time.Hour).AddDate(0, 0, 1)

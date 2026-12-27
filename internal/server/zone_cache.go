@@ -43,16 +43,16 @@ func (s *Service) readZone(ctx context.Context, r read, z *zoneRead) error {
 	if p, ok := provider.(interface{ CacheRevision() [32]byte }); ok {
 		build = p.CacheRevision()
 	}
-	binding, err := s.revision("zone-read-v1", r.EnvironmentID, r.ServerID, r.Provider, r.Configuration, build)
+	binding, err := s.revision("zone-read-v1", r.EnvironmentID, r.Parent.ID, r.Provider, r.Configuration, build)
 	if err != nil {
 		return err
 	}
 	z.revision = binding
-	key, err := ZoneKey(s.workKey, r.ZoneID)
+	key, err := ZoneKey(s.workKey, r.ItemID)
 	if err != nil {
 		return err
 	}
-	stamp, pending, err := s.store.ZoneState(ctx, r.ServerID, key)
+	stamp, pending, err := s.store.ZoneState(ctx, r.Parent.ID, key)
 	if err != nil {
 		return err
 	}
@@ -67,7 +67,7 @@ func (s *Service) readZone(ctx context.Context, r read, z *zoneRead) error {
 		err = s.liveZone(ctx, r, z)
 		z.EditPending = pending
 	}
-	current, editPending, check := s.store.ZoneState(ctx, r.ServerID, key)
+	current, editPending, check := s.store.ZoneState(ctx, r.Parent.ID, key)
 	if check != nil {
 		return check
 	}
@@ -109,7 +109,7 @@ func (w *zoneDetail) next(ctx context.Context, pool Store, claim db.ZoneRead) (d
 
 func (s *Service) joinZoneRead(ctx context.Context, r read, z *zoneRead) (db.ZoneRead, error) {
 	claim := db.ZoneRead{
-		ID: uuid.New(), ServerID: r.ServerID, ZoneKey: z.key,
+		ID: uuid.New(), ServerID: r.Parent.ID, ZoneKey: z.key,
 		Revision: z.revision + z.stamp, Refreshing: !z.detail.allowCached,
 	}
 	var busySince time.Time
@@ -139,7 +139,7 @@ func (s *Service) joinZoneRead(ctx context.Context, r read, z *zoneRead) (db.Zon
 		}
 		envelope := secrets.Envelope{Version: secrets.CurrentEnvelopeVersion, Nonce: row.Nonce, Ciphertext: row.Ciphertext}
 		plain, err := s.workKey.Decrypt(envelope, zoneBinding(row))
-		if err == nil && json.Unmarshal(plain, &z.Zone) == nil && z.ID == r.ZoneID {
+		if err == nil && json.Unmarshal(plain, &z.Zone) == nil && z.ID == r.ItemID {
 			return row, nil
 		}
 		if _, err := s.store.ReleaseZoneRead(ctx, row.ID); err != nil {

@@ -15,7 +15,7 @@ func (a *RelationshipAdapter) AffectedOwnerEnvironments(ctx context.Context, pri
 	if eligible == nil {
 		active, err := a.activity.PrincipalEligibleForRetention(ctx, principal)
 		if err != nil || !active {
-			return nil, err
+			return nil, dependencyError(err)
 		}
 	} else if !*eligible {
 		return nil, nil
@@ -44,7 +44,7 @@ func (a *RelationshipAdapter) requireDirectSurvivor(ctx context.Context, grants 
 			continue
 		}
 		if eligible, err := a.activity.PrincipalEligibleForRetention(ctx, grant); err != nil || eligible {
-			return err
+			return dependencyError(err)
 		}
 	}
 	return denial

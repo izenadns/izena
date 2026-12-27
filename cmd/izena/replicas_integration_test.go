@@ -136,7 +136,7 @@ func replicaEndpoint(t *testing.T, entered, wait chan struct{}) string {
 
 func TestPostgreSQLReplicas(t *testing.T) {
 	if origin := os.Getenv(replicaOrigin); origin != "" {
-		address, stop := startTestApplication(t, "127.0.0.1:0", origin, fixtureConnectors(t))
+		address, stop := startTestApplication(t, "127.0.0.1:0", origin, dnsResources(fixtureConnectors(t)))
 		defer stop()
 		fmt.Println(address)
 		_, _ = io.Copy(io.Discard, os.Stdin)
@@ -198,9 +198,9 @@ func TestPostgreSQLReplicas(t *testing.T) {
 	census := func() (api.EnvironmentCensusServer, api.EnvironmentCensusDNSSEC) {
 		t.Helper()
 		view := decodeResponse[api.EnvironmentCensus](t, browser.request(http.MethodGet, base+"/census", nil, "", http.StatusOK))
-		for _, current := range view.Servers {
+		for _, current := range view.Inventory.Servers {
 			if current.Id == server.Id {
-				return current, view.Zones.Dnssec
+				return current, view.Inventory.Zones.Dnssec
 			}
 		}
 		t.Fatal("census lost the shared registration")

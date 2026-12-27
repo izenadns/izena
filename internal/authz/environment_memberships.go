@@ -2,10 +2,14 @@ package authz
 
 import (
 	"context"
+	"strings"
 
 	"github.com/google/uuid"
 	openfgav1 "github.com/openfga/api/proto/openfga/v1"
 	"github.com/openfga/openfga/pkg/storage"
+	"github.com/openfga/openfga/pkg/tuple"
+
+	"github.com/izenadns/izena/internal/db"
 )
 
 // ReadEnvironmentGrants returns persisted grants for one principal, or all
@@ -31,19 +35,56 @@ func (a *RelationshipAdapter) walkResourceGrants(ctx context.Context, resource R
 		return err
 	}
 	filter := storage.ReadFilter{Object: object, User: user}
-	if resource.Kind == ResourceZone {
+	if resource.Kind == ResourceItem {
 		return a.walkGrants(ctx, filter, uuid.Nil, visit)
 	}
-	if resource.ServerID == uuid.Nil {
+	if resource.Kind == ResourceEnvironment {
 		if err := a.walkGrants(ctx, filter, resource.EnvironmentID, visit); err != nil {
 			return err
 		}
 	}
-	filter.Object = "zone:"
+	filter.Object = "item:"
 	return a.walkGrants(ctx, filter, resource.EnvironmentID, func(key *openfgav1.TupleKey, grant Relationship) {
-		if resource.ServerID == uuid.Nil || grant.Resource.ServerID == resource.ServerID {
+		if resource.Kind == ResourceEnvironment || grant.Resource.Parent == resource.Parent {
 			visit(key, grant)
 		}
+	})
+}
+
+// walkGrants reads persisted grants without evaluating
+// effective access, so lifecycle cleanup can still discover stale grants.
+func (a *RelationshipAdapter) walkGrants(ctx context.Context, filter storage.ReadFilter, environmentID uuid.UUID, visit func(*openfgav1.TupleKey, Relationship)) error {
+	item := tuple.GetType(filter.Object) == string(ResourceItem)
+	requestedParent := environmentID.String()
+	return a.walkTuples(ctx, filter, func(key *openfgav1.TupleKey) error {
+		role, scoped := strings.CutPrefix(key.GetRelation(), "item_")
+		relation := Relation(role)
+		if item != scoped || !IsEnvironmentRole(relation) || item && relation == RelationOwner {
+			return ErrAuthorizationStore
+		}
+		resource := Environment(environmentID)
+		if item {
+			condition := key.GetCondition()
+			fields := condition.GetContext().GetFields()
+			environment := fields["grant_environment"].GetStringValue()
+			parent, itemID := fields["grant_parent"].GetStringValue(), fields["grant_item"].GetStringValue()
+			if condition.GetName() != "resource_scope" || environment == "" || parent == "" || itemID == "" {
+				return ErrAuthorizationStore
+			}
+			if environmentID != uuid.Nil && environment != requestedParent {
+				return nil
+			}
+			resource = Item(parseTupleID(environment), ResourceTarget{Parent: db.ParentRef{ID: parseTupleID(parent), Kind: fields["grant_kind"].GetStringValue()}, ItemID: itemID})
+			if expected, err := resource.tupleValue(); err != nil || key.GetObject() != expected {
+				return ErrAuthorizationStore
+			}
+		}
+		principal, err := parsePrincipalTuple(key.GetUser())
+		if err != nil {
+			return ErrAuthorizationStore
+		}
+		visit(key, Relationship{Principal: principal, Relation: relation, Resource: resource})
+		return nil
 	})
 }
 
@@ -55,7 +96,7 @@ func (a *RelationshipAdapter) EnsureEnvironmentOwnerRetained(ctx context.Context
 	}
 	active, err := a.activity.PrincipalEligibleForRetention(ctx, principal)
 	if err != nil || !active {
-		return err
+		return dependencyError(err)
 	}
 	return a.requireEnvironmentOwner(ctx, environmentID, principal)
 }

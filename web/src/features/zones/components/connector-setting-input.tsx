@@ -1,7 +1,7 @@
 import { useId } from 'react'
 import type { RecordOption, RecordOptionValue } from '@/lib/api/openapi.gen'
-import { FieldShell } from './field-shell'
-import { fieldMessageIds } from './field-message-ids'
+import { FieldShell } from '@/components/forms/field-shell'
+import { fieldMessageIds } from '@/components/forms/field-message-ids'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import {

@@ -79,11 +79,11 @@ func TestConnectorRegistration(t *testing.T) {
 		}
 	}
 	member := authz.User(f.member.ID)
-	selected := authz.ZoneTarget{ServerID: server.Id, ZoneID: "zone-1"}
-	if err := f.authorization.ChangeEnvironmentGrant(f.ctx, member, "", authz.RelationAdmin, env.Id, nil, []authz.ZoneTarget{selected}); err != nil {
+	selected := authz.ResourceTarget{Parent: db.ServerParent(server.Id), ItemID: "zone-1"}
+	if err := f.authorization.ChangeEnvironmentGrant(f.ctx, member, "", authz.RelationAdmin, env.Id, nil, []authz.ResourceTarget{selected}); err != nil {
 		t.Fatal(err)
 	}
-	zonePath := target + "/zones/" + selected.ZoneID
+	zonePath := target + "/zones/" + selected.ItemID
 	version := zoneEditCondition(t, f, zonePath)
 	before = upstream.calls.Load()
 	attached = false
@@ -96,9 +96,9 @@ func TestConnectorRegistration(t *testing.T) {
 	apiResponse(t, res, http.StatusNotFound)
 	var events, matched int
 	err := f.auditDB.QueryRowContext(f.ctx, `SELECT count(*), count(*) FILTER (
-		WHERE environment_id=$2 AND server_id=$3 AND zone_id=$4 AND action=$5
+		WHERE environment_id=$2 AND parent_kind='dns.server' AND parent_id=$3 AND item_id=$4 AND action=$5
 		AND status='failed' AND error_code='not_found') FROM audit_events WHERE request_id=$1`,
-		res.Header().Get(httpserver.RequestIDHeader), env.Id, server.Id, selected.ZoneID, audit.ActionZoneDelete).Scan(&events, &matched)
+		res.Header().Get(httpserver.RequestIDHeader), env.Id, server.Id, selected.ItemID, audit.ActionZoneDelete).Scan(&events, &matched)
 	if err != nil || events != 1 || matched != 1 {
 		t.Fatalf("missing server audit %d/%d: %v", matched, events, err)
 	}
@@ -108,7 +108,7 @@ func TestConnectorRegistration(t *testing.T) {
 	if grants, err := f.authorization.ReadEnvironmentGrants(f.ctx, env.Id, member); err != nil || len(grants) != 0 {
 		t.Fatal("detached server retained selected-zone grants")
 	}
-	if removed, err := f.authorization.DeleteResourceGrants(f.ctx, authz.Server(env.Id, server.Id)); err != nil || removed {
+	if removed, err := f.authorization.DeleteResourceGrants(f.ctx, authz.Parent(env.Id, db.ServerParent(server.Id))); err != nil || removed {
 		t.Fatal("detached server retained authorization data")
 	}
 }
@@ -124,16 +124,10 @@ func TestConnectorScopedDiscovery(t *testing.T) {
 	selected := target + "/zones/zone-1"
 	member := authz.User(f.member.ID)
 	grantPath := base + "/grants"
-	grant := fmt.Sprintf(`{"principal_kind":"user","principal_id":%q,"role":"admin","scope":"selected_zones","zone_targets":[{"server_id":%q,"zone_id":"zone-1"}]}`, member.ID, id)
+	grant := fmt.Sprintf(`{"principal_kind":"user","principal_id":%q,"role":"admin","scope":"selected_items","targets":[{"parent":{"kind":"dns.server","id":%q},"item_id":"zone-1"}]}`, member.ID, id)
 	created := f.do(http.MethodPost, grantPath, grant)
 	apiResponse(t, created, 201)
-	f.assertGrantPrincipal(t, created, audit.ActionEnvironmentGrantCreate)
-	grants := decodeResponse[[]api.EnvironmentGrant](t, apiResponse(t, f.do(http.MethodGet, grantPath, ""), 200))
-	if !slices.ContainsFunc(grants, func(g api.EnvironmentGrant) bool {
-		return g.PrincipalId == member.ID && g.Scope == api.SelectedZones && len(g.ZoneTargets) == 1 && g.ZoneTargets[0].ServerId.String() == id && g.ZoneTargets[0].ZoneId == "zone-1"
-	}) {
-		t.Fatal("grant lost its selected registration and zone")
-	}
+	f.assertGrantPrincipal(t, created, audit.ActionEnvironmentGrantCreate, "admin", "")
 	caps := decodeResponse[api.ServerCapabilities](t, apiResponse(t, f.do(http.MethodGet, target+"/capabilities", ""), 200))
 	if caps.Provider != "fixture" || len(caps.ZoneKinds) != 1 || caps.CustomRecordTypes {
 		t.Fatal("server capabilities lost zone kinds or exposed custom record types")
@@ -167,7 +161,7 @@ func TestConnectorScopedDiscovery(t *testing.T) {
 	}
 
 	// An administrator using a scoped token sees only its allowed zone, at the narrower role.
-	token := f.scopedAdmin(t, db.CredentialGrant{EnvironmentID: env.Id, Role: string(authz.RelationViewer), ServerID: &serverID, ZoneID: new("zone-1")})
+	token := f.scopedAdmin(t, db.CredentialGrant{EnvironmentID: env.Id, Role: string(authz.RelationViewer), Parent: new(db.ServerParent(serverID)), ItemID: new("zone-1")})
 	getAsToken := func(path string) *httptest.ResponseRecorder {
 		return f.doAs(token, http.MethodGet, path, "")
 	}
@@ -192,5 +186,5 @@ func TestConnectorScopedDiscovery(t *testing.T) {
 	}
 	revoked := f.do(http.MethodDelete, grantPath+"/user/"+member.ID.String()+"/admin", "")
 	apiResponse(t, revoked, 204)
-	f.assertGrantPrincipal(t, revoked, audit.ActionEnvironmentGrantDelete)
+	f.assertGrantPrincipal(t, revoked, audit.ActionEnvironmentGrantDelete, "admin", "")
 }

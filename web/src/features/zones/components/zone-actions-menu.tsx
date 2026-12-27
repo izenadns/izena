@@ -23,7 +23,7 @@ export function ZoneActionsMenu({
 }) {
   const [open, setOpen] = useState(false)
   const id = useId()
-  const { containerRef, triggerRef } = useDismissibleMenu(open, setOpen)
+  const { containerRef, triggerRef, onBlur } = useDismissibleMenu(open, setOpen)
   const items = [
     { label: 'Refresh zone', disabled: refreshing, run: onRefresh },
     ...zoneActionItems
@@ -37,13 +37,7 @@ export function ZoneActionsMenu({
   ]
 
   return (
-    <div
-      ref={containerRef}
-      className="relative"
-      onBlur={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false)
-      }}
-    >
+    <div ref={containerRef} className="relative" onBlur={onBlur}>
       <Button
         ref={triggerRef}
         type="button"

@@ -1,3 +1,4 @@
+import { serverParent } from '@/features/servers/server-parent'
 import { useEffect } from 'react'
 import * as generated from '@/lib/api/openapi.gen'
 import {
@@ -10,7 +11,7 @@ import {
 } from '@tanstack/react-query'
 
 import { retryQuery } from '@/lib/query/query-client'
-import { queryKeys } from '@/lib/query/query-keys'
+import { isGrantListKey, queryKeys } from '@/lib/query/query-keys'
 import { isApiError, isReadDenied } from '@/lib/api/errors'
 import { dnsNotDispatched, dnsEditConflict } from './mutation-error'
 import type { Server } from '@/features/servers/api'
@@ -23,7 +24,7 @@ function recheckZoneAccess(client: QueryClient, environmentId: string) {
     predicate: (query) => query.meta?.zoneRevision === true,
   })
   void client.invalidateQueries({
-    queryKey: queryKeys.servers.catalog(environmentId),
+    queryKey: queryKeys.parents.catalog(environmentId),
   })
 }
 
@@ -34,7 +35,7 @@ export function useDirectoryPages(
 ) {
   const scope = servers.map((s) => [s.id, s.scope_revision])
   const directory = useInfiniteQuery({
-    queryKey: [...queryKeys.zones.directory(environmentId), scope, filters],
+    queryKey: [...queryKeys.items.directory(environmentId), scope, filters],
     enabled: Boolean(environmentId && servers.length),
     queryFn: async ({ client, queryKey, signal, pageParam }) => {
       let page: generated.ZoneDirectory
@@ -105,7 +106,7 @@ export function useRefreshDirectory(environmentId: string) {
     mutation: {
       onSuccess: () =>
         client.invalidateQueries({
-          queryKey: queryKeys.zones.directory(environmentId),
+          queryKey: queryKeys.items.directory(environmentId),
         }),
     },
   })
@@ -122,7 +123,7 @@ export const zonesQueryOptions = (
   serverId: string,
   config: ZoneQueryConfig = {},
 ) => {
-  const key = queryKeys.zones.all(environmentId, serverId)
+  const key = queryKeys.items.all(environmentId, serverParent(serverId))
   return generated.getListZonesQueryOptions(
     environmentId,
     serverId,
@@ -138,7 +139,7 @@ export const zonesQueryOptions = (
         refetchOnWindowFocus: false,
         refetchOnReconnect: false,
         meta: config.cursor
-          ? { zoneContinuation: true }
+          ? { isContinuation: true }
           : { discardOnDenied: true },
       },
     },
@@ -169,7 +170,11 @@ export const zoneQueryOptions = (
   zoneId: string,
   revision?: ZoneRevision,
 ) => {
-  const key = queryKeys.zones.detail(environmentId, serverId, zoneId)
+  const key = queryKeys.items.detail(
+    environmentId,
+    serverParent(serverId),
+    zoneId,
+  )
   return generated.getGetZoneQueryOptions(
     environmentId,
     serverId,
@@ -193,10 +198,10 @@ export const zoneQueryOptions = (
           const recheckDirectory = () => {
             if (signal.aborted) return
             void client.resetQueries({
-              queryKey: queryKeys.zones.directory(environmentId),
+              queryKey: queryKeys.items.directory(environmentId),
             })
             void client.invalidateQueries({
-              queryKey: queryKeys.servers.catalog(environmentId),
+              queryKey: queryKeys.parents.catalog(environmentId),
             })
           }
           let zone: generated.Zone
@@ -232,7 +237,11 @@ export const zoneMetadataQueryOptions = (
   generated.getGetZoneMetadataQueryOptions(environmentId, serverId, zoneId, {
     query: {
       queryKey: [
-        ...queryKeys.zones.detail(environmentId, serverId, zoneId),
+        ...queryKeys.items.detail(
+          environmentId,
+          serverParent(serverId),
+          zoneId,
+        ),
         'metadata',
       ],
       enabled: Boolean(environmentId && serverId && zoneId),
@@ -250,9 +259,7 @@ export function useZone(
 }
 
 function mayHaveChangedZoneOrGrants(error: unknown) {
-  return (
-    !dnsNotDispatched(error) || (isApiError(error) && error.zoneGrantsRemoved)
-  )
+  return !dnsNotDispatched(error) || (isApiError(error) && error.grantsRemoved)
 }
 
 export function invalidateZones(
@@ -267,17 +274,20 @@ export function invalidateZones(
       queryKey: queryKeys.audit.all(environmentId),
     }),
     queryClient.invalidateQueries({
-      queryKey: queryKeys.audit.serverAll(environmentId, serverId),
+      queryKey: queryKeys.audit.parentAll(
+        environmentId,
+        serverParent(serverId),
+      ),
     }),
   ]
   if (!dnsNotDispatched(error) && !dnsEditConflict(error)) {
     invalidations.push(
       // Refresh aliases and the directory through the server catalog.
       queryClient.invalidateQueries({
-        queryKey: queryKeys.servers.catalog(environmentId),
+        queryKey: queryKeys.parents.catalog(environmentId),
       }),
       queryClient.invalidateQueries({
-        queryKey: queryKeys.zones.all(environmentId, serverId),
+        queryKey: queryKeys.items.all(environmentId, serverParent(serverId)),
         exact: true,
       }),
       queryClient.invalidateQueries({
@@ -286,7 +296,11 @@ export function invalidateZones(
     )
   }
   if (zoneId && mayHaveChangedZoneOrGrants(error)) {
-    const queryKey = queryKeys.zones.detail(environmentId, serverId, zoneId)
+    const queryKey = queryKeys.items.detail(
+      environmentId,
+      serverParent(serverId),
+      zoneId,
+    )
     // Invalidation alone can reuse a first read started before the write.
     void queryClient.cancelQueries({ queryKey })
     invalidations.push(queryClient.invalidateQueries({ queryKey }))
@@ -324,15 +338,18 @@ export function useDeleteZone() {
       ) => {
         if (!error) {
           queryClient.removeQueries({
-            queryKey: queryKeys.zones.detail(environmentId, serverId, zoneId),
+            queryKey: queryKeys.items.detail(
+              environmentId,
+              serverParent(serverId),
+              zoneId,
+            ),
           })
         }
         if (mayHaveChangedZoneOrGrants(error)) {
           // A single deletion can remove grants across several environments.
           await queryClient.resetQueries({
             queryKey: queryKeys.environments.all,
-            predicate: ({ queryKey }) =>
-              queryKey.length === 3 && queryKey[2] === 'grants',
+            predicate: ({ queryKey }) => isGrantListKey(queryKey),
           })
         }
         return invalidateZones(
@@ -358,7 +375,10 @@ export function useZoneSettings(
   server: Server,
   zoneId: string,
 ) {
-  const key = queryKeys.zones.settings(environmentId, server.id, zoneId)
+  const key = [
+    ...queryKeys.items.detail(environmentId, serverParent(server.id), zoneId),
+    'settings',
+  ]
   return generated.useGetZoneSettings(environmentId, server.id, zoneId, {
     query: zoneRevisionOptions(key, server),
   })

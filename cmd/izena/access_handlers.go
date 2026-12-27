@@ -6,11 +6,13 @@ import (
 	"net/http"
 
 	"github.com/google/uuid"
+	openapi_types "github.com/oapi-codegen/runtime/types"
+
 	"github.com/izenadns/izena/internal/access"
 	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/authz"
+	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/environment"
-	openapi_types "github.com/oapi-codegen/runtime/types"
 )
 
 func (h apiHandler) ListEnvironmentGrants(ctx context.Context, request api.ListEnvironmentGrantsRequestObject) (api.ListEnvironmentGrantsResponseObject, error) {
@@ -69,7 +71,7 @@ func (h apiHandler) CreateEnvironmentGrant(ctx context.Context, request api.Crea
 		return nil, problemError(400, "invalid_grant", "The grant request is invalid")
 	}
 	value, err := h.access.ChangeGrant(ctx, actor, uuid.UUID(request.EnvironmentId), principal, nil,
-		new(authz.Relation(request.Body.Role)), access.Scope(request.Body.Scope), zoneGrantTargets(request.Body.ZoneTargets))
+		new(authz.Relation(request.Body.Role)), access.Scope(request.Body.Scope), grantTargets(request.Body.Targets))
 	if err != nil {
 		return nil, environmentGrantMutationError(err, http.MethodPost)
 	}
@@ -90,7 +92,7 @@ func (h apiHandler) UpdateEnvironmentGrant(ctx context.Context, request api.Upda
 		role = *request.Body.Role
 	}
 	value, err := h.access.ChangeGrant(ctx, actor, uuid.UUID(request.EnvironmentId), principal, new(authz.Relation(request.Role)),
-		new(authz.Relation(role)), access.Scope(request.Body.Scope), zoneGrantTargets(request.Body.ZoneTargets))
+		new(authz.Relation(role)), access.Scope(request.Body.Scope), grantTargets(request.Body.Targets))
 	if err != nil {
 		return nil, environmentGrantMutationError(err, http.MethodPatch)
 	}
@@ -116,24 +118,31 @@ func (h apiHandler) DeleteEnvironmentGrant(ctx context.Context, request api.Dele
 }
 
 func grantResponse(value access.Grant) api.EnvironmentGrant {
-	targets := make([]api.ZoneGrantTarget, 0, len(value.ZoneTargets))
-	for _, target := range value.ZoneTargets {
-		targets = append(targets, api.ZoneGrantTarget{ServerId: target.ServerID, ZoneId: target.ZoneID})
+	targets := make([]api.ResourceTarget, 0, len(value.Targets))
+	for _, target := range value.Targets {
+		targets = append(targets, api.ResourceTarget{Parent: api.ResourceParent{Kind: target.Parent.Kind, Id: target.Parent.ID}, ItemId: target.ItemID})
 	}
 	return api.EnvironmentGrant{
 		PrincipalId: value.Principal.ID, PrincipalKind: api.EnvironmentGrantPrincipalKind(value.Principal.Kind),
 		PrincipalName: optionalStringPointer(value.PrincipalName), PrincipalEmail: optionalStringPointer(openapi_types.Email(value.PrincipalEmail)),
-		Role: api.EnvironmentRole(value.Role), Scope: api.EnvironmentGrantScope(value.Scope), ZoneTargets: targets,
+		Role: api.EnvironmentRole(value.Role), Scope: api.EnvironmentGrantScope(value.Scope), Targets: targets,
 	}
 }
 
-func zoneGrantTargets(values *[]api.ZoneGrantTarget) []authz.ZoneTarget {
+func parentResponse(ref *db.ParentRef) *api.ResourceParent {
+	if ref == nil {
+		return nil
+	}
+	return &api.ResourceParent{Kind: ref.Kind, Id: ref.ID}
+}
+
+func grantTargets(values *[]api.ResourceTarget) []authz.ResourceTarget {
 	if values == nil {
 		return nil
 	}
-	targets := make([]authz.ZoneTarget, 0, len(*values))
+	targets := make([]authz.ResourceTarget, 0, len(*values))
 	for _, value := range *values {
-		targets = append(targets, authz.ZoneTarget{ServerID: value.ServerId, ZoneID: value.ZoneId})
+		targets = append(targets, authz.ResourceTarget{Parent: db.ParentRef{Kind: value.Parent.Kind, ID: value.Parent.Id}, ItemID: value.ItemId})
 	}
 	return targets
 }
@@ -184,10 +193,12 @@ func environmentGrantMutationError(err error, method string) error {
 		}
 	}
 	switch {
+	case errors.Is(err, authz.ErrWriteUnconfirmed):
+		return err
 	case method != http.MethodDelete && errors.Is(err, access.ErrConflict):
 		return problemError(409, "grant_exists", "That principal already has that role")
-	case method != http.MethodDelete && errors.Is(err, access.ErrZoneTargetsChanged):
-		return problemError(409, "zone_targets_changed", "The selected zones could not be confirmed. Refresh and try again")
+	case method != http.MethodDelete && errors.Is(err, access.ErrTargetsChanged):
+		return problemError(409, "targets_changed", "The selected items could not be confirmed. Refresh and try again")
 	case method != http.MethodPost && errors.Is(err, authz.ErrLastOwner):
 		return problemError(409, "last_owner", "The environment must retain an owner")
 	case method != http.MethodDelete && errors.Is(err, access.ErrDisabled):

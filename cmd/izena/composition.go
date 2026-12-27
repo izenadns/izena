@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/access"
 	"github.com/izenadns/izena/internal/app"
 	"github.com/izenadns/izena/internal/audit"
@@ -15,22 +14,39 @@ import (
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/census"
 	"github.com/izenadns/izena/internal/config"
-	connectorhost "github.com/izenadns/izena/internal/connector"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/dns"
 	"github.com/izenadns/izena/internal/environment"
 	"github.com/izenadns/izena/internal/group"
 	"github.com/izenadns/izena/internal/identity"
 	"github.com/izenadns/izena/internal/jobs"
 	"github.com/izenadns/izena/internal/observability"
 	"github.com/izenadns/izena/internal/secrets"
-	"github.com/izenadns/izena/internal/server"
 	"github.com/izenadns/izena/internal/serviceaccount"
 )
 
-type connectorLoader func(connectorhost.HTTPOptions) ([]*connectorhost.Provider, error)
+// Load infrastructure before startup. Build resource services once the database
+// and embedded identity stores are ready.
+type resourceLoader func(*config.Config, *db.Pool, *observability.Telemetry) ([]app.Component, resourceBuilder, error)
+type resourceBuilder func(context.Context, context.Context, resourceDependencies) (resourceServices, error)
 
-func newDependencies(cfg *config.Config, ctx context.Context, telemetry *observability.Telemetry, loadConnectors connectorLoader) (app.Dependencies, error) {
+type resourceDependencies struct {
+	database      *migratedDatabase
+	authorizer    *authz.RequestAuthorizer
+	relationships *authz.RelationshipAdapter
+	locker        resourceAccess
+	audits        *audit.Writer
+}
+
+type resourceServices struct {
+	resourceHandlers
+	census    *census.Service
+	inventory []census.InventorySource
+	queue     *db.JobQueue
+	catalog   access.TargetCatalog
+	tracker   access.ItemTracker
+}
+
+func newDependencies(cfg *config.Config, ctx context.Context, telemetry *observability.Telemetry, load resourceLoader) (app.Dependencies, error) {
 	pool, err := db.NewPool(cfg.DatabaseURL(), cfg.Database)
 	if err != nil {
 		return app.Dependencies{}, err
@@ -58,18 +74,7 @@ func newDependencies(cfg *config.Config, ctx context.Context, telemetry *observa
 		return app.Dependencies{}, err
 	}
 
-	upstreamHTTP := connectorhost.HTTPOptions{
-		Admission: pool, Limits: cfg.DNS.ProviderLimits, MutationSlots: server.MutationSlots(pool.DNSWriteCapacity()),
-		Timeout: cfg.UpstreamHTTP.Timeout, ActionTimeout: cfg.DNS.MutationTimeout,
-		MaxIdleConns: cfg.UpstreamHTTP.MaxIdleConns, MaxIdleConnsPerHost: cfg.UpstreamHTTP.MaxIdleConnsPerHost,
-	}
-	if metrics != nil {
-		upstreamHTTP.Metrics = metrics
-	}
-	if telemetry != nil {
-		upstreamHTTP.Tracer = telemetry.Tracer()
-	}
-	bundled, err := loadConnectors(upstreamHTTP)
+	components, buildResources, err := load(cfg, pool, telemetry)
 	if err != nil {
 		return app.Dependencies{}, err
 	}
@@ -79,11 +84,7 @@ func newDependencies(cfg *config.Config, ctx context.Context, telemetry *observa
 	}
 	database := &migratedDatabase{Pool: pool, masterKey: masterKey}
 	infrastructure = append(infrastructure, database, authorization, authentication)
-	bundledProviders := make([]connector.Provider, 0, len(bundled))
-	for _, provider := range bundled {
-		bundledProviders = append(bundledProviders, provider)
-		infrastructure = append(infrastructure, provider)
-	}
+	infrastructure = append(infrastructure, components...)
 
 	return app.Dependencies{
 		Telemetry:      telemetry,
@@ -128,15 +129,8 @@ func newDependencies(cfg *config.Config, ctx context.Context, telemetry *observa
 				return app.Services{}, err
 			}
 			mutationLocker := browserMutationLocker{locker: pool, sessions: sessions}
-			dnsProviders, err := server.NewRegistry(bundledProviders...)
-			if err != nil {
-				return app.Services{}, err
-			}
 			bindingContext, cancelBindings := context.WithTimeout(ctx, cfg.Database.StartupTimeout)
 			defer cancelBindings()
-			if err := dnsProviders.RefreshBindings(bindingContext, pool); err != nil {
-				return app.Services{}, fmt.Errorf("refresh DNS connection bindings: %w", err)
-			}
 			if err := pool.Lock(bindingContext, func(ctx context.Context) error {
 				staleGroups, err := pool.DirectoryGroupsWithoutSources(ctx, groupProviders)
 				if err != nil {
@@ -151,23 +145,9 @@ func newDependencies(cfg *config.Config, ctx context.Context, telemetry *observa
 			}); err != nil {
 				return app.Services{}, fmt.Errorf("clear disconnected directory memberships: %w", err)
 			}
-			reports := census.NewReports(pool, database.workKey)
-			serverService, err := server.NewService(pool, requestAuthorizer, relationships, mutationLocker, masterKey, database.workKey, dnsProviders, reports)
-			if err != nil {
-				return app.Services{}, err
-			}
-			shared, err := pool.ActiveSharedServers(bindingContext)
-			if err != nil {
-				return app.Services{}, err
-			}
-			if err := serverService.RevalidateRoutes(ctx, shared, cfg.DNS.HealthTimeout); err != nil {
-				return app.Services{}, fmt.Errorf("revalidate shared DNS routes: %w", err)
-			}
-			var providerIDs []string
-			for _, provider := range serverService.ProviderDescriptions() {
-				providerIDs = append(providerIDs, provider.ID)
-			}
-			censusService, err := census.NewService(reports, pool, censusAccess{requestAuthorizer, sessions}, relationships.ListEnvironmentPaths, mutationLocker)
+			services, err := buildResources(ctx, bindingContext, resourceDependencies{
+				database: database, authorizer: requestAuthorizer, relationships: relationships, locker: resourceAccess{mutationLocker, pool}, audits: auditService.Writer(),
+			})
 			if err != nil {
 				return app.Services{}, err
 			}
@@ -208,25 +188,16 @@ func newDependencies(cfg *config.Config, ctx context.Context, telemetry *observa
 			if err != nil {
 				return app.Services{}, err
 			}
-			queue := jobs.New(pool, serverService, reports, jobs.Config{
-				Providers: providerIDs, ActionTimeout: cfg.DNS.MutationTimeout, HealthTimeout: cfg.DNS.HealthTimeout, Key: database.workKey, Metrics: metrics,
-			})
-			zoneService, err := dns.NewService(serverService, dns.Options{
-				EditKey: masterKey, WorkKey: database.workKey, ActionTimeout: cfg.DNS.MutationTimeout, Audit: auditService.Writer(),
-				ZoneGrantCleaner: relationships, Dispatches: pool, Flush: queue.EnqueueFlush,
-			})
-			if err != nil {
-				return app.Services{}, err
-			}
+			queue := services.queue
 			components := []app.Component{bootstrap, queue}
 			if cfg.Telemetry.Metrics.Enabled || cfg.Telemetry.Prometheus.Enabled {
-				publisher := census.NewPublisher(reports)
+				publisher := census.NewPublisher(pool, services.inventory...)
 				if err := telemetry.RegisterCensus(publisher); err != nil {
 					return app.Services{}, err
 				}
 				components = append(components, publisher)
 			}
-			accessService, err := access.NewService(requestAuthorizer, relationships, pool, mutationLocker, serverService, reports)
+			accessService, err := access.NewService(requestAuthorizer, relationships, pool, mutationLocker, services.catalog, services.tracker)
 			if err != nil {
 				return app.Services{}, err
 			}
@@ -246,9 +217,8 @@ func newDependencies(cfg *config.Config, ctx context.Context, telemetry *observa
 				Sessions:         sessions,
 				Users:            userService,
 				Environments:     environmentService,
-				Census:           censusService,
-				Servers:          serverService,
-				Zones:            zoneService,
+				Census:           services.census,
+				resourceHandlers: services.resourceHandlers,
 				Audits:           auditService,
 				Groups:           groupService,
 				GlobalAccounts:   globalServiceAccountService,

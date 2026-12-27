@@ -1,3 +1,5 @@
+import { useBoundedPageIndex } from '@/hooks/use-bounded-page-index'
+import { product } from '@/lib/product'
 import { distinguishById } from '@/components/forms/disambiguate-option-labels'
 import { ConfirmDialog } from '@/components/feedback/confirm-dialog'
 import { ErrorState, RefreshError } from '@/components/feedback/error-state'
@@ -23,6 +25,7 @@ import { isApiError } from '@/lib/api/errors'
 import { formatDate } from '@/lib/format/date'
 import {
   directorySearchError,
+  paginationSearch,
   tablePagination,
 } from '@/lib/routing/table-search'
 import {
@@ -33,7 +36,7 @@ import {
   tableFeatures,
   useTable,
 } from '@tanstack/react-table'
-import { useContext, useEffect, useMemo, useState } from 'react'
+import { useContext, useMemo, useState } from 'react'
 import type { Environment } from '../api'
 import { NoEnvironmentsState } from '../components/no-environments-state'
 import { useDeleteEnvironment, useEnvironmentDirectory } from '../queries'
@@ -232,25 +235,16 @@ export function EnvironmentLandingPage({
     rowCount: total,
     onPaginationChange: (updater) => {
       const next = functionalUpdate(updater, pagination)
-      void onSearchChange({ page: next.pageIndex + 1, pageSize: next.pageSize })
+      void onSearchChange(paginationSearch(next))
     },
     state: { pagination },
   })
-  const lastPageIndex = Math.max(0, table.getPageCount() - 1)
-  useEffect(() => {
-    if (
-      environmentsQuery.isSuccess &&
-      !environmentsQuery.isPlaceholderData &&
-      pagination.pageIndex > lastPageIndex
-    )
-      void onSearchChange({ page: lastPageIndex + 1 })
-  }, [
-    environmentsQuery.isSuccess,
-    environmentsQuery.isPlaceholderData,
+  useBoundedPageIndex(
     pagination.pageIndex,
-    lastPageIndex,
+    table.getPageCount(),
+    environmentsQuery.isSuccess && !environmentsQuery.isPlaceholderData,
     onSearchChange,
-  ])
+  )
 
   const content = environmentsQuery.isError ? (
     <ErrorState
@@ -405,7 +399,7 @@ export function EnvironmentLandingPage({
           if (!open) setRemoving(null)
         }}
         title={`Delete ${removing?.name ?? 'environment'}?`}
-        content="This removes the environment metadata and access grants from Izena. DNS zones stay with their providers."
+        content={`This removes the environment metadata and access grants from ${product.name}.${product.deletionNote ? ` ${product.deletionNote}` : ''}`}
         confirmLabel="Delete environment"
         pendingLabel="Deleting…"
         pending={remove.isPending}

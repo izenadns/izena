@@ -1,10 +1,10 @@
 import type { StatusTone } from '@/components/feedback/status-tone'
-import {
-  formatProbeAge,
-  serverConnectionStatus,
-} from '@/features/servers/status'
-import { formatUTCTimestamp } from '@/lib/format/date'
-import type { EnvironmentCensusRecords, EnvironmentCensusServer } from './api'
+import { serverConnectionStatus } from '@/features/servers/status'
+import { formatAge, formatUTCTimestamp } from '@/lib/format/date'
+import type {
+  EnvironmentCensusRecords,
+  EnvironmentCensusServer,
+} from '@/lib/api/openapi.gen'
 
 type ServerIssueBadge = {
   label: string
@@ -37,7 +37,7 @@ export function formatMetricsFreshness(
       tone: 'muted',
     }
   }
-  const age = formatProbeAge(collectedAt, now)
+  const age = formatAge(collectedAt, now)
   const parsed = Date.parse(collectedAt)
   const isStale =
     !Number.isNaN(parsed) && now - parsed > staleMetricsThresholdMs

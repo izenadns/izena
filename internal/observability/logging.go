@@ -98,7 +98,7 @@ func (h ContextHandler) Handle(ctx context.Context, record slog.Record) error {
 	add("principal_kind", snapshot.principalKind)
 	add("principal_id", snapshot.principalID)
 	add("environment_id", snapshot.environmentID)
-	add("server_id", snapshot.serverID)
+	add("parent_id", snapshot.parentID)
 	add("error_code", snapshot.errorCode)
 	record = record.Clone()
 	if len(attrs) > 0 {

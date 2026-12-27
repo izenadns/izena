@@ -56,8 +56,8 @@ func runMutation[T any](ctx context.Context, op *execution, event audit.Input, r
 func (s *execution) execute(ctx context.Context, event audit.Input, run func(context.Context) error) error {
 	ctx, cancel := s.operationContext(ctx)
 	defer cancel()
-	event.Actor, event.EnvironmentID, event.ServerID = s.actor, &s.environmentID, &s.dispatch.ServerID
-	event.ZoneID = s.zoneID
+	event.Actor, event.EnvironmentID, event.Parent = s.actor, &s.environmentID, new(db.ServerParent(s.dispatch.ServerID))
+	event.ItemID = s.zoneID
 	event.RequestID = observability.RequestIDFromContext(ctx)
 	if event.RequestID == "" {
 		event.RequestID = uuid.NewString()

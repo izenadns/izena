@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/izenadns/izena/internal/db"
+
 	"github.com/izenadns/izena-connector-interface/abi"
 	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/api"
@@ -73,36 +75,28 @@ func TestZoneInventoryThroughWasm(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = provider.Close(context.WithoutCancel(t.Context())) })
-	app := newEnvironmentHTTPFixture(t, provider)
+	app := newDNSHTTPFixture(t, provider)
 
-	expect := func(response *httptest.ResponseRecorder, status int) []byte {
-		t.Helper()
-		if response.Code != status {
-			t.Fatalf("status = %d, want %d: %s", response.Code, status, response.Body.String())
-		}
-		return response.Body.Bytes()
-	}
-
-	environment := decodeResponse[api.Environment](t, expect(app.do(http.MethodPost, "/api/v1/environments", `{"name":"Zone pagination"}`), http.StatusCreated))
+	environment := decodeResponse[api.Environment](t, apiResponse(t, app.do(http.MethodPost, "/api/v1/environments", `{"name":"Zone pagination"}`), http.StatusCreated))
 	serversPath := "/api/v1/environments/" + environment.Id.String() + "/servers"
 	zoneConnection := fmt.Sprintf(`{"name":"Zone pagination","connection":{"provider":"fixture","settings":{"endpoint":%q}}}`, upstream.URL)
-	server := decodeResponse[api.Server](t, expect(app.do(http.MethodPost, serversPath, zoneConnection), http.StatusCreated))
+	server := decodeResponse[api.Server](t, apiResponse(t, app.do(http.MethodPost, serversPath, zoneConnection), http.StatusCreated))
 	zonesPath := serversPath + "/" + server.Id.String() + "/zones"
-	first := decodeResponse[api.ZonePage](t, expect(app.do(http.MethodGet, zonesPath+"?limit=1", ""), http.StatusOK))
+	first := decodeResponse[api.ZonePage](t, apiResponse(t, app.do(http.MethodGet, zonesPath+"?limit=1", ""), http.StatusOK))
 	if len(first.Items) != 1 || first.Items[0].Id != signed.ID || first.Items[0].Dnssec == nil || !*first.Items[0].Dnssec || first.NextCursor == nil || listReads.Load() != 1 {
 		t.Fatalf("first page = %+v, list requests = %d", first, listReads.Load())
 	}
 	nextPath := zonesPath + "?limit=1&cursor=" + url.QueryEscape(*first.NextCursor)
-	expect(app.do(http.MethodGet, nextPath, ""), http.StatusBadGateway)
-	last := decodeResponse[api.ZonePage](t, expect(app.do(http.MethodGet, nextPath, ""), http.StatusOK))
+	apiResponse(t, app.do(http.MethodGet, nextPath, ""), http.StatusBadGateway)
+	last := decodeResponse[api.ZonePage](t, apiResponse(t, app.do(http.MethodGet, nextPath, ""), http.StatusOK))
 	if len(last.Items) != 1 || last.Items[0].Id != unavailable.ID || last.Items[0].DnssecUnavailable == nil || !*last.Items[0].DnssecUnavailable || last.NextCursor != nil {
 		t.Fatalf("last page = %+v", last)
 	}
 
 	member := authz.User(app.member.ID)
-	targets := []authz.ZoneTarget{
-		{ServerID: server.Id, ZoneID: signed.ID},
-		{ServerID: server.Id, ZoneID: unsupportedZoneID},
+	targets := []authz.ResourceTarget{
+		{Parent: db.ServerParent(server.Id), ItemID: signed.ID},
+		{Parent: db.ServerParent(server.Id), ItemID: unsupportedZoneID},
 	}
 	if err := app.authorization.ChangeEnvironmentGrant(app.ctx, member, "", authz.RelationViewer, environment.Id, nil, targets); err != nil {
 		t.Fatal(err)
@@ -110,20 +104,20 @@ func TestZoneInventoryThroughWasm(t *testing.T) {
 	t.Cleanup(func() {
 		_ = app.authorization.ChangeEnvironmentGrant(app.ctx, member, authz.RelationViewer, "", environment.Id, targets, nil)
 	})
-	scoped := decodeResponse[api.ZonePage](t, expect(app.doAs(member, http.MethodGet, zonesPath, ""), http.StatusOK))
+	scoped := decodeResponse[api.ZonePage](t, apiResponse(t, app.doAs(member, http.MethodGet, zonesPath, ""), http.StatusOK))
 	if len(scoped.Items) != 1 || scoped.Items[0].Id != signed.ID || scoped.Items[0].Dnssec == nil || !*scoped.Items[0].Dnssec || scoped.NextCursor != nil {
 		t.Fatalf("selected-zone inventory = %+v", scoped)
 	}
-	expect(app.doAs(member, http.MethodGet, zonesPath+"?cursor=malformed", ""), http.StatusBadRequest)
-	conflict := decodeResponse[api.Problem](t, expect(app.doAs(member, http.MethodGet, nextPath, ""), http.StatusConflict))
+	apiResponse(t, app.doAs(member, http.MethodGet, zonesPath+"?cursor=malformed", ""), http.StatusBadRequest)
+	conflict := decodeResponse[api.Problem](t, apiResponse(t, app.doAs(member, http.MethodGet, nextPath, ""), http.StatusConflict))
 	if conflict.Code != "zone_traversal_changed" {
 		t.Fatal("cursor from a different scope did not require a restart")
 	}
-	metadata := decodeResponse[api.ZoneSummary](t, expect(app.doAs(member, http.MethodGet, zonesPath+"/"+signed.ID+"/metadata", ""), http.StatusOK))
+	metadata := decodeResponse[api.ZoneSummary](t, apiResponse(t, app.doAs(member, http.MethodGet, zonesPath+"/"+signed.ID+"/metadata", ""), http.StatusOK))
 	if metadata.Id != signed.ID || metadata.Name != signed.Name || string(metadata.Role) != string(authz.RelationViewer) || metadata.Dnssec == nil || !*metadata.Dnssec {
 		t.Fatalf("authorized metadata = %+v", metadata)
 	}
-	expect(app.doAs(member, http.MethodGet, zonesPath+"/"+unavailable.ID+"/metadata", ""), http.StatusForbidden)
+	apiResponse(t, app.doAs(member, http.MethodGet, zonesPath+"/"+unavailable.ID+"/metadata", ""), http.StatusForbidden)
 	if listReads.Load() != 3 || metadataReads.Load() != 2 {
 		t.Fatalf("upstream inventory reads = %d, exact metadata reads = %d", listReads.Load(), metadataReads.Load())
 	}

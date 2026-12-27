@@ -98,6 +98,9 @@ check before broader suites.
   marked transactional. Record cross-store operations in two phases.
   Leave domain-owned DNS events to the responsible service.
   Keep passwords, credentials and request bodies out of event details.
+- Keep authorization, credentials and audit filters on typed parent IDs
+  and opaque item IDs. Resolve live targets through the product catalog.
+  Keep product inventory under `inventory` in the environment census.
 - Audit events retain historical identifiers and captured names independently
   of live resources. Do not add foreign keys from audit events to those resources.
 - Use `internal/serviceaccount` for personal and service-account credentials

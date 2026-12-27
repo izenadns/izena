@@ -17,20 +17,19 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
-// RelationshipPrincipalActivity distinguishes directory status from the ability
-// to retain administrative access. Humans need a configured sign-in provider
-// and service accounts need an enabled credential. OpenFGA owns role membership.
+// RelationshipPrincipalActivity determines whether a direct administrator can
+// still sign in through an enabled provider or use an active machine credential.
 type RelationshipPrincipalActivity interface {
 	PrincipalEligibleForRetention(context.Context, Principal) (bool, error)
 }
 
-// RelationshipAdapter is the only application-facing OpenFGA relationship
-// boundary. It centralizes tuple IDs and rejects unsupported DNS object types.
+// RelationshipAdapter binds each operation to this replica's installed model.
 type RelationshipAdapter struct {
 	modelState
 	server    *openfgaserver.Server
 	datastore storage.OpenFGADatastore
 	activity  RelationshipPrincipalActivity
+	probe     chan struct{}
 }
 
 // appendResourceChecks shares the same resource facts across its role checks.
@@ -40,23 +39,24 @@ func appendResourceChecks(checks []*openfgav1.BatchCheckItem, user string, resou
 		return nil, err
 	}
 	var contextual *openfgav1.ContextualTupleKeys
-	var zonePath *structpb.Struct
+	var itemPath *structpb.Struct
 	var prefix string
 	if resource.Kind == ResourceSystem {
+		// A personal credential can never inherit the owner's directory privileges.
 		user = cmp.Or(scope.object, user)
 	} else {
-		environmentID, target := resource.EnvironmentID, resource.ZoneTarget
+		environmentID, target := resource.EnvironmentID, resource.ResourceTarget
 		systemLink := tuple.NewTupleKey(object, "system", systemObject)
 		tuples := []*openfgav1.TupleKey{systemLink}
-		if resource.Kind == ResourceZone {
+		if resource.Kind == ResourceItem {
 			systemLink.Object = tuple.BuildObject(string(ResourceEnvironment), environmentID.String())
 			tuples = append(tuples, tuple.NewTupleKey(object, "environment", systemLink.Object))
-			zonePath = zonePathContext("requested_", environmentID, target)
+			itemPath = itemPathContext("requested_", environmentID, target)
 		}
 		if len(scope.paths) > 0 {
 			prefix = "credential_"
 			tuples = append(tuples, tuple.NewTupleKey(object, "credential_scope", scope.object))
-			for _, path := range []Resource{Environment(environmentID), Server(environmentID, target.ServerID), Zone(environmentID, target)} {
+			for _, path := range []Resource{Environment(environmentID), Parent(environmentID, target.Parent), Item(environmentID, target)} {
 				tuples = append(tuples, scope.paths[path]...)
 			}
 		}
@@ -69,19 +69,28 @@ func appendResourceChecks(checks []*openfgav1.BatchCheckItem, user string, resou
 		}
 		checks = append(checks, &openfgav1.BatchCheckItem{
 			TupleKey:         tuple.NewCheckRequestTupleKey(object, prefix+string(relation), user),
-			ContextualTuples: contextual, Context: zonePath,
+			ContextualTuples: contextual, Context: itemPath,
 		})
 	}
 	return checks, nil
 }
 
+// OpenFGA cancels redundant branches when it finds a matching grant.
+// Keep the original caller so the PostgreSQL adapter can distinguish
+// that cancellation from a request that has actually ended.
+type decisionCallerKey struct{}
+
+func decisionContext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, decisionCallerKey{}, ctx)
+}
+
 func (a *RelationshipAdapter) listObjects(ctx context.Context, user, kind string, relation Relation) ([]uuid.UUID, error) {
-	response, err := a.server.ListObjects(ctx, &openfgav1.ListObjectsRequest{
+	response, err := a.server.ListObjects(decisionContext(ctx), &openfgav1.ListObjectsRequest{
 		StoreId: a.storeID, AuthorizationModelId: a.modelID,
 		Type: kind, Relation: string(relation), User: user,
 		Consistency: openfgav1.ConsistencyPreference_HIGHER_CONSISTENCY,
 	})
-	if err := cmp.Or(err, ctx.Err()); err != nil {
+	if err := cmp.Or(ctx.Err(), err); err != nil {
 		return nil, dependencyError(err)
 	}
 	ids := make([]uuid.UUID, 0, len(response.GetObjects()))
@@ -129,7 +138,7 @@ func (a *RelationshipAdapter) batchCheck(ctx context.Context, checks []*openfgav
 	for index, check := range checks {
 		check.CorrelationId = strconv.Itoa(index)
 	}
-	response, err := a.server.BatchCheck(ctx, &openfgav1.BatchCheckRequest{
+	response, err := a.server.BatchCheck(decisionContext(ctx), &openfgav1.BatchCheckRequest{
 		StoreId: a.storeID, AuthorizationModelId: a.modelID, Checks: checks,
 		Consistency: openfgav1.ConsistencyPreference_HIGHER_CONSISTENCY,
 	})
@@ -152,6 +161,9 @@ func (a *RelationshipAdapter) changeTuples(ctx context.Context, writes storage.W
 	if len(writes)+len(deletes) == 0 {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return dependencyError(err)
+	}
 	request := &openfgav1.WriteRequest{StoreId: a.storeID, AuthorizationModelId: a.modelID}
 	if len(deletes) > 0 {
 		request.Deletes = &openfgav1.WriteRequestDeletes{TupleKeys: deletes, OnMissing: "ignore"}
@@ -159,11 +171,19 @@ func (a *RelationshipAdapter) changeTuples(ctx context.Context, writes storage.W
 	if len(writes) > 0 {
 		request.Writes = &openfgav1.WriteRequestWrites{TupleKeys: writes, OnDuplicate: "ignore"}
 	}
-	_, err := a.server.Write(ctx, request)
+	var outcome commitOutcome
+	_, err := a.server.Write(context.WithValue(ctx, tupleWriteKey{}, &outcome), request)
+	if err == nil || outcome == commitSucceeded {
+		return nil
+	}
 	if uint32(status.Code(err)) == uint32(openfgav1.ErrorCode_cannot_allow_duplicate_tuples_in_one_request) {
 		return ErrInvalidResource
 	}
-	return dependencyError(err)
+	cause := dependencyError(cmp.Or(ctx.Err(), err))
+	if outcome == commitUnconfirmed {
+		return errors.Join(ErrWriteUnconfirmed, cause)
+	}
+	return cause
 }
 
 func (a *RelationshipAdapter) listDirectPrincipals(ctx context.Context, relation Relation, object string, kind PrincipalKind) ([]Principal, error) {

@@ -16,11 +16,11 @@ type personalTokenRepository interface {
 	APITokenByID(context.Context, uuid.UUID) (db.APITokenRecord, error)
 	ListAPITokensByUser(context.Context, uuid.UUID) ([]db.APITokenRecord, error)
 	ReplaceAPITokenGrants(context.Context, uuid.UUID, []db.CredentialGrant) (db.APITokenRecord, error)
-	ServerParents(context.Context, []uuid.UUID) (map[uuid.UUID]uuid.UUID, error)
+	ResourceParents(context.Context, []db.ParentRef) (map[db.ParentRef]uuid.UUID, error)
 }
 
 type credentialRelationships interface {
-	ValidateCredentialGrants(context.Context, uuid.UUID, []db.CredentialGrant, map[uuid.UUID]uuid.UUID) error
+	ValidateCredentialGrants(context.Context, uuid.UUID, []db.CredentialGrant, map[db.ParentRef]uuid.UUID) error
 }
 
 type PersonalTokenService struct {
@@ -79,11 +79,11 @@ func (s *PersonalTokenService) Create(ctx context.Context, name string, grants [
 }
 
 func (s *PersonalTokenService) validateGrants(ctx context.Context, ownerID uuid.UUID, grants []db.CredentialGrant) error {
-	servers, err := authz.CredentialGrantServers(grants)
+	refs, err := authz.CredentialGrantParents(grants)
 	if err != nil {
 		return ErrInvalidAPIToken
 	}
-	parents, err := s.tokens.ServerParents(ctx, servers)
+	parents, err := s.tokens.ResourceParents(ctx, refs)
 	if err != nil {
 		return errors.Join(authz.ErrAuthorizationStore, err)
 	}

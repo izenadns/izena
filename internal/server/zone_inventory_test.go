@@ -29,12 +29,12 @@ func TestZoneInventoryReadsOnePageAndReauthorizesContinuation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			firstGrant := authz.Zone(environmentID, authz.ZoneTarget{ServerID: server.ID, ZoneID: client.zones[0].ID})
-			secondGrant := authz.Zone(environmentID, authz.ZoneTarget{ServerID: server.ID, ZoneID: client.zones[1].ID})
+			firstGrant := authz.Item(environmentID, authz.ResourceTarget{Parent: db.ServerParent(server.ID), ItemID: client.zones[0].ID})
+			secondGrant := authz.Item(environmentID, authz.ResourceTarget{Parent: db.ServerParent(server.ID), ItemID: client.zones[1].ID})
 			relationships.roles = map[authz.Resource]authz.Relation{authz.Environment(environmentID): inheritedRole}
 			relationships.grants = map[authz.Resource]authz.Relation{
 				firstGrant: authz.RelationAdmin, secondGrant: authz.RelationOperator,
-				authz.Zone(environmentID, authz.ZoneTarget{ServerID: uuid.New(), ZoneID: "hidden.example."}): authz.RelationAdmin,
+				authz.Item(environmentID, authz.ResourceTarget{Parent: db.ServerParent(uuid.New()), ItemID: "hidden.example."}): authz.RelationAdmin,
 			}
 
 			if inheritedRole != "" {
@@ -42,21 +42,21 @@ func TestZoneInventoryReadsOnePageAndReauthorizesContinuation(t *testing.T) {
 				client.zones = client.zones[:1]
 			}
 			service.observations = testObservations(func(row db.ServerRecord, zones []Zone) {
-				if row.ID == server.ID && zones[0].ID == firstGrant.ZoneID {
+				if row.ID == server.ID && zones[0].ID == firstGrant.ItemID {
 					zones[0].ObservedCounts = &ObservedZoneCounts{ZoneCounts: ZoneCounts{RecordsByType: map[string]int64{"A": 3}}}
 				}
 			})
 			page, err := service.ListZones(t.Context(), actor, environmentID, server.ID, connector.PageInput{Limit: 1})
-			if err != nil || len(page.Items) != 1 || page.Items[0].ID != firstGrant.ZoneID || page.Items[0].Role != authz.RelationAdmin ||
+			if err != nil || len(page.Items) != 1 || page.Items[0].ID != firstGrant.ItemID || page.Items[0].Role != authz.RelationAdmin ||
 				page.Items[0].DNSSEC == nil || !*page.Items[0].DNSSEC || page.NextCursor == "" {
 				t.Fatalf("first page = %+v, %v", page, err)
 			}
 			if inheritedRole != "" {
-				client.zones = append(client.zones[:0], connector.Zone{ID: secondGrant.ZoneID, DNSSECUnavailable: true})
+				client.zones = append(client.zones[:0], connector.Zone{ID: secondGrant.ItemID, DNSSECUnavailable: true})
 				client.nextCursor = ""
 			}
 			second, err := service.ListZones(t.Context(), actor, environmentID, server.ID, connector.PageInput{Limit: 1, Cursor: page.NextCursor})
-			if err != nil || len(second.Items) != 1 || second.Items[0].ID != secondGrant.ZoneID || !second.Items[0].DNSSECUnavailable ||
+			if err != nil || len(second.Items) != 1 || second.Items[0].ID != secondGrant.ItemID || !second.Items[0].DNSSECUnavailable ||
 				second.Items[0].Role != authz.RelationOperator || second.NextCursor != "" {
 				t.Fatalf("second page = %+v, %v", second, err)
 			}

@@ -117,7 +117,27 @@ func (p *Pool) CurrentSamples(ctx context.Context, prior ObservedServer) (time.T
 	return time.UnixMicro(rows[0].Now), stale, nil
 }
 
-func (p *Pool) readServerReports(ctx context.Context, environmentID uuid.UUID, serverIDs []uuid.UUID, view *CensusRows, known [][]byte) error {
+type InventoryRows struct {
+	CensusRows
+	Servers   []ObservedServer
+	Listeners []TransferListener
+}
+
+// ReadInventory reads live registrations, diagnostic state, reports and activity
+// in the same snapshot. A known nonce omits only a report's ciphertext.
+func (p *Pool) ReadInventory(ctx context.Context, environmentID uuid.UUID, targets EnvironmentTargets, days int, known ...[]byte) (InventoryRows, error) {
+	var view InventoryRows
+	rows, err := p.readCensus(ctx, environmentID, targets, days, func(ctx context.Context) error {
+		return p.readServerReports(ctx, environmentID, targets.ServerIDs(), &view, known)
+	})
+	if err != nil {
+		return InventoryRows{}, err
+	}
+	view.CensusRows = rows
+	return view, nil
+}
+
+func (p *Pool) readServerReports(ctx context.Context, environmentID uuid.UUID, serverIDs []uuid.UUID, view *InventoryRows, known [][]byte) error {
 	queries := p.transaction(ctx).sql
 	var err error
 	view.Listeners, err = p.TransferListeners(ctx, environmentID, serverIDs)

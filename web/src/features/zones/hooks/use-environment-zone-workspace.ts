@@ -74,7 +74,7 @@ export function useEnvironmentZoneWorkspace(
   useEffect(() => {
     if (changed)
       void client.resetQueries({
-        queryKey: queryKeys.zones.directory(environmentId),
+        queryKey: queryKeys.items.directory(environmentId),
       })
   }, [changed, client, environmentId])
   const pages = denied || changed || stale ? undefined : directory.data
@@ -125,7 +125,7 @@ export function useEnvironmentZoneWorkspace(
     },
     restart: () =>
       void client.resetQueries({
-        queryKey: queryKeys.zones.directory(environmentId),
+        queryKey: queryKeys.items.directory(environmentId),
       }),
   }
   const canRefresh = servers.some((s) => s.role)

@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"net/http"
 	"testing"
 
 	"github.com/google/uuid"
@@ -10,16 +11,32 @@ import (
 	"github.com/izenadns/izena/internal/authz"
 )
 
-func TestGrantTargetsRoundTripWithoutCollapsingServers(t *testing.T) {
-	firstServer, secondServer := uuid.New(), uuid.New()
-	values := []api.ZoneGrantTarget{{ServerId: firstServer, ZoneId: "opaque/zone?one,two"}, {ServerId: secondServer, ZoneId: "opaque/zone?one,two"}}
-	targets := zoneGrantTargets(&values)
-	if len(targets) != 2 || targets[0] == targets[1] || targets[0].ZoneID != values[0].ZoneId {
+func TestGrantTargetsRoundTripWithoutCollapsingParents(t *testing.T) {
+	id := uuid.New()
+	values := []api.ResourceTarget{{Parent: api.ResourceParent{Kind: "fixture", Id: id}, ItemId: "opaque/name?one,two"}, {Parent: api.ResourceParent{Kind: "other", Id: id}, ItemId: "opaque/name?one,two"}}
+	targets := grantTargets(&values)
+	if len(targets) != 2 || targets[0] == targets[1] || targets[0].ItemID != values[0].ItemId {
 		t.Fatalf("targets = %+v", targets)
 	}
-	response := grantResponse(access.Grant{Principal: authz.User(uuid.New()), ZoneTargets: targets})
-	if len(response.ZoneTargets) != 2 || response.ZoneTargets[0] != values[0] || response.ZoneTargets[1] != values[1] {
-		t.Fatalf("round trip = %+v", response.ZoneTargets)
+	response := grantResponse(access.Grant{Principal: authz.User(uuid.New()), Scope: access.ScopeSelectedItems, Targets: targets})
+	if response.Scope != api.EnvironmentGrantScopeSelectedItems || len(response.Targets) != 2 || response.Targets[0] != values[0] || response.Targets[1] != values[1] {
+		t.Fatalf("round trip = %+v", response)
+	}
+}
+
+func TestGrantMutationProblems(t *testing.T) {
+	for _, test := range []struct {
+		err    error
+		status int
+		code   string
+	}{
+		{authz.ErrForbidden, http.StatusForbidden, "forbidden"},
+		{access.ErrTargetsChanged, http.StatusConflict, "targets_changed"},
+	} {
+		problem := handlerProblem(t, environmentGrantMutationError(test.err, http.MethodPost))
+		if problem.Status != test.status || problem.Code != test.code {
+			t.Errorf("%v returned %+v, want %d %s", test.err, problem, test.status, test.code)
+		}
 	}
 }
 

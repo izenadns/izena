@@ -313,16 +313,16 @@ func (e EnvironmentGrantCreateRequestPrincipalKind) Valid() bool {
 
 // Defines values for EnvironmentGrantScope.
 const (
-	AllZones      EnvironmentGrantScope = "all_zones"
-	SelectedZones EnvironmentGrantScope = "selected_zones"
+	EnvironmentGrantScopeEnvironment   EnvironmentGrantScope = "environment"
+	EnvironmentGrantScopeSelectedItems EnvironmentGrantScope = "selected_items"
 )
 
 // Valid indicates whether the value is a known member of the EnvironmentGrantScope enum.
 func (e EnvironmentGrantScope) Valid() bool {
 	switch e {
-	case AllZones:
+	case EnvironmentGrantScopeEnvironment:
 		return true
-	case SelectedZones:
+	case EnvironmentGrantScopeSelectedItems:
 		return true
 	default:
 		return false
@@ -778,22 +778,22 @@ func (e AuditActorKind) Valid() bool {
 
 // Defines values for AuditFilterChoiceDimension.
 const (
-	AuditFilterChoiceDimensionAction AuditFilterChoiceDimension = "action"
-	AuditFilterChoiceDimensionActor  AuditFilterChoiceDimension = "actor"
-	AuditFilterChoiceDimensionServer AuditFilterChoiceDimension = "server"
-	AuditFilterChoiceDimensionStatus AuditFilterChoiceDimension = "status"
+	Action AuditFilterChoiceDimension = "action"
+	Actor  AuditFilterChoiceDimension = "actor"
+	Parent AuditFilterChoiceDimension = "parent"
+	Status AuditFilterChoiceDimension = "status"
 )
 
 // Valid indicates whether the value is a known member of the AuditFilterChoiceDimension enum.
 func (e AuditFilterChoiceDimension) Valid() bool {
 	switch e {
-	case AuditFilterChoiceDimensionAction:
+	case Action:
 		return true
-	case AuditFilterChoiceDimensionActor:
+	case Actor:
 		return true
-	case AuditFilterChoiceDimensionServer:
+	case Parent:
 		return true
-	case AuditFilterChoiceDimensionStatus:
+	case Status:
 		return true
 	default:
 		return false
@@ -961,14 +961,13 @@ type AuditEvent struct {
 	EnvironmentName    *string             `json:"environment_name,omitempty"`
 	ErrorCode          *string             `json:"error_code,omitempty"`
 	Id                 openapi_types.UUID  `json:"id"`
+	ItemId             *string             `json:"item_id,omitempty"`
+	Parent             *ResourceParent     `json:"parent,omitempty"`
+	ParentName         *string             `json:"parent_name,omitempty"`
 	RequestId          string              `json:"request_id"`
 	ResourceId         *string             `json:"resource_id,omitempty"`
 	ResourceName       *string             `json:"resource_name,omitempty"`
 	ResourceType       string              `json:"resource_type"`
-	RrsetName          *string             `json:"rrset_name,omitempty"`
-	RrsetType          *string             `json:"rrset_type,omitempty"`
-	ServerId           *openapi_types.UUID `json:"server_id,omitempty"`
-	ServerName         *string             `json:"server_name,omitempty"`
 	ServiceAccountId   *openapi_types.UUID `json:"service_account_id,omitempty"`
 	ServiceAccountName *string             `json:"service_account_name,omitempty"`
 
@@ -977,7 +976,6 @@ type AuditEvent struct {
 	UserEmail *string             `json:"user_email,omitempty"`
 	UserId    *openapi_types.UUID `json:"user_id,omitempty"`
 	UserName  *string             `json:"user_name,omitempty"`
-	ZoneId    *string             `json:"zone_id,omitempty"`
 }
 
 // AuditEventActorKind defines model for AuditEvent.ActorKind.
@@ -991,7 +989,7 @@ type AuditFilterChoice struct {
 	// Label Safe historical display label, falling back to the stable identity when no usable snapshot exists.
 	Label string `json:"label"`
 
-	// Value Stable choice value. Actor choices encode user:<uuid>, service_account:<uuid> or system. Use the prefix as actor_kind and supply actor only for UUIDs. Action and status choices use their literal audit values. Server choices are UUIDs.
+	// Value Stable choice value. Actor choices encode user:<uuid>, service_account:<uuid> or system. Use the prefix as actor_kind and supply actor only for UUIDs. Action and status choices use their literal audit values. Parent choices encode kind:uuid.
 	Value string `json:"value"`
 }
 
@@ -1118,30 +1116,19 @@ type Environment struct {
 	Id        openapi_types.UUID `json:"id"`
 	Name      string             `json:"name"`
 
-	// Role The caller's environment-wide role. Omitted when visibility comes only from a server or zone scope.
+	// Role The caller's environment-wide role. Omitted when visibility comes only from a resource scope.
 	Role      *EnvironmentRole `json:"role,omitempty"`
 	UpdatedAt time.Time        `json:"updated_at"`
 }
 
 // EnvironmentCensus defines model for EnvironmentCensus.
 type EnvironmentCensus struct {
-	// AuditActivity Contiguous 20-day UTC administrative write counts excluding connection health checks and ending on the day of this request.
+	// AuditActivity Contiguous 20-day UTC administrative write counts ending on the day of this request.
 	AuditActivity []EnvironmentCensusAuditDay `json:"audit_activity"`
 
-	// AuditByResource 20-day UTC administrative write counts excluding connection health checks, grouped by target resource category.
+	// AuditByResource 20-day UTC administrative write counts, grouped by target resource category.
 	AuditByResource []EnvironmentCensusCount `json:"audit_by_resource"`
-
-	// CollectedAt Oldest contributing observation visible with whole-server access. Null when no such observation is visible, including selected-zone-only access.
-	CollectedAt *time.Time `json:"collected_at"`
-
-	// ExpiresAt Discard inventory totals at this time and refresh. Audit results are independent.
-	ExpiresAt *time.Time               `json:"expires_at,omitempty"`
-	Records   EnvironmentCensusRecords `json:"records"`
-
-	// RefreshPending A visible connection awaits a listing or a scheduled count sample. Totals can include previous unexpired counts at their original observation time.
-	RefreshPending bool                      `json:"refresh_pending"`
-	Servers        []EnvironmentCensusServer `json:"servers"`
-	Zones          EnvironmentCensusZones    `json:"zones"`
+	Inventory       EnvironmentInventory     `json:"inventory"`
 }
 
 // EnvironmentCensusAuditDay defines model for EnvironmentCensusAuditDay.
@@ -1245,8 +1232,10 @@ type EnvironmentGrant struct {
 	PrincipalKind  EnvironmentGrantPrincipalKind `json:"principal_kind"`
 	PrincipalName  *string                       `json:"principal_name,omitempty"`
 	Role           EnvironmentRole               `json:"role"`
-	Scope          EnvironmentGrantScope         `json:"scope"`
-	ZoneTargets    []ZoneGrantTarget             `json:"zone_targets"`
+
+	// Scope Choose the entire environment or 1 to 100 distinct targets. Owners require the entire environment.
+	Scope   EnvironmentGrantScope `json:"scope"`
+	Targets []ResourceTarget      `json:"targets"`
 }
 
 // EnvironmentGrantPrincipalKind defines model for EnvironmentGrant.PrincipalKind.
@@ -1257,8 +1246,10 @@ type EnvironmentGrantCreateRequest struct {
 	PrincipalId   openapi_types.UUID                         `json:"principal_id"`
 	PrincipalKind EnvironmentGrantCreateRequestPrincipalKind `json:"principal_kind"`
 	Role          EnvironmentRole                            `json:"role"`
-	Scope         EnvironmentGrantScope                      `json:"scope"`
-	ZoneTargets   *[]ZoneGrantTarget                         `json:"zone_targets,omitempty"`
+
+	// Scope Choose the entire environment or 1 to 100 distinct targets. Owners require the entire environment.
+	Scope   EnvironmentGrantScope `json:"scope"`
+	Targets *[]ResourceTarget     `json:"targets,omitempty"`
 }
 
 // EnvironmentGrantCreateRequestPrincipalKind defines model for EnvironmentGrantCreateRequest.PrincipalKind.
@@ -1266,13 +1257,30 @@ type EnvironmentGrantCreateRequestPrincipalKind string
 
 // EnvironmentGrantPatch defines model for EnvironmentGrantPatch.
 type EnvironmentGrantPatch struct {
-	Role        *EnvironmentRole      `json:"role,omitempty"`
-	Scope       EnvironmentGrantScope `json:"scope"`
-	ZoneTargets *[]ZoneGrantTarget    `json:"zone_targets,omitempty"`
+	Role *EnvironmentRole `json:"role,omitempty"`
+
+	// Scope Choose the entire environment or 1 to 100 distinct targets. Owners require the entire environment.
+	Scope   EnvironmentGrantScope `json:"scope"`
+	Targets *[]ResourceTarget     `json:"targets,omitempty"`
 }
 
-// EnvironmentGrantScope defines model for EnvironmentGrantScope.
+// EnvironmentGrantScope Choose the entire environment or 1 to 100 distinct targets. Owners require the entire environment.
 type EnvironmentGrantScope string
+
+// EnvironmentInventory defines model for EnvironmentInventory.
+type EnvironmentInventory struct {
+	// CollectedAt Oldest contributing observation visible with whole-server access. Null when no such observation is visible, including selected-zone-only access.
+	CollectedAt *time.Time `json:"collected_at"`
+
+	// ExpiresAt Discard inventory totals at this time and refresh. Audit results are independent.
+	ExpiresAt *time.Time               `json:"expires_at,omitempty"`
+	Records   EnvironmentCensusRecords `json:"records"`
+
+	// RefreshPending A visible connection awaits a listing or a scheduled count sample. Totals can include previous unexpired counts at their original observation time.
+	RefreshPending bool                      `json:"refresh_pending"`
+	Servers        []EnvironmentCensusServer `json:"servers"`
+	Zones          EnvironmentCensusZones    `json:"zones"`
+}
 
 // EnvironmentPage defines model for EnvironmentPage.
 type EnvironmentPage struct {
@@ -1456,16 +1464,12 @@ type PersonalTokenCreation struct {
 	UserId        openapi_types.UUID   `json:"user_id"`
 }
 
-// PersonalTokenGrant One independently scoped permission in the credential's ceiling.
+// PersonalTokenGrant One permission in the credential ceiling. Omit the parent for the whole environment. An item requires a parent and cannot grant ownership.
 type PersonalTokenGrant struct {
 	EnvironmentId openapi_types.UUID     `json:"environment_id"`
+	ItemId        *string                `json:"item_id,omitempty"`
+	Parent        *ResourceParent        `json:"parent,omitempty"`
 	Role          PersonalTokenGrantRole `json:"role"`
-
-	// ServerId Select one server; omit it for an environment-wide grant.
-	ServerId *openapi_types.UUID `json:"server_id,omitempty"`
-
-	// ZoneId Exact DNS provider zone within server_id. Omit for every zone on that server. Selected-zone owner grants are not supported.
-	ZoneId *string `json:"zone_id,omitempty"`
 }
 
 // PersonalTokenGrantRole defines model for PersonalTokenGrant.Role.
@@ -1479,16 +1483,16 @@ type PersonalTokenGrantReplacementRequest struct {
 
 // Problem defines model for Problem.
 type Problem struct {
-	Code      string         `json:"code"`
-	Detail    string         `json:"detail"`
-	Errors    []ProblemError `json:"errors"`
-	RequestId string         `json:"request_id"`
-	Status    int            `json:"status"`
-	Title     string         `json:"title"`
-	Type      string         `json:"type"`
+	Code   string         `json:"code"`
+	Detail string         `json:"detail"`
+	Errors []ProblemError `json:"errors"`
 
-	// ZoneGrantsRemoved True when a stopped zone deletion already removed selected zone grants.
-	ZoneGrantsRemoved *bool `json:"zone_grants_removed,omitempty"`
+	// GrantsRemoved True when a stopped deletion already removed the associated resource grants.
+	GrantsRemoved *bool  `json:"grants_removed,omitempty"`
+	RequestId     string `json:"request_id"`
+	Status        int    `json:"status"`
+	Title         string `json:"title"`
+	Type          string `json:"type"`
 }
 
 // ProblemError defines model for ProblemError.
@@ -1603,6 +1607,18 @@ type RecordOptionValue struct {
 
 // RelationshipRevision Opaque configuration revision from the current relationship view. Reload and resolve conflicts after 409 server_relationship_conflict.
 type RelationshipRevision = string
+
+// ResourceParent defines model for ResourceParent.
+type ResourceParent struct {
+	Id   openapi_types.UUID `json:"id"`
+	Kind string             `json:"kind"`
+}
+
+// ResourceTarget An exact item within a registered parent in the environment.
+type ResourceTarget struct {
+	ItemId string         `json:"item_id"`
+	Parent ResourceParent `json:"parent"`
+}
 
 // Server defines model for Server.
 type Server struct {
@@ -1994,7 +2010,7 @@ type ZoneCopy struct {
 	ServerId openapi_types.UUID `json:"server_id"`
 
 	// Suppliers Authorized immediate transfer sources of a resolved copy.
-	Suppliers    *[]ZoneGrantTarget    `json:"suppliers,omitempty"`
+	Suppliers    *[]ZoneSupplier       `json:"suppliers,omitempty"`
 	TransferRole *ZoneCopyTransferRole `json:"transfer_role,omitempty"`
 	View         *string               `json:"view,omitempty"`
 	Zone         Zone                  `json:"zone"`
@@ -2052,12 +2068,6 @@ type ZoneDirectoryRow struct {
 
 	// Unresolved Inspect this instance separately. It is omitted from verified totals.
 	Unresolved bool `json:"unresolved"`
-}
-
-// ZoneGrantTarget One exact DNS provider connection and opaque zone identifier within the environment.
-type ZoneGrantTarget struct {
-	ServerId openapi_types.UUID `json:"server_id"`
-	ZoneId   string             `json:"zone_id"`
 }
 
 // ZoneKindOption defines model for ZoneKindOption.
@@ -2125,6 +2135,12 @@ type ZoneSummary struct {
 // ZoneSummaryRole defines model for ZoneSummary.Role.
 type ZoneSummaryRole string
 
+// ZoneSupplier One exact DNS provider connection and opaque zone identifier within the environment.
+type ZoneSupplier struct {
+	ServerId openapi_types.UUID `json:"server_id"`
+	ZoneId   string             `json:"zone_id"`
+}
+
 // ActionEndpoint defines model for ActionEndpoint.
 type ActionEndpoint = openapi_types.UUID
 
@@ -2152,8 +2168,14 @@ type AuditFilterChoiceLimit = int32
 // AuditFrom defines model for AuditFrom.
 type AuditFrom = time.Time
 
+// AuditItemID defines model for AuditItemID.
+type AuditItemID = string
+
 // AuditLimit defines model for AuditLimit.
 type AuditLimit = int32
+
+// AuditParent defines model for AuditParent.
+type AuditParent = string
 
 // AuditResourceType defines model for AuditResourceType.
 type AuditResourceType = string
@@ -2161,17 +2183,11 @@ type AuditResourceType = string
 // AuditSearch defines model for AuditSearch.
 type AuditSearch = string
 
-// AuditServerID defines model for AuditServerID.
-type AuditServerID = openapi_types.UUID
-
 // AuditStatus defines model for AuditStatus.
 type AuditStatus string
 
 // AuditTo defines model for AuditTo.
 type AuditTo = time.Time
-
-// AuditZoneID defines model for AuditZoneID.
-type AuditZoneID = string
 
 // EndpointId defines model for EndpointId.
 type EndpointId = openapi_types.UUID
@@ -2251,6 +2267,12 @@ type ProviderRateLimited = Problem
 // ProviderUnavailable defines model for ProviderUnavailable.
 type ProviderUnavailable = Problem
 
+// ResourceRateLimited defines model for ResourceRateLimited.
+type ResourceRateLimited = Problem
+
+// ResourceUnavailable defines model for ResourceUnavailable.
+type ResourceUnavailable = Problem
+
 // ServiceUnavailable defines model for ServiceUnavailable.
 type ServiceUnavailable = Problem
 
@@ -2276,11 +2298,13 @@ type ListSystemAuditEventsParams struct {
 	Actor *AuditActor `form:"actor,omitempty" json:"actor,omitempty"`
 
 	// ActorKind Historical actor kind. Combine user or service_account with actor for an exact actor identity. The system actor must omit actor because system events have no actor UUID.
-	ActorKind    *AuditActorKind    `form:"actor_kind,omitempty" json:"actor_kind,omitempty"`
-	ServerId     *AuditServerID     `form:"server_id,omitempty" json:"server_id,omitempty"`
+	ActorKind *AuditActorKind `form:"actor_kind,omitempty" json:"actor_kind,omitempty"`
+
+	// Parent Parent kind and identifier separated by a colon.
+	Parent       *AuditParent       `form:"parent,omitempty" json:"parent,omitempty"`
 	Action       *AuditAction       `form:"action,omitempty" json:"action,omitempty"`
 	ResourceType *AuditResourceType `form:"resource_type,omitempty" json:"resource_type,omitempty"`
-	ZoneId       *AuditZoneID       `form:"zone_id,omitempty" json:"zone_id,omitempty"`
+	ItemId       *AuditItemID       `form:"item_id,omitempty" json:"item_id,omitempty"`
 
 	// Q Case-insensitive search over audit action, resource identity, and safe display details.
 	Q      *AuditSearch `form:"q,omitempty" json:"q,omitempty"`
@@ -2304,11 +2328,13 @@ type ListSystemAuditFilterChoicesParams struct {
 	Actor *AuditActor `form:"actor,omitempty" json:"actor,omitempty"`
 
 	// ActorKind Historical actor kind. Combine user or service_account with actor for an exact actor identity. The system actor must omit actor because system events have no actor UUID.
-	ActorKind    *AuditActorKind    `form:"actor_kind,omitempty" json:"actor_kind,omitempty"`
-	ServerId     *AuditServerID     `form:"server_id,omitempty" json:"server_id,omitempty"`
+	ActorKind *AuditActorKind `form:"actor_kind,omitempty" json:"actor_kind,omitempty"`
+
+	// Parent Parent kind and identifier separated by a colon.
+	Parent       *AuditParent       `form:"parent,omitempty" json:"parent,omitempty"`
 	Action       *AuditAction       `form:"action,omitempty" json:"action,omitempty"`
 	ResourceType *AuditResourceType `form:"resource_type,omitempty" json:"resource_type,omitempty"`
-	ZoneId       *AuditZoneID       `form:"zone_id,omitempty" json:"zone_id,omitempty"`
+	ItemId       *AuditItemID       `form:"item_id,omitempty" json:"item_id,omitempty"`
 
 	// Q Case-insensitive search over audit action, resource identity, and safe display details.
 	Q      *AuditSearch `form:"q,omitempty" json:"q,omitempty"`
@@ -2334,11 +2360,13 @@ type ListAuditEventsParams struct {
 	Actor *AuditActor `form:"actor,omitempty" json:"actor,omitempty"`
 
 	// ActorKind Historical actor kind. Combine user or service_account with actor for an exact actor identity. The system actor must omit actor because system events have no actor UUID.
-	ActorKind    *AuditActorKind    `form:"actor_kind,omitempty" json:"actor_kind,omitempty"`
-	ServerId     *AuditServerID     `form:"server_id,omitempty" json:"server_id,omitempty"`
+	ActorKind *AuditActorKind `form:"actor_kind,omitempty" json:"actor_kind,omitempty"`
+
+	// Parent Parent kind and identifier separated by a colon.
+	Parent       *AuditParent       `form:"parent,omitempty" json:"parent,omitempty"`
 	Action       *AuditAction       `form:"action,omitempty" json:"action,omitempty"`
 	ResourceType *AuditResourceType `form:"resource_type,omitempty" json:"resource_type,omitempty"`
-	ZoneId       *AuditZoneID       `form:"zone_id,omitempty" json:"zone_id,omitempty"`
+	ItemId       *AuditItemID       `form:"item_id,omitempty" json:"item_id,omitempty"`
 
 	// Q Case-insensitive search over audit action, resource identity, and safe display details.
 	Q      *AuditSearch `form:"q,omitempty" json:"q,omitempty"`
@@ -2362,11 +2390,13 @@ type ListEnvironmentAuditFilterChoicesParams struct {
 	Actor *AuditActor `form:"actor,omitempty" json:"actor,omitempty"`
 
 	// ActorKind Historical actor kind. Combine user or service_account with actor for an exact actor identity. The system actor must omit actor because system events have no actor UUID.
-	ActorKind    *AuditActorKind    `form:"actor_kind,omitempty" json:"actor_kind,omitempty"`
-	ServerId     *AuditServerID     `form:"server_id,omitempty" json:"server_id,omitempty"`
+	ActorKind *AuditActorKind `form:"actor_kind,omitempty" json:"actor_kind,omitempty"`
+
+	// Parent Parent kind and identifier separated by a colon.
+	Parent       *AuditParent       `form:"parent,omitempty" json:"parent,omitempty"`
 	Action       *AuditAction       `form:"action,omitempty" json:"action,omitempty"`
 	ResourceType *AuditResourceType `form:"resource_type,omitempty" json:"resource_type,omitempty"`
-	ZoneId       *AuditZoneID       `form:"zone_id,omitempty" json:"zone_id,omitempty"`
+	ItemId       *AuditItemID       `form:"item_id,omitempty" json:"item_id,omitempty"`
 
 	// Q Case-insensitive search over audit action, resource identity, and safe display details.
 	Q      *AuditSearch `form:"q,omitempty" json:"q,omitempty"`
@@ -2387,14 +2417,8 @@ type ListGrantableIdentitiesParams struct {
 // ListGrantableIdentitiesParamsPrincipalKind defines parameters for ListGrantableIdentities.
 type ListGrantableIdentitiesParamsPrincipalKind string
 
-// ListServersParams defines parameters for ListServers.
-type ListServersParams struct {
-	Limit  *int32 `form:"limit,omitempty" json:"limit,omitempty"`
-	Offset *int32 `form:"offset,omitempty" json:"offset,omitempty"`
-}
-
-// ListServerAuditEventsParams defines parameters for ListServerAuditEvents.
-type ListServerAuditEventsParams struct {
+// ListParentAuditEventsParams defines parameters for ListParentAuditEvents.
+type ListParentAuditEventsParams struct {
 	// Limit Maximum number of audit events to return per cursor page (default 20).
 	Limit  *AuditLimit  `form:"limit,omitempty" json:"limit,omitempty"`
 	Cursor *AuditCursor `form:"cursor,omitempty" json:"cursor,omitempty"`
@@ -2406,13 +2430,19 @@ type ListServerAuditEventsParams struct {
 	ActorKind    *AuditActorKind    `form:"actor_kind,omitempty" json:"actor_kind,omitempty"`
 	Action       *AuditAction       `form:"action,omitempty" json:"action,omitempty"`
 	ResourceType *AuditResourceType `form:"resource_type,omitempty" json:"resource_type,omitempty"`
-	ZoneId       *AuditZoneID       `form:"zone_id,omitempty" json:"zone_id,omitempty"`
+	ItemId       *AuditItemID       `form:"item_id,omitempty" json:"item_id,omitempty"`
 
 	// Q Case-insensitive search over audit action, resource identity, and safe display details.
 	Q      *AuditSearch `form:"q,omitempty" json:"q,omitempty"`
 	Status *AuditStatus `form:"status,omitempty" json:"status,omitempty"`
 	From   *AuditFrom   `form:"from,omitempty" json:"from,omitempty"`
 	To     *AuditTo     `form:"to,omitempty" json:"to,omitempty"`
+}
+
+// ListServersParams defines parameters for ListServers.
+type ListServersParams struct {
+	Limit  *int32 `form:"limit,omitempty" json:"limit,omitempty"`
+	Offset *int32 `form:"offset,omitempty" json:"offset,omitempty"`
 }
 
 // RemoveServerMemberParams defines parameters for RemoveServerMember.
@@ -2572,7 +2602,7 @@ type ListUsersParamsStatus string
 
 // CreatePersonalTokenJSONBody defines parameters for CreatePersonalToken.
 type CreatePersonalTokenJSONBody struct {
-	// Grants Leave empty to inherit the owner's live permissions, including later grants and removals. Otherwise each entry independently limits one environment-wide, server-wide, or selected-zone permission.
+	// Grants Leave empty to inherit the owner's live permissions, including later grants and removals. Otherwise each entry independently limits one environment, parent or item permission.
 	Grants []PersonalTokenGrant `json:"grants"`
 	Name   string               `json:"name"`
 }
@@ -2715,6 +2745,9 @@ type ServerInterface interface {
 	// (PATCH /environments/{environment_id}/grants/{principal_kind}/{principal_id}/{role})
 	UpdateEnvironmentGrant(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, principalKind PrincipalKind, principalId PrincipalId, role EnvironmentRole)
 
+	// (GET /environments/{environment_id}/parents/{parent}/audit-events)
+	ListParentAuditEvents(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, parent string, params ListParentAuditEventsParams)
+
 	// (GET /environments/{environment_id}/servers)
 	ListServers(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, params ListServersParams)
 
@@ -2729,9 +2762,6 @@ type ServerInterface interface {
 
 	// (PATCH /environments/{environment_id}/servers/{server_id})
 	UpdateServer(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId)
-
-	// (GET /environments/{environment_id}/servers/{server_id}/audit-events)
-	ListServerAuditEvents(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, params ListServerAuditEventsParams)
 
 	// (GET /environments/{environment_id}/servers/{server_id}/capabilities)
 	GetServerCapabilities(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId)
@@ -3029,6 +3059,11 @@ func (_ Unimplemented) UpdateEnvironmentGrant(w http.ResponseWriter, r *http.Req
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
+// (GET /environments/{environment_id}/parents/{parent}/audit-events)
+func (_ Unimplemented) ListParentAuditEvents(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, parent string, params ListParentAuditEventsParams) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
 // (GET /environments/{environment_id}/servers)
 func (_ Unimplemented) ListServers(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, params ListServersParams) {
 	w.WriteHeader(http.StatusNotImplemented)
@@ -3051,11 +3086,6 @@ func (_ Unimplemented) GetServer(w http.ResponseWriter, r *http.Request, environ
 
 // (PATCH /environments/{environment_id}/servers/{server_id})
 func (_ Unimplemented) UpdateServer(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId) {
-	w.WriteHeader(http.StatusNotImplemented)
-}
-
-// (GET /environments/{environment_id}/servers/{server_id}/audit-events)
-func (_ Unimplemented) ListServerAuditEvents(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, params ListServerAuditEventsParams) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -3488,15 +3518,15 @@ func (siw *ServerInterfaceWrapper) ListSystemAuditEvents(w http.ResponseWriter, 
 		return
 	}
 
-	// ------------- Optional query parameter "server_id" -------------
+	// ------------- Optional query parameter "parent" -------------
 
-	err = runtime.BindQueryParameterWithOptions("form", true, false, "server_id", r.URL.Query(), &params.ServerId, runtime.BindQueryParameterOptions{Type: "string", Format: "uuid"})
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "parent", r.URL.Query(), &params.Parent, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
 	if err != nil {
 		var requiredError *runtime.RequiredParameterError
 		if errors.As(err, &requiredError) {
-			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "server_id"})
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "parent"})
 		} else {
-			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "server_id", Err: err})
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "parent", Err: err})
 		}
 		return
 	}
@@ -3527,15 +3557,15 @@ func (siw *ServerInterfaceWrapper) ListSystemAuditEvents(w http.ResponseWriter, 
 		return
 	}
 
-	// ------------- Optional query parameter "zone_id" -------------
+	// ------------- Optional query parameter "item_id" -------------
 
-	err = runtime.BindQueryParameterWithOptions("form", true, false, "zone_id", r.URL.Query(), &params.ZoneId, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "item_id", r.URL.Query(), &params.ItemId, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
 	if err != nil {
 		var requiredError *runtime.RequiredParameterError
 		if errors.As(err, &requiredError) {
-			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "zone_id"})
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "item_id"})
 		} else {
-			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "zone_id", Err: err})
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "item_id", Err: err})
 		}
 		return
 	}
@@ -3677,15 +3707,15 @@ func (siw *ServerInterfaceWrapper) ListSystemAuditFilterChoices(w http.ResponseW
 		return
 	}
 
-	// ------------- Optional query parameter "server_id" -------------
+	// ------------- Optional query parameter "parent" -------------
 
-	err = runtime.BindQueryParameterWithOptions("form", true, false, "server_id", r.URL.Query(), &params.ServerId, runtime.BindQueryParameterOptions{Type: "string", Format: "uuid"})
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "parent", r.URL.Query(), &params.Parent, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
 	if err != nil {
 		var requiredError *runtime.RequiredParameterError
 		if errors.As(err, &requiredError) {
-			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "server_id"})
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "parent"})
 		} else {
-			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "server_id", Err: err})
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "parent", Err: err})
 		}
 		return
 	}
@@ -3716,15 +3746,15 @@ func (siw *ServerInterfaceWrapper) ListSystemAuditFilterChoices(w http.ResponseW
 		return
 	}
 
-	// ------------- Optional query parameter "zone_id" -------------
+	// ------------- Optional query parameter "item_id" -------------
 
-	err = runtime.BindQueryParameterWithOptions("form", true, false, "zone_id", r.URL.Query(), &params.ZoneId, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "item_id", r.URL.Query(), &params.ItemId, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
 	if err != nil {
 		var requiredError *runtime.RequiredParameterError
 		if errors.As(err, &requiredError) {
-			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "zone_id"})
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "item_id"})
 		} else {
-			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "zone_id", Err: err})
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "item_id", Err: err})
 		}
 		return
 	}
@@ -4013,15 +4043,15 @@ func (siw *ServerInterfaceWrapper) ListAuditEvents(w http.ResponseWriter, r *htt
 		return
 	}
 
-	// ------------- Optional query parameter "server_id" -------------
+	// ------------- Optional query parameter "parent" -------------
 
-	err = runtime.BindQueryParameterWithOptions("form", true, false, "server_id", r.URL.Query(), &params.ServerId, runtime.BindQueryParameterOptions{Type: "string", Format: "uuid"})
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "parent", r.URL.Query(), &params.Parent, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
 	if err != nil {
 		var requiredError *runtime.RequiredParameterError
 		if errors.As(err, &requiredError) {
-			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "server_id"})
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "parent"})
 		} else {
-			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "server_id", Err: err})
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "parent", Err: err})
 		}
 		return
 	}
@@ -4052,15 +4082,15 @@ func (siw *ServerInterfaceWrapper) ListAuditEvents(w http.ResponseWriter, r *htt
 		return
 	}
 
-	// ------------- Optional query parameter "zone_id" -------------
+	// ------------- Optional query parameter "item_id" -------------
 
-	err = runtime.BindQueryParameterWithOptions("form", true, false, "zone_id", r.URL.Query(), &params.ZoneId, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "item_id", r.URL.Query(), &params.ItemId, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
 	if err != nil {
 		var requiredError *runtime.RequiredParameterError
 		if errors.As(err, &requiredError) {
-			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "zone_id"})
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "item_id"})
 		} else {
-			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "zone_id", Err: err})
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "item_id", Err: err})
 		}
 		return
 	}
@@ -4211,15 +4241,15 @@ func (siw *ServerInterfaceWrapper) ListEnvironmentAuditFilterChoices(w http.Resp
 		return
 	}
 
-	// ------------- Optional query parameter "server_id" -------------
+	// ------------- Optional query parameter "parent" -------------
 
-	err = runtime.BindQueryParameterWithOptions("form", true, false, "server_id", r.URL.Query(), &params.ServerId, runtime.BindQueryParameterOptions{Type: "string", Format: "uuid"})
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "parent", r.URL.Query(), &params.Parent, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
 	if err != nil {
 		var requiredError *runtime.RequiredParameterError
 		if errors.As(err, &requiredError) {
-			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "server_id"})
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "parent"})
 		} else {
-			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "server_id", Err: err})
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "parent", Err: err})
 		}
 		return
 	}
@@ -4250,15 +4280,15 @@ func (siw *ServerInterfaceWrapper) ListEnvironmentAuditFilterChoices(w http.Resp
 		return
 	}
 
-	// ------------- Optional query parameter "zone_id" -------------
+	// ------------- Optional query parameter "item_id" -------------
 
-	err = runtime.BindQueryParameterWithOptions("form", true, false, "zone_id", r.URL.Query(), &params.ZoneId, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "item_id", r.URL.Query(), &params.ItemId, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
 	if err != nil {
 		var requiredError *runtime.RequiredParameterError
 		if errors.As(err, &requiredError) {
-			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "zone_id"})
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "item_id"})
 		} else {
-			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "zone_id", Err: err})
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "item_id", Err: err})
 		}
 		return
 	}
@@ -4591,6 +4621,187 @@ func (siw *ServerInterfaceWrapper) UpdateEnvironmentGrant(w http.ResponseWriter,
 	handler.ServeHTTP(w, r)
 }
 
+// ListParentAuditEvents operation middleware
+func (siw *ServerInterfaceWrapper) ListParentAuditEvents(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "environment_id" -------------
+	var environmentId EnvironmentId
+
+	err = runtime.BindStyledParameterWithOptions("simple", "environment_id", chi.URLParam(r, "environment_id"), &environmentId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "uuid", ValueIsUnescaped: r.URL.RawPath == ""})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "environment_id", Err: err})
+		return
+	}
+
+	// ------------- Path parameter "parent" -------------
+	var parent string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "parent", chi.URLParam(r, "parent"), &parent, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: r.URL.RawPath == ""})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "parent", Err: err})
+		return
+	}
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params ListParentAuditEventsParams
+
+	// ------------- Optional query parameter "limit" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "limit", r.URL.Query(), &params.Limit, runtime.BindQueryParameterOptions{Type: "integer", Format: "int32"})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "limit"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "limit", Err: err})
+		}
+		return
+	}
+
+	// ------------- Optional query parameter "cursor" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "cursor", r.URL.Query(), &params.Cursor, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "cursor"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "cursor", Err: err})
+		}
+		return
+	}
+
+	// ------------- Optional query parameter "actor" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "actor", r.URL.Query(), &params.Actor, runtime.BindQueryParameterOptions{Type: "string", Format: "uuid"})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "actor"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "actor", Err: err})
+		}
+		return
+	}
+
+	// ------------- Optional query parameter "actor_kind" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "actor_kind", r.URL.Query(), &params.ActorKind, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "actor_kind"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "actor_kind", Err: err})
+		}
+		return
+	}
+
+	// ------------- Optional query parameter "action" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "action", r.URL.Query(), &params.Action, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "action"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "action", Err: err})
+		}
+		return
+	}
+
+	// ------------- Optional query parameter "resource_type" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "resource_type", r.URL.Query(), &params.ResourceType, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "resource_type"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "resource_type", Err: err})
+		}
+		return
+	}
+
+	// ------------- Optional query parameter "item_id" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "item_id", r.URL.Query(), &params.ItemId, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "item_id"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "item_id", Err: err})
+		}
+		return
+	}
+
+	// ------------- Optional query parameter "q" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "q", r.URL.Query(), &params.Q, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "q"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "q", Err: err})
+		}
+		return
+	}
+
+	// ------------- Optional query parameter "status" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "status", r.URL.Query(), &params.Status, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "status"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "status", Err: err})
+		}
+		return
+	}
+
+	// ------------- Optional query parameter "from" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "from", r.URL.Query(), &params.From, runtime.BindQueryParameterOptions{Type: "string", Format: "date-time"})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "from"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "from", Err: err})
+		}
+		return
+	}
+
+	// ------------- Optional query parameter "to" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "to", r.URL.Query(), &params.To, runtime.BindQueryParameterOptions{Type: "string", Format: "date-time"})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "to"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "to", Err: err})
+		}
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.ListParentAuditEvents(w, r, environmentId, parent, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // ListServers operation middleware
 func (siw *ServerInterfaceWrapper) ListServers(w http.ResponseWriter, r *http.Request) {
 
@@ -4768,187 +4979,6 @@ func (siw *ServerInterfaceWrapper) UpdateServer(w http.ResponseWriter, r *http.R
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.UpdateServer(w, r, environmentId, serverId)
-	}))
-
-	for _, middleware := range siw.HandlerMiddlewares {
-		handler = middleware(handler)
-	}
-
-	handler.ServeHTTP(w, r)
-}
-
-// ListServerAuditEvents operation middleware
-func (siw *ServerInterfaceWrapper) ListServerAuditEvents(w http.ResponseWriter, r *http.Request) {
-
-	var err error
-	_ = err
-
-	// ------------- Path parameter "environment_id" -------------
-	var environmentId EnvironmentId
-
-	err = runtime.BindStyledParameterWithOptions("simple", "environment_id", chi.URLParam(r, "environment_id"), &environmentId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "uuid", ValueIsUnescaped: r.URL.RawPath == ""})
-	if err != nil {
-		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "environment_id", Err: err})
-		return
-	}
-
-	// ------------- Path parameter "server_id" -------------
-	var serverId ServerId
-
-	err = runtime.BindStyledParameterWithOptions("simple", "server_id", chi.URLParam(r, "server_id"), &serverId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "uuid", ValueIsUnescaped: r.URL.RawPath == ""})
-	if err != nil {
-		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "server_id", Err: err})
-		return
-	}
-
-	// Parameter object where we will unmarshal all parameters from the context
-	var params ListServerAuditEventsParams
-
-	// ------------- Optional query parameter "limit" -------------
-
-	err = runtime.BindQueryParameterWithOptions("form", true, false, "limit", r.URL.Query(), &params.Limit, runtime.BindQueryParameterOptions{Type: "integer", Format: "int32"})
-	if err != nil {
-		var requiredError *runtime.RequiredParameterError
-		if errors.As(err, &requiredError) {
-			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "limit"})
-		} else {
-			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "limit", Err: err})
-		}
-		return
-	}
-
-	// ------------- Optional query parameter "cursor" -------------
-
-	err = runtime.BindQueryParameterWithOptions("form", true, false, "cursor", r.URL.Query(), &params.Cursor, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
-	if err != nil {
-		var requiredError *runtime.RequiredParameterError
-		if errors.As(err, &requiredError) {
-			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "cursor"})
-		} else {
-			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "cursor", Err: err})
-		}
-		return
-	}
-
-	// ------------- Optional query parameter "actor" -------------
-
-	err = runtime.BindQueryParameterWithOptions("form", true, false, "actor", r.URL.Query(), &params.Actor, runtime.BindQueryParameterOptions{Type: "string", Format: "uuid"})
-	if err != nil {
-		var requiredError *runtime.RequiredParameterError
-		if errors.As(err, &requiredError) {
-			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "actor"})
-		} else {
-			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "actor", Err: err})
-		}
-		return
-	}
-
-	// ------------- Optional query parameter "actor_kind" -------------
-
-	err = runtime.BindQueryParameterWithOptions("form", true, false, "actor_kind", r.URL.Query(), &params.ActorKind, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
-	if err != nil {
-		var requiredError *runtime.RequiredParameterError
-		if errors.As(err, &requiredError) {
-			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "actor_kind"})
-		} else {
-			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "actor_kind", Err: err})
-		}
-		return
-	}
-
-	// ------------- Optional query parameter "action" -------------
-
-	err = runtime.BindQueryParameterWithOptions("form", true, false, "action", r.URL.Query(), &params.Action, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
-	if err != nil {
-		var requiredError *runtime.RequiredParameterError
-		if errors.As(err, &requiredError) {
-			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "action"})
-		} else {
-			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "action", Err: err})
-		}
-		return
-	}
-
-	// ------------- Optional query parameter "resource_type" -------------
-
-	err = runtime.BindQueryParameterWithOptions("form", true, false, "resource_type", r.URL.Query(), &params.ResourceType, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
-	if err != nil {
-		var requiredError *runtime.RequiredParameterError
-		if errors.As(err, &requiredError) {
-			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "resource_type"})
-		} else {
-			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "resource_type", Err: err})
-		}
-		return
-	}
-
-	// ------------- Optional query parameter "zone_id" -------------
-
-	err = runtime.BindQueryParameterWithOptions("form", true, false, "zone_id", r.URL.Query(), &params.ZoneId, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
-	if err != nil {
-		var requiredError *runtime.RequiredParameterError
-		if errors.As(err, &requiredError) {
-			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "zone_id"})
-		} else {
-			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "zone_id", Err: err})
-		}
-		return
-	}
-
-	// ------------- Optional query parameter "q" -------------
-
-	err = runtime.BindQueryParameterWithOptions("form", true, false, "q", r.URL.Query(), &params.Q, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
-	if err != nil {
-		var requiredError *runtime.RequiredParameterError
-		if errors.As(err, &requiredError) {
-			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "q"})
-		} else {
-			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "q", Err: err})
-		}
-		return
-	}
-
-	// ------------- Optional query parameter "status" -------------
-
-	err = runtime.BindQueryParameterWithOptions("form", true, false, "status", r.URL.Query(), &params.Status, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
-	if err != nil {
-		var requiredError *runtime.RequiredParameterError
-		if errors.As(err, &requiredError) {
-			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "status"})
-		} else {
-			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "status", Err: err})
-		}
-		return
-	}
-
-	// ------------- Optional query parameter "from" -------------
-
-	err = runtime.BindQueryParameterWithOptions("form", true, false, "from", r.URL.Query(), &params.From, runtime.BindQueryParameterOptions{Type: "string", Format: "date-time"})
-	if err != nil {
-		var requiredError *runtime.RequiredParameterError
-		if errors.As(err, &requiredError) {
-			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "from"})
-		} else {
-			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "from", Err: err})
-		}
-		return
-	}
-
-	// ------------- Optional query parameter "to" -------------
-
-	err = runtime.BindQueryParameterWithOptions("form", true, false, "to", r.URL.Query(), &params.To, runtime.BindQueryParameterOptions{Type: "string", Format: "date-time"})
-	if err != nil {
-		var requiredError *runtime.RequiredParameterError
-		if errors.As(err, &requiredError) {
-			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "to"})
-		} else {
-			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "to", Err: err})
-		}
-		return
-	}
-
-	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		siw.Handler.ListServerAuditEvents(w, r, environmentId, serverId, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -8212,7 +8242,7 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 		r.Get(options.BaseURL+"/audit-events", wrapper.ListSystemAuditEvents)
 	})
 	r.Group(func(r chi.Router) {
-		r.Get(options.BaseURL+"/environments/{environment_id}/servers/{server_id}/audit-events", wrapper.ListServerAuditEvents)
+		r.Get(options.BaseURL+"/environments/{environment_id}/parents/{parent}/audit-events", wrapper.ListParentAuditEvents)
 	})
 	r.Group(func(r chi.Router) {
 		r.Get(options.BaseURL+"/environments/{environment_id}/audit-filter-choices", wrapper.ListEnvironmentAuditFilterChoices)
@@ -8254,6 +8284,24 @@ type ProviderUnavailableApplicationProblemPlusJSONResponse struct {
 	Body Problem
 
 	Headers ProviderUnavailableResponseHeaders
+}
+
+type ResourceRateLimitedResponseHeaders struct {
+	RetryAfter *int
+}
+type ResourceRateLimitedApplicationProblemPlusJSONResponse struct {
+	Body Problem
+
+	Headers ResourceRateLimitedResponseHeaders
+}
+
+type ResourceUnavailableResponseHeaders struct {
+	RetryAfter *int
+}
+type ResourceUnavailableApplicationProblemPlusJSONResponse struct {
+	Body Problem
+
+	Headers ResourceUnavailableResponseHeaders
 }
 
 type ServiceUnavailableApplicationProblemPlusJSONResponse Problem
@@ -9548,7 +9596,7 @@ func (response CreateEnvironmentGrant413ApplicationProblemPlusJSONResponse) Visi
 }
 
 type CreateEnvironmentGrant429ApplicationProblemPlusJSONResponse struct {
-	ProviderRateLimitedApplicationProblemPlusJSONResponse
+	ResourceRateLimitedApplicationProblemPlusJSONResponse
 }
 
 func (response CreateEnvironmentGrant429ApplicationProblemPlusJSONResponse) VisitCreateEnvironmentGrantResponse(w http.ResponseWriter) error {
@@ -9567,7 +9615,7 @@ func (response CreateEnvironmentGrant429ApplicationProblemPlusJSONResponse) Visi
 }
 
 type CreateEnvironmentGrant503ApplicationProblemPlusJSONResponse struct {
-	ProviderUnavailableApplicationProblemPlusJSONResponse
+	ResourceUnavailableApplicationProblemPlusJSONResponse
 }
 
 func (response CreateEnvironmentGrant503ApplicationProblemPlusJSONResponse) VisitCreateEnvironmentGrantResponse(w http.ResponseWriter) error {
@@ -9823,7 +9871,7 @@ func (response UpdateEnvironmentGrant413ApplicationProblemPlusJSONResponse) Visi
 }
 
 type UpdateEnvironmentGrant429ApplicationProblemPlusJSONResponse struct {
-	ProviderRateLimitedApplicationProblemPlusJSONResponse
+	ResourceRateLimitedApplicationProblemPlusJSONResponse
 }
 
 func (response UpdateEnvironmentGrant429ApplicationProblemPlusJSONResponse) VisitUpdateEnvironmentGrantResponse(w http.ResponseWriter) error {
@@ -9842,7 +9890,7 @@ func (response UpdateEnvironmentGrant429ApplicationProblemPlusJSONResponse) Visi
 }
 
 type UpdateEnvironmentGrant503ApplicationProblemPlusJSONResponse struct {
-	ProviderUnavailableApplicationProblemPlusJSONResponse
+	ResourceUnavailableApplicationProblemPlusJSONResponse
 }
 
 func (response UpdateEnvironmentGrant503ApplicationProblemPlusJSONResponse) VisitUpdateEnvironmentGrantResponse(w http.ResponseWriter) error {
@@ -9855,6 +9903,110 @@ func (response UpdateEnvironmentGrant503ApplicationProblemPlusJSONResponse) Visi
 	if response.Headers.RetryAfter != nil {
 		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
 	}
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ListParentAuditEventsRequestObject struct {
+	EnvironmentId EnvironmentId `json:"environment_id"`
+	Parent        string        `json:"parent"`
+	Params        ListParentAuditEventsParams
+}
+
+type ListParentAuditEventsResponseObject interface {
+	VisitListParentAuditEventsResponse(w http.ResponseWriter) error
+}
+
+type ListParentAuditEvents200JSONResponse AuditPage
+
+func (response ListParentAuditEvents200JSONResponse) VisitListParentAuditEventsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ListParentAuditEvents400ApplicationProblemPlusJSONResponse struct {
+	BadRequestApplicationProblemPlusJSONResponse
+}
+
+func (response ListParentAuditEvents400ApplicationProblemPlusJSONResponse) VisitListParentAuditEventsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ListParentAuditEvents401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response ListParentAuditEvents401ApplicationProblemPlusJSONResponse) VisitListParentAuditEventsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ListParentAuditEvents403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response ListParentAuditEvents403ApplicationProblemPlusJSONResponse) VisitListParentAuditEventsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ListParentAuditEvents404ApplicationProblemPlusJSONResponse struct {
+	NotFoundApplicationProblemPlusJSONResponse
+}
+
+func (response ListParentAuditEvents404ApplicationProblemPlusJSONResponse) VisitListParentAuditEventsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(404)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ListParentAuditEvents503ApplicationProblemPlusJSONResponse struct {
+	ServiceUnavailableApplicationProblemPlusJSONResponse
+}
+
+func (response ListParentAuditEvents503ApplicationProblemPlusJSONResponse) VisitListParentAuditEventsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
 	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
@@ -10461,110 +10613,6 @@ type UpdateServer503ApplicationProblemPlusJSONResponse struct {
 }
 
 func (response UpdateServer503ApplicationProblemPlusJSONResponse) VisitUpdateServerResponse(w http.ResponseWriter) error {
-
-	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
-		return err
-	}
-	w.Header().Set("Content-Type", "application/problem+json")
-	w.WriteHeader(503)
-	_, err := buf.WriteTo(w)
-	return err
-}
-
-type ListServerAuditEventsRequestObject struct {
-	EnvironmentId EnvironmentId `json:"environment_id"`
-	ServerId      ServerId      `json:"server_id"`
-	Params        ListServerAuditEventsParams
-}
-
-type ListServerAuditEventsResponseObject interface {
-	VisitListServerAuditEventsResponse(w http.ResponseWriter) error
-}
-
-type ListServerAuditEvents200JSONResponse AuditPage
-
-func (response ListServerAuditEvents200JSONResponse) VisitListServerAuditEventsResponse(w http.ResponseWriter) error {
-
-	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
-		return err
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(200)
-	_, err := buf.WriteTo(w)
-	return err
-}
-
-type ListServerAuditEvents400ApplicationProblemPlusJSONResponse struct {
-	BadRequestApplicationProblemPlusJSONResponse
-}
-
-func (response ListServerAuditEvents400ApplicationProblemPlusJSONResponse) VisitListServerAuditEventsResponse(w http.ResponseWriter) error {
-
-	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
-		return err
-	}
-	w.Header().Set("Content-Type", "application/problem+json")
-	w.WriteHeader(400)
-	_, err := buf.WriteTo(w)
-	return err
-}
-
-type ListServerAuditEvents401ApplicationProblemPlusJSONResponse struct {
-	UnauthorizedApplicationProblemPlusJSONResponse
-}
-
-func (response ListServerAuditEvents401ApplicationProblemPlusJSONResponse) VisitListServerAuditEventsResponse(w http.ResponseWriter) error {
-
-	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
-		return err
-	}
-	w.Header().Set("Content-Type", "application/problem+json")
-	w.WriteHeader(401)
-	_, err := buf.WriteTo(w)
-	return err
-}
-
-type ListServerAuditEvents403ApplicationProblemPlusJSONResponse struct {
-	ForbiddenApplicationProblemPlusJSONResponse
-}
-
-func (response ListServerAuditEvents403ApplicationProblemPlusJSONResponse) VisitListServerAuditEventsResponse(w http.ResponseWriter) error {
-
-	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
-		return err
-	}
-	w.Header().Set("Content-Type", "application/problem+json")
-	w.WriteHeader(403)
-	_, err := buf.WriteTo(w)
-	return err
-}
-
-type ListServerAuditEvents404ApplicationProblemPlusJSONResponse struct {
-	NotFoundApplicationProblemPlusJSONResponse
-}
-
-func (response ListServerAuditEvents404ApplicationProblemPlusJSONResponse) VisitListServerAuditEventsResponse(w http.ResponseWriter) error {
-
-	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
-		return err
-	}
-	w.Header().Set("Content-Type", "application/problem+json")
-	w.WriteHeader(404)
-	_, err := buf.WriteTo(w)
-	return err
-}
-
-type ListServerAuditEvents503ApplicationProblemPlusJSONResponse struct {
-	ServiceUnavailableApplicationProblemPlusJSONResponse
-}
-
-func (response ListServerAuditEvents503ApplicationProblemPlusJSONResponse) VisitListServerAuditEventsResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
 	if err := json.NewEncoder(&buf).Encode(response); err != nil {
@@ -20585,6 +20633,9 @@ type StrictServerInterface interface {
 	// (PATCH /environments/{environment_id}/grants/{principal_kind}/{principal_id}/{role})
 	UpdateEnvironmentGrant(ctx context.Context, request UpdateEnvironmentGrantRequestObject) (UpdateEnvironmentGrantResponseObject, error)
 
+	// (GET /environments/{environment_id}/parents/{parent}/audit-events)
+	ListParentAuditEvents(ctx context.Context, request ListParentAuditEventsRequestObject) (ListParentAuditEventsResponseObject, error)
+
 	// (GET /environments/{environment_id}/servers)
 	ListServers(ctx context.Context, request ListServersRequestObject) (ListServersResponseObject, error)
 
@@ -20599,9 +20650,6 @@ type StrictServerInterface interface {
 
 	// (PATCH /environments/{environment_id}/servers/{server_id})
 	UpdateServer(ctx context.Context, request UpdateServerRequestObject) (UpdateServerResponseObject, error)
-
-	// (GET /environments/{environment_id}/servers/{server_id}/audit-events)
-	ListServerAuditEvents(ctx context.Context, request ListServerAuditEventsRequestObject) (ListServerAuditEventsResponseObject, error)
 
 	// (GET /environments/{environment_id}/servers/{server_id}/capabilities)
 	GetServerCapabilities(ctx context.Context, request GetServerCapabilitiesRequestObject) (GetServerCapabilitiesResponseObject, error)
@@ -21281,6 +21329,34 @@ func (sh *strictHandler) UpdateEnvironmentGrant(w http.ResponseWriter, r *http.R
 	}
 }
 
+// ListParentAuditEvents operation middleware
+func (sh *strictHandler) ListParentAuditEvents(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, parent string, params ListParentAuditEventsParams) {
+	var request ListParentAuditEventsRequestObject
+
+	request.EnvironmentId = environmentId
+	request.Parent = parent
+	request.Params = params
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.ListParentAuditEvents(ctx, request.(ListParentAuditEventsRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "ListParentAuditEvents")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(ListParentAuditEventsResponseObject); ok {
+		if err := validResponse.VisitListParentAuditEventsResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
 // ListServers operation middleware
 func (sh *strictHandler) ListServers(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, params ListServersParams) {
 	var request ListServersRequestObject
@@ -21422,34 +21498,6 @@ func (sh *strictHandler) UpdateServer(w http.ResponseWriter, r *http.Request, en
 		sh.options.ResponseErrorHandlerFunc(w, r, err)
 	} else if validResponse, ok := response.(UpdateServerResponseObject); ok {
 		if err := validResponse.VisitUpdateServerResponse(w); err != nil {
-			sh.options.ResponseErrorHandlerFunc(w, r, err)
-		}
-	} else if response != nil {
-		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
-	}
-}
-
-// ListServerAuditEvents operation middleware
-func (sh *strictHandler) ListServerAuditEvents(w http.ResponseWriter, r *http.Request, environmentId EnvironmentId, serverId ServerId, params ListServerAuditEventsParams) {
-	var request ListServerAuditEventsRequestObject
-
-	request.EnvironmentId = environmentId
-	request.ServerId = serverId
-	request.Params = params
-
-	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
-		return sh.ssi.ListServerAuditEvents(ctx, request.(ListServerAuditEventsRequestObject))
-	}
-	for _, middleware := range sh.middlewares {
-		handler = middleware(handler, "ListServerAuditEvents")
-	}
-
-	response, err := handler(r.Context(), w, r, request)
-
-	if err != nil {
-		sh.options.ResponseErrorHandlerFunc(w, r, err)
-	} else if validResponse, ok := response.(ListServerAuditEventsResponseObject); ok {
-		if err := validResponse.VisitListServerAuditEventsResponse(w); err != nil {
 			sh.options.ResponseErrorHandlerFunc(w, r, err)
 		}
 	} else if response != nil {

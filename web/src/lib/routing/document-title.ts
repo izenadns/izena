@@ -1,5 +1,5 @@
-const applicationName = 'Izena'
+import { product } from '@/lib/product'
 
 export function getDocumentTitle(label: string) {
-  return `${label} – ${applicationName}`
+  return `${label} – ${product.name}`
 }

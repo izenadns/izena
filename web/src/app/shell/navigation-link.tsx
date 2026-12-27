@@ -1,3 +1,4 @@
+import type { EnvironmentDestination } from '@/lib/product-config'
 import { Link } from '@tanstack/react-router'
 import { NavigationControl } from '@/components/navigation/navigation-control'
 
@@ -7,10 +8,7 @@ export type NavigationItem = {
     | '/identities'
     | '/environments'
     | '/environments/$environmentId'
-    | '/environments/$environmentId/zones'
-    | '/environments/$environmentId/access'
-    | '/environments/$environmentId/servers'
-    | '/environments/$environmentId/audit'
+    | EnvironmentDestination
   label: string
   params?: { environmentId: string }
 }

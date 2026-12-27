@@ -1,3 +1,6 @@
+import type { ResourceParent } from '@/lib/api/openapi.gen'
+import { parentKey } from '@/lib/resources'
+
 export const queryKeys = {
   auth: {
     all: ['auth'] as const,
@@ -39,34 +42,19 @@ export const queryKeys = {
     grants: (environmentId: string) =>
       ['environments', environmentId, 'grants'] as const,
   },
-  servers: {
+  parents: {
     catalog: (environmentId: string) =>
-      ['environments', environmentId, 'servers', 'inventory'] as const,
-    detail: (environmentId: string, serverId: string) =>
-      ['environments', environmentId, 'servers', serverId] as const,
-    relationships: (environmentId: string, serverId: string) =>
-      [
-        ...queryKeys.servers.detail(environmentId, serverId),
-        'relationships',
-      ] as const,
-    capabilities: (environmentId: string, serverId: string) =>
-      [
-        ...queryKeys.servers.detail(environmentId, serverId),
-        'capabilities',
-      ] as const,
+      ['environments', environmentId, 'parents', 'inventory'] as const,
+    detail: (environmentId: string, parent: ResourceParent) =>
+      ['environments', environmentId, 'parents', parentKey(parent)] as const,
   },
-  zones: {
+  items: {
     directory: (environmentId: string) =>
-      ['environments', environmentId, 'zones'] as const,
-    settings: (environmentId: string, serverId: string, zoneId: string) =>
-      [
-        ...queryKeys.zones.detail(environmentId, serverId, zoneId),
-        'settings',
-      ] as const,
-    all: (environmentId: string, serverId: string) =>
-      [...queryKeys.servers.detail(environmentId, serverId), 'zones'] as const,
-    detail: (environmentId: string, serverId: string, zoneId: string) =>
-      [...queryKeys.zones.all(environmentId, serverId), zoneId] as const,
+      ['environments', environmentId, 'items'] as const,
+    all: (environmentId: string, parent: ResourceParent) =>
+      [...queryKeys.parents.detail(environmentId, parent), 'items'] as const,
+    detail: (environmentId: string, parent: ResourceParent, itemId: string) =>
+      [...queryKeys.items.all(environmentId, parent), itemId] as const,
   },
   audit: {
     all: (environmentId: string) =>
@@ -79,16 +67,23 @@ export const queryKeys = {
       environmentId: string,
       filters: Record<string, string | number | undefined>,
     ) => [...queryKeys.audit.all(environmentId), 'trail', filters] as const,
-    serverAll: (environmentId: string, serverId: string) =>
+    parentAll: (environmentId: string, parent: ResourceParent) =>
       [
-        ...queryKeys.servers.detail(environmentId, serverId),
+        ...queryKeys.parents.detail(environmentId, parent),
         'audit-events',
       ] as const,
-    server: (
+    parent: (
       environmentId: string,
-      serverId: string,
+      parent: ResourceParent,
       filters: Record<string, string | number | undefined>,
     ) =>
-      [...queryKeys.audit.serverAll(environmentId, serverId), filters] as const,
+      [...queryKeys.audit.parentAll(environmentId, parent), filters] as const,
   },
 } as const
+
+// Identity searches share the grants prefix but are not grant lists.
+export function isGrantListKey(key: readonly unknown[]) {
+  if (typeof key[1] !== 'string') return false
+  const list = queryKeys.environments.grants(key[1])
+  return key.length === list.length && list.every((part, i) => part === key[i])
+}

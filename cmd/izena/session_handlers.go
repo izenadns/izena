@@ -4,10 +4,11 @@ import (
 	"context"
 	"errors"
 
+	openapi_types "github.com/oapi-codegen/runtime/types"
+
 	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/auth/session"
 	"github.com/izenadns/izena/internal/identity"
-	openapi_types "github.com/oapi-codegen/runtime/types"
 )
 
 func (h apiHandler) GetSession(ctx context.Context, _ api.GetSessionRequestObject) (api.GetSessionResponseObject, error) {

@@ -20,6 +20,7 @@ var (
 	ErrEnvironmentNotFound     = db.ErrEnvironmentNotFound
 	ErrEnvironmentInput        = errors.New("invalid environment input")
 	ErrEnvironmentDependencies = db.ErrEnvironmentDependencies
+	errVisibilityChanged       = errors.New("environment visibility changed during read")
 )
 
 const MaxEnvironmentSearchLength = 128
@@ -49,7 +50,7 @@ type EnvironmentService struct {
 }
 
 type environmentRelationships interface {
-	ChangeEnvironmentGrant(context.Context, authz.Principal, authz.Relation, authz.Relation, uuid.UUID, []authz.ZoneTarget, []authz.ZoneTarget) error
+	ChangeEnvironmentGrant(context.Context, authz.Principal, authz.Relation, authz.Relation, uuid.UUID, []authz.ResourceTarget, []authz.ResourceTarget) error
 	ListEnvironmentPaths(context.Context, authz.Principal, uuid.UUID, ...authz.Relation) (map[authz.Resource]authz.Relation, error)
 	ResourceRoles(context.Context, authz.Principal, []authz.Resource, ...authz.Relation) (map[authz.Resource]authz.Relation, error)
 	ResourceRole(context.Context, authz.Principal, authz.Resource, ...authz.Relation) (authz.Relation, error)
@@ -75,8 +76,10 @@ func (s *EnvironmentService) Create(ctx context.Context, actor authz.Principal, 
 		}
 		now := time.Now().UTC()
 		requested := db.EnvironmentRecord{ID: uuid.New(), Name: normalizedName, CreatedAt: now, UpdatedAt: now}
-		// Publish only after the owner grant exists.
-		if err := s.relationships.ChangeEnvironmentGrant(ctx, actor, "", authz.RelationOwner, requested.ID, nil, nil); err != nil {
+		// Grant the authenticated identity ownership before publishing. The
+		// credential used for this request is not a permanent grant target.
+		// An insert error can follow a commit. Never undo that row's owner.
+		if err := s.relationships.ChangeEnvironmentGrant(ctx, actor.Identity(), "", authz.RelationOwner, requested.ID, nil, nil); err != nil {
 			return err
 		}
 		record, err := s.store.CreateEnvironment(ctx, requested)
@@ -101,13 +104,27 @@ func (s *EnvironmentService) List(ctx context.Context, actor authz.Principal, se
 	if err != nil {
 		return EnvironmentPage{}, err
 	}
-	allowedIDs, scoped, err := s.environmentVisibility(ctx, actor, uuid.Nil)
+	paths, err := s.relationships.ListEnvironmentPaths(ctx, actor, uuid.Nil, authz.RelationViewer)
 	if err != nil {
 		return EnvironmentPage{}, err
 	}
+	allowedIDs, scoped := environmentVisibility(paths)
 	records, total, err := s.store.ListEnvironments(ctx, search, allowedIDs, scoped, limit, offset)
 	if err != nil {
 		return EnvironmentPage{}, err
+	}
+	// The count includes rows outside this page. Recheck the entire filter
+	// after reading both, including when the page itself is empty.
+	ctx, err = s.authorizer.Admit(authz.FreshRead(ctx), actor)
+	if err != nil {
+		return EnvironmentPage{}, err
+	}
+	current, err := s.relationships.ListEnvironmentPaths(ctx, actor, uuid.Nil, authz.RelationViewer)
+	if err != nil {
+		return EnvironmentPage{}, err
+	}
+	if (paths == nil) != (current == nil) || !maps.Equal(paths, current) {
+		return EnvironmentPage{}, errVisibilityChanged
 	}
 	resources := make([]authz.Resource, len(records))
 	for index, record := range records {
@@ -119,7 +136,12 @@ func (s *EnvironmentService) List(ctx context.Context, actor authz.Principal, se
 	}
 	page := EnvironmentPage{Items: make([]Environment, 0, len(records)), Total: total, Limit: limit, Offset: offset}
 	for index, record := range records {
-		page.Items = append(page.Items, environmentWithRole(record, roles[resources[index]]))
+		resource := resources[index]
+		role := roles[resource]
+		if role == "" && (current == nil || current[resource] != "") {
+			return EnvironmentPage{}, errVisibilityChanged
+		}
+		page.Items = append(page.Items, environmentWithRole(record, role))
 	}
 	return page, nil
 }
@@ -132,21 +154,14 @@ func (s *EnvironmentService) Get(ctx context.Context, actor authz.Principal, id 
 	if err != nil {
 		return Environment{}, err
 	}
-	role, err := s.relationships.ResourceRole(ctx, actor, authz.Environment(id))
+	role, paths, err := s.environmentAccess(ctx, actor, id)
 	if err != nil {
 		return Environment{}, err
 	}
-	allowedIDs, missing := []uuid.UUID{id}, ErrEnvironmentNotFound
-	var registrations []db.ServerRegistration
-	if role == "" {
-		_, registrations, err = s.environmentVisibility(ctx, actor, id)
-		if err != nil {
-			return Environment{}, err
-		}
-		if len(registrations) == 0 {
-			return Environment{}, authz.ErrNotFound
-		}
-		allowedIDs, missing = nil, authz.ErrNotFound
+	allowedIDs, registrations := environmentVisibility(paths)
+	missing := authz.ErrNotFound
+	if role != "" {
+		allowedIDs, missing = []uuid.UUID{id}, ErrEnvironmentNotFound
 	}
 	records, _, err := s.store.ListEnvironments(ctx, "", allowedIDs, registrations, 0, 0)
 	if err != nil {
@@ -155,24 +170,46 @@ func (s *EnvironmentService) Get(ctx context.Context, actor authz.Principal, id 
 	if len(records) == 0 || records[0].ID != id {
 		return Environment{}, missing
 	}
+	ctx, err = s.authorizer.Admit(authz.FreshRead(ctx), actor)
+	if err != nil {
+		return Environment{}, err
+	}
+	role, current, err := s.environmentAccess(ctx, actor, id)
+	if err != nil {
+		return Environment{}, err
+	}
+	if role == "" && !maps.Equal(paths, current) {
+		return Environment{}, authz.ErrNotFound
+	}
 	return environmentWithRole(records[0], role), nil
 }
 
-func (s *EnvironmentService) environmentVisibility(ctx context.Context, actor authz.Principal, environmentID uuid.UUID) ([]uuid.UUID, []db.ServerRegistration, error) {
-	paths, err := s.relationships.ListEnvironmentPaths(ctx, actor, environmentID, authz.RelationViewer)
-	if err != nil || paths == nil {
-		return nil, nil, err
+func (s *EnvironmentService) environmentAccess(ctx context.Context, actor authz.Principal, id uuid.UUID) (authz.Relation, map[authz.Resource]authz.Relation, error) {
+	role, err := s.relationships.ResourceRole(ctx, actor, authz.Environment(id))
+	if err != nil || role != "" {
+		return role, nil, err
+	}
+	paths, err := s.relationships.ListEnvironmentPaths(ctx, actor, id, authz.RelationViewer)
+	if err == nil && len(paths) == 0 {
+		return "", nil, authz.ErrNotFound
+	}
+	return "", paths, err
+}
+
+func environmentVisibility(paths map[authz.Resource]authz.Relation) ([]uuid.UUID, []db.ResourceRegistration) {
+	if paths == nil {
+		return nil, nil
 	}
 	allowed := []uuid.UUID{}
-	unique := make(map[db.ServerRegistration]struct{})
+	unique := make(map[db.ResourceRegistration]struct{})
 	for path := range paths {
 		if path.Kind == authz.ResourceEnvironment {
 			allowed = append(allowed, path.EnvironmentID)
 			continue
 		}
-		unique[db.ServerRegistration{ID: path.ServerID, EnvironmentID: path.EnvironmentID}] = struct{}{}
+		unique[db.ResourceRegistration{Parent: path.Parent, EnvironmentID: path.EnvironmentID}] = struct{}{}
 	}
-	return allowed, slices.Collect(maps.Keys(unique)), nil
+	return allowed, slices.Collect(maps.Keys(unique))
 }
 
 func (s *EnvironmentService) Update(ctx context.Context, actor authz.Principal, id uuid.UUID, name string) (Environment, error) {

@@ -4,10 +4,11 @@ import (
 	"context"
 	"errors"
 
+	openapi_types "github.com/oapi-codegen/runtime/types"
+
 	"github.com/izenadns/izena/internal/access"
 	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/authz"
-	openapi_types "github.com/oapi-codegen/runtime/types"
 )
 
 func (h apiHandler) ListGlobalAdministrators(ctx context.Context, _ api.ListGlobalAdministratorsRequestObject) (api.ListGlobalAdministratorsResponseObject, error) {
@@ -21,7 +22,7 @@ func (h apiHandler) ListGlobalAdministrators(ctx context.Context, _ api.ListGlob
 		items = append(items, api.GlobalAdministrator{
 			PrincipalKind: api.GlobalAdministratorPrincipalKind(principal.Kind),
 			PrincipalId:   principal.ID,
-			PrincipalName: &principal.Name, PrincipalEmail: optionalStringPointer(openapi_types.Email(principal.Email)),
+			PrincipalName: optionalStringPointer(principal.Name), PrincipalEmail: optionalStringPointer(openapi_types.Email(principal.Email)),
 		})
 	}
 
@@ -56,6 +57,8 @@ func (h apiHandler) setGlobalAdministrator(ctx context.Context, kind api.Princip
 
 func globalAdminError(err error, operation string) error {
 	switch {
+	case errors.Is(err, authz.ErrWriteUnconfirmed):
+		return err
 	case isForbidden(err):
 		return problemError(403, "forbidden", "You are not allowed to manage global administrators")
 	case operation == "list" && errors.Is(err, access.ErrDirectory):

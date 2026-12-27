@@ -6,13 +6,12 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena-connector-interface/connector"
-	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/server"
 )
 
-func (z *Zone) key() authz.ZoneTarget {
-	return authz.ZoneTarget{ServerID: z.ServerID, ZoneID: z.ZoneID}
+func (z *Zone) key() ZoneTarget {
+	return ZoneTarget{ServerID: z.ServerID, ZoneID: z.ZoneID}
 }
 
 type inventory struct {
@@ -108,12 +107,12 @@ func resolve(view Snapshot, env uuid.UUID, scope db.EnvironmentTargets) resoluti
 	incomplete := make(map[*inventory]bool)
 	for i := range view.Servers {
 		s := &view.Servers[i]
-		if _, visible := scope[s.ID]; (env != uuid.Nil && s.EnvironmentID != env) || (scope != nil && !visible) {
+		if _, visible := scope[db.ServerParent(s.ID)]; (env != uuid.Nil && s.EnvironmentID != env) || (scope != nil && !visible) {
 			continue
 		}
 		registered := &resolvedServer{Server: *s}
 		result.servers[s.ID] = registered
-		if !scope.WholeServer(s.ID) {
+		if !scope.WholeParent(db.ServerParent(s.ID)) {
 			// The catalog's age and coverage include other people's zones.
 			registered.ObservedAt = time.Time{}
 			registered.RefreshFailed, registered.RefreshPending = false, false
@@ -151,7 +150,7 @@ func resolve(view Snapshot, env uuid.UUID, scope db.EnvironmentTargets) resoluti
 	for i := range view.Zones {
 		z := &view.Zones[i]
 		s := result.servers[z.ServerID]
-		if s == nil || s.store == nil || s.EnvironmentID != z.EnvironmentID || !scope.Allows(z.ServerID, z.ZoneID) || z.identity.Object == "" {
+		if s == nil || s.store == nil || s.EnvironmentID != z.EnvironmentID || !scope.Allows(db.ServerParent(z.ServerID), z.ZoneID) || z.identity.Object == "" {
 			continue
 		}
 		store := s.store
@@ -177,7 +176,7 @@ func resolve(view Snapshot, env uuid.UUID, scope db.EnvironmentTargets) resoluti
 		if !z.withdrawn {
 			result.zones = append(result.zones, resolvedZone{z, obj})
 		}
-		obj.full = obj.full || scope.WholeServer(z.ServerID)
+		obj.full = obj.full || scope.WholeParent(db.ServerParent(z.ServerID))
 		obj.conflict = obj.conflict || z.withdrawn
 		t := z.identity.Transfer
 		if t == nil || t.View == "" || t.Class == "" || z.identity.Apex == "" {
@@ -224,7 +223,7 @@ func resolve(view Snapshot, env uuid.UUID, scope db.EnvironmentTargets) resoluti
 		s.Incomplete = s.Incomplete || z.Counts == nil || z.object.serialConflict
 	}
 	for id, s := range result.servers {
-		if selected := scope[id]; selected != nil {
+		if selected := scope[db.ServerParent(id)]; selected != nil {
 			s.ZonesRead = s.ZonesRead && s.zones == int64(len(selected))
 		}
 		s.Incomplete = s.Incomplete || !s.ZonesRead || s.catalogGap

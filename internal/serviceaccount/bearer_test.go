@@ -147,7 +147,7 @@ func TestBearerRejectsDisabledDeletedAndMismatchedTokens(t *testing.T) {
 
 func TestBearerMalformedInputDoesNoDatabaseLookup(t *testing.T) {
 	authenticator, tokens, _, _, _ := newBearerFixture(t)
-	for _, raw := range []string{"", "basic abc", "izn_sa_bad.secret"} {
+	for _, raw := range []string{"", "basic abc", "malformed.token"} {
 		before := tokens.lookups
 		if _, _, err := authenticator.AuthenticateRequest(bearerRequest(t.Context(), http.MethodGet, raw)); !errors.Is(err, ErrBearerAuthentication) {
 			t.Fatalf("Authenticate(%q) error = %v", raw, err)

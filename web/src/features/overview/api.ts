@@ -1,8 +1,6 @@
 export type {
   EnvironmentCensus,
+  EnvironmentInventory,
   EnvironmentCensusAuditDay,
   EnvironmentCensusCount,
-  EnvironmentCensusRecords,
-  EnvironmentCensusServer,
-  EnvironmentCensusZones,
 } from '@/lib/api/openapi.gen'

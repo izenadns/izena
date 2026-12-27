@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { serverParent } from './server-parent'
 import { clearCsrfToken, setCsrfToken } from '@/lib/api/client'
 import { queryKeys } from '@/lib/query/query-keys'
 import {
@@ -54,8 +55,8 @@ it('replaces an in-flight zone read after an unconfirmed server edit without can
   const { client, wrapper } = serverQueries()
   const previous = Promise.withResolvers<string>()
   const other = Promise.withResolvers<string>()
-  const key = queryKeys.zones.all(environmentId, serverId)
-  const sibling = queryKeys.zones.all(environmentId, 'sibling')
+  const key = queryKeys.items.all(environmentId, serverParent(serverId))
+  const sibling = queryKeys.items.all(environmentId, serverParent('sibling'))
   const read = vi
     .fn(async () => 'current')
     .mockReturnValueOnce(previous.promise)
@@ -132,20 +133,20 @@ it.each([
       ),
     )
     const shared = [
-      queryKeys.servers.catalog(environmentId),
+      queryKeys.parents.catalog(environmentId),
       queryKeys.environments.census(environmentId),
       queryKeys.audit.all(environmentId),
     ]
     const affected = [
-      queryKeys.servers.detail(environmentId, serverId),
-      queryKeys.zones.all(environmentId, serverId),
-      queryKeys.zones.detail(environmentId, serverId, 'example.'),
-      queryKeys.audit.serverAll(environmentId, serverId),
+      queryKeys.parents.detail(environmentId, serverParent(serverId)),
+      queryKeys.items.all(environmentId, serverParent(serverId)),
+      queryKeys.items.detail(environmentId, serverParent(serverId), 'example.'),
+      queryKeys.audit.parentAll(environmentId, serverParent(serverId)),
     ]
     const unrelated = [
-      queryKeys.zones.detail(environmentId, 'sibling', 'other.'),
-      queryKeys.audit.serverAll(environmentId, 'sibling'),
-      queryKeys.servers.catalog('elsewhere'),
+      queryKeys.items.detail(environmentId, serverParent('sibling'), 'other.'),
+      queryKeys.audit.parentAll(environmentId, serverParent('sibling')),
+      queryKeys.parents.catalog('elsewhere'),
     ]
     for (const key of [...shared, ...affected, ...unrelated])
       client.setQueryData(key, [])
@@ -194,11 +195,15 @@ it.each([204, 503])(
         : Response.json({ detail: 'Unavailable' }, { status }),
     )
     const affected = [
-      queryKeys.zones.detail(environmentId, serverId, 'example.'),
-      queryKeys.audit.serverAll(environmentId, serverId),
+      queryKeys.items.detail(environmentId, serverParent(serverId), 'example.'),
+      queryKeys.audit.parentAll(environmentId, serverParent(serverId)),
     ]
-    const sibling = queryKeys.zones.detail(environmentId, 'sibling', 'other.')
-    const catalog = queryKeys.servers.catalog(environmentId)
+    const sibling = queryKeys.items.detail(
+      environmentId,
+      serverParent('sibling'),
+      'other.',
+    )
+    const catalog = queryKeys.parents.catalog(environmentId)
     for (const key of [...affected, catalog, sibling])
       client.setQueryData(key, ['existing'])
     const { result } = renderHook(useDeleteServer, { wrapper })

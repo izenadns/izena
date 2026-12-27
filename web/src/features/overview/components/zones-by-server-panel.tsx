@@ -3,7 +3,7 @@ import { StatusIndicator } from '@/components/feedback/status-mark'
 import type { StatusTone } from '@/components/feedback/status-tone'
 import { DashboardSection } from '@/components/layout/dashboard-section'
 import { cn } from '@/lib/utils'
-import type { EnvironmentCensusServer } from '../api'
+import type { EnvironmentCensusServer } from '@/lib/api/openapi.gen'
 import { deriveServerIssue } from '../census-summary'
 
 const maxRenderedServers = 60

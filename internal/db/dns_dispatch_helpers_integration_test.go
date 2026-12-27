@@ -24,7 +24,7 @@ func startDNSEvent(t *testing.T, p *db.Pool, server db.ServerRecord, action stri
 	if action != "zone.create" {
 		zone = new("example.test.")
 	}
-	_, err := p.CreateAuditEvent(ctx, db.AuditEventRecord{ID: id, ZoneID: zone, ServerID: &server.ID, EnvironmentID: &server.EnvironmentID,
+	_, err := p.CreateAuditEvent(ctx, db.AuditEventRecord{ID: id, ItemID: zone, Parent: new(db.ServerParent(server.ID)), EnvironmentID: &server.EnvironmentID,
 		ActorKind: "system", Action: action, ResourceType: "zone", RequestID: uuid.NewString(), Status: "started", Details: []byte("{}"), CreatedAt: time.Now().UTC()})
 	if err != nil {
 		t.Fatal(err)

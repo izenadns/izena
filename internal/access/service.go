@@ -1,6 +1,4 @@
-// Package access owns global administrator and environment grants. Identity records remain in
-// their global directories; this package only coordinates OpenFGA role tuples
-// and resolves display metadata for the API.
+// Package access coordinates global administrator and environment grants and their display metadata.
 package access
 
 import (
@@ -21,12 +19,12 @@ import (
 )
 
 var (
-	ErrInvalid            = errors.New("invalid environment grant")
-	ErrNotFound           = errors.New("environment grant not found")
-	ErrConflict           = errors.New("environment grant already exists")
-	ErrDisabled           = errors.New("grant principal is disabled")
-	ErrDirectory          = errors.New("identity directory unavailable")
-	ErrZoneTargetsChanged = errors.New("selected zone targets changed during grant validation")
+	ErrInvalid        = errors.New("invalid grant")
+	ErrNotFound       = errors.New("grant not found")
+	ErrConflict       = errors.New("environment grant already exists")
+	ErrDisabled       = errors.New("grant principal is disabled")
+	ErrDirectory      = errors.New("identity directory unavailable")
+	ErrTargetsChanged = errors.New("selected targets changed during grant validation")
 )
 
 type Grant struct {
@@ -35,14 +33,14 @@ type Grant struct {
 	PrincipalEmail string
 	Role           authz.Relation
 	Scope          Scope
-	ZoneTargets    []authz.ZoneTarget
+	Targets        []authz.ResourceTarget
 }
 
 type Scope string
 
 const (
-	ScopeAllZones      Scope = "all_zones"
-	ScopeSelectedZones Scope = "selected_zones"
+	ScopeEnvironment   Scope = "environment"
+	ScopeSelectedItems Scope = "selected_items"
 )
 
 type grantKey struct {
@@ -61,7 +59,7 @@ type Relationships interface {
 	ListGlobalAdministrators(context.Context) ([]authz.Principal, error)
 	EnsureGlobalAdministrator(context.Context, authz.Principal) error
 	DeleteGlobalAdministrator(context.Context, authz.Principal) error
-	ChangeEnvironmentGrant(context.Context, authz.Principal, authz.Relation, authz.Relation, uuid.UUID, []authz.ZoneTarget, []authz.ZoneTarget) error
+	ChangeEnvironmentGrant(context.Context, authz.Principal, authz.Relation, authz.Relation, uuid.UUID, []authz.ResourceTarget, []authz.ResourceTarget) error
 	ReadEnvironmentGrants(context.Context, uuid.UUID, authz.Principal) ([]authz.Relationship, error)
 	EnsureEnvironmentOwnerRetained(context.Context, authz.Principal, uuid.UUID) error
 }
@@ -73,16 +71,27 @@ type Authorizer interface {
 
 type Store interface {
 	EnvironmentByID(context.Context, uuid.UUID) (db.EnvironmentRecord, error)
-	ServerParents(context.Context, []uuid.UUID) (map[uuid.UUID]uuid.UUID, error)
+	ResourceParents(context.Context, []db.ParentRef) (map[db.ParentRef]uuid.UUID, error)
 	GrantIdentities(context.Context, map[string][]uuid.UUID) ([]db.GrantIdentityRecord, error)
 	ListGrantableIdentities(context.Context, string, string, int, int) ([]db.GrantIdentityRecord, int64, error)
 }
-type ZoneCatalog interface {
-	ValidateZoneTargets(context.Context, authz.Principal, authz.Relation, uuid.UUID, []authz.ZoneTarget) (func(context.Context) (bool, error), error)
+
+// TargetCatalog captures domain revisions under the mutation lock.
+// PrepareTargets receives an authorized environment and 1–100 validated,
+// sorted, unique targets. The catalog checks domain-specific eligibility.
+type TargetCatalog interface {
+	PrepareTargets(context.Context, authz.Principal, authz.Relation, uuid.UUID, []authz.ResourceTarget) (TargetValidation, error)
 }
 
-type CensusZoneTracker interface {
-	InvalidateUntrackedZones(context.Context, uuid.UUID, []authz.ZoneTarget)
+// TargetValidation separates the external read from the locked revision check.
+// Validate runs outside the lock. Current runs just before the grant changes.
+type TargetValidation struct {
+	Validate func(context.Context) (bool, error)
+	Current  func(context.Context) (bool, error)
+}
+
+type ItemTracker interface {
+	InvalidateUntrackedItems(context.Context, uuid.UUID, []authz.ResourceTarget)
 }
 
 type Service struct {
@@ -90,22 +99,30 @@ type Service struct {
 	relationships Relationships
 	store         Store
 	locker        locking.Locker
-	catalog       ZoneCatalog
-	census        CensusZoneTracker
+	catalog       TargetCatalog
+	tracker       ItemTracker
 }
 
-func NewService(authorizer Authorizer, relationships Relationships, store Store, locker locking.Locker, catalog ZoneCatalog, census CensusZoneTracker) (*Service, error) {
-	if authorizer == nil || relationships == nil || store == nil || locker == nil || catalog == nil {
+func NewService(authorizer Authorizer, relationships Relationships, store Store, locker locking.Locker, catalog TargetCatalog, tracker ItemTracker) (*Service, error) {
+	if authorizer == nil || relationships == nil || store == nil || locker == nil {
 		return nil, ErrInvalid
 	}
-	return &Service{authorizer: authorizer, relationships: relationships, store: store, locker: locker, catalog: catalog, census: census}, nil
+	return &Service{authorizer: authorizer, relationships: relationships, store: store, locker: locker, catalog: catalog, tracker: tracker}, nil
 }
 
 func (s *Service) authorizeEnvironment(ctx context.Context, actor authz.Principal, relation authz.Relation, environmentID uuid.UUID) error {
-	if err := s.authorizer.Authorize(ctx, actor, relation, authz.Environment(environmentID)); err != nil {
+	return AuthorizeEnvironment(ctx, actor, relation, environmentID, s.authorizer.Authorize, s.store.EnvironmentByID)
+}
+
+// AuthorizeEnvironment checks access before exposing whether the environment exists.
+func AuthorizeEnvironment(ctx context.Context, actor authz.Principal, role authz.Relation, id uuid.UUID,
+	authorize func(context.Context, authz.Principal, authz.Relation, authz.Resource) error,
+	lookup func(context.Context, uuid.UUID) (db.EnvironmentRecord, error),
+) error {
+	if err := authorize(ctx, actor, role, authz.Environment(id)); err != nil {
 		return err
 	}
-	_, err := s.store.EnvironmentByID(ctx, environmentID)
+	_, err := lookup(ctx, id)
 	return err
 }
 
@@ -128,9 +145,6 @@ func (s *Service) grantIdentities(ctx context.Context, principals []authz.Princi
 }
 
 func (s *Service) principal(ctx context.Context, principal authz.Principal) (db.GrantIdentityRecord, error) {
-	if principal.ID == uuid.Nil || (principal.Kind != authz.PrincipalUser && principal.Kind != authz.PrincipalGroup && principal.Kind != authz.PrincipalServiceAccount) {
-		return db.GrantIdentityRecord{}, ErrInvalid
-	}
 	rows, err := s.grantIdentities(ctx, []authz.Principal{principal})
 	if err != nil {
 		return db.GrantIdentityRecord{}, err
@@ -163,14 +177,14 @@ func (s *Service) List(ctx context.Context, actor authz.Principal, environmentID
 	result := make([]Grant, 0, len(grants))
 	for key, targets := range grants {
 		display := identities[key.principal]
-		slices.SortFunc(targets, authz.CompareZoneTargets)
-		scope := ScopeAllZones
+		slices.SortFunc(targets, authz.CompareResourceTargets)
+		scope := ScopeEnvironment
 		if len(targets) != 0 {
-			scope = ScopeSelectedZones
+			scope = ScopeSelectedItems
 		}
 		result = append(result, Grant{
 			Principal: key.principal, PrincipalName: display.Name, PrincipalEmail: display.Email,
-			Role: key.role, Scope: scope, ZoneTargets: targets,
+			Role: key.role, Scope: scope, Targets: targets,
 		})
 	}
 	slices.SortFunc(result, func(left, right Grant) int {
@@ -183,8 +197,8 @@ func (s *Service) List(ctx context.Context, actor authz.Principal, environmentID
 		if byPrincipalAndScope != 0 {
 			return byPrincipalAndScope
 		}
-		if left.Scope == ScopeSelectedZones {
-			if byTarget := authz.CompareZoneTargets(left.ZoneTargets[0], right.ZoneTargets[0]); byTarget != 0 {
+		if left.Scope == ScopeSelectedItems {
+			if byTarget := authz.CompareResourceTargets(left.Targets[0], right.Targets[0]); byTarget != 0 {
 				return byTarget
 			}
 		}
@@ -193,7 +207,7 @@ func (s *Service) List(ctx context.Context, actor authz.Principal, environmentID
 	return result, nil
 }
 
-func (s *Service) environmentGrants(ctx context.Context, environmentID uuid.UUID, principal authz.Principal, verified []authz.ZoneTarget, roles ...authz.Relation) (map[grantKey][]authz.ZoneTarget, error) {
+func (s *Service) environmentGrants(ctx context.Context, environmentID uuid.UUID, principal authz.Principal, verified []authz.ResourceTarget, roles ...authz.Relation) (map[grantKey][]authz.ResourceTarget, error) {
 	rows, err := s.relationships.ReadEnvironmentGrants(ctx, environmentID, principal)
 	if err != nil {
 		return nil, err
@@ -201,31 +215,37 @@ func (s *Service) environmentGrants(ctx context.Context, environmentID uuid.UUID
 	if len(roles) != 0 {
 		rows = slices.DeleteFunc(rows, func(grant authz.Relationship) bool { return !slices.Contains(roles, grant.Relation) })
 	}
-	parents := make(map[uuid.UUID]uuid.UUID, len(verified))
+	parents := make(map[db.ParentRef]uuid.UUID, len(verified))
 	for _, target := range verified {
-		parents[target.ServerID] = environmentID
+		parents[target.Parent] = environmentID
 	}
-	var unresolved []uuid.UUID
+	var unresolved []db.ParentRef
 	for _, grant := range rows {
-		if _, seen := parents[grant.Resource.ServerID]; seen || grant.Resource.Kind != authz.ResourceZone {
+		if grant.Resource == authz.Environment(environmentID) {
 			continue
 		}
-		parents[grant.Resource.ServerID] = uuid.Nil
-		unresolved = append(unresolved, grant.Resource.ServerID)
+		if grant.Resource.Kind != authz.ResourceItem || grant.Resource.EnvironmentID != environmentID || !grant.Resource.Valid() {
+			return nil, authz.ErrAuthorizationStore
+		}
+		if _, seen := parents[grant.Resource.Parent]; seen {
+			continue
+		}
+		parents[grant.Resource.Parent] = uuid.Nil
+		unresolved = append(unresolved, grant.Resource.Parent)
 	}
 	if len(unresolved) != 0 {
-		resolved, err := s.store.ServerParents(ctx, unresolved)
+		resolved, err := s.store.ResourceParents(ctx, unresolved)
 		if err != nil {
 			return nil, errors.Join(authz.ErrAuthorizationStore, err)
 		}
 		maps.Copy(parents, resolved)
 	}
-	grants := make(map[grantKey][]authz.ZoneTarget)
+	grants := make(map[grantKey][]authz.ResourceTarget)
 	for _, grant := range rows {
 		resource := grant.Resource
-		scoped := resource.Kind == authz.ResourceZone
+		scoped := resource.Kind == authz.ResourceItem
 		if scoped {
-			parent := parents[resource.ServerID]
+			parent := parents[resource.Parent]
 			if parent == uuid.Nil {
 				continue // Detach has committed and tuple cleanup is pending.
 			}
@@ -239,7 +259,7 @@ func (s *Service) environmentGrants(ctx context.Context, environmentID uuid.UUID
 			return nil, authz.ErrAuthorizationStore
 		}
 		if scoped {
-			targets = append(targets, resource.ZoneTarget)
+			targets = append(targets, resource.ResourceTarget)
 		}
 		grants[key] = targets
 	}
@@ -273,8 +293,8 @@ func (s *Service) ListIdentities(ctx context.Context, actor authz.Principal, env
 }
 
 // ChangeGrant applies an atomic role grant change. A nil role denotes an absent grant.
-func (s *Service) ChangeGrant(ctx context.Context, actor authz.Principal, environmentID uuid.UUID, principal authz.Principal, before, after *authz.Relation, scope Scope, targets []authz.ZoneTarget) (Grant, error) {
-	if environmentID == uuid.Nil || before == nil && after == nil ||
+func (s *Service) ChangeGrant(ctx context.Context, actor authz.Principal, environmentID uuid.UUID, principal authz.Principal, before, after *authz.Relation, scope Scope, targets []authz.ResourceTarget) (Grant, error) {
+	if environmentID == uuid.Nil || !principal.ValidGrantTarget() || before == nil && after == nil ||
 		before != nil && !authz.IsEnvironmentRole(*before) || after != nil && !authz.IsEnvironmentRole(*after) {
 		return Grant{}, ErrInvalid
 	}
@@ -297,17 +317,18 @@ func (s *Service) ChangeGrant(ctx context.Context, actor authz.Principal, enviro
 	if oldRole == authz.RelationOwner || role == authz.RelationOwner {
 		authorizationRole = authz.RelationOwner
 	}
-	var checkTargets func(context.Context) (bool, error)
-	if scope == ScopeSelectedZones {
+	var validation TargetValidation
+	if scope == ScopeSelectedItems {
 		var err error
-		checkTargets, err = s.catalog.ValidateZoneTargets(ctx, actor, authorizationRole, environmentID, targets)
-		if errors.Is(err, db.ErrServerChanged) || errors.Is(err, db.ErrServerNotFound) {
-			return Grant{}, ErrZoneTargetsChanged
-		}
+		validation, err = s.prepareTargets(ctx, actor, authorizationRole, environmentID, targets)
 		if err != nil {
 			return Grant{}, err
 		}
-		if checkTargets == nil {
+		valid, err := validation.Validate(ctx)
+		if err != nil {
+			return Grant{}, err
+		}
+		if !valid {
 			return Grant{}, ErrInvalid
 		}
 	}
@@ -323,27 +344,27 @@ func (s *Service) ChangeGrant(ctx context.Context, actor authz.Principal, enviro
 		if role != "" && !identity.Active {
 			return ErrDisabled
 		}
-		if checkTargets != nil {
-			current, err := checkTargets(lockContext)
+		if scope == ScopeSelectedItems {
+			current, err := validation.Current(lockContext)
 			if err != nil {
 				return err
 			}
 			if !current {
-				return ErrZoneTargetsChanged
+				return ErrTargetsChanged
 			}
 		}
 		grants, err := s.environmentGrants(lockContext, environmentID, principal, targets, oldRole, role)
 		if err != nil {
 			return err
 		}
-		previous, exists := grants[grantKey{principal.Identity(), oldRole}]
+		previous, exists := grants[grantKey{principal, oldRole}]
 		if oldRole != "" && !exists {
 			return ErrNotFound
 		}
-		if _, exists := grants[grantKey{principal.Identity(), role}]; role != "" && role != oldRole && exists {
+		if _, exists := grants[grantKey{principal, role}]; role != "" && role != oldRole && exists {
 			return ErrConflict
 		}
-		if oldRole == authz.RelationOwner && role != authz.RelationOwner && (identity.Active || principal.CredentialID != uuid.Nil) {
+		if oldRole == authz.RelationOwner && role != authz.RelationOwner && identity.Active {
 			if err := s.relationships.EnsureEnvironmentOwnerRetained(lockContext, principal, environmentID); err != nil {
 				return err
 			}
@@ -352,23 +373,59 @@ func (s *Service) ChangeGrant(ctx context.Context, actor authz.Principal, enviro
 		if err := s.relationships.ChangeEnvironmentGrant(lockContext, principal, oldRole, role, environmentID, previous, targets); err != nil {
 			return err
 		}
-		result = Grant{Principal: principal, PrincipalName: identity.Name, PrincipalEmail: identity.Email, Role: resultRole, Scope: scope, ZoneTargets: targets}
+		result = Grant{Principal: principal, PrincipalName: identity.Name, PrincipalEmail: identity.Email, Role: resultRole, Scope: scope, Targets: targets}
 		return nil
 	})
-	if err == nil && scope == ScopeSelectedZones && len(targets) != 0 && s.census != nil {
-		s.census.InvalidateUntrackedZones(ctx, environmentID, targets)
+	if err == nil && scope == ScopeSelectedItems && len(targets) != 0 && s.tracker != nil {
+		s.tracker.InvalidateUntrackedItems(ctx, environmentID, targets)
 	}
 	return result, err
 }
 
-func normalizeScope(scope Scope, role authz.Relation, targets []authz.ZoneTarget) ([]authz.ZoneTarget, error) {
+func (s *Service) prepareTargets(ctx context.Context, actor authz.Principal, role authz.Relation, env uuid.UUID, targets []authz.ResourceTarget) (TargetValidation, error) {
+	var validation TargetValidation
+	err := s.locker.Lock(ctx, func(ctx context.Context) error {
+		if err := s.authorizeEnvironment(ctx, actor, role, env); err != nil {
+			return err
+		}
+		// Scope normalization orders all items for each parent together.
+		parents := make([]db.ParentRef, len(targets))
+		for i, target := range targets {
+			parents[i] = target.Parent
+		}
+		parents = slices.Compact(parents)
+		live, err := s.store.ResourceParents(ctx, parents)
+		if err != nil {
+			return errors.Join(authz.ErrAuthorizationStore, err)
+		}
+		for _, parent := range parents {
+			if live[parent] != env {
+				return ErrInvalid
+			}
+		}
+		if s.catalog == nil {
+			return authz.ErrAuthorizationStore
+		}
+		validation, err = s.catalog.PrepareTargets(ctx, actor, role, env, targets)
+		if err != nil {
+			return err
+		}
+		if validation.Validate == nil || validation.Current == nil {
+			return authz.ErrAuthorizationStore
+		}
+		return nil
+	})
+	return validation, err
+}
+
+func normalizeScope(scope Scope, role authz.Relation, targets []authz.ResourceTarget) ([]authz.ResourceTarget, error) {
 	switch scope {
-	case ScopeAllZones:
+	case ScopeEnvironment:
 		if len(targets) != 0 {
 			return nil, ErrInvalid
 		}
 		return nil, nil
-	case ScopeSelectedZones:
+	case ScopeSelectedItems:
 		if role == authz.RelationOwner || len(targets) == 0 || len(targets) > 100 {
 			return nil, ErrInvalid
 		}
@@ -378,7 +435,7 @@ func normalizeScope(scope Scope, role authz.Relation, targets []authz.ZoneTarget
 				return nil, ErrInvalid
 			}
 		}
-		slices.SortFunc(result, authz.CompareZoneTargets)
+		slices.SortFunc(result, authz.CompareResourceTargets)
 		if len(slices.Compact(result)) != len(targets) {
 			return nil, ErrInvalid
 		}
@@ -387,5 +444,3 @@ func normalizeScope(scope Scope, role authz.Relation, targets []authz.ZoneTarget
 		return nil, ErrInvalid
 	}
 }
-
-var _ Relationships = (*authz.RelationshipAdapter)(nil)

@@ -72,7 +72,7 @@ func scheduledJob(t *testing.T, pool *db.Pool, s db.ServerRecord, kind db.WorkKi
 		t.Fatal(err)
 	}
 	return &river.Job[serverArgs]{
-		JobRow: &rivertype.JobRow{ID: 42, Queue: queueName(kind, s.ProviderID)},
+		JobRow: &rivertype.JobRow{ID: 42, Queue: QueueName(string(kind), s.ProviderID)},
 		Args:   serverArgs{ID: s.ID, Work: kind},
 	}
 }
@@ -154,7 +154,7 @@ func TestThrottledWorkDefersWithoutPublishing(t *testing.T) {
 		}
 	}
 
-	view, err := pool.ReadCensus(ctx, s.EnvironmentID, nil, 0)
+	view, err := pool.ReadInventory(ctx, s.EnvironmentID, nil, 0)
 	if provider.reads.Load() != 1 || provider.probes.Load() != 1 || err != nil || len(view.Servers) != 1 || view.Servers[0].Failures != 0 || view.Servers[0].ObservedAt != 0 {
 		t.Fatalf("deferral changed census or did not run: %v", err)
 	}
@@ -228,7 +228,7 @@ func TestDrainCancelsInventory(t *testing.T) {
 	record := scheduledServer(t, pool)
 	started := make(chan struct{})
 	provider := blockedInventory{testProvider: &testProvider{t: t}, shutdown: func() { close(started) }, stopped: make(chan struct{})}
-	queue := New(pool, provider, census.NewReports(pool, key), Config{Providers: []string{record.ProviderID}, Key: key, HealthTimeout: time.Second})
+	queue := NewDNS(pool, provider, census.NewReports(pool, key), Config{Providers: []string{record.ProviderID}, Key: key, HealthTimeout: time.Second})
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer func() { _ = queue.Close(t.Context()) }()
 	defer cancel()
@@ -250,7 +250,7 @@ func TestDrainCancelsInventory(t *testing.T) {
 	default:
 		t.Fatal("drain returned with inventory still running")
 	}
-	view, err := pool.ReadCensus(grace, record.EnvironmentID, nil, 0)
+	view, err := pool.ReadInventory(grace, record.EnvironmentID, nil, 0)
 	if err != nil || len(view.Servers) != 1 || view.Servers[0].ObservedAt != 0 || view.Servers[0].Failures != 0 {
 		t.Fatalf("cancelled inventory published, recorded failure or exhausted cleanup time: %v", err)
 	}
@@ -275,7 +275,7 @@ func TestInventoryTimeoutRecordsFailureUnlessShuttingDown(t *testing.T) {
 		if provider.reads.Load() != 1 || (err == nil) != shutdown {
 			t.Fatalf("shutdown=%v, reads=%d, worker error=%v", shutdown, provider.reads.Load(), err)
 		}
-		view, err := pool.ReadCensus(ctx, s.EnvironmentID, nil, 0)
+		view, err := pool.ReadInventory(ctx, s.EnvironmentID, nil, 0)
 		if err != nil || len(view.Servers) != 1 || view.Servers[0].Failures != want {
 			t.Fatalf("shutdown=%v, expected %d stored failures: %v", shutdown, want, err)
 		}
@@ -294,7 +294,7 @@ func TestScheduledWorkSharedAcrossClients(t *testing.T) {
 	key := jobKey(t)
 	service := &testProvider{t: t}
 	for _, pool := range pools {
-		queue := New(pool, service, census.NewReports(pool, key), Config{Providers: []string{record.ProviderID}, HealthTimeout: time.Second})
+		queue := NewDNS(pool, service, census.NewReports(pool, key), Config{Providers: []string{record.ProviderID}, HealthTimeout: time.Second})
 		if err := queue.Start(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -306,7 +306,7 @@ func TestScheduledWorkSharedAcrossClients(t *testing.T) {
 	}
 	deadline := time.Now().Add(20 * time.Second)
 	for {
-		view, err := pools[len(pools)-1].ReadCensus(ctx, record.EnvironmentID, nil, 20)
+		view, err := pools[len(pools)-1].ReadInventory(ctx, record.EnvironmentID, nil, 20)
 		if err != nil {
 			t.Fatal(err)
 		}

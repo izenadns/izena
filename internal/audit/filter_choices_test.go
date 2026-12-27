@@ -15,29 +15,29 @@ import (
 
 func TestFilterChoicesUseIndependentStableValueCursor(t *testing.T) {
 	store := &auditQueryStub{choices: []db.AuditFilterChoiceRecord{
-		{Value: "rrset.delete"}, {Value: "rrset.replace"},
+		{Value: "access.grant.create"}, {Value: "access.grant.delete"},
 	}}
 	service := testAuditService(t, store, allowEnvironmentChecker{allowed: true})
-	environmentID, serverID := uuid.New(), uuid.New()
+	environmentID, parent := uuid.New(), testParent()
 	store.environment = map[uuid.UUID]db.EnvironmentRecord{environmentID: {ID: environmentID}}
 	filter := ChoiceFilter{Dimension: ChoiceAction, Limit: 1,
-		Filter: Filter{ServerID: &serverID, Action: "rrset.replace", Query: "  example  ", Cursor: "event pagination is ignored", Limit: 20}}
+		Filter: Filter{Parent: &parent, Action: "access.grant.delete", Query: "  example  ", Cursor: "event pagination is ignored", Limit: 20}}
 	first, err := service.FilterChoices(t.Context(), authz.User(uuid.New()), environmentID, filter)
-	if err != nil || len(first.Items) != 1 || first.Items[0].Value != "rrset.delete" || first.NextCursor == "" {
+	if err != nil || len(first.Items) != 1 || first.Items[0].Value != "access.grant.create" || first.NextCursor == "" {
 		t.Fatalf("first choice page=%+v err=%v", first, err)
 	}
 	query := store.lastChoiceFilter
-	if query.Limit != 2 || query.Filter.Query != "example" || query.Filter.Action != "rrset.replace" || query.Filter.EnvironmentID == nil || *query.Filter.EnvironmentID != environmentID || query.Filter.ServerID == nil || *query.Filter.ServerID != serverID || query.Filter.BeforeID != nil || query.Filter.BeforeTime != nil {
+	if query.Limit != 2 || query.Filter.Query != "example" || query.Filter.Action != "access.grant.delete" || query.Filter.EnvironmentID == nil || *query.Filter.EnvironmentID != environmentID || query.Filter.Parent == nil || *query.Filter.Parent != parent || query.Filter.BeforeID != nil || query.Filter.BeforeTime != nil {
 		t.Fatalf("incorrect contextual choice query: %+v", query)
 	}
 	store.choices = store.choices[1:]
 	filter.Cursor, filter.Limit = first.NextCursor, 0
 	last, err := service.FilterChoices(t.Context(), authz.User(uuid.New()), environmentID, filter)
-	if err != nil || len(last.Items) != 1 || last.Items[0].Value != "rrset.replace" || last.NextCursor != "" {
+	if err != nil || len(last.Items) != 1 || last.Items[0].Value != "access.grant.delete" || last.NextCursor != "" {
 		t.Fatalf("terminal choice page=%+v err=%v", last, err)
 	}
-	if query := store.lastChoiceFilter; query.AfterValue != "rrset.delete" || query.Limit != 101 {
-		t.Fatalf("next choice query = %+v, want the default page after rrset.delete", query)
+	if query := store.lastChoiceFilter; query.AfterValue != "access.grant.create" || query.Limit != 101 {
+		t.Fatalf("next choice query = %+v, want the default page after access.grant.create", query)
 	}
 }
 
@@ -48,7 +48,7 @@ func TestFilterChoiceValidationRejectsBeforeStoreRead(t *testing.T) {
 		"unknown dimension":      {Dimension: "unknown"},
 		"negative limit":         {Dimension: ChoiceActor, Limit: -1},
 		"large limit":            {Dimension: ChoiceActor, Limit: 101},
-		"zero server filter":     {Dimension: ChoiceServer, Filter: Filter{ServerID: new(uuid.UUID)}},
+		"zero parent filter":     {Dimension: ChoiceParent, Filter: Filter{Parent: new(db.ParentRef)}},
 		"unknown status":         {Dimension: ChoiceStatus, Filter: Filter{Status: "complete"}},
 		"malformed cursor":       {Dimension: ChoiceActor, Cursor: "!notbase64"},
 		"event cursor":           {Dimension: ChoiceActor, Cursor: EncodeCursor(time.Now(), id)},
@@ -79,7 +79,7 @@ func TestChoiceLabelsPreserveNamesWithinDisplayBounds(t *testing.T) {
 		{ChoiceActor, db.AuditFilterChoiceRecord{Value: "system"}, "System"},
 		{ChoiceActor, db.AuditFilterChoiceRecord{Value: "user:id", Name: "Token operations", Email: "secrets@example.test"}, "Token operations (secrets@example.test)"},
 		{ChoiceActor, db.AuditFilterChoiceRecord{Value: "user:id", Name: "line\nbreak", Email: "old@example.test"}, "old@example.test"},
-		{ChoiceServer, db.AuditFilterChoiceRecord{Value: "server-id", Name: "Detached primary"}, "Detached primary"},
+		{ChoiceParent, db.AuditFilterChoiceRecord{Value: "server-id", Name: "Detached primary"}, "Detached primary"},
 		{ChoiceActor, db.AuditFilterChoiceRecord{Value: "user:id", Name: " \t "}, "user:id"},
 		{ChoiceActor, db.AuditFilterChoiceRecord{Value: "user:id", Name: strings.Repeat("n", 512), Email: strings.Repeat("e", 512)}, strings.Repeat("n", 512)},
 		{ChoiceActor, db.AuditFilterChoiceRecord{Value: "user:id", Name: strings.Repeat("界", 200), Email: "old@example.test"}, strings.Repeat("界", 200) + " (old@example.test)"},

@@ -1,3 +1,5 @@
+import { pick } from './helpers/audit'
+import { product } from './helpers/product'
 import { expect, test, type Page } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 
@@ -5,7 +7,6 @@ import { mockApplicationReads, session } from './helpers/application'
 import { mockEnvironmentCatalog } from './helpers/environment-catalog'
 
 const environment = '11111111-1111-4111-8111-111111111111'
-const server = '22222222-2222-4222-8222-222222222222'
 const actorId = (index: number) =>
   `${String(index + 100).padStart(8, '0')}-3333-4333-8333-333333333333`
 const auditPath = `/environments/${environment}/audit`
@@ -14,15 +15,12 @@ function auditEvent(pageName: string, status = 'succeeded') {
   return {
     id: `page-${pageName}`,
     environment_id: environment,
-    server_id: server,
-    server_name: 'Original primary',
     actor_id: actorId(0),
     actor_kind: 'user',
     actor_name: 'Present event actor',
-    action: 'zones.update',
-    resource_type: 'zone',
-    zone_id: `history-page-${pageName}.test.`,
-    resource_id: `history-page-${pageName}.test.`,
+    action: 'environment.update',
+    resource_type: 'environment',
+    resource_id: `history-page-${pageName}`,
     status,
     details: {},
     created_at: '2026-01-01T00:00:00Z',
@@ -36,7 +34,10 @@ async function mockAudit(page: Page) {
     directory: URL[] = []
   page.on('request', (request) => {
     const url = new URL(request.url())
-    if (/^\/api\/v1\/(users|groups|service-accounts)(\/|$)/.test(url.pathname))
+    if (
+      product.directory?.test(url.pathname) ||
+      /^\/api\/v1\/(users|groups|service-accounts)(\/|$)/.test(url.pathname)
+    )
       directory.push(url)
   })
   const state = {
@@ -101,16 +102,14 @@ async function mockAudit(page: Page) {
               ]
             : dimension === 'action'
               ? [
-                  { value: 'zones.update', label: 'zones.update' },
-                  { value: 'zones.delete', label: 'zones.delete' },
+                  { value: 'environment.update', label: 'environment.update' },
+                  { value: 'environment.delete', label: 'environment.delete' },
                 ]
-              : dimension === 'server'
-                ? [{ value: server, label: 'Detached primary' }]
-                : [
-                    { value: 'started', label: 'Started' },
-                    { value: 'succeeded', label: 'Succeeded' },
-                    { value: 'failed', label: 'Failed' },
-                  ]
+              : [
+                  { value: 'started', label: 'Started' },
+                  { value: 'succeeded', label: 'Succeeded' },
+                  { value: 'failed', label: 'Failed' },
+                ]
         const filtered =
           query === 'narrow' && dimension === 'actor'
             ? all.slice(0, 1)
@@ -162,18 +161,6 @@ async function mockAudit(page: Page) {
           },
         })
       }
-      if (path.includes('/servers')) {
-        directory.push(url)
-        return route.fulfill({
-          status: 404,
-          json: {
-            status: 404,
-            title: 'Not found',
-            detail: 'Server removed',
-            errors: [],
-          },
-        })
-      }
       return route.fallback()
     },
   )
@@ -219,7 +206,7 @@ test('audit filters stay focused through pending results and recover from a fail
     await page.goto(auditPath)
     const firstRow = page
       .getByRole('row')
-      .filter({ hasText: 'history-page-one.test.' })
+      .filter({ hasText: 'history-page-one' })
     await expect(firstRow).toBeVisible()
     const search = page.getByPlaceholder('match resource or detail…')
     const next = page.getByRole('button', { name: 'Next', exact: true })
@@ -257,7 +244,7 @@ test('audit filters stay focused through pending results and recover from a fail
     await expect(search).toBeFocused()
     recoveredSearch.resolve()
     await expect(
-      page.getByRole('row').filter({ hasText: 'history-page-recovered.test.' }),
+      page.getByRole('row').filter({ hasText: 'history-page-recovered' }),
     ).toBeVisible()
     await expect(search).toBeFocused()
     await expect(page.getByRole('alert')).not.toBeVisible()
@@ -292,11 +279,11 @@ for (const remaining of [0, 1, 2]) {
     const url = `${auditPath}?status=started`
     await page.goto(url)
     await expect(
-      page.getByRole('row').filter({ hasText: 'history-page-one.test.' }),
+      page.getByRole('row').filter({ hasText: 'history-page-one' }),
     ).toBeVisible()
     await page.getByRole('button', { name: 'Next', exact: true }).click()
     await expect(
-      page.getByRole('row').filter({ hasText: 'history-page-two.test.' }),
+      page.getByRole('row').filter({ hasText: 'history-page-two' }),
     ).toBeVisible()
     available = available.slice(0, remaining).map((event) => ({
       ...event,
@@ -317,7 +304,7 @@ for (const remaining of [0, 1, 2]) {
       await expect(
         page
           .getByRole('row')
-          .filter({ hasText: `history-page-${selected}.test.` })
+          .filter({ hasText: `history-page-${selected}` })
           .getByText('Refreshed actor', { exact: true }),
       ).toBeVisible()
       await expect(
@@ -351,9 +338,7 @@ test('an empty terminal audit page keeps the last matching page selected', async
   })
   const url = `${auditPath}?status=started`
   await page.goto(url)
-  const first = page
-    .getByRole('row')
-    .filter({ hasText: 'history-page-one.test.' })
+  const first = page.getByRole('row').filter({ hasText: 'history-page-one' })
   await expect(first).toBeVisible()
   await page.getByRole('button', { name: 'Next', exact: true }).click()
   await expect(
@@ -375,9 +360,7 @@ test('a transient next-page failure keeps loaded events and retries the cursor',
   const fixture = await mockAudit(page)
   fixture.state.thirdPage = true
   await page.goto(auditPath)
-  const firstRow = page
-    .getByRole('row')
-    .filter({ hasText: 'history-page-one.test.' })
+  const firstRow = page.getByRole('row').filter({ hasText: 'history-page-one' })
   await expect(firstRow).toBeVisible()
   await pick(page, 'Actor', 'System')
   await expect
@@ -386,7 +369,7 @@ test('a transient next-page failure keeps loaded events and retries the cursor',
   await expect(firstRow).toBeVisible()
   await page.getByRole('button', { name: 'Next', exact: true }).click()
   await expect(
-    page.getByRole('row').filter({ hasText: 'history-page-two.test.' }),
+    page.getByRole('row').filter({ hasText: 'history-page-two' }),
   ).toBeVisible()
   fixture.state.nextPageStatus = 503
   await page.getByRole('button', { name: 'Next', exact: true }).click()
@@ -396,7 +379,7 @@ test('a transient next-page failure keeps loaded events and retries the cursor',
       .filter({ hasText: 'Next audit page could not be loaded' }),
   ).toBeVisible()
   await expect(
-    page.getByRole('row').filter({ hasText: 'history-page-two.test.' }),
+    page.getByRole('row').filter({ hasText: 'history-page-two' }),
   ).toBeVisible()
   await page.getByRole('button', { name: 'Previous', exact: true }).click()
   await expect(firstRow).toBeVisible()
@@ -434,13 +417,13 @@ test('a transient next-page failure keeps loaded events and retries the cursor',
   ).toContainText('System')
   releaseRetry()
   await expect(
-    page.getByRole('row').filter({ hasText: 'history-page-three.test.' }),
+    page.getByRole('row').filter({ hasText: 'history-page-three' }),
   ).toBeVisible()
   await expect(page.getByRole('alert')).not.toBeVisible()
   await expect(page).toHaveURL(/actor_kind=system/)
   await page.getByRole('button', { name: 'Previous', exact: true }).click()
   await expect(
-    page.getByRole('row').filter({ hasText: 'history-page-two.test.' }),
+    page.getByRole('row').filter({ hasText: 'history-page-two' }),
   ).toBeVisible()
   await page.getByRole('button', { name: 'Previous', exact: true }).click()
   await expect(firstRow).toBeVisible()
@@ -453,7 +436,7 @@ test('a denied next audit page does not retain the protected table', async ({
   fixture.state.nextPageStatus = 403
   await page.goto(auditPath)
   await expect(
-    page.getByRole('row').filter({ hasText: 'history-page-one.test.' }),
+    page.getByRole('row').filter({ hasText: 'history-page-one' }),
   ).toBeVisible()
   await page.getByRole('button', { name: 'Next', exact: true }).click()
   await expect(
@@ -467,63 +450,50 @@ test('a denied next audit page does not retain the protected table', async ({
     page.getByRole('button', { name: 'Export loaded events', exact: true }),
   ).toBeDisabled()
 })
-async function pick(page: Page, field: string, option: RegExp | string) {
-  const trigger = page.getByRole('combobox', { name: field, exact: true })
-  await expect(trigger).toBeEnabled()
-  await trigger.click()
-  await page
-    .getByRole('option', { name: option, exact: typeof option === 'string' })
-    .click()
-}
-
-test('colliding server names remain distinct from generated labels and the aggregate filter', async ({
+test('retains a missing parent and distinguishes historical labels from the aggregate filter', async ({
   page,
 }) => {
-  await mockAudit(page)
-  const names = [
-    'Primary DNS',
-    'Primary DNS',
-    'Primary DNS · 1',
-    'All servers',
-    'All servers · 1',
-  ]
-  const servers = names.map((label, index) => ({
-    value: actorId(index),
-    label,
-  }))
+  const { directory, events } = await mockAudit(page)
+  const field = product.parentLabel ?? 'Parent'
+  const all = `All ${field.toLowerCase()}s`
+  const missing = `fixture:${actorId(6)}`
+  const choices = [all, `${all} · 1`, 'Primary', 'Primary', 'Primary · 1'].map(
+    (label, index) => ({ value: `fixture:${actorId(index)}`, label }),
+  )
   await page.route('**/audit-filter-choices?*', (route) => {
     if (
-      new URL(route.request().url()).searchParams.get('dimension') !== 'server'
+      new URL(route.request().url()).searchParams.get('dimension') !== 'parent'
     )
       return route.fallback()
-    return route.fulfill({ json: { items: servers, next_cursor: null } })
+    return route.fulfill({ json: { items: choices, next_cursor: null } })
   })
+  const trigger = page.getByRole('combobox', { name: field, exact: true })
   await page.goto(auditPath)
-  const trigger = page.getByRole('combobox', { name: 'Server', exact: true })
-  await expect(trigger).toBeEnabled()
+  await expect(trigger).toContainText(all)
+  await page.goto(`${auditPath}?parent=${encodeURIComponent(missing)}`)
+  await expect(page.getByText('history-page-one')).toBeVisible()
+  expect(events.at(-1)?.searchParams.get('parent')).toBe(missing)
+  expect(events.at(-1)?.searchParams.has('item_id')).toBe(false)
+  await expect(trigger).toContainText(`${field} (name unavailable)`)
   await trigger.click()
   const options = page.getByRole('option')
-  await expect(options).toHaveCount(6)
+  await expect(options).toHaveCount(choices.length + 2)
   const labels = await options.allTextContents()
-  expect(new Set(labels).size).toBe(6)
-  await expect(
-    page.getByRole('option', { name: 'All servers', exact: true }),
-  ).toHaveCount(1)
+  expect(new Set(labels).size).toBe(labels.length)
+  expect(labels[0]).toBe(all)
   await page.keyboard.press('Escape')
-
-  const sorted = servers.toSorted(
-    (a, b) => a.label.localeCompare(b.label) || a.value.localeCompare(b.value),
-  )
-  for (const [index, server] of sorted.entries()) {
-    await pick(page, 'Server', labels[index + 1]!)
+  for (const [index, choice] of choices.entries()) {
+    await pick(page, field, labels[index + 1]!)
     await expect
-      .poll(() => new URL(page.url()).searchParams.get('server'))
-      .toBe(server.value)
+      .poll(() => new URL(page.url()).searchParams.get('parent'))
+      .toBe(choice.value)
   }
-  await pick(page, 'Server', 'All servers')
+  await pick(page, field, all)
   await expect
-    .poll(() => new URL(page.url()).searchParams.has('server'))
+    .poll(() => new URL(page.url()).searchParams.has('parent'))
     .toBe(false)
+  await expect(trigger).toContainText(all)
+  expect(directory).toHaveLength(0)
 })
 
 test('identical historical actor labels select distinct subjects', async ({
@@ -585,7 +555,7 @@ test('complete historical choices are independent of event cursors, page size an
   await page.clock.setFixedTime(new Date('2026-01-01T00:00:00Z'))
   const fixture = await mockAudit(page)
   await page.goto(auditPath)
-  for (const name of ['Actor', 'Action', 'Server', 'Result'])
+  for (const name of ['Actor', 'Action', 'Result'])
     await expect(
       page.getByRole('combobox', { name, exact: true }),
     ).toBeEnabled()
@@ -595,31 +565,31 @@ test('complete historical choices are independent of event cursors, page size an
     page
       .getByRole('row')
       .filter({ has: page.locator('td') })
-      .filter({ hasText: 'history-page-two.test.' }),
+      .filter({ hasText: 'history-page-two' }),
   ).toBeVisible()
   await expect(
     page.getByText('Showing 2–2 of 2', { exact: true }),
   ).toBeVisible()
   await page.getByRole('button', { name: 'Previous', exact: true }).click()
   await expect(
-    page.getByRole('row').filter({ hasText: 'history-page-one.test.' }),
+    page.getByRole('row').filter({ hasText: 'history-page-one' }),
   ).toBeVisible()
   await expect(
     page.getByText('Showing 1–1 of 2', { exact: true }),
   ).toBeVisible()
   await page.getByRole('button', { name: 'Next', exact: true }).click()
   await expect(
-    page.getByRole('row').filter({ hasText: 'history-page-two.test.' }),
+    page.getByRole('row').filter({ hasText: 'history-page-two' }),
   ).toBeVisible()
   await page.getByRole('button', { name: 'Clear filters', exact: true }).click()
   await expect(
-    page.getByRole('row').filter({ hasText: 'history-page-one.test.' }),
+    page.getByRole('row').filter({ hasText: 'history-page-one' }),
   ).toBeVisible()
   await pick(page, 'Items per page', '50')
   await expect
     .poll(() => fixture.events.at(-1)?.searchParams.get('limit'))
     .toBe('50')
-  for (const name of ['Actor', 'Action', 'Server', 'Result'])
+  for (const name of ['Actor', 'Action', 'Result'])
     await expect(
       page.getByRole('combobox', { name, exact: true }),
     ).toBeEnabled()
@@ -657,6 +627,17 @@ test('complete historical choices are independent of event cursors, page size an
         url.searchParams.get('cursor') !== 'event-next',
     ),
   ).toBe(true)
+
+  await page.getByRole('button', { name: 'Next', exact: true }).click()
+  await expect
+    .poll(() => fixture.events.at(-1)?.searchParams.get('cursor'))
+    .toBe('event-next')
+  await pick(page, 'Action', 'environment.update')
+  await expect
+    .poll(() => fixture.events.at(-1)?.searchParams.get('action'))
+    .toBe('environment.update')
+  expect(fixture.events.at(-1)?.searchParams.has('cursor')).toBe(false)
+  expect(fixture.events.at(-1)?.searchParams.get('actor')).toBe(actorId(100))
 })
 
 test('exports only loaded audit events without requesting the remaining history', async ({
@@ -666,7 +647,7 @@ test('exports only loaded audit events without requesting the remaining history'
   const fixture = await mockAudit(page)
   await page.goto(auditPath)
   await expect(
-    page.getByRole('row').filter({ hasText: 'history-page-one.test.' }),
+    page.getByRole('row').filter({ hasText: 'history-page-one' }),
   ).toBeVisible()
   const requests = fixture.events.length
   const firstDownload = page.waitForEvent('download')
@@ -677,13 +658,13 @@ test('exports only loaded audit events without requesting the remaining history'
     (await (await firstDownload).path())!,
     'utf8',
   )
-  expect(initialCsv).toContain('history-page-one.test.')
-  expect(initialCsv).not.toContain('history-page-two.test.')
+  expect(initialCsv).toContain('history-page-one')
+  expect(initialCsv).not.toContain('history-page-two')
   expect(fixture.events).toHaveLength(requests)
 
   await page.getByRole('button', { name: 'Next', exact: true }).click()
   await expect(
-    page.getByRole('row').filter({ hasText: 'history-page-two.test.' }),
+    page.getByRole('row').filter({ hasText: 'history-page-two' }),
   ).toBeVisible()
   const secondDownload = page.waitForEvent('download')
   await page
@@ -693,8 +674,8 @@ test('exports only loaded audit events without requesting the remaining history'
     (await (await secondDownload).path())!,
     'utf8',
   )
-  expect(loadedCsv).toContain('history-page-one.test.')
-  expect(loadedCsv).toContain('history-page-two.test.')
+  expect(loadedCsv).toContain('history-page-one')
+  expect(loadedCsv).toContain('history-page-two')
   expect(fixture.events).toHaveLength(requests + 1)
 })
 
@@ -741,7 +722,7 @@ test('a failed later choice page never exposes a partial catalog and retry recov
     page
       .getByRole('row')
       .filter({ has: page.locator('td') })
-      .filter({ hasText: 'history-page-one.test.' }),
+      .filter({ hasText: 'history-page-one' }),
   ).toBeVisible()
   await expect(
     page.getByRole('combobox', { name: 'Actor', exact: true }),
@@ -849,7 +830,7 @@ test('a pending event cursor cannot advance the new filter context', async ({
   await pick(page, 'Actor', 'System')
   const filtered = page
     .getByRole('row')
-    .filter({ hasText: 'history-page-filtered.test.' })
+    .filter({ hasText: 'history-page-filtered' })
   await expect(filtered).toBeVisible()
   release()
   await completed
@@ -927,21 +908,17 @@ for (const width of [375, 1280]) {
               id: 'compact-review-event',
               environment_id: environment,
               environment_name: 'Default',
-              server_id: server,
-              server_name: 'Primary',
               actor_id: actorId(0),
               actor_kind: 'user',
               actor_name: 'Avery Reviewer',
-              action: 'server.test',
-              resource_type: 'server',
-              resource_id: server,
+              action: 'access.grant.create',
+              resource_type: 'grant',
+              resource_id: actorId(1),
               resource_name: 'Primary',
               status: 'succeeded',
               details: {
                 environment_name: 'Default',
-                server_name: 'Primary',
-                zone_name: 'example.test.',
-                resource_type: 'server',
+                resource_type: 'grant',
                 resource_name: 'Primary',
                 review_note: 'Historical context preserved',
               },
@@ -954,13 +931,7 @@ for (const width of [375, 1280]) {
     )
     await page.goto(auditPath)
     const row = page.getByRole('row').filter({ has: page.locator('td') })
-    for (const key of [
-      'environment_name',
-      'server_name',
-      'zone_name',
-      'resource_type',
-      'resource_name',
-    ])
+    for (const key of ['environment_name', 'resource_type', 'resource_name'])
       await expect(row.getByText(key, { exact: true })).toBeVisible()
     await row.locator('summary').click()
     const details = row.locator('details')
@@ -988,17 +959,18 @@ test('audit uses compact shared rows with keyboard-accessible technical details'
           {
             id: 'readable-review-event',
             environment_id: environment,
-            server_id: server,
             actor_id: actorId(0),
             actor_kind: 'user',
             actor_name: 'Avery Reviewer',
-            action: 'rrset.replace',
-            resource_type: 'rrset',
-            resource_id: 'example.test.',
+            action: 'access.grant.update',
+            resource_type: 'grant',
+            resource_id: 'resource-id',
             status: 'failed',
             error_code: 'invalid_request',
             details: {
-              error_detail: 'The RRset request is invalid',
+              error_detail: 'The grant request is invalid',
+              parent_name: 'Historic collection',
+              item_name: 'Archived entry',
               review_note: 'Historical context preserved',
             },
             created_at: '2026-01-01T00:00:00Z',
@@ -1012,7 +984,7 @@ test('audit uses compact shared rows with keyboard-accessible technical details'
   const row = page.getByRole('row').filter({ has: page.locator('td') })
   await expect(row.getByText('Avery Reviewer')).toBeVisible()
   await expect(
-    row.locator('p').filter({ hasText: /^The RRset request is invalid$/ }),
+    row.locator('p').filter({ hasText: /^The grant request is invalid$/ }),
   ).toBeVisible()
   const note = row.getByText('Historical context preserved')
   await expect(note).not.toBeVisible()
@@ -1020,6 +992,12 @@ test('audit uses compact shared rows with keyboard-accessible technical details'
   await summary.focus()
   await summary.press('Enter')
   await expect(note).toBeVisible()
+  for (const key of ['parent_name', 'item_name']) {
+    await expect(row.getByText(key, { exact: true })).toBeVisible()
+    await expect(
+      row.locator('details').getByText(key, { exact: true }),
+    ).toHaveCount(0)
+  }
   await expect(row.getByText(actorId(0), { exact: true })).toBeVisible()
   await summary.press('Space')
   await expect(note).not.toBeVisible()
@@ -1052,13 +1030,15 @@ for (const width of [375, 1280]) {
               actor_email: next
                 ? 'historical-directory-identity@example.test'
                 : 'avery@example.test',
-              action: next ? 'service_account.token.issue' : 'zone.update',
-              resource_type: 'zone',
+              action: next
+                ? 'service_account.token.issue'
+                : 'environment.update',
+              resource_type: 'environment',
               resource_id: next
-                ? 'a-different-zone.example.test.'
-                : 'example.test.',
+                ? 'a-different-resource-identifier'
+                : 'resource-id',
               status: next ? 'failed' : 'succeeded',
-              error_code: next ? 'dns_provider_validation' : null,
+              error_code: next ? 'operation_failed' : null,
               details: { diagnostic },
               created_at: '2026-01-01T00:00:00Z',
             },
@@ -1089,7 +1069,7 @@ for (const width of [375, 1280]) {
     expect(await boundaries()).toEqual(initial)
     await page.getByRole('button', { name: 'Next', exact: true }).click()
     await expect(
-      row.getByText('a-different-zone.example.test.', { exact: true }),
+      row.getByText('a-different-resource-identifier', { exact: true }),
     ).toBeVisible()
     expect(await boundaries()).toEqual(initial)
     await expect(page.getByRole('columnheader')).toHaveText([
@@ -1100,7 +1080,7 @@ for (const width of [375, 1280]) {
       'Resource',
     ])
     const resource = row.getByRole('cell').last()
-    const error = resource.getByText('The DNS provider rejected the request', {
+    const error = resource.getByText('operation failed', {
       exact: true,
     })
     await expect(error).toBeVisible()

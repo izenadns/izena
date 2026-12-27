@@ -1,4 +1,4 @@
-// Package jobs schedules control plane maintenance and DNS work on the shared database.
+// Package jobs schedules control plane maintenance on the shared database.
 package jobs
 
 import (
@@ -6,8 +6,9 @@ import (
 	"errors"
 	"time"
 
-	"github.com/izenadns/izena/internal/db"
 	"github.com/riverqueue/river"
+
+	"github.com/izenadns/izena/internal/db"
 )
 
 const authenticationInterval = 15 * time.Second

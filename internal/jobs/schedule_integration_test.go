@@ -12,10 +12,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/riverqueue/river"
+
 	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/dbtest"
-	"github.com/jackc/pgx/v5"
 )
+
+type drainArgs struct{}
+
+func (drainArgs) Kind() string { return "test_scheduled_drain" }
 
 func TestMaintenanceSurvivesLeaderLoss(t *testing.T) {
 	const childFlag = "IZENA_TEST_MAINTENANCE_CHILD"
@@ -24,7 +30,7 @@ func TestMaintenanceSurvivesLeaderLoss(t *testing.T) {
 	databaseURL := db.PostgreSQLTestURL(t)
 	if os.Getenv(childFlag) == "1" {
 		pool := dbtest.Open(t, databaseURL, 2)
-		queue := New(pool, nil, nil, Config{})
+		queue := New(pool, nil)
 		if err := queue.Start(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -127,7 +133,17 @@ func TestMaintenanceSurvivesLeaderLoss(t *testing.T) {
 	if leader := waitForSweep("", after, 1); leader != original {
 		t.Fatal("steady-state sweep required a leadership change")
 	}
-	queue := New(pool, nil, nil, Config{})
+	const slots = 2
+	started := make(chan struct{}, slots)
+	queue := New(pool, nil, func(config *river.Config) []string {
+		config.Queues[drainArgs{}.Kind()] = river.QueueConfig{MaxWorkers: slots}
+		river.AddWorker(config.Workers, river.WorkFunc(func(ctx context.Context, _ *river.Job[drainArgs]) error {
+			started <- struct{}{}
+			<-ctx.Done()
+			return ctx.Err()
+		}))
+		return []string{drainArgs{}.Kind()}
+	})
 	if err := queue.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -145,10 +161,30 @@ func TestMaintenanceSurvivesLeaderLoss(t *testing.T) {
 	if err := child.Wait(); err == nil {
 		t.Fatal("leader unexpectedly completed")
 	}
+	// A second queue must run its configured slots without blocking cleanup.
+	if err := pool.InTransaction(ctx, func(ctx context.Context) error {
+		for range slots {
+			if _, err := queue.Insert(ctx, drainArgs{}, river.InsertOpts{Queue: drainArgs{}.Kind(), MaxAttempts: 1}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for range slots {
+		select {
+		case <-started:
+		case <-ctx.Done():
+			t.Fatal("scheduled work did not run concurrently")
+		}
+	}
 	after = latest()
 	seed(1)
 	waitForSweep(original, after, 1)
-	if err := queue.Drain(ctx); err != nil {
+	drain, stop := context.WithTimeout(ctx, 3*time.Second)
+	defer stop()
+	if err := queue.Drain(drain); err != nil {
 		t.Fatal(err)
 	}
 	if queue.Ready(ctx) {

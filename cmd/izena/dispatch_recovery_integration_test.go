@@ -42,16 +42,16 @@ func (c *interruptedDeleteProvider) DeleteZone(context.Context, string) error {
 
 func TestInterruptedDeleteCannotGrantTheOldZone(t *testing.T) {
 	provider := &interruptedDeleteProvider{}
-	f := newEnvironmentHTTPFixture(t, provider)
+	f := newDNSHTTPFixture(t, provider)
 	record, base := dispatchTarget(t, f, provider)
 	t.Cleanup(func() { expireDispatch(t, f, record.ID) })
 	res := f.do(http.MethodDelete, base+"/zones/example.test.", "", dispatchCondition(t, f, record, "example.test."))
 	if res.Code != http.StatusBadGateway || !strings.Contains(res.Body.String(), "dns_provider_outcome_unknown") {
 		t.Fatalf("unknown delete returned HTTP %d", res.Code)
 	}
-	body := fmt.Sprintf(`{"principal_kind":"user","principal_id":%q,"role":"viewer","scope":"selected_zones","zone_targets":[{"server_id":%q,"zone_id":"example.test."}]}`, f.member.ID, record.ID)
+	body := fmt.Sprintf(`{"principal_kind":"user","principal_id":%q,"role":"viewer","scope":"selected_items","targets":[{"parent":{"kind":"dns.server","id":%q},"item_id":"example.test."}]}`, f.member.ID, record.ID)
 	res = f.do(http.MethodPost, "/api/v1/environments/"+record.EnvironmentID.String()+"/grants", body)
-	if res.Code != http.StatusConflict || !strings.Contains(res.Body.String(), "zone_targets_changed") || provider.sends.Load() != 1 {
+	if res.Code != http.StatusConflict || !strings.Contains(res.Body.String(), "targets_changed") || provider.sends.Load() != 1 {
 		t.Fatalf("grant during uncertain delete returned HTTP %d, sends=%d", res.Code, provider.sends.Load())
 	}
 }
@@ -60,7 +60,7 @@ func TestInterruptedDeleteCannotGrantTheOldZone(t *testing.T) {
 // A peer sees the committed guard, never a request it can execute again.
 func TestDeleteSenderExit(t *testing.T) {
 	provider := &interruptedDeleteProvider{stubDNS: stubDNS{readback: true}}
-	f := newEnvironmentHTTPFixture(t, provider)
+	f := newDNSHTTPFixture(t, provider)
 	peer := peerFixture(t, f, provider)
 	record, base := dispatchTarget(t, f, provider)
 	t.Cleanup(func() { expireDispatch(t, f, record.ID) })
@@ -77,7 +77,7 @@ func TestDeleteSenderExit(t *testing.T) {
 		<-done
 		var started, protected int
 		if err := peer.auditDB.QueryRowContext(peer.ctx, `SELECT COUNT(*),COUNT(d.id) FROM audit_events a LEFT JOIN dns_dispatch_targets d ON d.id=a.id
-   WHERE a.server_id=$1 AND a.status='started'`, record.ID).Scan(&started, &protected); err != nil {
+   WHERE a.parent_kind='dns.server' AND a.parent_id=$1 AND a.status='started'`, record.ID).Scan(&started, &protected); err != nil {
 			t.Fatal(err)
 		}
 		want := 0

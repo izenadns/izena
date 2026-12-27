@@ -403,15 +403,15 @@ func TestDeleteZoneReportsUncertainOutcomeOnTimeout(t *testing.T) {
 
 func TestRejectedZoneDeleteLeavesOnlyUnrelatedGrants(t *testing.T) {
 	environmentID, serverID := uuid.New(), uuid.New()
-	selected := authz.Relationship{Principal: authz.User(uuid.New()), Relation: authz.RelationViewer, Resource: authz.Zone(environmentID, authz.ZoneTarget{ServerID: serverID, ZoneID: "same.example."})}
+	selected := authz.Relationship{Principal: authz.User(uuid.New()), Relation: authz.RelationViewer, Resource: authz.Item(environmentID, authz.ResourceTarget{Parent: db.ServerParent(serverID), ItemID: "same.example."})}
 	operator := selected
 	operator.Principal, operator.Relation = authz.User(uuid.New()), authz.RelationOperator
 	other := selected
-	other.Resource.ServerID = uuid.New()
+	other.Resource.Parent.ID = uuid.New()
 	cleaner := &fakeZoneGrantCleaner{grants: []authz.Relationship{selected, operator, other}}
 	mutator := &fakeZoneMutator{deleteErr: &connector.Error{Kind: connector.ErrAuthentication, StatusCode: 403}}
 	service := newTestService(t, fakeServerReader{mutator: mutator}, Options{ZoneGrantCleaner: cleaner})
-	err := service.DeleteZone(t.Context(), authz.User(uuid.New()), environmentID, serverID, selected.Resource.ZoneID, testZoneContext)
+	err := service.DeleteZone(t.Context(), authz.User(uuid.New()), environmentID, serverID, selected.Resource.ItemID, testZoneContext)
 	if !errors.Is(err, ErrZoneAuthentication) || !errors.Is(err, ErrZoneGrantsRemoved) || len(cleaner.grants) != 1 || cleaner.grants[0] != other || mutator.deletes != 1 {
 		t.Fatalf("failed deletion restored grants: err=%v grants=%+v deletes=%d", err, cleaner.grants, mutator.deletes)
 	}
@@ -419,7 +419,7 @@ func TestRejectedZoneDeleteLeavesOnlyUnrelatedGrants(t *testing.T) {
 
 func TestStoppedDeletionReportsOnlyActualGrantRemovals(t *testing.T) {
 	env, server := uuid.New(), uuid.New()
-	resource := authz.Zone(env, authz.ZoneTarget{ServerID: server, ZoneID: "example.org."})
+	resource := authz.Item(env, authz.ResourceTarget{Parent: db.ServerParent(server), ItemID: "example.org."})
 	cleaner := &fakeZoneGrantCleaner{grants: []authz.Relationship{{Resource: resource}}}
 	mutator := &fakeZoneMutator{}
 	s := newTestService(t, fakeServerReader{mutator: mutator}, Options{ZoneGrantCleaner: cleaner, Dispatches: &dispatchRecorder{sendErr: context.DeadlineExceeded}})
@@ -439,7 +439,7 @@ func TestDeleteZoneRevokesSelectedZoneGrants(t *testing.T) {
 	if err := service.DeleteZone(t.Context(), authz.User(uuid.New()), environmentID, serverID, "example.org.", testZoneContext); err != nil {
 		t.Fatalf("DeleteZone() error = %v", err)
 	}
-	want := authz.Zone(environmentID, authz.ZoneTarget{ServerID: serverID, ZoneID: "example.org."})
+	want := authz.Item(environmentID, authz.ResourceTarget{Parent: db.ServerParent(serverID), ItemID: "example.org."})
 	if cleaner.calls != 1 || cleaner.target != want {
 		t.Fatalf("cleanup = %+v, want one environment zone cleanup", cleaner)
 	}

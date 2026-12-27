@@ -13,7 +13,7 @@ import (
 
 func (h apiHandler) GetDNSSEC(ctx context.Context, request api.GetDNSSECRequestObject) (api.GetDNSSECResponseObject, error) {
 	principal, _ := requestPrincipal(ctx)
-	value, err := h.zones.GetDNSSEC(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId)
+	value, err := h.Zones.GetDNSSEC(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId)
 	if err != nil {
 		return nil, getDNSSECError(err)
 	}
@@ -25,7 +25,7 @@ func (h apiHandler) UpdateDNSSEC(ctx context.Context, request api.UpdateDNSSECRe
 	if request.Body == nil {
 		return nil, problemError(400, "invalid_dnssec", "The DNSSEC request is invalid")
 	}
-	value, err := h.zones.UpdateDNSSEC(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, request.Params.IzenaExpectedVersion, request.Body.Enabled)
+	value, err := h.Zones.UpdateDNSSEC(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, request.Params.IzenaExpectedVersion, request.Body.Enabled)
 	if err != nil {
 		return nil, updateDNSSECError(err)
 	}

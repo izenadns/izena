@@ -15,18 +15,18 @@ afterEach(() => {
 
 const environmentId = '11111111-1111-4111-8111-111111111111'
 
-it('isolates a zone activity denial and a different environment denial from the current overview', async () => {
+it('isolates an item activity denial and a different environment denial from the current overview', async () => {
   const client = createAppQueryClient()
   let status = 200
   vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
-    Response.json({ refresh_pending: false, items: [] }, { status }),
+    Response.json({ audit_activity: [], items: [] }, { status }),
   )
   const { result } = renderHook(
     () => ({
       census: useEnvironmentCensus(environmentId),
-      zone: useEnvironmentAudit(environmentId, {
-        serverId: 'server',
-        zoneId: 'zone',
+      item: useEnvironmentAudit(environmentId, {
+        parent: 'fixture:22222222-2222-4222-8222-222222222222',
+        itemId: 'item',
       }),
       other: useEnvironmentAudit('other'),
     }),
@@ -42,7 +42,7 @@ it('isolates a zone activity denial and a different environment denial from the 
     ).toBe(true),
   )
   status = 403
-  for (const key of ['zone', 'other'] as const) {
+  for (const key of ['item', 'other'] as const) {
     await result.current[key].refetch()
     await waitFor(() => expect(result.current[key].data).toBeUndefined())
     expect(result.current.census.data).toBeDefined()
@@ -53,7 +53,7 @@ it.each([401, 403, 404])('stops polling after HTTP %i', async (status) => {
   vi.useFakeTimers()
   const fetch = vi
     .spyOn(globalThis, 'fetch')
-    .mockResolvedValueOnce(Response.json({ refresh_pending: true }))
+    .mockResolvedValueOnce(Response.json({ audit_activity: [] }))
     .mockResolvedValueOnce(Response.json({}, { status }))
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },

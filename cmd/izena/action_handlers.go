@@ -12,7 +12,7 @@ import (
 
 func (h apiHandler) RectifyZone(ctx context.Context, request api.RectifyZoneRequestObject) (api.RectifyZoneResponseObject, error) {
 	principal, _ := requestPrincipal(ctx)
-	result, err := h.zones.RunZoneAction(ctx, principal, request.EnvironmentId, request.ServerId, request.ZoneId, request.Params.IzenaExpectedVersion, request.Params.EndpointId, connector.ActionRectify)
+	result, err := h.Zones.RunZoneAction(ctx, principal, request.EnvironmentId, request.ServerId, request.ZoneId, request.Params.IzenaExpectedVersion, request.Params.EndpointId, connector.ActionRectify)
 	if err != nil {
 		return nil, actionError(err)
 	}
@@ -21,7 +21,7 @@ func (h apiHandler) RectifyZone(ctx context.Context, request api.RectifyZoneRequ
 
 func (h apiHandler) NotifyZone(ctx context.Context, request api.NotifyZoneRequestObject) (api.NotifyZoneResponseObject, error) {
 	principal, _ := requestPrincipal(ctx)
-	result, err := h.zones.RunZoneAction(ctx, principal, request.EnvironmentId, request.ServerId, request.ZoneId, request.Params.IzenaExpectedVersion, request.Params.EndpointId, connector.ActionNotify)
+	result, err := h.Zones.RunZoneAction(ctx, principal, request.EnvironmentId, request.ServerId, request.ZoneId, request.Params.IzenaExpectedVersion, request.Params.EndpointId, connector.ActionNotify)
 	if err != nil {
 		return nil, actionError(err)
 	}
@@ -30,7 +30,7 @@ func (h apiHandler) NotifyZone(ctx context.Context, request api.NotifyZoneReques
 
 func (h apiHandler) AxfrZone(ctx context.Context, request api.AxfrZoneRequestObject) (api.AxfrZoneResponseObject, error) {
 	principal, _ := requestPrincipal(ctx)
-	result, err := h.zones.RunZoneAction(ctx, principal, request.EnvironmentId, request.ServerId, request.ZoneId, request.Params.IzenaExpectedVersion, request.Params.EndpointId, connector.ActionAXFR)
+	result, err := h.Zones.RunZoneAction(ctx, principal, request.EnvironmentId, request.ServerId, request.ZoneId, request.Params.IzenaExpectedVersion, request.Params.EndpointId, connector.ActionAXFR)
 	if err != nil {
 		return nil, actionError(err)
 	}

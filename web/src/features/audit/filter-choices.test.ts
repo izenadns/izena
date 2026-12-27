@@ -9,7 +9,7 @@ import {
 } from './filter-choices'
 
 const user = '11111111-1111-4111-8111-111111111111'
-const server = '22222222-2222-4222-8222-222222222222'
+const parent = '22222222-2222-4222-8222-222222222222'
 
 describe('complete independent audit choices', () => {
   it('reads choice cursors to completion and deduplicates stable values', async () => {
@@ -78,8 +78,8 @@ describe('complete independent audit choices', () => {
     const filters = {
       actor: user,
       actorKind: 'user',
-      action: 'zones.update',
-      serverId: server,
+      action: 'environment.update',
+      parent: `fixture:${parent}`,
       status: 'failed',
       query: 'needle',
       limit: 20,
@@ -89,7 +89,7 @@ describe('complete independent audit choices', () => {
     ).toEqual(
       auditFilterChoiceQueryOptions(environmentId, 'actor', {
         ...filters,
-        actor: server,
+        actor: parent,
         actorKind: 'service_account',
         limit: 100,
       }).queryKey,
@@ -99,12 +99,12 @@ describe('complete independent audit choices', () => {
     ).not.toEqual(
       auditFilterChoiceQueryOptions(environmentId, 'actor', {
         ...filters,
-        action: 'zones.delete',
+        action: 'environment.delete',
       }).queryKey,
     )
     expect(auditChoiceContext(filters, 'status')).not.toHaveProperty('status')
     expect(auditChoiceContext(filters, 'actor')).not.toHaveProperty('actorKind')
-    expect(auditChoiceContext(filters, 'server')).not.toHaveProperty('serverId')
+    expect(auditChoiceContext(filters, 'parent')).not.toHaveProperty('parent')
   })
 })
 
@@ -127,7 +127,7 @@ describe('historical actor identities and retained selections', () => {
   it('retains a selected actor excluded by context and disambiguates same historical labels', () => {
     const options = auditChoiceOptions(
       [
-        { value: `service_account:${server}`, label: 'Same name' },
+        { value: `service_account:${parent}`, label: 'Same name' },
         { value: `user:${user}`, label: 'Same name' },
       ],
       'actor',
@@ -136,7 +136,7 @@ describe('historical actor identities and retained selections', () => {
     )
     expect(options.map((option) => option.value)).toEqual([
       'all',
-      `service_account:${server}`,
+      `service_account:${parent}`,
       `user:${user}`,
       'system',
     ])
@@ -151,7 +151,7 @@ describe('historical actor identities and retained selections', () => {
           { value: 'z', label: 'Alpha' },
           { value: 'a', label: 'Zulu' },
         ],
-        'server',
+        'parent',
         'all',
         'All',
       ).map((option) => option.value),
@@ -177,33 +177,33 @@ describe('historical actor identities and retained selections', () => {
           { value: 'unique', label: 'Other' },
           { value: 'first', label: 'Primary' },
         ],
-        'server',
+        'parent',
         'all',
-        'All servers',
+        'All parents',
       ),
     ).toEqual([
-      { value: 'all', label: 'All servers' },
+      { value: 'all', label: 'All parents' },
       { value: 'unique', label: 'Other' },
       { value: 'first', label: 'Primary · 1' },
       { value: 'second', label: 'Primary · 2' },
     ])
   })
-  it('keeps the aggregate choice distinct from server names and their numbered labels', () => {
+  it('keeps the aggregate choice distinct from parent names and their numbered labels', () => {
     const options = auditChoiceOptions(
       [
-        { value: 'aggregate-name', label: 'All servers' },
-        { value: 'numbered-name', label: 'All servers · 1' },
+        { value: 'aggregate-name', label: 'All parents' },
+        { value: 'numbered-name', label: 'All parents · 1' },
       ],
-      'server',
+      'parent',
       'aggregate-name',
-      'All servers',
+      'All parents',
     )
 
-    expect(options[0]).toEqual({ value: 'all', label: 'All servers' })
+    expect(options[0]).toEqual({ value: 'all', label: 'All parents' })
     expect(new Set(options.map((option) => option.label)).size).toBe(3)
     expect(
       options.find((option) => option.value === 'numbered-name')?.label,
-    ).toBe('All servers · 1')
+    ).toBe('All parents · 1')
     expect(options.map((option) => option.value)).toEqual([
       'all',
       'aggregate-name',

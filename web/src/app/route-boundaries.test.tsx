@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { applicationName } from '@/lib/product-fixture'
 import { cleanup, render, screen } from '@testing-library/react'
 import '@testing-library/jest-dom/vitest'
 import { useMatches } from '@tanstack/react-router'
@@ -29,7 +30,9 @@ describe('application pending boundary', () => {
     const status = screen.getByRole('status')
     expect(screen.getByRole('main')).toContainElement(status)
     expect(status).toHaveTextContent(/^Loading…$/)
-    expect(screen.queryByText(/^Izena$/i)).not.toBeInTheDocument()
+    expect(
+      screen.queryByText(new RegExp(`^${applicationName}$`, 'i')),
+    ).not.toBeInTheDocument()
   })
 
   it('keeps standalone initialization in the authentication frame', () => {
@@ -37,7 +40,7 @@ describe('application pending boundary', () => {
     render(<ApplicationPending />)
 
     const status = screen.getByRole('status')
-    expect(status).toHaveTextContent('Starting Izena…')
+    expect(status).toHaveTextContent(`Starting ${applicationName}…`)
     expect(status.closest('[aria-busy="true"]')).not.toBeNull()
     expect(screen.getByRole('banner')).toBeVisible()
     expect(screen.getAllByRole('main')).toHaveLength(1)

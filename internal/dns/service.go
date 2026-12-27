@@ -208,7 +208,7 @@ func (s *Service) ListZones(ctx context.Context, actor authz.Principal, environm
 }
 
 func (s *Service) GetZone(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string, allowCached bool) (EditableZone, error) {
-	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidZoneID(zoneID) {
+	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidItemID(zoneID) {
 		return EditableZone{}, ErrZoneInput
 	}
 	zone, err := s.servers.GetZone(ctx, actor, environmentID, serverID, zoneID, allowCached)
@@ -219,7 +219,7 @@ func (s *Service) GetZone(ctx context.Context, actor authz.Principal, environmen
 }
 
 func (s *Service) GetZoneMetadata(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (Zone, error) {
-	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidZoneID(zoneID) {
+	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidItemID(zoneID) {
 		return Zone{}, ErrZoneInput
 	}
 	zone, err := s.servers.GetZoneMetadata(ctx, actor, environmentID, serverID, zoneID)
@@ -230,7 +230,7 @@ func (s *Service) GetZoneMetadata(ctx context.Context, actor authz.Principal, en
 }
 
 func (s *Service) GetDNSSEC(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (DNSSEC, error) {
-	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidZoneID(zoneID) {
+	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidItemID(zoneID) {
 		return DNSSEC{}, ErrZoneInput
 	}
 	operationCtx, cancel := s.operationContext(ctx)
@@ -243,11 +243,11 @@ func (s *Service) GetDNSSEC(ctx context.Context, actor authz.Principal, environm
 }
 
 func (s *Service) UpdateDNSSEC(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID, expected string, enabled bool) (DNSSEC, error) {
-	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidZoneID(zoneID) {
+	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidItemID(zoneID) {
 		return DNSSEC{}, ErrZoneInput
 	}
 	op := s.mutation(actor, environmentID, serverID, zoneID, expected, db.SigningDispatch)
-	event := audit.Input{Action: audit.ActionDNSSECUpdate, ResourceType: "dnssec", ResourceID: zoneID, Details: map[string]string{"enabled": fmt.Sprint(enabled), "zone_id": zoneID}}
+	event := audit.Input{Action: audit.ActionDNSSECUpdate, ResourceType: "dnssec", ResourceID: zoneID, Details: map[string]string{"enabled": fmt.Sprint(enabled), "item_id": zoneID}}
 	return runMutation(ctx, op, event, func(ctx context.Context) (DNSSEC, error) { return op.updateDNSSEC(ctx, enabled) })
 }
 
@@ -268,7 +268,7 @@ func (s *execution) updateDNSSEC(ctx context.Context, enabled bool) (DNSSEC, err
 	if status.Enabled != enabled {
 		return DNSSEC{}, ErrZoneMutationUncertain
 	}
-	s.completion = audit.Completion{Details: map[string]string{"enabled": fmt.Sprint(status.Enabled), "zone_id": zoneID}}
+	s.completion = audit.Completion{Details: map[string]string{"enabled": fmt.Sprint(status.Enabled), "item_id": zoneID}}
 	return status, nil
 }
 
@@ -285,7 +285,7 @@ func (s *Service) CreateZone(ctx context.Context, actor authz.Principal, environ
 	}
 	input.Name = name
 	op := s.mutation(actor, environmentID, serverID, "", "", db.CreateDispatch)
-	event := audit.Input{Action: audit.ActionZoneCreate, ResourceType: "zone", ResourceID: input.Name, Details: map[string]string{"zone_name": input.Name, "zone_kind": input.Kind}}
+	event := audit.Input{Action: audit.ActionZoneCreate, ResourceType: "zone", ResourceID: input.Name, Details: map[string]string{"item_name": input.Name, "zone_kind": input.Kind}}
 	identity, err := server.InventoryIdentity(s.workKey, "", input.Name, "", nil)
 	if err != nil {
 		return Zone{}, ErrZoneDependency
@@ -302,7 +302,7 @@ func (s *execution) createZone(ctx context.Context, input ZoneCreateInput) (Zone
 	if err != nil {
 		return Zone{}, mapMutationError(err)
 	}
-	if !authz.ValidZoneID(zone.ID) {
+	if !authz.ValidItemID(zone.ID) {
 		return Zone{}, mapMutationError(connector.ErrMalformed)
 	}
 	s.createdKey, err = server.ZoneKey(s.workKey, zone.ID)
@@ -310,18 +310,18 @@ func (s *execution) createZone(ctx context.Context, input ZoneCreateInput) (Zone
 		return Zone{}, ErrZoneMutationUncertain
 	}
 	s.cacheApex = zone.CacheApex
-	s.completion = audit.Completion{ZoneID: zone.ID, Details: map[string]string{"zone_name": zone.Name, "zone_kind": zone.Kind, "zone_id": zone.ID}}
+	s.completion = audit.Completion{ItemID: zone.ID, Details: map[string]string{"item_name": zone.Name, "zone_kind": zone.Kind, "item_id": zone.ID}}
 	return Zone{Zone: zone}, nil
 }
 
 func (s *Service) UpdateZone(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID, expected string, input ZoneUpdateInput) (Zone, error) {
-	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidZoneID(zoneID) {
+	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidItemID(zoneID) {
 		return Zone{}, ErrZoneInput
 	}
 	if !validZoneKind(input.Kind) {
 		return Zone{}, ErrZoneInput
 	}
-	details := map[string]string{"zone_id": zoneID}
+	details := map[string]string{"item_id": zoneID}
 	op := s.mutation(actor, environmentID, serverID, zoneID, expected, db.MembershipDispatch)
 	event := audit.Input{Action: audit.ActionZoneUpdate, ResourceType: "zone", ResourceID: zoneID, Details: details}
 	return runMutation(ctx, op, event, func(ctx context.Context) (Zone, error) {
@@ -331,7 +331,7 @@ func (s *Service) UpdateZone(ctx context.Context, actor authz.Principal, environ
 
 func (s *execution) updateZone(ctx context.Context, updateInput connector.ZoneUpdateInput) (Zone, error) {
 	zoneID := s.zoneID
-	details := map[string]string{"zone_id": zoneID}
+	details := map[string]string{"item_id": zoneID}
 	mutator := s.client
 	if err := s.guard(ctx); err != nil {
 		return Zone{}, err
@@ -342,7 +342,7 @@ func (s *execution) updateZone(ctx context.Context, updateInput connector.ZoneUp
 		if update.Attempted {
 			s.cacheApex = update.Previous.CacheApex
 		}
-		details["zone_name"], details["zone_kind"] = update.Previous.Name, update.Previous.Kind
+		details["item_name"], details["zone_kind"] = update.Previous.Name, update.Previous.Kind
 	}
 	if err != nil {
 		mapped := mapReaderError(err)
@@ -359,14 +359,14 @@ func (s *execution) updateZone(ctx context.Context, updateInput connector.ZoneUp
 		}
 		return Zone{}, mapped
 	}
-	details["zone_name"], details["zone_kind"] = zone.Name, zone.Kind
+	details["item_name"], details["zone_kind"] = zone.Name, zone.Kind
 	if update.Attempted && zone.CacheApex != "" {
 		s.cacheApex = zone.CacheApex
 	}
 	if !update.Attempted && zone.Kind != updateInput.Kind {
 		return Zone{}, ErrZoneConflict
 	}
-	details["zone_id"] = zone.ID
+	details["item_id"] = zone.ID
 	return Zone{Zone: zone}, nil
 }
 

@@ -1,3 +1,4 @@
+import { product } from '@/lib/product'
 import type { ReactNode } from 'react'
 import { Link, useMatches, useRouter } from '@tanstack/react-router'
 import { usesAppShell } from '@/app/route-layout'
@@ -94,21 +95,20 @@ export function ApplicationError({
 function getApplicationErrorCopy(
   error: unknown,
 ): Omit<AuthErrorPageProps, 'onRetry'> {
-  let description =
-    'Izena encountered an unexpected failure while starting. Try again to reload this view.'
+  let description = `${product.name} encountered an unexpected failure while starting. Try again to reload this view.`
 
   if (isApiError(error)) {
     if (error.status >= 500) {
-      description = `The session service is unavailable (HTTP ${error.status}), so Izena cannot complete startup.`
+      description = `The session service is unavailable (HTTP ${error.status}), so ${product.name} cannot complete startup.`
     } else if (error.status === 401) {
-      description = `The startup session request was rejected (HTTP ${error.status}), so Izena cannot complete startup.`
+      description = `The startup session request was rejected (HTTP ${error.status}), so ${product.name} cannot complete startup.`
     } else {
-      description = `The startup session request failed (HTTP ${error.status}), so Izena cannot complete startup.`
+      description = `The startup session request failed (HTTP ${error.status}), so ${product.name} cannot complete startup.`
     }
   }
 
   return {
-    title: 'Izena could not start',
+    title: `${product.name} could not start`,
     noticeTitle: 'Application initialization failed',
     description,
     retryLabel: 'Try again',
@@ -121,7 +121,7 @@ export function ApplicationNotFound() {
     <AuthPanel title="Page not found">
       <div className="p-6">
         <Button asChild width="full">
-          <Link to="/">Return to Izena</Link>
+          <Link to="/">Return to {product.name}</Link>
         </Button>
       </div>
     </AuthPanel>

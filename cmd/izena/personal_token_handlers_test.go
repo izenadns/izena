@@ -12,7 +12,8 @@ import (
 func TestPersonalTokenResponseRejectsMalformedStoredReferences(t *testing.T) {
 	for _, grant := range []db.CredentialGrant{
 		{Role: "viewer"},
-		{EnvironmentID: uuid.New(), ZoneID: new("example."), Role: "viewer"},
+		{EnvironmentID: uuid.New(), ItemID: new("unbound"), Role: "viewer"},
+		{EnvironmentID: uuid.New(), Parent: &db.ParentRef{ID: uuid.New()}, Role: "viewer"},
 	} {
 		_, err := personalTokenResponse(db.APITokenRecord{Grants: []db.CredentialGrant{grant}})
 		if !errors.Is(err, httpserver.ErrOperationUnavailable) {

@@ -29,7 +29,7 @@ func (h apiHandler) ListZones(ctx context.Context, request api.ListZonesRequestO
 			return nil, listZonesError(dns.ErrZoneInput)
 		}
 	}
-	page, err := h.zones.ListZones(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), input)
+	page, err := h.Zones.ListZones(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), input)
 	if err != nil {
 		return nil, listZonesError(err)
 	}
@@ -52,7 +52,7 @@ func (h apiHandler) CreateZone(ctx context.Context, request api.CreateZoneReques
 	if request.Body.Settings != nil {
 		settings = *request.Body.Settings
 	}
-	value, err := h.zones.CreateZone(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), dns.ZoneCreateInput{
+	value, err := h.Zones.CreateZone(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), dns.ZoneCreateInput{
 		Name: request.Body.Name, Kind: request.Body.Kind, Settings: settings,
 	})
 	if err != nil {
@@ -64,7 +64,7 @@ func (h apiHandler) CreateZone(ctx context.Context, request api.CreateZoneReques
 func (h apiHandler) GetZone(ctx context.Context, request api.GetZoneRequestObject) (api.GetZoneResponseObject, error) {
 	principal, _ := requestPrincipal(ctx)
 	allowCached := request.Params.IzenaAllowCached != nil && *request.Params.IzenaAllowCached == api.True
-	value, err := h.zones.GetZone(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, allowCached)
+	value, err := h.Zones.GetZone(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, allowCached)
 	if err != nil {
 		return nil, getZoneError(err)
 	}
@@ -81,7 +81,7 @@ func (h apiHandler) GetZone(ctx context.Context, request api.GetZoneRequestObjec
 
 func (h apiHandler) GetZoneMetadata(ctx context.Context, request api.GetZoneMetadataRequestObject) (api.GetZoneMetadataResponseObject, error) {
 	principal, _ := requestPrincipal(ctx)
-	zone, err := h.zones.GetZoneMetadata(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId)
+	zone, err := h.Zones.GetZoneMetadata(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId)
 	if err != nil {
 		return nil, getZoneError(err)
 	}
@@ -100,7 +100,7 @@ func (h apiHandler) UpdateZone(ctx context.Context, request api.UpdateZoneReques
 	if request.Body == nil {
 		return nil, problemError(400, "invalid_zone", "The zone request is invalid")
 	}
-	value, err := h.zones.UpdateZone(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, request.Params.IzenaExpectedVersion, dns.ZoneUpdateInput{
+	value, err := h.Zones.UpdateZone(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, request.Params.IzenaExpectedVersion, dns.ZoneUpdateInput{
 		Kind: request.Body.Kind,
 	})
 	if err != nil {
@@ -111,11 +111,11 @@ func (h apiHandler) UpdateZone(ctx context.Context, request api.UpdateZoneReques
 
 func (h apiHandler) DeleteZone(ctx context.Context, request api.DeleteZoneRequestObject) (api.DeleteZoneResponseObject, error) {
 	principal, _ := requestPrincipal(ctx)
-	if err := h.zones.DeleteZone(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, request.Params.IzenaExpectedVersion); err != nil {
+	if err := h.Zones.DeleteZone(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, request.Params.IzenaExpectedVersion); err != nil {
 		failure := deleteZoneError(err)
 		var problem *httpserver.ProblemError
 		if errors.Is(err, dns.ErrZoneGrantsRemoved) && errors.As(failure, &problem) {
-			problem.ZoneGrantsRemoved = true
+			problem.GrantsRemoved = true
 			problem.Detail = strings.TrimSuffix(problem.Detail, ".") + ". Selected zone grants were removed."
 		}
 		return nil, failure

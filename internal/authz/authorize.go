@@ -1,6 +1,7 @@
 package authz
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"time"
@@ -27,38 +28,46 @@ type EnvironmentReadScope struct {
 
 // Resolve checks current registration ownership. A detached grant cannot
 // expose either inventory or historical activity.
-func (s EnvironmentReadScope) Resolve(ctx context.Context, env uuid.UUID, serverParents func(context.Context, []uuid.UUID) (map[uuid.UUID]uuid.UUID, error)) (db.EnvironmentTargets, error) {
+func (s EnvironmentReadScope) Resolve(ctx context.Context, env uuid.UUID, resourceParents func(context.Context, []db.ParentRef) (map[db.ParentRef]uuid.UUID, error)) (db.EnvironmentTargets, error) {
+	if env == uuid.Nil {
+		return nil, ErrInvalidResource
+	}
 	if s.Unrestricted {
 		return nil, nil
 	}
 	targets := make(db.EnvironmentTargets)
 	for path := range s.Paths {
-		if path.EnvironmentID != env || path.ServerID == uuid.Nil {
+		if path.EnvironmentID != env || !path.Parent.Valid() {
 			continue
 		}
 		switch path.Kind {
-		case ResourceServer:
-			targets[path.ServerID] = nil
-		case ResourceZone:
-			if targets.WholeServer(path.ServerID) {
+		case ResourceParent:
+			if path.ItemID == "" {
+				targets[path.Parent] = nil
+			}
+		case ResourceItem:
+			if !ValidItemID(path.ItemID) || targets.WholeParent(path.Parent) {
 				continue
 			}
-			if targets[path.ServerID] == nil {
-				targets[path.ServerID] = map[string]bool{}
+			if targets[path.Parent] == nil {
+				targets[path.Parent] = map[string]bool{}
 			}
-			targets[path.ServerID][path.ZoneID] = true
+			targets[path.Parent][path.ItemID] = true
 		}
 	}
 	if len(targets) == 0 {
 		return nil, ErrForbidden
 	}
-	parents, err := serverParents(ctx, targets.ServerIDs())
+	if resourceParents == nil {
+		return nil, ErrAuthorizationStore
+	}
+	parents, err := resourceParents(ctx, targets.Parents())
 	if err != nil {
 		return nil, err
 	}
-	for id := range targets {
-		if parents[id] != env {
-			delete(targets, id)
+	for parent := range targets {
+		if parents[parent] != env {
+			delete(targets, parent)
 		}
 	}
 	if len(targets) == 0 {
@@ -85,7 +94,7 @@ func NewRequestAuthorizer(checker RelationshipChecker, browser BrowserAdmission,
 // Admit uses the verified browser identity or supplies the live bearer ceiling.
 func (a *RequestAuthorizer) Admit(ctx context.Context, principal Principal) (context.Context, error) {
 	if !principal.validRequestSubject() {
-		return nil, ErrInvalidPrincipal
+		return nil, ErrForbidden
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, dependencyError(err)
@@ -123,8 +132,12 @@ func (a *RequestAuthorizer) authorize(ctx context.Context, principal Principal, 
 		return "", err
 	}
 	role, err := a.checker(ctx, principal, resource, choices...)
-	if err != nil {
-		return "", err
+	if err := cmp.Or(ctx.Err(), err); err != nil {
+		// The adapter validates the resource before querying OpenFGA.
+		if errors.Is(err, ErrInvalidResource) {
+			return "", ErrInvalidResource
+		}
+		return "", dependencyError(err)
 	}
 	if role == "" {
 		return "", ErrForbidden
@@ -146,10 +159,7 @@ func (a *RequestAuthorizer) observe(ctx context.Context, operation string, start
 	a.observeAuthz(ctx, operation, decision, time.Since(started))
 }
 
-// AuthorizeHidden applies the API policy used for environment and server lookups:
-// callers cannot distinguish a resource they cannot access from one that does
-// not exist. Store outages are kept distinct so the transport can return a
-// service-unavailable response rather than masking an operational failure.
+// AuthorizeHidden conceals denied resources without masking store failures.
 func (a *RequestAuthorizer) AuthorizeHidden(ctx context.Context, principal Principal, relation Relation, resource Resource) error {
 	err := a.Authorize(ctx, principal, relation, resource)
 	if errors.Is(err, ErrForbidden) {
@@ -162,13 +172,13 @@ func (a *RequestAuthorizer) RequireGlobalAdministrator(ctx context.Context, prin
 	return a.Authorize(ctx, principal, RelationAdmin, System())
 }
 
-// AuthorizeZoneRead returns the role that authorizes the detail response.
-func (a *RequestAuthorizer) AuthorizeZoneRead(ctx context.Context, principal Principal, environmentID uuid.UUID, target ZoneTarget) (Relation, error) {
-	return a.authorize(ctx, principal, RelationViewer, Zone(environmentID, target))
+// AuthorizeItemRead returns the role that authorizes the detail response.
+func (a *RequestAuthorizer) AuthorizeItemRead(ctx context.Context, principal Principal, environmentID uuid.UUID, target ResourceTarget) (Relation, error) {
+	return a.authorize(ctx, principal, RelationViewer, Item(environmentID, target))
 }
 
 // AuthorizeEnvironmentView admits the principal and resolves either whole-environment
-// viewer access or scoped server/zone viewer paths within the environment.
+// viewer access or scoped parent/item viewer paths within the environment.
 func (a *RequestAuthorizer) AuthorizeEnvironmentView(ctx context.Context, principal Principal, environmentID uuid.UUID, listPaths EnvironmentPathLister) (_ EnvironmentReadScope, err error) {
 	started := time.Now()
 	defer a.observe(ctx, "environment.view", started, &err)
@@ -183,15 +193,15 @@ func (a *RequestAuthorizer) AuthorizeEnvironmentView(ctx context.Context, princi
 		return EnvironmentReadScope{}, ErrInvalidResource
 	}
 	role, err := a.checker(ctx, principal, Environment(environmentID), RelationViewer)
-	if err != nil {
-		return EnvironmentReadScope{}, err
+	if err := cmp.Or(ctx.Err(), err); err != nil {
+		return EnvironmentReadScope{}, dependencyError(err)
 	}
 	if role != "" {
 		return EnvironmentReadScope{Unrestricted: true}, nil
 	}
 	paths, err := listPaths(ctx, principal, environmentID, RelationViewer)
-	if err != nil {
-		return EnvironmentReadScope{}, err
+	if err := cmp.Or(ctx.Err(), err); err != nil {
+		return EnvironmentReadScope{}, dependencyError(err)
 	}
 	if len(paths) == 0 {
 		return EnvironmentReadScope{}, ErrForbidden
@@ -201,7 +211,7 @@ func (a *RequestAuthorizer) AuthorizeEnvironmentView(ctx context.Context, princi
 
 func authorizationOperation(kind ResourceKind, relation Relation) (string, error) {
 	switch kind {
-	case ResourceEnvironment, ResourceServer, ResourceZone, ResourceSystem:
+	case ResourceEnvironment, ResourceParent, ResourceItem, ResourceSystem:
 	default:
 		return "", ErrInvalidResource
 	}
@@ -210,7 +220,7 @@ func authorizationOperation(kind ResourceKind, relation Relation) (string, error
 		return string(kind) + ".manage", nil
 	case relation == RelationViewer && kind != ResourceSystem:
 		return string(kind) + ".view", nil
-	case relation == RelationOperator && (kind == ResourceServer || kind == ResourceZone):
+	case relation == RelationOperator && (kind == ResourceParent || kind == ResourceItem):
 		return string(kind) + ".operate", nil
 	case relation == RelationOwner && kind == ResourceEnvironment:
 		return "environment.delete", nil

@@ -5,18 +5,18 @@ import { Button, type ButtonProps } from '@/components/ui/button'
 
 export function AuditTrailLink({
   environmentId,
-  serverId,
-  zoneId,
+  parent,
+  itemId,
   children = 'View audit',
   ...buttonProps
 }: {
   environmentId: string
-  serverId?: string
-  zoneId?: string
+  parent?: string
+  itemId?: string
   children?: ReactNode
 } & Omit<ButtonProps, 'asChild' | 'children'>) {
-  const search = serverId
-    ? { server: serverId, ...(zoneId ? { zone: zoneId } : {}) }
+  const search = parent
+    ? { parent, ...(itemId ? { item_id: itemId } : {}) }
     : {}
 
   return (

@@ -35,7 +35,7 @@ func TestUpdateRecordUsesAuthorizedZoneAndAuditsOpaqueID(t *testing.T) {
 		t.Fatalf("UpdateRecord() = %+v, %v, upstream calls = %d, audit events = %d", result, err, mutator.calls, len(store.events))
 	}
 	event := store.events[1]
-	if event.Action != string(audit.ActionRecordUpdate) || event.Status != string(audit.StatusSucceeded) || event.ZoneID == nil || *event.ZoneID != zoneID {
+	if event.Action != string(audit.ActionRecordUpdate) || event.Status != string(audit.StatusSucceeded) || event.ItemID == nil || *event.ItemID != zoneID {
 		t.Fatalf("unexpected record audit event: %+v", event)
 	}
 	var details map[string]string

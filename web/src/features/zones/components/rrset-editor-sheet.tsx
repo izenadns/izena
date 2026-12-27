@@ -1,4 +1,4 @@
-import { ConnectorSettingInput } from '@/components/forms/connector-setting-input'
+import { ConnectorSettingInput } from './connector-setting-input'
 import { useStore } from '@tanstack/react-form'
 import { FormSelect } from '@/components/forms/form-select'
 import { MutationErrorAlert } from '@/components/feedback/mutation-error-alert'

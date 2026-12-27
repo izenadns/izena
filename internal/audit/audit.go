@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -70,44 +71,38 @@ const (
 	ActionPersonalTokenEnable         Action = "personal_token.enable"
 	ActionPersonalTokenDisable        Action = "personal_token.disable"
 	ActionPersonalTokenDelete         Action = "personal_token.delete"
-	ActionServerCreate                Action = "server.create"
-	ActionServerUpdate                Action = "server.update"
-	ActionServerTest                  Action = "server.test"
-	ActionServerDetach                Action = "server.detach"
-	ActionZoneCreate                  Action = "zone.create"
-	ActionZoneUpdate                  Action = "zone.update"
-	ActionZoneDelete                  Action = "zone.delete"
-	ActionRecordCreate                Action = "record.create"
-	ActionRecordUpdate                Action = "record.update"
-	ActionRecordDelete                Action = "record.delete"
-	ActionRRsetReplace                Action = "rrset.replace"
-	ActionRRsetDelete                 Action = "rrset.delete"
-	ActionDNSSECUpdate                Action = "dnssec.update"
-	ActionZoneRectify                 Action = "zone.rectify"
-	ActionZoneNotify                  Action = "zone.notify"
-	ActionZoneAXFR                    Action = "zone.axfr"
 	ActionSessionLogout               Action = "session.logout"
 )
 
 type Details map[string]string
 
+var targetFields = []string{"item_id", "item_name"}
+
 var detailFields = []string{
-	"credential_id", "principal_kind",
+	"credential_id", "principal_kind", "role", "previous_role",
 	"environment_name", "environment_id",
 	"user_id", "user_email", "display_name", "user_name",
 	"actor_id", "actor_name", "actor_email", "service_account_name", "service_account_id", "token_id",
 	"group_id", "group_name",
-	"server_id", "server_name", "server_provider", "endpoint_id", "operation", "storage_confirmed",
-	"resource_name", "zone_name", "zone_kind", "zone_id", "rrset_name", "rrset_type", "record_id", "record_name", "record_type",
-	"enabled", "status", "outcome", "error_code", "error_detail", "upstream_status", "test_code",
+	"parent_kind", "parent_id", "parent_name",
+	"resource_name",
+	"enabled", "status", "outcome", "error_code", "error_detail",
 }
+
+var allowedDetails = slices.Concat(detailFields, targetFields, parentDetailFields)
+var resourceDetails = slices.Concat(allowedDetails, resourceTargetFields, resourceDetailFields)
+var resourceTargets = slices.Concat(targetFields, resourceTargetFields)
 
 // boundedDetails selects the display fields explicitly populated by audit
 // producers. Producers must never supply credentials or whole request/response
-// objects. Connectors supply sanitized upstream rejection details.
-func boundedDetails(input map[string]string) Details {
+// objects.
+func boundedDetails(action Action, input map[string]string) Details {
+	fields := allowedDetails
+	if slices.Contains(resourceActions, action) {
+		fields = resourceDetails
+	}
 	result := make(Details)
-	for _, key := range detailFields {
+	for _, key := range fields {
 		if value, ok := input[key]; ok && len(value) <= 2048 && safeAuditText(value) {
 			result[key] = value
 		}
@@ -118,6 +113,8 @@ func boundedDetails(input map[string]string) Details {
 func safeAuditText(value string) bool {
 	return utf8.ValidString(value) && !strings.ContainsAny(value, "\x00\r\n")
 }
+
+const MaxResourceIDRunes = 255
 
 func boundedAuditText(value string, maxLength int) bool {
 	return utf8.RuneCountInString(value) <= maxLength && safeAuditText(value)
@@ -135,8 +132,8 @@ func safeAuditErrorCode(value string) bool {
 	return true
 }
 
-func (d Details) json() json.RawMessage {
-	value, _ := json.Marshal(boundedDetails(d))
+func (d Details) json(action Action) json.RawMessage {
+	value, _ := json.Marshal(boundedDetails(action, d))
 	return value
 }
 
@@ -148,10 +145,8 @@ type Event struct {
 	Action        Action
 	ResourceType  string
 	ResourceID    string
-	ServerID      *uuid.UUID
-	ZoneID        string
-	RRsetName     string
-	RRsetType     string
+	Parent        *db.ParentRef
+	ItemID        string
 	Status        Status
 	RequestID     string
 	Details       Details
@@ -166,15 +161,14 @@ type Input struct {
 	Action        Action
 	ResourceType  string
 	ResourceID    string
-	ServerID      *uuid.UUID
-	ZoneID        string
-	RRsetName     string
-	RRsetType     string
+	Parent        *db.ParentRef
+	ItemID        string
 	RequestID     string
 	Details       map[string]string
 }
 
 type Handle struct {
+	action    Action
 	ID        uuid.UUID
 	RequestID string
 }
@@ -183,8 +177,8 @@ type Handle struct {
 // operation starts. Previously captured identifiers remain unchanged.
 type Completion struct {
 	EnvironmentID *uuid.UUID
-	ServerID      *uuid.UUID
-	ZoneID        string
+	Parent        *db.ParentRef
+	ItemID        string
 	ResourceID    string
 	Details       map[string]string
 }
@@ -198,8 +192,8 @@ type requestMarker struct {
 }
 
 type requestTarget struct {
-	resourceID, zoneID, rrsetName, rrsetType string
-	details                                  Details
+	resourceID, itemID string
+	details            Details
 }
 
 // WithRequestMarker attaches a marker used by transport middleware to avoid
@@ -227,25 +221,28 @@ func RequestRecorded(ctx context.Context) bool {
 	return ok && marker.recorded.Load()
 }
 
-// SetRequestTarget preserves only the validated DNS identifiers for a failed
-// request that did not reach the DNS service audit.
+// SetRequestTarget preserves only the validated resource identifiers for a failed
+// request that did not reach the domain writer.
 func SetRequestTarget(ctx context.Context, intent Input) {
 	if marker, ok := ctx.Value(requestMarkerKey{}).(*requestMarker); ok {
 		details := make(Details)
-		for _, key := range []string{"zone_id", "zone_name", "record_id", "record_name", "record_type", "rrset_name", "rrset_type"} {
+		fields := targetFields
+		if slices.Contains(resourceActions, intent.Action) {
+			fields = resourceTargets
+		}
+		for _, key := range fields {
 			if value, ok := intent.Details[key]; ok {
 				details[key] = value
 			}
 		}
-		marker.target.Store(&requestTarget{intent.ResourceID, intent.ZoneID, intent.RRsetName, intent.RRsetType, details})
+		marker.target.Store(&requestTarget{intent.ResourceID, intent.ItemID, details})
 	}
 }
 
 func (input *Input) ApplyRequestTarget(ctx context.Context) {
 	if marker, ok := ctx.Value(requestMarkerKey{}).(*requestMarker); ok {
 		if target := marker.target.Load(); target != nil {
-			input.ResourceID, input.ZoneID = target.resourceID, target.zoneID
-			input.RRsetName, input.RRsetType = target.rrsetName, target.rrsetType
+			input.ResourceID, input.ItemID = target.resourceID, target.itemID
 			input.Details = target.details
 		}
 	}
@@ -271,7 +268,7 @@ type Store interface {
 	CreateAuditEvent(context.Context, db.AuditEventRecord) (db.AuditEventRecord, error)
 	FinalizeAuditEvent(context.Context, uuid.UUID, db.AuditEventFinalization) (db.AuditEventRecord, error)
 	EnvironmentByID(context.Context, uuid.UUID) (db.EnvironmentRecord, error)
-	ServerByID(context.Context, uuid.UUID) (db.ServerRecord, error)
+	AuditParent(context.Context, db.ParentRef) (db.AuditParent, error)
 	UserByID(context.Context, uuid.UUID) (db.UserRecord, error)
 	GlobalServiceAccountByID(context.Context, uuid.UUID) (db.ServiceAccountRecord, error)
 	GroupByID(context.Context, uuid.UUID) (db.GroupRecord, error)
@@ -280,7 +277,7 @@ type Store interface {
 
 type QueryStore interface {
 	Store
-	ServerParents(context.Context, []uuid.UUID) (map[uuid.UUID]uuid.UUID, error)
+	ResourceParents(context.Context, []db.ParentRef) (map[db.ParentRef]uuid.UUID, error)
 	ListAuditEvents(context.Context, db.AuditEventFilter) ([]db.AuditEventRecord, error)
 	ListAuditFilterChoices(context.Context, db.AuditFilterChoiceFilter) ([]db.AuditFilterChoiceRecord, error)
 }
@@ -318,7 +315,7 @@ func (w *Writer) Start(ctx context.Context, input Input) (Handle, error) {
 	if err != nil {
 		return Handle{}, err
 	}
-	return Handle{ID: event.ID, RequestID: event.RequestID}, nil
+	return Handle{action: event.Action, ID: event.ID, RequestID: event.RequestID}, nil
 }
 
 // BeginLockedTransaction waits for the shared mutation lock without
@@ -330,7 +327,7 @@ func (w *Writer) BeginLockedTransaction(ctx context.Context) (*db.Transaction, e
 }
 
 // snapshotInput preserves the names of actors and targets even after deletion.
-// Server metadata stays within the requested environment.
+// Parent metadata stays within the requested environment.
 func snapshotInput(ctx context.Context, resolver Store, input Input) (Input, error) {
 	details := make(map[string]string, len(input.Details)+12)
 	for key, value := range input.Details {
@@ -357,17 +354,8 @@ func snapshotInput(ctx context.Context, resolver Store, input Input) (Input, err
 		}
 	}
 	validResource := resourceErr == nil && resourceID != uuid.Nil
-	if validResource {
-		switch resourceKind {
-		case "environment":
-			if input.EnvironmentID == nil {
-				input.EnvironmentID = &resourceID
-			}
-		case "server":
-			if input.ServerID == nil {
-				input.ServerID = &resourceID
-			}
-		}
+	if validResource && resourceKind == "environment" && input.EnvironmentID == nil {
+		input.EnvironmentID = &resourceID
 	}
 	if input.EnvironmentID != nil {
 		environment, err := resolver.EnvironmentByID(ctx, *input.EnvironmentID)
@@ -382,17 +370,19 @@ func snapshotInput(ctx context.Context, resolver Store, input Input) (Input, err
 			}
 		}
 	}
-	if input.ServerID != nil {
-		server, err := resolver.ServerByID(ctx, *input.ServerID)
-		switch {
-		case err != nil && !errors.Is(err, db.ErrServerNotFound):
+	if ref := input.Parent; ref != nil {
+		parent, err := resolver.AuditParent(ctx, *ref)
+		if err != nil {
 			return input, errors.Join(ErrAuditUnavailable, err)
-		case err == nil && (input.EnvironmentID == nil || server.EnvironmentID == *input.EnvironmentID):
-			details["server_id"] = server.ID.String()
-			details["server_name"] = server.Name
-			details["server_provider"] = server.ProviderID
-			if validResource && resourceKind == "server" && resourceID == *input.ServerID {
-				details["resource_name"] = server.Name
+		}
+		details["parent_kind"], details["parent_id"] = ref.Kind, ref.ID.String()
+		if parent.EnvironmentID != uuid.Nil && (input.EnvironmentID == nil || *input.EnvironmentID == parent.EnvironmentID) {
+			details["parent_name"] = parent.Name
+			if parent.Detail != "" && parentDetailKey != "" {
+				details[parentDetailKey] = parent.Detail
+			}
+			if validResource && resourceID == ref.ID && input.ItemID == "" {
+				details["resource_name"] = parent.Name
 			}
 		}
 	}
@@ -444,8 +434,8 @@ func (w *Writer) Finalize(ctx context.Context, handle Handle, status Status, err
 	if handle.ID == uuid.Nil || handle.RequestID == "" || (status != StatusSucceeded && status != StatusFailed) {
 		return ErrInvalidEvent
 	}
-	if completion.EnvironmentID != nil && *completion.EnvironmentID == uuid.Nil || completion.ServerID != nil && *completion.ServerID == uuid.Nil ||
-		!boundedAuditText(completion.ZoneID, 255) || !boundedAuditText(completion.ResourceID, 255) {
+	if completion.EnvironmentID != nil && *completion.EnvironmentID == uuid.Nil || completion.Parent != nil && !completion.Parent.Valid() ||
+		!boundedAuditText(completion.ItemID, 255) || !boundedAuditText(completion.ResourceID, MaxResourceIDRunes) {
 		return ErrInvalidEvent
 	}
 	var code *string
@@ -453,8 +443,8 @@ func (w *Writer) Finalize(ctx context.Context, handle Handle, status Status, err
 		code = &errorCode
 	}
 	if _, err := w.store.FinalizeAuditEvent(ctx, handle.ID, db.AuditEventFinalization{
-		Status: string(status), Details: Details(completion.Details).json(), ErrorCode: code, CompletedAt: w.now(),
-		EnvironmentID: completion.EnvironmentID, ServerID: completion.ServerID, ZoneID: optionalText(completion.ZoneID),
+		Status: string(status), Details: Details(completion.Details).json(handle.action), ErrorCode: code, CompletedAt: w.now(),
+		EnvironmentID: completion.EnvironmentID, Parent: completion.Parent, ItemID: optionalText(completion.ItemID),
 		ResourceID: optionalText(completion.ResourceID),
 	}); err != nil {
 		return errors.Join(ErrAuditFinalization, err)
@@ -468,8 +458,8 @@ func (w *Writer) Record(ctx context.Context, input Input, status Status, errorCo
 	}
 	if input.Action == "" || input.ResourceType == "" || input.RequestID == "" ||
 		!boundedAuditText(string(input.Action), 100) || !boundedAuditText(input.ResourceType, 100) ||
-		!boundedAuditText(input.ResourceID, 255) || !boundedAuditText(input.ZoneID, 255) ||
-		!boundedAuditText(input.RRsetName, 255) || !boundedAuditText(input.RRsetType, 64) ||
+		!boundedAuditText(input.ResourceID, MaxResourceIDRunes) || !boundedAuditText(input.ItemID, 255) ||
+		input.Parent != nil && !input.Parent.Valid() ||
 		!boundedAuditText(input.RequestID, 128) || (status != StatusStarted && status != StatusSucceeded && status != StatusFailed) {
 		return Event{}, ErrInvalidEvent
 	}
@@ -487,10 +477,7 @@ func (w *Writer) Record(ctx context.Context, input Input, status Status, errorCo
 	if input.Actor.CredentialID != uuid.Nil {
 		input.Details["credential_id"] = input.Actor.CredentialID.String()
 	}
-	if input.ServerID != nil {
-		input.Details["server_id"] = input.ServerID.String()
-	}
-	details := Details(input.Details).json()
+	details := Details(input.Details).json(input.Action)
 	id := uuid.New()
 	createdAt := w.now()
 	var completedAt *time.Time
@@ -503,7 +490,7 @@ func (w *Writer) Record(ctx context.Context, input Input, status Status, errorCo
 	}
 	record, err := w.store.CreateAuditEvent(ctx, db.AuditEventRecord{
 		ID: id, EnvironmentID: input.EnvironmentID, ActorKind: actorKind, ActorID: actorID, Action: string(input.Action), ResourceType: input.ResourceType,
-		ResourceID: optionalText(input.ResourceID), ServerID: input.ServerID, ZoneID: optionalText(input.ZoneID), RRsetName: optionalText(input.RRsetName), RRsetType: optionalText(input.RRsetType),
+		ResourceID: optionalText(input.ResourceID), Parent: input.Parent, ItemID: optionalText(input.ItemID),
 		Status: string(status), RequestID: input.RequestID, Details: details, ErrorCode: code, CreatedAt: createdAt, CompletedAt: completedAt,
 	})
 	if err != nil {
@@ -548,26 +535,10 @@ func knownAction(action Action) bool {
 		ActionPersonalTokenEnable,
 		ActionPersonalTokenDisable,
 		ActionPersonalTokenDelete,
-		ActionServerCreate,
-		ActionServerUpdate,
-		ActionServerTest,
-		ActionServerDetach,
-		ActionZoneCreate,
-		ActionZoneUpdate,
-		ActionZoneDelete,
-		ActionRecordCreate,
-		ActionRecordUpdate,
-		ActionRecordDelete,
-		ActionRRsetReplace,
-		ActionRRsetDelete,
-		ActionDNSSECUpdate,
-		ActionZoneRectify,
-		ActionZoneNotify,
-		ActionZoneAXFR,
 		ActionSessionLogout:
 		return true
 	default:
-		return false
+		return slices.Contains(resourceActions, action)
 	}
 }
 
@@ -596,17 +567,16 @@ func eventFromRecord(record db.AuditEventRecord) Event {
 	return Event{
 		ID: record.ID, ActorKind: record.ActorKind, ActorID: record.ActorID,
 		Action: Action(record.Action), ResourceType: record.ResourceType, ResourceID: valueOrEmpty(record.ResourceID),
-		EnvironmentID: record.EnvironmentID, ServerID: record.ServerID, ZoneID: valueOrEmpty(record.ZoneID),
-		RRsetName: valueOrEmpty(record.RRsetName), RRsetType: valueOrEmpty(record.RRsetType),
-		Status: Status(record.Status), RequestID: record.RequestID, Details: decodeDetails(record.Details),
+		EnvironmentID: record.EnvironmentID, Parent: record.Parent, ItemID: valueOrEmpty(record.ItemID),
+		Status: Status(record.Status), RequestID: record.RequestID, Details: decodeDetails(Action(record.Action), record.Details),
 		ErrorCode: errorCode, CreatedAt: record.CreatedAt, CompletedAt: record.CompletedAt,
 	}
 }
 
-func decodeDetails(value json.RawMessage) Details {
+func decodeDetails(action Action, value json.RawMessage) Details {
 	result := Details{}
 	_ = json.Unmarshal(value, &result)
-	return boundedDetails(result)
+	return boundedDetails(action, result)
 }
 
 func valueOrEmpty(value *string) string {

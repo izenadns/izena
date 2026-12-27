@@ -1,11 +1,13 @@
 package db
 
 type resourceCatalog struct {
+	resources   resourceSource
 	dnsWriters  chan struct{}
 	cacheWriter chan struct{}
 }
 
 func (p *Pool) configureResources(maxConns int) {
+	p.resources = resourceSource{table: "servers", kind: ServerKind, auditColumn: "provider_id"}
 	if p.engine != enginePostgres {
 		return
 	}

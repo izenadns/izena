@@ -93,7 +93,6 @@ func TestProtectedAPIRequiresAuthentication(t *testing.T) {
 		{http.MethodGet, "/environments"},
 		{http.MethodGet, environment + "/census"},
 		{http.MethodGet, environment + "/grants"},
-		{http.MethodGet, environment + "/servers/" + id + "/zones"},
 		{http.MethodGet, "/users"},
 		{http.MethodGet, "/users/me/tokens"},
 		{http.MethodGet, "/groups/" + id + "/members"},

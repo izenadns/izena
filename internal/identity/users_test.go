@@ -456,6 +456,23 @@ func TestUserServiceCreateRejectsNormalizedEmailDuplicate(t *testing.T) {
 	}
 }
 
+func TestUserCreationChecksAdministratorBeforeProviderAvailability(t *testing.T) {
+	for _, test := range []struct {
+		access error
+		want   error
+	}{
+		{authz.ErrForbidden, authz.ErrForbidden},
+		{nil, ErrProviderUnavailable},
+	} {
+		service := newTestUserService(t, &userRepositoryFake{}, &userPasswordFake{}, userAuthorizerFake{err: test.access})
+		service.providers = []string{"oidc"}
+		_, err := service.CreateWithProvider(t.Context(), authz.User(uuid.New()), "user@example.test", "User", "local", []byte(uuid.NewString()))
+		if !errors.Is(err, test.want) {
+			t.Errorf("local creation on a provider-only installation = %v, want %v", err, test.want)
+		}
+	}
+}
+
 func TestUserServiceRequiresSystemAuthorization(t *testing.T) {
 	repository := &userRepositoryFake{}
 	service := newTestUserService(t, repository, &userPasswordFake{}, userAuthorizerFake{err: authz.ErrForbidden})

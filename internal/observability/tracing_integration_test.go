@@ -20,10 +20,6 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/izenadns/izena-connector-interface/connector"
-	"github.com/izenadns/izena/internal/config"
-	connectorhost "github.com/izenadns/izena/internal/connector"
-	"github.com/izenadns/izena/internal/connectortest"
 	logpb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	metricpb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	tracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
@@ -32,6 +28,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/protobuf/proto"
+
+	"github.com/izenadns/izena/internal/config"
 )
 
 const incomingTraceID = "4bf92f3577b34da6a3ce929d0e0e4736"
@@ -62,6 +60,14 @@ func (received *collectedSignals) collect(req any) (proto.Message, error) {
 }
 
 func TestOTLPGRPCFlushesSelectedSignals(t *testing.T) {
+	var received collectedSignals
+	received.startGRPC(t)
+	t.Setenv(config.EnvOTELMetricsExporter, "otlp")
+	received.exercise(t)
+}
+
+func (received *collectedSignals) startGRPC(t *testing.T) {
+	t.Helper()
 	var listen net.ListenConfig
 	listener, err := listen.Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
@@ -72,7 +78,6 @@ func TestOTLPGRPCFlushesSelectedSignals(t *testing.T) {
 	identity := fixture.TLS.Certificates[0]
 	fixture.Close()
 	creds := credentials.NewTLS(&tls.Config{Certificates: []tls.Certificate{identity}, MinVersion: tls.VersionTLS12})
-	var received collectedSignals
 	server := grpc.NewServer(grpc.Creds(creds), grpc.UnaryInterceptor(func(_ context.Context, req any, _ *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
 		return received.collect(req)
 	}))
@@ -83,8 +88,6 @@ func TestOTLPGRPCFlushesSelectedSignals(t *testing.T) {
 	t.Cleanup(server.Stop)
 	configureOTLPCollector(t, "https://"+listener.Addr().String(), identity)
 	t.Setenv(config.EnvOTELExporterOTLPProtocol, "grpc")
-	t.Setenv(config.EnvOTELMetricsExporter, "otlp")
-	received.exercise(t)
 }
 
 func TestOTLPHTTPFlushesSelectedSignals(t *testing.T) {
@@ -171,7 +174,6 @@ func (received *collectedSignals) exercise(t *testing.T) {
 	req.Header.Set("Traceparent", "00-"+incomingTraceID+"-00f067aa0ba902b7-01")
 	req.Header.Set("Authorization", "private-value")
 	handler.ServeHTTP(httptest.NewRecorder(), req)
-	telemetry.Metrics().ObserveDNSProvider(t.Context(), "fixture-rrsets", "list_zones_page", http.StatusOK, "", time.Millisecond)
 	if !strings.Contains(stderr.String(), "request completed") || strings.Contains(stderr.String(), "private-value") {
 		t.Error("expected only the safe info record on stderr")
 	}
@@ -224,14 +226,23 @@ func (received *collectedSignals) exercise(t *testing.T) {
 			}
 		}
 	}
-	for _, name := range []string{"http.server.request.duration", "izena.dns_provider.request.duration", "izena.audit.finalization.failures", "go.goroutine.count"} {
+	for _, name := range []string{"http.server.request.duration", "izena.audit.finalization.failures", "go.goroutine.count"} {
 		if !names[name] {
 			t.Errorf("OTLP export missing %s", name)
 		}
 	}
-	if len(received.traces.ResourceSpans) != 1 || !strings.Contains(received.traces.String(), "GET /example/{id}") {
-		t.Fatal("expected a single trace resource with a templated request span")
+	if len(received.traces.ResourceSpans) != 1 {
+		t.Fatal("expected a single trace resource")
 	}
+	var inbound *spanpb.Span
+	for _, scope := range received.traces.ResourceSpans[0].ScopeSpans {
+		for _, span := range scope.Spans {
+			if span.Name == "GET /example/{id}" {
+				inbound = span
+			}
+		}
+	}
+	assertInboundSpan(t, inbound)
 	clear(attributes)
 	for _, attr := range received.traces.ResourceSpans[0].GetResource().GetAttributes() {
 		attributes[attr.Key] = attr.Value.GetStringValue()
@@ -242,61 +253,9 @@ func (received *collectedSignals) exercise(t *testing.T) {
 	}
 }
 
-func TestTracingExportsCorrelatedInboundAndConnectorSpans(t *testing.T) {
-	var received collectedSignals
-	received.startHTTP(t)
-	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
-		_, _ = writer.Write([]byte(`{"Value":{"Items":[]}}`))
-	}))
-	defer upstream.Close()
-
-	cfg, err := config.Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	tracing, err := NewTelemetry(t.Context(), cfg.Telemetry, testBuild, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	provider := connectorhost.NewProvider(connectortest.Wasm(t), connectorhost.HTTPOptions{Tracer: tracing.Tracer()})
-	if err := provider.Start(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = provider.Close(context.WithoutCancel(t.Context())) })
-	client, err := provider.Connect(connector.ConnectionConfig{Settings: map[string]string{"endpoint": upstream.URL}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/zones", nil)
-	request.Header.Set("Traceparent", "00-"+incomingTraceID+"-00f067aa0ba902b7-01")
-	tracing.HTTPMiddleware(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if _, err := client.ListZonesPage(request.Context(), connector.PageInput{Limit: 25}); err != nil {
-			t.Errorf("connector request error = %v", err)
-		}
-		writer.WriteHeader(http.StatusNoContent)
-	}), netip.MustParsePrefix("192.0.2.0/24")).ServeHTTP(httptest.NewRecorder(), request)
-
-	shutdownContext, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := tracing.Shutdown(shutdownContext); err != nil {
-		t.Fatalf("tracing shutdown error = %v", err)
-	}
-	received.mu.Lock()
-	defer received.mu.Unlock()
-	var inbound, outbound *spanpb.Span
-	for _, resource := range received.traces.ResourceSpans {
-		for _, scope := range resource.ScopeSpans {
-			for _, span := range scope.Spans {
-				if span.Kind == spanpb.Span_SPAN_KIND_SERVER {
-					inbound = span
-				} else if span.Name == "dns.provider list_zones_page" {
-					outbound = span
-				}
-			}
-		}
-	}
-	if hex.EncodeToString(inbound.GetTraceId()) != incomingTraceID || hex.EncodeToString(outbound.GetTraceId()) != incomingTraceID ||
-		len(inbound.GetSpanId()) != 8 || !bytes.Equal(inbound.GetSpanId(), outbound.GetParentSpanId()) {
-		t.Fatal("connector span must be a child of the inbound request on the same trace")
+func assertInboundSpan(t *testing.T, span *spanpb.Span) {
+	t.Helper()
+	if span.GetKind() != spanpb.Span_SPAN_KIND_SERVER || hex.EncodeToString(span.GetTraceId()) != incomingTraceID || len(span.GetSpanId()) != 8 {
+		t.Fatal("expected a server span with the incoming trace ID and an eight-byte span ID")
 	}
 }

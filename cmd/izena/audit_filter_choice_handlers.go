@@ -31,7 +31,7 @@ func (h apiHandler) readAuditFilterChoices(ctx context.Context, environmentID *u
 	// Choices use the same event filters but have their own cursor and page size.
 	contextual, err := auditFilter(api.ListAuditEventsParams{
 		Actor: params.Actor, ActorKind: params.ActorKind, Action: params.Action,
-		ServerId: params.ServerId, ZoneId: params.ZoneId, ResourceType: params.ResourceType,
+		Parent: params.Parent, ItemId: params.ItemId, ResourceType: params.ResourceType,
 		Status: params.Status, Q: params.Q, From: params.From, To: params.To,
 	})
 	if err != nil {

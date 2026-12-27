@@ -122,7 +122,7 @@ func (c *sharedClient) InvalidateZoneCache(_ context.Context, apex string) error
 	return nil
 }
 
-func sharedEnvironment(t *testing.T, f *environmentHTTPFixture, name string) string {
+func sharedEnvironment(t *testing.T, f *dnsHTTPFixture, name string) string {
 	t.Helper()
 	res := f.do("POST", "/api/v1/environments", fmt.Sprintf(`{"name":%q}`, name))
 	env := decodeResponse[api.Environment](t, apiResponse(t, res, 201))
@@ -136,12 +136,12 @@ func memberBody(name, revision string) string {
 	return strings.Replace(body, `{`, fmt.Sprintf(`{"revision":%q,"confirm_storage":true,`, revision), 1)
 }
 
-func sharedView(t *testing.T, f *environmentHTTPFixture, path string) api.ServerRelationships {
+func sharedView(t *testing.T, f *dnsHTTPFixture, path string) api.ServerRelationships {
 	t.Helper()
 	return decodeResponse[api.ServerRelationships](t, apiResponse(t, f.do("GET", path+"/relationships", ""), 200))
 }
 
-func storedServer(t *testing.T, f *environmentHTTPFixture, id uuid.UUID) db.ServerRecord {
+func storedServer(t *testing.T, f *dnsHTTPFixture, id uuid.UUID) db.ServerRecord {
 	t.Helper()
 	row, err := f.pool.ServerByID(f.ctx, id)
 	if err != nil {
@@ -156,7 +156,7 @@ func repairMember(revision string) string {
 
 func TestSharedServerRestart(t *testing.T) {
 	provider := &sharedProvider{}
-	f := newEnvironmentHTTPFixture(t, provider)
+	f := newDNSHTTPFixture(t, provider)
 	base := sharedEnvironment(t, f, "Restart checks")
 	group := func(first, second string) db.ServerRecord {
 		t.Helper()
@@ -227,7 +227,7 @@ func TestSharedServerRestart(t *testing.T) {
 
 func TestZoneRefreshAndPurgeAfterEndpointLoss(t *testing.T) {
 	provider := &sharedProvider{}
-	f := newEnvironmentHTTPFixture(t, provider)
+	f := newDNSHTTPFixture(t, provider)
 	base := sharedEnvironment(t, f, "Refresh failover")
 	path := base + "/" + registerConnector(t, f, base, "b", "https://b.test").Id.String()
 	apiResponse(t, f.do("POST", path+"/members", memberBody("a", sharedView(t, f, path).Revision)), 204)
@@ -252,11 +252,11 @@ func TestZoneRefreshAndPurgeAfterEndpointLoss(t *testing.T) {
 	}
 }
 
-func routingAudit(t *testing.T, f *environmentHTTPFixture, id uuid.UUID, res *httptest.ResponseRecorder, action, status string) map[string]string {
+func routingAudit(t *testing.T, f *dnsHTTPFixture, id uuid.UUID, res *httptest.ResponseRecorder, action, status string) map[string]string {
 	t.Helper()
 	var raw []byte
 	err := f.auditDB.QueryRowContext(f.ctx, `SELECT details FROM audit_events
-			WHERE request_id=$1 AND server_id=$2 AND action=$3 AND status=$4`,
+			WHERE request_id=$1 AND parent_kind='dns.server' AND parent_id=$2 AND action=$3 AND status=$4`,
 		res.Header().Get(httpserver.RequestIDHeader), id, action, status).Scan(&raw)
 	if err != nil {
 		t.Fatal(err)
@@ -270,7 +270,7 @@ func routingAudit(t *testing.T, f *environmentHTTPFixture, id uuid.UUID, res *ht
 
 func TestSharedServerRouting(t *testing.T) {
 	provider := &sharedProvider{}
-	f := newEnvironmentHTTPFixture(t, provider)
+	f := newDNSHTTPFixture(t, provider)
 	base := sharedEnvironment(t, f, "Shared management")
 	aliases := sharedEnvironment(t, f, "Alias owner")
 	alias := registerConnector(t, f, aliases, "Alias", "https://b.test")

@@ -11,6 +11,7 @@ import (
 	openfgaserver "github.com/openfga/openfga/pkg/server"
 	"github.com/openfga/openfga/pkg/storage"
 	"github.com/pressly/goose/v3"
+	"github.com/pressly/goose/v3/lock"
 )
 
 // OpenFGA bounds concurrent checks and batches SQL statements within a write.
@@ -23,10 +24,20 @@ var (
 )
 
 func applyMigrations(ctx context.Context, database *sql.DB, dialect goose.Dialect, directory string) error {
-	// Callers supply OpenFGA's embedded directory constants. If no files are
-	// available, Goose rejects the migration set.
-	migrations, _ := fs.Sub(assets.EmbedMigrations, directory)
-	provider, err := goose.NewProvider(dialect, database, migrations, goose.WithDisableGlobalRegistry(true))
+	migrations, err := fs.Sub(assets.EmbedMigrations, directory)
+	if err != nil {
+		return err
+	}
+	options := []goose.ProviderOption{goose.WithDisableGlobalRegistry(true)}
+	if dialect == goose.DialectPostgres {
+		// Native migrations run on a different session from the startup lock.
+		locker, err := lock.NewPostgresSessionLocker()
+		if err != nil {
+			return err
+		}
+		options = append(options, goose.WithSessionLocker(locker))
+	}
+	provider, err := goose.NewProvider(dialect, database, migrations, options...)
 	if err == nil {
 		_, err = provider.Up(ctx)
 	}
@@ -46,7 +57,7 @@ func newStorage(datastore storage.OpenFGADatastore) (*RelationshipAdapter, error
 		datastore.Close()
 		return nil, ErrUnavailable
 	}
-	return &RelationshipAdapter{server: backend, datastore: datastore}, nil
+	return &RelationshipAdapter{server: backend, datastore: datastore, probe: make(chan struct{}, 1)}, nil
 }
 
 // OpenFGA merges the ordered local and directory membership streams. A

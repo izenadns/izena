@@ -20,7 +20,7 @@ type ChoiceDimension string
 const (
 	ChoiceActor  ChoiceDimension = "actor"
 	ChoiceAction ChoiceDimension = "action"
-	ChoiceServer ChoiceDimension = "server"
+	ChoiceParent ChoiceDimension = "parent"
 	ChoiceStatus ChoiceDimension = "status"
 )
 
@@ -101,7 +101,7 @@ func (s *Service) filterChoices(ctx context.Context, filter ChoiceFilter, enviro
 }
 
 func validChoiceDimension(value ChoiceDimension) bool {
-	return value == ChoiceActor || value == ChoiceAction || value == ChoiceServer || value == ChoiceStatus
+	return value == ChoiceActor || value == ChoiceAction || value == ChoiceParent || value == ChoiceStatus
 }
 
 func validChoiceValue(dimension ChoiceDimension, value string) bool {
@@ -115,8 +115,9 @@ func validChoiceValue(dimension ChoiceDimension, value string) bool {
 		}
 		kind, identifier, found := strings.Cut(value, ":")
 		return found && (kind == "user" || kind == "service_account") && canonicalChoiceUUID(identifier)
-	case ChoiceServer:
-		return canonicalChoiceUUID(value)
+	case ChoiceParent:
+		_, err := ParseParent(value)
+		return err == nil
 	case ChoiceAction:
 		return true
 	case ChoiceStatus:
@@ -124,6 +125,17 @@ func validChoiceValue(dimension ChoiceDimension, value string) bool {
 	default:
 		return false
 	}
+}
+
+// ParseParent reads the stable kind:id value shared by filters and choice cursors.
+func ParseParent(value string) (db.ParentRef, error) {
+	kind, raw, _ := strings.Cut(value, ":")
+	id, err := uuid.Parse(raw)
+	parent := db.ParentRef{Kind: kind, ID: id}
+	if err != nil || id.String() != raw || !parent.Valid() {
+		return db.ParentRef{}, ErrInvalidEvent
+	}
+	return parent, nil
 }
 
 func canonicalChoiceUUID(value string) bool {
@@ -175,7 +187,7 @@ func filterChoiceLabel(dimension ChoiceDimension, row db.AuditFilterChoiceRecord
 	if utf8.RuneCountInString(row.Email) > 512 || !safeAuditText(row.Email) {
 		email = ""
 	}
-	if dimension == ChoiceServer {
+	if dimension == ChoiceParent {
 		email = ""
 	}
 	if name != "" && email != "" && name != email && utf8.RuneCountInString(name)+utf8.RuneCountInString(email)+3 <= 1024 {

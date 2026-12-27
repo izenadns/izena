@@ -62,8 +62,8 @@ func issueCredential(ctx context.Context, tokens tokenRepository, authority Cred
 	return APITokenCreation{Metadata: published, Credential: credential}, nil
 }
 
-// Revocation is irreversible as soon as Izena records the intent. If either
-// later step fails, repeating deletion resumes it without permitting enable.
+// Recording revocation intent is irreversible. Retrying deletion resumes
+// either failed step without allowing the credential to be enabled again.
 func changeCredentialStatus(ctx context.Context, tokens tokenRepository, authority CredentialRevoker, target db.APITokenRecord, status db.APITokenStatus) (db.APITokenRecord, error) {
 	record, err := tokens.SetAPITokenStatus(ctx, target, status, time.Now().UTC())
 	if err != nil || status != db.APITokenRevoking {

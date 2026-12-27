@@ -4,8 +4,8 @@ import { formatAuditDetails } from './details'
 
 describe('formatAuditDetails', () => {
   it('renders bounded key/value context instead of only detail keys', () => {
-    expect(formatAuditDetails({ enabled: 'true', zone_kind: 'native' })).toBe(
-      'enabled=true, zone_kind=native',
+    expect(formatAuditDetails({ enabled: 'true', role: 'viewer' })).toBe(
+      'enabled=true, role=viewer',
     )
   })
 
@@ -14,7 +14,7 @@ describe('formatAuditDetails', () => {
       token_id: '11111111-1111-4111-8111-111111111111',
       credential_id: '22222222-2222-4222-8222-222222222222',
       resource_name: 'Secret token operations',
-      error_detail: 'PowerDNS rejected ' + 'x'.repeat(300),
+      error_detail: 'Request rejected ' + 'x'.repeat(300),
     })
 
     expect(result).toContain('token_id=11111111-1111-4111-8111-111111111111')
@@ -22,9 +22,7 @@ describe('formatAuditDetails', () => {
       'credential_id=22222222-2222-4222-8222-222222222222',
     )
     expect(result).toContain('resource_name=Secret token operations')
-    expect(result).toContain(
-      `error_detail=PowerDNS rejected ${'x'.repeat(300)}`,
-    )
+    expect(result).toContain(`error_detail=Request rejected ${'x'.repeat(300)}`)
   })
 
   it('reports empty details explicitly', () => {

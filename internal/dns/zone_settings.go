@@ -18,7 +18,7 @@ import (
 var zoneSettingKey = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 
 func (s *Service) GetZoneSettings(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID string) (connector.ZoneSettings, error) {
-	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidZoneID(zoneID) {
+	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidItemID(zoneID) {
 		return connector.ZoneSettings{}, ErrZoneInput
 	}
 	operationCtx, cancel := s.operationContext(ctx)
@@ -28,13 +28,13 @@ func (s *Service) GetZoneSettings(ctx context.Context, actor authz.Principal, en
 }
 
 func (s *Service) PatchZoneSettings(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID, expected string, patch connector.ZoneSettingsPatch) (connector.ZoneSettings, error) {
-	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidZoneID(zoneID) || !validZoneSettingsPatch(patch) {
+	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidItemID(zoneID) || !validZoneSettingsPatch(patch) {
 		return connector.ZoneSettings{}, ErrZoneInput
 	}
 	keys := append(slices.Collect(maps.Keys(patch.Set)), patch.Reset...)
 	slices.Sort(keys)
 	op := s.mutation(actor, environmentID, serverID, zoneID, expected, db.MembershipDispatch)
-	event := audit.Input{Action: audit.ActionZoneUpdate, ResourceType: "zone", ResourceID: zoneID, Details: map[string]string{"zone_id": zoneID, "setting_keys": strings.Join(keys, ",")}}
+	event := audit.Input{Action: audit.ActionZoneUpdate, ResourceType: "zone", ResourceID: zoneID, Details: map[string]string{"item_id": zoneID, "setting_keys": strings.Join(keys, ",")}}
 	return runMutation(ctx, op, event, func(ctx context.Context) (connector.ZoneSettings, error) {
 		return op.patchZoneSettings(ctx, patch)
 	})

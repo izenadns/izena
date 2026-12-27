@@ -152,7 +152,7 @@ func TestServerWorkMutationSupersedesOnlyMatchingAliases(t *testing.T) {
 	if published[first.ID] || published[alias.ID] || !published[other.ID] || !published[separate.ID] {
 		t.Fatalf("wrong publications after a mutation: %v", published)
 	}
-	if rows, err := pool.ReadCensus(ctx, first.EnvironmentID, nil, 0); err != nil || len(rows.Servers) != 1 || rows.Servers[0].Failures != 0 {
+	if rows, err := pool.ReadInventory(ctx, first.EnvironmentID, nil, 0); err != nil || len(rows.Servers) != 1 || rows.Servers[0].Failures != 0 {
 		t.Fatal("superseded worker recorded a failure")
 	}
 }
@@ -161,13 +161,13 @@ func TestServerWorkReportVisibility(t *testing.T) {
 	ctx := t.Context()
 	pool := dbtest.Open(t, db.TestDatabaseURL(t), 4)
 	row := registerForWork(t, pool, "work-reports", "registered")
-	check := func(targets db.EnvironmentTargets, count int, jobID int64) db.CensusRows {
+	check := func(targets db.EnvironmentTargets, count int, jobID int64) db.InventoryRows {
 		t.Helper()
-		view, err := pool.ReadCensus(ctx, row.EnvironmentID, targets, 20)
+		view, err := pool.ReadInventory(ctx, row.EnvironmentID, targets, 20)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(view.Environments) != 1 || view.Now.IsZero() || len(view.Servers) != count {
+		if len(view.Environments) != 1 || len(view.Servers) != count {
 			t.Fatalf("read returned %d servers and %d environments", len(view.Servers), len(view.Environments))
 		}
 		ids := targets.ServerIDs()
@@ -198,10 +198,10 @@ func TestServerWorkReportVisibility(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(db.EnvironmentTargets{}, 0, 0)
-	check(db.EnvironmentTargets{uuid.New(): nil}, 0, 0)
-	before := check(db.EnvironmentTargets{row.ID: nil}, 1, 17)
+	check(db.EnvironmentTargets{db.ServerParent(uuid.New()): nil}, 0, 0)
+	before := check(db.EnvironmentTargets{db.ServerParent(row.ID): nil}, 1, 17)
 	for _, known := range []byte{2, 1} {
-		metrics, err := pool.ReadCensus(ctx, uuid.Nil, nil, 0, []byte{known})
+		metrics, err := pool.ReadInventory(ctx, uuid.Nil, nil, 0, []byte{known})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -358,7 +358,7 @@ func TestListingPublicationFencesLateDetailAndLiveContradictions(t *testing.T) {
 	row := registerForWork(t, p, uuid.NewString(), uuid.NewString())
 	read := func() db.ObservedServer {
 		t.Helper()
-		rows, err := p.ReadCensus(ctx, row.EnvironmentID, nil, 0)
+		rows, err := p.ReadInventory(ctx, row.EnvironmentID, nil, 0)
 		if err != nil || len(rows.Servers) != 1 {
 			t.Fatalf("inventory: %v", err)
 		}

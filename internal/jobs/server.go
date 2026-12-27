@@ -40,7 +40,7 @@ func (w *serverWorker) Work(ctx context.Context, job *river.Job[serverArgs]) (er
 	if errors.Is(err, db.ErrServerNotFound) {
 		return nil
 	}
-	if err != nil || job.Queue != queueName(a.Kind, record.ProviderID) {
+	if err != nil || job.Queue != QueueName(string(a.Kind), record.ProviderID) {
 		return errWork
 	}
 

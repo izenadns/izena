@@ -44,19 +44,12 @@ func TestServerPersistenceRejectsStaleWritesAndPaginatesHealth(t *testing.T) {
 	if err := p.DeleteEnvironment(ctx, environmentID); !errors.Is(err, db.ErrEnvironmentDependencies) {
 		t.Fatalf("delete environment with a server = %v, want dependency conflict", err)
 	}
-	t.Run("scoped ancestor requires a matching live registration", func(t *testing.T) {
-		scoped := []db.ServerRegistration{
-			{ID: serverID, EnvironmentID: environmentID},
-			{ID: uuid.New(), EnvironmentID: environmentID},
-			{ID: serverID, EnvironmentID: uuid.New()},
-		}
-		items, total, err := p.ListEnvironments(ctx, "Server integration", nil, scoped, 1, 0)
-		if err != nil || total != 1 || len(items) != 1 || items[0].ID != environmentID {
-			t.Fatalf("live scoped page = %v, %d, %v", items, total, err)
-		}
-		items, total, err = p.ListEnvironments(ctx, "", nil, scoped[1:], 1, 0)
-		if err != nil || total != 0 || len(items) != 0 {
-			t.Fatalf("detached or mismatched scopes = %v, %d, %v", items, total, err)
+	t.Run("server registration exposes only its own kind", func(t *testing.T) {
+		live := db.ServerParent(serverID)
+		other := db.ParentRef{Kind: "other", ID: serverID}
+		parents, err := p.ResourceParents(ctx, []db.ParentRef{live, other})
+		if err != nil || len(parents) != 1 || parents[live] != environmentID {
+			t.Fatalf("live parents = %v, %v", parents, err)
 		}
 	})
 	diagnostic := created
@@ -224,8 +217,8 @@ func TestServerPersistenceRejectsStaleWritesAndPaginatesHealth(t *testing.T) {
 	complete := now.Add(time.Second)
 	if _, err := p.CreateAuditEvent(ctx, db.AuditEventRecord{
 		ID: uuid.New(), EnvironmentID: &environmentID, ActorKind: "user", ActorID: &actorID,
-		Action: "server.detach", ResourceType: "server", ServerID: &serverID,
-		Status: "succeeded", RequestID: uuid.NewString(), Details: []byte(`{"server_name":"primary"}`),
+		Action: "server.detach", ResourceType: "server", Parent: new(db.ServerParent(serverID)),
+		Status: "succeeded", RequestID: uuid.NewString(), Details: []byte(`{"parent_name":"primary"}`),
 		CreatedAt: now, CompletedAt: &complete,
 	}); err != nil {
 		t.Fatalf("insert audit event: %v", err)
@@ -244,7 +237,7 @@ func TestServerPersistenceRejectsStaleWritesAndPaginatesHealth(t *testing.T) {
 	if err != nil || len(events) != 1 {
 		t.Fatalf("read audit event after detach: %v", err)
 	}
-	if events[0].ServerID == nil || *events[0].ServerID != serverID || !strings.Contains(string(events[0].Details), "server_name") {
+	if events[0].Parent == nil || *events[0].Parent != db.ServerParent(serverID) || !strings.Contains(string(events[0].Details), "parent_name") {
 		t.Fatal("audit event lost the historical server identifier or name")
 	}
 }

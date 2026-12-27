@@ -68,15 +68,11 @@ func summarizeAudit(view Snapshot) ([]AuditDaySummary, []BucketCount) {
 }
 
 func normalizeAuditResourceKey(resourceType string) string {
-	switch strings.ToLower(strings.TrimSpace(resourceType)) {
-	case "rrset", "record":
-		return "records"
-	case "zone":
-		return "zones"
-	case "dnssec":
-		return "dnssec"
-	case "server":
-		return "servers"
+	key := strings.ToLower(strings.TrimSpace(resourceType))
+	if bucket, ok := resourceBuckets[key]; ok {
+		return bucket
+	}
+	switch key {
 	case "grant":
 		return "access"
 	case "environment":

@@ -29,7 +29,7 @@ func TestStartupWithInvalidSavedEndpoint(t *testing.T) {
 	t.Setenv(config.EnvBootstrapEnvironmentName, "Default")
 
 	upstream := newConnectorFixture(t)
-	origin, stop := startTestApplication(t, "127.0.0.1:0", "", fixtureConnectors(t))
+	origin, stop := startTestApplication(t, "127.0.0.1:0", "", dnsResources(fixtureConnectors(t)))
 	browser := newIntegrationBrowser(t, origin)
 	browser.login(email, password)
 	csrf := browser.session().CsrfToken
@@ -62,7 +62,7 @@ func TestStartupWithInvalidSavedEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	startTestApplication(t, browser.origin.Host, "", fixtureConnectors(t))
+	startTestApplication(t, browser.origin.Host, "", dnsResources(fixtureConnectors(t)))
 	invalidPath := path + "/servers/" + invalid.Id.String()
 	saved := decodeResponse[api.Server](t, browser.request(http.MethodGet, invalidPath, nil, "", http.StatusOK))
 	if saved.LastTestStatus == nil || *saved.LastTestStatus != "failed" ||
@@ -72,7 +72,14 @@ func TestStartupWithInvalidSavedEndpoint(t *testing.T) {
 	browser.request(http.MethodGet, invalidPath+"/zones", nil, "", http.StatusServiceUnavailable)
 	browser.request(http.MethodGet, path+"/servers/"+good.Id.String()+"/zones", nil, "", http.StatusOK)
 	session := browser.session()
-	grant := json.RawMessage(fmt.Sprintf(`{"principal_kind":"user","principal_id":%q,"role":"viewer","scope":"selected_zones","zone_targets":[{"server_id":%q,"zone_id":"zone-1"}]}`, session.UserId, invalid.Id))
+	grant := json.RawMessage(fmt.Sprintf(`{"principal_kind":"user","principal_id":%q,"role":"viewer","scope":"selected_items","targets":[{"parent":{"kind":"dns.server","id":%q},"item_id":"zone-1"}]}`, session.UserId, invalid.Id))
 	browser.request(http.MethodPost, path+"/grants", grant, session.CsrfToken, http.StatusBadRequest)
 	browser.request(http.MethodDelete, invalidPath, nil, session.CsrfToken, http.StatusNoContent)
+
+	upstream.close()
+	probe := decodeResponse[api.ServerTestResult](t, browser.request(http.MethodPost, path+"/servers/"+good.Id.String()+"/test", nil, session.CsrfToken, http.StatusOK))
+	if probe.Status != api.ServerTestResultStatusFailed {
+		t.Fatal("unreachable endpoint passed its connection test")
+	}
+	browser.request(http.MethodGet, "/health/ready", nil, "", http.StatusOK)
 }

@@ -1,3 +1,5 @@
+import { downloadFile } from '@/lib/download'
+import { product } from '@/lib/product'
 import { useEnvironmentCatalog } from '@/features/environments/queries'
 import { hashKey } from '@tanstack/react-query'
 import {
@@ -26,7 +28,7 @@ import {
   actorChoiceValue,
   actorFilters,
   auditChoiceOptions,
-  isAuditUuid,
+  isAuditParent,
 } from '../filter-choices'
 import { useAuditFilterChoices } from '../hooks/use-audit-filter-choices'
 import {
@@ -45,16 +47,11 @@ function exportCsv(environmentName: string, rows: readonly AuditEvent[]) {
   const blob = new Blob([createAuditCsv(rows)], {
     type: 'text/csv;charset=utf-8',
   })
-  const url = URL.createObjectURL(blob)
-  const anchor = document.createElement('a')
-  anchor.href = url
   const filename = environmentName
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-|-$/g, '')
-  anchor.download = `izena-audit-${filename || 'environment'}.csv`
-  anchor.click()
-  URL.revokeObjectURL(url)
+  downloadFile(blob, `${product.slug}-audit-${filename || 'environment'}.csv`)
 }
 
 export function EnvironmentAuditPage({
@@ -70,15 +67,17 @@ export function EnvironmentAuditPage({
   const pageSize = parsePageSize(search.pageSize)
   const filters: AuditFilters = {
     ...actorFilters(search.actor, search.actor_kind),
-    ...(search.server && isAuditUuid(search.server)
-      ? { serverId: search.server }
+    ...(search.parent && isAuditParent(search.parent)
+      ? { parent: search.parent.toLowerCase() }
       : {}),
     ...(search.action ? { action: search.action } : {}),
-    ...(search.zone ? { zoneId: search.zone } : {}),
+    ...(search.item_id ? { itemId: search.item_id } : {}),
     ...(search.status ? { status: search.status } : {}),
     ...(debouncedQuery ? { query: debouncedQuery } : {}),
     limit: pageSize,
   }
+  const itemLabel = product.audit?.itemLabel ?? 'item'
+  const parentLabel = product.audit?.parentLabel ?? 'Parent'
   const choices = useAuditFilterChoices(environmentId, filters)
   const actorValue = actorChoiceValue(
     actorFilters(search.actor, search.actor_kind),
@@ -147,20 +146,20 @@ export function EnvironmentAuditPage({
     else void loadNextPage()
   }
 
-  const setFilter = (key: 'action' | 'server' | 'status', value: string) => {
+  const setFilter = (key: 'action' | 'parent' | 'status', value: string) => {
     const normalized = value === 'all' || value === '' ? undefined : value
     const next: EnvironmentAuditSearch = {
       ...search,
       [key]: normalized,
     }
-    if (key === 'server') {
-      delete next.zone
+    if (key === 'parent') {
+      delete next.item_id
     }
     void onSearchChange(next)
   }
-  const clearZoneFilter = () => {
+  const clearItemFilter = () => {
     const next = { ...search }
-    delete next.zone
+    delete next.item_id
     void onSearchChange(next)
   }
   const setPageSize = (nextPageSize: number) => {
@@ -176,8 +175,8 @@ export function EnvironmentAuditPage({
     search.actor ||
     search.actor_kind ||
     search.action ||
-    search.server ||
-    search.zone ||
+    search.parent ||
+    search.item_id ||
     search.status ||
     search.q,
   )
@@ -192,7 +191,7 @@ export function EnvironmentAuditPage({
     void onSearchChange(updated)
   }
   const choiceOptions = (
-    dimension: 'actor' | 'action' | 'server' | 'status',
+    dimension: 'actor' | 'action' | 'parent' | 'status',
     selected: string,
     label: string,
   ) =>
@@ -231,20 +230,20 @@ export function EnvironmentAuditPage({
         }
         notices={
           <>
-            {search.zone ? (
+            {search.item_id ? (
               <div className="border-border bg-surface-muted px-page-gutter flex flex-wrap items-center justify-between gap-2 border-b py-2.5 text-[12px]">
                 <span className="text-text-muted">
-                  Filtered to zone{' '}
+                  Filtered to {itemLabel}{' '}
                   <span className="mono text-foreground font-medium">
-                    {search.zone}
+                    {search.item_id}
                   </span>
                 </span>
                 <Button
                   variant="outline"
                   size="compact"
-                  onClick={clearZoneFilter}
+                  onClick={clearItemFilter}
                 >
-                  Clear zone filter
+                  Clear {itemLabel} filter
                 </Button>
               </div>
             ) : null}
@@ -302,19 +301,19 @@ export function EnvironmentAuditPage({
             },
           },
           {
-            id: 'environment-audit-server',
-            label: 'Server',
+            id: 'environment-audit-parent',
+            label: parentLabel,
             type: 'select',
-            value: search.server ?? 'all',
+            value: search.parent ?? 'all',
             options: choiceOptions(
-              'server',
-              search.server ?? 'all',
-              'All servers',
+              'parent',
+              search.parent ?? 'all',
+              `All ${parentLabel.toLowerCase()}s`,
             ),
-            disabled: Boolean(choices.server?.isError),
-            onValueChange: (value) => setFilter('server', value),
+            disabled: Boolean(choices.parent?.isError),
+            onValueChange: (value) => setFilter('parent', value),
             onOpenChange: (open) => {
-              if (open) choices.load('server')
+              if (open) choices.load('parent')
             },
           },
           {

@@ -1,3 +1,4 @@
+import { useBoundedPageIndex } from '@/hooks/use-bounded-page-index'
 import { formatDateTime } from '@/lib/format/date'
 import { MutationErrorAlert } from '@/components/feedback/mutation-error-alert'
 import { ConfirmDialog } from '@/components/feedback/confirm-dialog'
@@ -29,8 +30,14 @@ import {
   useSetPersonalTokenStatus,
 } from '@/features/identities/queries'
 import type { TokenSearch } from '@/features/identities/token-search'
-import { tablePagination } from '@/lib/routing/table-search'
-import { useTokenDNSNames } from '../hooks/use-token-dns-names'
+import { paginationSearch, tablePagination } from '@/lib/routing/table-search'
+import {
+  useTokenResourceNames,
+  tokenParentKey,
+  tokenItemKey,
+} from '../hooks/use-token-resource-names'
+import { tokenGrantKey } from '../personal-token-draft'
+import { grantCatalog } from '@/features/access/product-grants'
 import { useQuery } from '@tanstack/react-query'
 import {
   createColumnHelper,
@@ -41,7 +48,7 @@ import {
   tableFeatures,
   useTable,
 } from '@tanstack/react-table'
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 
 const tokenTableFeatures = tableFeatures({
   rowPaginationFeature,
@@ -65,36 +72,36 @@ const tokenColumn = createColumnHelper<
 function personalTokenGrantScope(
   grant: PersonalToken['grants'][number],
   environments: { id: string; name: string }[],
-  serverNames: ReadonlyMap<string, string>,
-  zoneNames: ReadonlyMap<string, string>,
+  names: ReadonlyMap<string, string | undefined>,
 ) {
   const environmentName =
     environments.find((item) => item.id === grant.environment_id)?.name ??
     `Unavailable environment · ${grant.environment_id}`
-  const serverName =
-    serverNames.get(`${grant.environment_id}:${grant.server_id}`) ??
-    `Unavailable server · ${grant.server_id}`
-  if (grant.zone_id) {
-    const zoneName = zoneNames.get(
-      `${grant.environment_id}:${grant.server_id}:${grant.zone_id}`,
-    )
-    return `${environmentName} · ${serverName} · ${zoneName ?? `Unavailable zone · ${grant.zone_id}`}`
-  }
-  if (grant.server_id) return `${environmentName} · ${serverName} · All zones`
-  return `${environmentName} · All zones`
+  const { selection } = grantCatalog
+  const { parent, item_id, environment_id } = grant
+  const all = selection ? ` · All ${selection.item}s` : ''
+  if (!parent) return environmentName + all
+  const parentName =
+    names.get(tokenParentKey(environment_id, parent)) ??
+    `Unavailable ${selection?.parent ?? 'parent'} · ${parent.id}`
+  const scope = `${environmentName} · ${parentName}`
+  if (!item_id) return scope + all
+  const itemName =
+    names.get(tokenItemKey(environment_id, { parent, item_id })) ??
+    `Unavailable ${selection?.item ?? 'item'} · ${item_id}`
+  return `${scope} · ${itemName}`
 }
 
 function personalTokenGrantSummary(
   token: PersonalToken,
   environments: { id: string; name: string }[],
-  serverNames: ReadonlyMap<string, string>,
-  zoneNames: ReadonlyMap<string, string>,
+  names: ReadonlyMap<string, string | undefined>,
 ) {
   return (
     token.grants
       .map(
         (grant) =>
-          `${grant.role} · ${personalTokenGrantScope(grant, environments, serverNames, zoneNames)}`,
+          `${grant.role} · ${personalTokenGrantScope(grant, environments, names)}`,
       )
       .join('; ') || 'Inherited · All current access'
   )
@@ -144,11 +151,8 @@ export function PersonalTokensPage({
         ),
       )
   }, [environments.data, pageIndex, pageSize, searchTerm, tokensByState])
-  const {
-    serverNames,
-    zoneNames,
-    isPending: namesPending,
-  } = useTokenDNSNames(grantsForNameReads)
+  const { names, isPending: namesPending } =
+    useTokenResourceNames(grantsForNameReads)
   const searchPending =
     Boolean(searchTerm) &&
     ((environments.isPending &&
@@ -161,12 +165,7 @@ export function PersonalTokensPage({
       token.name.toLowerCase().includes(searchTerm) ||
       token.status.includes(searchTerm) ||
       tokenStatusMarks[token.status].label.toLowerCase().includes(searchTerm) ||
-      personalTokenGrantSummary(
-        token,
-        environments.data?.items ?? [],
-        serverNames,
-        zoneNames,
-      )
+      personalTokenGrantSummary(token, environments.data?.items ?? [], names)
         .toLowerCase()
         .includes(searchTerm),
   )
@@ -213,7 +212,7 @@ export function PersonalTokensPage({
               <ul className="grid gap-1">
                 {token.grants.map((grant) => (
                   <li
-                    key={`${grant.environment_id}:${grant.server_id ?? ''}:${grant.zone_id ?? ''}:${grant.role}`}
+                    key={tokenGrantKey(grant)}
                     className="flex min-h-6 items-center whitespace-nowrap"
                   >
                     <Badge>{grant.role}</Badge>
@@ -234,14 +233,13 @@ export function PersonalTokensPage({
               <ul className="grid gap-1">
                 {token.grants.map((grant) => (
                   <li
-                    key={`${grant.environment_id}:${grant.server_id ?? ''}:${grant.zone_id ?? ''}:${grant.role}`}
+                    key={tokenGrantKey(grant)}
                     className="flex min-h-6 items-center whitespace-nowrap"
                   >
                     {personalTokenGrantScope(
                       grant,
                       environments.data?.items ?? [],
-                      serverNames,
-                      zoneNames,
+                      names,
                     )}
                   </li>
                 ))}
@@ -317,13 +315,7 @@ export function PersonalTokensPage({
           },
         }),
       ]),
-    [
-      environments.data?.items,
-      serverNames,
-      zoneNames,
-      changesDisabled,
-      changeTokenStatus,
-    ],
+    [environments.data?.items, names, changesDisabled, changeTokenStatus],
   )
   const table = useTable({
     features: tokenTableFeatures,
@@ -333,24 +325,16 @@ export function PersonalTokensPage({
     state: { pagination },
     onPaginationChange: (updater) => {
       const next = functionalUpdate(updater, pagination)
-      void onSearchChange({ page: next.pageIndex + 1, pageSize: next.pageSize })
+      void onSearchChange(paginationSearch(next))
     },
     autoResetPageIndex: false,
   })
-  const currentPageIndex = Math.min(
+  const currentPageIndex = useBoundedPageIndex(
     pageIndex,
-    Math.max(0, table.getPageCount() - 1),
-  )
-  useEffect(() => {
-    if (tokens.isSuccess && !searchPending && currentPageIndex !== pageIndex)
-      void onSearchChange({ page: currentPageIndex + 1 })
-  }, [
-    tokens.isSuccess,
-    searchPending,
-    currentPageIndex,
-    pageIndex,
+    table.getPageCount(),
+    tokens.isSuccess && !searchPending,
     onSearchChange,
-  ])
+  )
 
   // Keep the issuing sheet mounted until the original document releases it.
   const issuer = (

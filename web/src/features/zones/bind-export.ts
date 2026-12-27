@@ -1,3 +1,4 @@
+import { downloadFile } from '@/lib/download'
 import type { Zone } from './api'
 import { projectZoneRRsets } from './rrset-projection'
 import { compareRRsetsInCanonicalOrder } from './rrset-order'
@@ -45,10 +46,5 @@ export function downloadBindZone(zone: Zone): void {
   const blob = new Blob([renderBindZone(zone)], {
     type: 'text/plain;charset=utf-8',
   })
-  const url = URL.createObjectURL(blob)
-  const anchor = document.createElement('a')
-  anchor.href = url
-  anchor.download = `${zone.name.replace(/[^a-z0-9.-]/gi, '_')}.zone`
-  anchor.click()
-  URL.revokeObjectURL(url)
+  downloadFile(blob, `${zone.name.replace(/[^a-z0-9.-]/gi, '_')}.zone`)
 }

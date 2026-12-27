@@ -41,7 +41,7 @@ func TestSQLiteApplication(t *testing.T) {
 	t.Setenv(config.EnvBootstrapEnvironmentName, "Default")
 
 	noConnectors := func(connectorhost.HTTPOptions) ([]*connectorhost.Provider, error) { return nil, nil }
-	origin, stop := startTestApplication(t, "127.0.0.1:0", "", noConnectors)
+	origin, stop := startTestApplication(t, "127.0.0.1:0", "", dnsResources(noConnectors))
 	browser := newIntegrationBrowser(t, origin)
 	browser.login(email, bootstrapPassword)
 	session := browser.session()
@@ -69,7 +69,7 @@ func TestSQLiteApplication(t *testing.T) {
 	t.Run("installation work key", func(t *testing.T) {
 		testInstallationWorkKey(t, databaseURL.String(), key)
 	})
-	startTestApplication(t, browser.origin.Host, "", noConnectors)
+	startTestApplication(t, browser.origin.Host, "", dnsResources(noConnectors))
 	restarted := browser.session()
 	if restarted.UserId != session.UserId {
 		t.Fatal("browser session did not survive restart")

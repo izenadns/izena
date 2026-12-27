@@ -1,3 +1,4 @@
+import { product } from '@/lib/product'
 import { distinguishById } from '@/components/forms/disambiguate-option-labels'
 import type * as api from '@/lib/api/openapi.gen'
 
@@ -14,7 +15,7 @@ export function environmentChoices({ items }: { items: api.Environment[] }) {
   }
 }
 
-const rememberedEnvironmentKey = 'izena.selected-environment'
+const rememberedEnvironmentKey = `${product.slug}.selected-environment`
 
 /**
  * Resolve navigation preference against the server-provided choices. The

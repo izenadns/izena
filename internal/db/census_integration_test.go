@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
 	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/dbtest"
 )
@@ -49,47 +50,58 @@ func TestPublisherLeaseFencesFormerOwner(t *testing.T) {
 }
 
 func TestCensusScopesDailyAuditCounts(t *testing.T) {
-	pool := dbtest.Open(t, db.TestDatabaseURL(t), 4)
+	pool := dbtest.OpenWithParents(t, db.TestDatabaseURL(t), 4)
 	ctx := t.Context()
-	row := registerForWork(t, pool, "audit-scope", uuid.NewString())
-	other := registerForWork(t, pool, "audit-scope", uuid.NewString())
 	now, err := pool.DatabaseTime(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	today := now.Truncate(24 * time.Hour)
-	yesterday := today.Add(-5 * time.Minute)
-	env, detached, missing := row.EnvironmentID, uuid.New(), uuid.New()
-	add := func(environment, server *uuid.UUID, zone *string, action, resource, status string, at time.Time) {
+	today := now.UTC().Truncate(24 * time.Hour)
+	yesterday := today.Add(-time.Minute)
+	env, other, missing := uuid.New(), uuid.New(), uuid.New()
+	for _, id := range []uuid.UUID{env, other} {
+		if _, err := pool.CreateEnvironment(ctx, db.EnvironmentRecord{ID: id, Name: id.String(), CreatedAt: now, UpdatedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = pool.DeleteEnvironment(ctx, id) }()
+	}
+	parent := db.ParentRef{Kind: "fixture.parent", ID: uuid.New()}
+	detached := db.ParentRef{Kind: "fixture.detached", ID: parent.ID}
+	alternate := db.ParentRef{Kind: "fixture.other", ID: parent.ID}
+	for ref, id := range map[db.ParentRef]uuid.UUID{parent: env, alternate: other} {
+		if err := pool.RegisterTestParent(ctx, ref, id, "example"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add := func(id *uuid.UUID, ref *db.ParentRef, item *string, action, resource, status string, at time.Time) {
 		t.Helper()
 		_, err := pool.CreateAuditEvent(ctx, db.AuditEventRecord{
-			ID: uuid.New(), EnvironmentID: environment, ServerID: server, ZoneID: zone,
-			ActorKind: "system", Action: action, ResourceType: resource, Status: status,
+			ID: uuid.New(), EnvironmentID: id, Parent: ref, ItemID: item, ActorKind: "system", Action: action, ResourceType: resource, Status: status,
 			RequestID: uuid.NewString(), Details: json.RawMessage(`{}`), CreatedAt: at, CompletedAt: &at,
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	add(&env, nil, nil, "zone.create", "zone", "succeeded", yesterday)
-	add(&env, &row.ID, nil, "server.update", "server", "succeeded", today)
-	add(&env, &row.ID, new("allowed"), "rrset.replace", "rrset", "succeeded", today)
-	add(&env, &row.ID, new("allowed"), "dnssec.update", "dnssec", "failed", today)
-	add(&env, &row.ID, new("hidden"), "rrset.replace", "rrset", "succeeded", today)
-	add(&env, &detached, new("allowed"), "rrset.replace", "rrset", "succeeded", today)
-	add(&env, &row.ID, nil, "server.test", "server", "succeeded", today)
-	add(&env, &row.ID, nil, "server.update", "server", "succeeded", today.AddDate(0, 0, -3))
-	add(&env, &row.ID, nil, "server.update", "server", "succeeded", today.AddDate(0, 0, 1))
+	add(&env, nil, nil, "environment.create", "environment", "succeeded", yesterday)
+	add(&env, &parent, nil, "parent.update", "parent", "succeeded", today)
+	add(&env, &parent, new("allowed"), "item.update", "item", "succeeded", today)
+	add(&env, &parent, new("allowed"), "access.grant.create", "grant", "failed", today)
+	add(&env, &parent, new("allowed"), "access.grant.create", "grant", "failed", today)
+	add(&env, &parent, new("hidden"), "item.update", "item", "succeeded", today)
+	add(&env, &detached, new("allowed"), "item.update", "item", "succeeded", today)
+	add(&env, &parent, nil, "parent.update", "parent", "failed", today.AddDate(0, 0, -3))
+	add(&env, &parent, nil, "parent.update", "parent", "failed", today.AddDate(0, 0, 1))
 	add(&missing, nil, nil, "environment.update", "environment", "failed", today)
 	add(nil, nil, nil, "user.create", "user", "succeeded", today)
-	add(&other.EnvironmentID, nil, nil, "zone.create", "zone", "succeeded", yesterday)
+	add(&other, nil, nil, "environment.create", "environment", "succeeded", yesterday)
 	counts, err := pool.CountAuditEvents(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var matched int64
 	for _, count := range counts {
-		if count.EnvironmentID != nil && *count.EnvironmentID == env && count.Action == "zone.create" && count.Status == "succeeded" {
+		if count.EnvironmentID != nil && *count.EnvironmentID == env && count.Action == "environment.create" && count.Status == "succeeded" {
 			matched += count.Count
 		}
 	}
@@ -103,6 +115,9 @@ func TestCensusScopesDailyAuditCounts(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if view.Now.IsZero() {
+			t.Fatal("missing database time in census snapshot")
+		}
 		got := make(map[string]int64)
 		for _, item := range view.Days {
 			got[item.Day+" "+item.ResourceType+" "+item.Status] += item.Count
@@ -111,44 +126,48 @@ func TestCensusScopesDailyAuditCounts(t *testing.T) {
 			t.Fatalf("scope %v: got %v, want %v", targets, got, want)
 		}
 	}
+
 	day := today.Format(time.DateOnly)
-	check(env, nil, map[string]int64{yesterday.Format(time.DateOnly) + " zone succeeded": 1, day + " server succeeded": 1, day + " rrset succeeded": 3, day + " dnssec failed": 1})
-	check(env, db.EnvironmentTargets{row.ID: nil, detached: nil}, map[string]int64{day + " server succeeded": 1, day + " rrset succeeded": 2, day + " dnssec failed": 1})
-	check(env, db.EnvironmentTargets{row.ID: {"allowed": true}, other.ID: {"hidden": true}}, map[string]int64{day + " rrset succeeded": 1, day + " dnssec failed": 1})
+	check(env, nil, map[string]int64{yesterday.Format(time.DateOnly) + " environment succeeded": 1, day + " parent succeeded": 1, day + " item succeeded": 3, day + " grant failed": 2})
+	check(env, db.EnvironmentTargets{parent: nil, detached: nil}, map[string]int64{day + " parent succeeded": 1, day + " item succeeded": 2, day + " grant failed": 2})
+	check(env, db.EnvironmentTargets{parent: {"allowed": true}, alternate: {"hidden": true}}, map[string]int64{day + " item succeeded": 1, day + " grant failed": 2})
 	check(env, db.EnvironmentTargets{detached: nil}, nil)
 	check(env, db.EnvironmentTargets{}, nil)
 	check(missing, nil, nil)
 }
 
-func TestScopedAuditQueriesScalePastSQLiteExpressionDepthLimit(t *testing.T) {
-	pool := dbtest.Open(t, db.TestDatabaseURL(t), 4)
+func TestScopedAuditQueriesHandleLargeSelections(t *testing.T) {
+	pool := dbtest.OpenWithParents(t, db.TestDatabaseURL(t), 4)
 	ctx := t.Context()
-	row := registerForWork(t, pool, "audit-scale", uuid.NewString())
-	envID, targetServerID, actorID := row.EnvironmentID, row.ID, uuid.New()
+	envID, actorID := uuid.New(), uuid.New()
+	parent := db.ParentRef{Kind: "fixture.parent", ID: uuid.New()}
+	if err := pool.RegisterTestParent(ctx, parent, envID, "example"); err != nil {
+		t.Fatal(err)
+	}
 	now := time.Now().UTC()
-	targetZone := "zone-1199.example."
+	targetItem := "item-1199"
 	if _, err := pool.CreateAuditEvent(ctx, db.AuditEventRecord{
-		ID: uuid.New(), EnvironmentID: &envID, ServerID: &targetServerID, ZoneID: &targetZone,
-		ActorKind: "user", ActorID: &actorID, Action: "rrset.replace", ResourceType: "rrset",
+		ID: uuid.New(), EnvironmentID: &envID, Parent: &parent, ItemID: &targetItem,
+		ActorKind: "user", ActorID: &actorID, Action: "item.update", ResourceType: "item",
 		Status: "succeeded", RequestID: uuid.NewString(), Details: json.RawMessage(`{"actor_name":"Alice"}`),
 		CreatedAt: now, CompletedAt: &now,
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	// Cover both large single-server grants and a wide set of concrete
-	// server/zone pairs past SQLite's expression-depth limit.
-	same := db.EnvironmentTargets{targetServerID: {}}
-	many := db.EnvironmentTargets{targetServerID: {targetZone: true}}
+	// Exercise both a large single-parent grant and a wide set of concrete
+	// parent/item pairs without building a nested expression per target.
+	same := db.EnvironmentTargets{parent: {}}
+	many := db.EnvironmentTargets{parent: {targetItem: true}}
 	for i := range 1200 {
-		zone := fmt.Sprintf("zone-%d.example.", i)
-		same[targetServerID][zone] = true
-		many[uuid.New()] = map[string]bool{zone: true}
+		item := fmt.Sprintf("item-%d", i)
+		same[parent][item] = true
+		many[db.ParentRef{Kind: parent.Kind, ID: uuid.New()}] = map[string]bool{item: true}
 	}
 	for _, targets := range []db.EnvironmentTargets{same, many} {
 		events, err := pool.ListAuditEvents(ctx, db.AuditEventFilter{EnvironmentID: &envID, Scope: targets, Limit: 10})
 		if err != nil || len(events) != 1 {
-			t.Fatalf("list across %d servers: got %d events, want 1, err = %v", len(targets), len(events), err)
+			t.Fatalf("list across %d parents: got %d events, want 1, err = %v", len(targets), len(events), err)
 		}
 	}
 	choices, err := pool.ListAuditFilterChoices(ctx, db.AuditFilterChoiceFilter{
@@ -157,6 +176,6 @@ func TestScopedAuditQueriesScalePastSQLiteExpressionDepthLimit(t *testing.T) {
 		Limit:     10,
 	})
 	if err != nil || len(choices) != 1 || choices[0].Name != "Alice" {
-		t.Fatalf("multi-server 1,200-zone ListAuditFilterChoices() = %+v, err = %v; want [Alice]", choices, err)
+		t.Fatalf("multi-parent 1,200-item ListAuditFilterChoices() = %+v, err = %v; want [Alice]", choices, err)
 	}
 }

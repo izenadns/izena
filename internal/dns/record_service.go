@@ -22,7 +22,7 @@ func (s *Service) UpdateRecord(ctx context.Context, actor authz.Principal, envir
 }
 
 func (s *Service) writeRecord(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID, recordID, expected string, action audit.Action, input connector.IndividualRecordInput) (SavedRecord, error) {
-	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidZoneID(zoneID) {
+	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidItemID(zoneID) {
 		return SavedRecord{}, ErrZoneInput
 	}
 	input, err := validateRecordInput(input)
@@ -32,7 +32,7 @@ func (s *Service) writeRecord(ctx context.Context, actor authz.Principal, enviro
 	if !canCreateRecordType(input.Type) {
 		return SavedRecord{}, ErrZoneUnsupported
 	}
-	details := map[string]string{"zone_id": zoneID, "record_name": input.Name, "record_type": input.Type}
+	details := map[string]string{"item_id": zoneID, "record_name": input.Name, "record_type": input.Type}
 	if recordID != "" {
 		details["record_id"] = recordID
 	}
@@ -65,7 +65,7 @@ func (s *execution) writeRecord(ctx context.Context, recordID string, input conn
 	if !validRecordID(record.ID) || recordID != "" && record.ID != recordID {
 		return SavedRecord{}, ErrZoneMutationUncertain
 	}
-	details := map[string]string{"zone_id": zoneID, "record_id": record.ID, "record_name": record.Name, "record_type": record.Type}
+	details := map[string]string{"item_id": zoneID, "record_id": record.ID, "record_name": record.Name, "record_type": record.Type}
 	s.completion = audit.Completion{ResourceID: record.ID, Details: details}
 	version, err := s.recordVersion(s.target.Binding, record)
 	if err != nil {
@@ -75,10 +75,10 @@ func (s *execution) writeRecord(ctx context.Context, recordID string, input conn
 }
 
 func (s *Service) DeleteRecord(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID, recordID, expected string) error {
-	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidZoneID(zoneID) || !validRecordID(recordID) {
+	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidItemID(zoneID) || !validRecordID(recordID) {
 		return ErrZoneInput
 	}
-	details := map[string]string{"zone_id": zoneID, "record_id": recordID}
+	details := map[string]string{"item_id": zoneID, "record_id": recordID}
 	op := s.mutation(actor, environmentID, serverID, zoneID, expected, db.CountDispatch)
 	event := audit.Input{Action: audit.ActionRecordDelete, ResourceType: "record", ResourceID: recordID, Details: details}
 	return op.execute(ctx, event, func(ctx context.Context) error { return op.deleteRecord(ctx, recordID) })
@@ -112,7 +112,7 @@ func (s *execution) recordMutationClient() (connector.IndividualRecordOperations
 }
 
 func validRecordID(id string) bool {
-	return authz.ValidZoneID(id)
+	return authz.ValidItemID(id)
 }
 
 func validateRecordInput(input connector.IndividualRecordInput) (connector.IndividualRecordInput, error) {

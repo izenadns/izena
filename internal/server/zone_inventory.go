@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/izenadns/izena-connector-interface/connector"
 	"github.com/izenadns/izena/internal/authz"
+	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/secrets"
 )
 
@@ -34,7 +35,7 @@ func (s *Service) ListZones(ctx context.Context, actor authz.Principal, environm
 		return ZonePage{}, ErrServerInput
 	}
 
-	r := read{Actor: actor, Resource: authz.Server(environmentID, serverID), Page: &input}
+	r := read{Actor: actor, Resource: authz.Parent(environmentID, db.ServerParent(serverID)), Page: &input}
 	page, row, err := browse(ctx, s, &r, s.routedPage)
 	if err != nil {
 		return ZonePage{}, err
@@ -160,11 +161,11 @@ func (scope readScope) listZones(ctx context.Context, client connector.ZoneReade
 
 	result := ZonePage{Items: make([]Zone, 0, len(page.Items))}
 	for _, metadata := range page.Items {
-		target := authz.ZoneTarget{ServerID: serverID, ZoneID: metadata.ID}
+		target := authz.ResourceTarget{Parent: db.ServerParent(serverID), ItemID: metadata.ID}
 		if !target.Valid() {
 			return ZonePage{}, connector.ErrMalformed
 		}
-		role := cmp.Or(scope.roles[authz.Zone(scope.environmentID, target)], inheritedRole)
+		role := cmp.Or(scope.roles[authz.Item(scope.environmentID, target)], inheritedRole)
 		result.Items = append(result.Items, inventoryZone(metadata, role))
 	}
 	if page.NextCursor != "" {
@@ -181,15 +182,15 @@ func (scope readScope) listGrantedZones(ctx context.Context, client connector.Zo
 	if input.Cursor != "" {
 		var ok bool
 		after, ok = strings.CutPrefix(input.Cursor, grantedZoneCursor)
-		if !ok || !authz.ValidZoneID(after) {
+		if !ok || !authz.ValidItemID(after) {
 			return ZonePage{}, ErrServerInput
 		}
 	}
 
 	roles := make(map[string]authz.Relation)
 	for resource, role := range scope.roles {
-		if resource.Kind == authz.ResourceZone && resource.ServerID == serverID && resource.ZoneID > after && role != "" {
-			roles[resource.ZoneID] = role
+		if resource.Kind == authz.ResourceItem && resource.Parent == db.ServerParent(serverID) && resource.ItemID > after && role != "" {
+			roles[resource.ItemID] = role
 		}
 	}
 	ids := slices.Sorted(maps.Keys(roles))

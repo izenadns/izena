@@ -71,18 +71,9 @@ if [ "$DB_ENGINE" = postgresql ]; then
   compose exec -T postgres createdb -U postgres --owner izena bootstrap
   export IZENA_TEST_BOOTSTRAP_DATABASE_URL="postgres://izena:$IZENA_POSTGRES_PASSWORD@$postgres_address/bootstrap?sslmode=disable"
 else
-  IZENA_TEST_DATABASE_URL=$(python3 -B - "$DB_ENGINE" "$fixture_dir/database" <<'PYTHON'
-import sys
-from pathlib import Path
-sys.path.insert(0, "dev/session")
-from product import DATABASES
-
-if sys.argv[1] not in DATABASES:
-    sys.exit("DB_ENGINE must be " + " or ".join(DATABASES))
-print(Path(sys.argv[2]).resolve().as_uri())
-PYTHON
-  )
-  export IZENA_TEST_BOOTSTRAP_DATABASE_URL="${IZENA_TEST_DATABASE_URL}-bootstrap"
+  IZENA_TEST_DATABASE_URL=$(python3 -B dev/session/product.py "$DB_ENGINE" "$fixture_dir" main)
+  IZENA_TEST_BOOTSTRAP_DATABASE_URL=$(python3 -B dev/session/product.py "$DB_ENGINE" "$fixture_dir" bootstrap)
+  export IZENA_TEST_BOOTSTRAP_DATABASE_URL
 fi
 export IZENA_TEST_DATABASE_URL
 unset DB_ENGINE

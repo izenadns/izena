@@ -13,13 +13,13 @@ from configure import (
     curses,
     local_login_enabled,
 )
-from providers import parse_provider_selection, seed_configuration_errors
 from seed import ACCOUNTS, GROUPS, Demo, main
+from seed_client import cursor_items
 
 
 class DevSeedSelectionTests(unittest.TestCase):
     def test_seed_uses_the_running_session_and_only_issues_missing_credentials(self):
-        config = {"identity_fixtures": False, "local_login": False, "dns_providers": []}
+        config = {"identity_fixtures": False, "local_login": False}
         client = Mock()
         catalog = {
             "/users": [],
@@ -29,12 +29,17 @@ class DevSeedSelectionTests(unittest.TestCase):
                 for name, _ in ACCOUNTS
             ],
         }
-        catalog["/environments"] = [{"name": name, "id": name} for name in ("Production", "Staging", "Sandbox")]
+        catalog["/environments"] = [{"name": name, "id": name} for name in ("Production", "Staging")]
         client.page.side_effect = catalog.__getitem__
         credentials = Mock(side_effect=[[{"name": "GitHub Actions staging", "status": "active"}], {"id": "previous"}, None])
         grants = {name: [] for name in ("Production", "Staging", "Sandbox")}
 
         def request(path, *args):
+            if path == "/environments":
+                self.assertEqual(args, ("POST", {"name": "Sandbox"}))
+                created = {"name": "Sandbox", "id": "Sandbox"}
+                catalog[path].append(created)
+                return created
             if not path.endswith("/grants"):
                 return credentials(path, *args)
             entries = grants[path.split("/")[2]]
@@ -45,9 +50,8 @@ class DevSeedSelectionTests(unittest.TestCase):
             entries.append(body)
 
         client.api.side_effect = request
-        with patch("sys.argv", ["seed.py"]), patch("seed.load_session", return_value=config), \
+        with patch.dict(os.environ, {}, clear=True), patch("sys.argv", ["seed.py"]), patch("seed.load_session", return_value=config), \
                 patch("seed.Client", return_value=client), \
-                patch("seed.cloudflare_settings", side_effect=AssertionError("Unexpected credentials lookup")), \
                 contextlib.redirect_stdout(io.StringIO()):
             main()
 
@@ -55,13 +59,14 @@ class DevSeedSelectionTests(unittest.TestCase):
         self.assertEqual([len(entries) for entries in grants.values()], [3, 5, 3])
         self.assertTrue(all(entry["principal_kind"] != "user"
                             for entries in grants.values() for entry in entries))
-        self.assertIn({"principal_kind": "service_account", "principal_id": "dns-monitoring",
-                       "role": "viewer", "scope": "all_zones"}, grants["Production"])
+        self.assertIn({"principal_kind": "service_account", "principal_id": "monitoring",
+                       "role": "viewer", "scope": "environment"}, grants["Production"])
         with contextlib.redirect_stdout(io.StringIO()):
             demo = Demo(client, config)
             demo.directory()
-            demo.access({})
+            demo.access()
         self.assertEqual([len(entries) for entries in grants.values()], [3, 5, 3])
+        self.assertEqual(len(catalog["/environments"]), 3)
         path = "/service-accounts/deployment-pipeline/tokens"
         self.assertEqual(credentials.call_args_list, [
             call(path),
@@ -72,8 +77,18 @@ class DevSeedSelectionTests(unittest.TestCase):
         credentials.side_effect = [[{"name": "GitHub Actions staging", "status": "active"},
                                     {"name": "Previous runner", "status": "active"}]]
         with self.assertRaisesRegex(RuntimeError, "Previous runner.*disabled"):
-            demo.credentials(None)
+            demo.credentials()
         credentials.assert_called_once_with(path)
+
+    def test_cursor_pagination_follows_empty_pages_and_stops_on_repetition(self):
+        client = Mock()
+        first = {"items": [], "next_cursor": "page+2"}
+        client.api.side_effect = [first, {"items": [1], "next_cursor": None}]
+        self.assertEqual(list(cursor_items(client, "/items")), [1])
+        self.assertEqual(client.api.call_args_list, [call("/items"), call("/items?cursor=page%2B2")])
+        client.api.side_effect = [first, first]
+        with self.assertRaisesRegex(RuntimeError, "repeated"):
+            list(cursor_items(client, "/items"))
 
     def test_reseed_creates_only_missing_mappings_for_available_sources(self):
         client = Mock()
@@ -122,22 +137,6 @@ class DevSeedSelectionTests(unittest.TestCase):
             call("/system/administrators"),
         ])
 
-    def test_requires_token_only_when_cloudflare_is_selected(self):
-        with patch("sys.argv", ["seed.py"]), \
-                patch("seed.load_session", return_value={"dns_providers": ["cloudflare"]}), \
-                patch.dict(os.environ, {}, clear=True), patch("seed.Client") as client:
-            with self.assertRaisesRegex(RuntimeError, "requires IZENA_CLOUDFLARE_API_TOKEN"):
-                main()
-        client.assert_not_called()
-
-    def test_reports_the_missing_variables_before_authenticating(self):
-        with patch("sys.argv", ["seed.py"]), \
-                patch("seed.load_session", return_value={"dns_providers": ["cloudflare"]}), \
-                patch.dict(os.environ, {"IZENA_CLOUDFLARE_API_TOKEN": "fixture-token"}, clear=True), \
-                patch("seed.Client") as client:
-            with self.assertRaisesRegex(RuntimeError, "requires IZENA_CLOUDFLARE_ACCOUNT_ID, IZENA_CLOUDFLARE_ZONE"):
-                main()
-        client.assert_not_called()
 
 
 class MenuScreen:
@@ -162,6 +161,13 @@ class MenuScreen:
         return next(self.keys)
 
 
+def open_menu(keys, telemetry="", telemetry_configured=False, replicas=1, replicas_configured=False, fixtures=None):
+    screen = MenuScreen([*keys, 10])
+    with patch("configure.curses.curs_set"), patch("configure.curses.set_escdelay", create=True):
+        result = configure(screen, "postgresql", False, telemetry, telemetry_configured,
+                           replicas, replicas_configured, fixtures)
+    return result, screen.frames
+
 class SessionConfigurationTests(unittest.TestCase):
     def test_local_login_distinguishes_default_and_disabled_passwords(self):
         with patch.dict(os.environ, {}, clear=True):
@@ -172,7 +178,7 @@ class SessionConfigurationTests(unittest.TestCase):
 
     def test_replica_count_and_port_validation(self):
         with patch.dict(os.environ, {}, clear=True), patch("configure.socket.socket"):
-            self.assertEqual(configured_replicas("sqlite"), 1)
+            self.assertEqual(configured_replicas("postgresql"), 1)
             self.assertEqual(check_replica_ports(1, "postgresql", [], ""), [8080, 5173, 55432, 26001, 27001, 0, 0])
             with patch.dict(os.environ, {"OTEL_METRICS_EXPORTER": "otlp, prometheus"}):
                 with self.assertRaisesRegex(ValueError, "Prometheus listener"):
@@ -182,8 +188,6 @@ class SessionConfigurationTests(unittest.TestCase):
                 check_replica_ports(2, "postgresql", [], "")
             os.environ["REPLICAS"] = "3"
             self.assertEqual(configured_replicas("postgresql"), 3)
-            with self.assertRaisesRegex(ValueError, "PostgreSQL"):
-                configured_replicas("sqlite")
             for value in ("0", "-2", "2.5", "x", "65536"):
                 os.environ["REPLICAS"] = value
                 with self.assertRaisesRegex(ValueError, "REPLICAS"):
@@ -195,21 +199,6 @@ class SessionConfigurationTests(unittest.TestCase):
             os.environ["IZENA_WEB_PORT"] = "65535"
             with self.assertRaisesRegex(ValueError, "IZENA_WEB_PORT"):
                 check_replica_ports(2, "postgresql", [], "")
-
-    def test_replica_ports_include_only_selected_dns_fixtures(self):
-        with patch.dict(os.environ, {}, clear=True), patch("configure.socket.socket"):
-            os.environ["IZENA_HTTP_PORT"] = "58080"
-            check_replica_ports(2, "postgresql", [], "")
-            with self.assertRaisesRegex(ValueError, "IZENA_PDNS_HOST_PORT"):
-                check_replica_ports(2, "postgresql", ["powerdns"], "")
-            os.environ["IZENA_HTTP_PORT"] = "58084"
-            with self.assertRaisesRegex(ValueError, "IZENA_PDNS_PEER_HOST_PORT"):
-                check_replica_ports(2, "postgresql", ["powerdns"], "")
-
-            os.environ["IZENA_HTTP_PORT"] = "8080"
-            os.environ["IZENA_PDNS_EDGE_HOST_PORT"] = "26001"
-            with self.assertRaisesRegex(ValueError, "IZENA_PDNS_EDGE_HOST_PORT"):
-                check_replica_ports(1, "sqlite", ["powerdns"], "")
 
     def test_replica_ports_include_only_enabled_fixtures(self):
         with patch.dict(os.environ, {}, clear=True), patch("configure.socket.socket"):
@@ -248,10 +237,6 @@ class SessionConfigurationTests(unittest.TestCase):
                 check_replica_ports(2, "postgresql", [], "")
             os.environ["IZENA_DATABASE_URL"] = "postgres://app@localhost/dev"
             self.assertEqual(check_replica_ports(2, "postgresql", [], "lgtm"), [8080, 5173, 0, 0, 0, 23000, 24318])
-            os.environ["IZENA_DATABASE_URL"] = "file:///tmp/development"
-            self.assertEqual(check_replica_ports(1, "sqlite", [], ""), [8080, 5173, 0, 0, 0, 0, 0])
-            del os.environ["IZENA_DATABASE_URL"]
-            self.assertEqual(check_replica_ports(1, "sqlite", [], ""), [8080, 5173, 0, 26001, 27001, 0, 0])
 
     def test_busy_port_rejected_before_startup(self):
         with patch.dict(os.environ, {}, clear=True), patch("configure.socket.socket") as sock:
@@ -260,20 +245,13 @@ class SessionConfigurationTests(unittest.TestCase):
                 check_replica_ports(1, "postgresql", [], "")
 
     def test_supplied_database_url_and_persistent_key(self):
-        for engine, url in (("sqlite", "file:///tmp/dev-db"), ("postgresql", "postgresql://localhost/app")):
-            with self.subTest(engine=engine), patch.dict(os.environ, {"IZENA_DATABASE_URL": url}, clear=True):
-                with self.assertRaisesRegex(ValueError, "IZENA_ENCRYPTION_KEY_FILE"):
-                    configured_database()
-                os.environ["IZENA_ENCRYPTION_KEY_FILE"] = "/example/key"
-                self.assertEqual(configured_database(), engine)
+        with patch.dict(os.environ, {"IZENA_DATABASE_URL": "postgresql://localhost/app"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "IZENA_ENCRYPTION_KEY_FILE"):
+                configured_database()
+            os.environ["IZENA_ENCRYPTION_KEY_FILE"] = "/example/key"
+            self.assertEqual(configured_database(), "postgresql")
         with patch.dict(os.environ, {"IZENA_DATABASE_URL": "https://example.test/app"}, clear=True):
             with self.assertRaisesRegex(ValueError, "IZENA_DATABASE_URL"):
-                configured_database()
-        with patch.dict(os.environ, {
-            "IZENA_DATABASE_URL": "postgresql://localhost/app",
-            "DB_ENGINE": "sqlite",
-        }, clear=True):
-            with self.assertRaisesRegex(ValueError, "select different backends"):
                 configured_database()
 
     def test_telemetry_selects_only_the_lgtm_fixture(self):
@@ -285,68 +263,43 @@ class SessionConfigurationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "TELEMETRY must be lgtm or empty"):
                 configured_telemetry()
 
-    def test_provider_settings_share_a_single_selection(self):
-        providers = parse_provider_selection("cloudflare,powerdns,cloudflare")
-        self.assertEqual(providers, ["cloudflare", "powerdns"])
-        with patch.dict(os.environ, {"IZENA_CLOUDFLARE_API_TOKEN": "fixture-token"}, clear=True):
-            self.assertEqual(seed_configuration_errors(providers), {
-                "cloudflare": "Cloudflare seeding requires IZENA_CLOUDFLARE_ACCOUNT_ID, IZENA_CLOUDFLARE_ZONE",
-            })
-
 
 @unittest.skipIf(curses is None, "interactive picker needs curses")
 class SessionPickerTests(unittest.TestCase):
-    def open_menu(self, keys, telemetry="", telemetry_configured=False, replicas=1, replicas_configured=False):
-        screen = MenuScreen([*keys, 10])
-        with patch("configure.curses.curs_set"), patch("configure.curses.set_escdelay", create=True):
-            result = configure(
-                screen, "postgresql", False, "", ["4.9.1"], {}, telemetry, telemetry_configured, replicas, replicas_configured,
-            )
-        return result, screen.frames
-
     def test_menu_groups_telemetry_with_the_database(self):
-        result, frames = self.open_menu([curses.KEY_DOWN, curses.KEY_RIGHT, curses.KEY_DOWN, curses.KEY_DOWN, ord(" ")])
-
-        self.assertEqual(result, ("postgresql", ["powerdns"], "4.9.1", "lgtm", 1))
-        self.assertIn("Database < PostgreSQL > Telemetry < Off > Replicas < 1 >", frames[0])
+        result, frames = open_menu([curses.KEY_DOWN, curses.KEY_RIGHT, curses.KEY_DOWN, curses.KEY_RIGHT])
+        self.assertEqual(result, ("postgresql", "lgtm", 2))
+        self.assertIn("Database", frames[0])
+        self.assertIn("PostgreSQL", frames[0])
+        self.assertIn("Telemetry < Off > Replicas < 1 >", frames[0])
         self.assertIn("Telemetry < Grafana LGTM >", frames[-1])
 
     def test_compact_picker_keeps_the_focused_field_visible(self):
         with patch.object(MenuScreen, "getmaxyx", return_value=(5, 80)):
-            _, frames = self.open_menu([curses.KEY_DOWN, curses.KEY_DOWN, curses.KEY_RIGHT])
+            result, frames = open_menu([curses.KEY_DOWN, curses.KEY_DOWN, curses.KEY_RIGHT])
+        self.assertEqual(result, ("postgresql", "", 2))
         self.assertIn("Database", frames[0])
         self.assertIn("Replicas < 2 >", frames[-1])
         self.assertIn("Esc cancel", frames[-1])
 
-    def test_switching_to_sqlite_restores_one_replica(self):
-        keys = [curses.KEY_DOWN, curses.KEY_DOWN, curses.KEY_RIGHT]
-        result, _ = self.open_menu(keys)
-        self.assertEqual(result[4], 2)
-        result, _ = self.open_menu(keys + [curses.KEY_UP, curses.KEY_UP, curses.KEY_RIGHT])
-        self.assertEqual((result[0], result[4]), ("sqlite", 1))
-
     def test_space_leaves_the_telemetry_switch_unchanged(self):
-        result, frames = self.open_menu([curses.KEY_DOWN, ord(" ")])
+        result, frames = open_menu([curses.KEY_DOWN, ord(" ")])
 
-        self.assertEqual(result[3], "")
+        self.assertEqual(result[1], "")
         self.assertIn("Telemetry < Off >", frames[-1])
 
     def test_configured_telemetry_does_not_change(self):
-        result, frames = self.open_menu([curses.KEY_DOWN, curses.KEY_LEFT], "lgtm", True)
+        result, frames = open_menu([curses.KEY_DOWN, curses.KEY_LEFT], "lgtm", True)
 
-        self.assertEqual(result[3], "lgtm")
+        self.assertEqual(result[1], "lgtm")
         self.assertIn("Grafana LGTM (configured)", frames[-1])
 
-    def test_up_from_the_database_skips_the_section_headings(self):
-        result, _ = self.open_menu([curses.KEY_UP, ord(" ")])
-        self.assertEqual(result[1], ["cloudflare"])
-
     def test_picker_respects_configured_replicas_and_cancel(self):
-        result, _ = self.open_menu(
+        result, _ = open_menu(
             [curses.KEY_DOWN, curses.KEY_DOWN, curses.KEY_RIGHT], replicas=2, replicas_configured=True,
         )
-        self.assertEqual(result[4], 2)
-        result, _ = self.open_menu([27])
+        self.assertEqual(result[2], 2)
+        result, _ = open_menu([27])
         self.assertIsNone(result)
 
 

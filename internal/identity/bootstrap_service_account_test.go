@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,7 +20,6 @@ type bootstrapMachines struct {
 	tokens     map[uuid.UUID]db.APITokenRecord
 	exists     bool
 	fail       bool
-	failInsert bool
 	provisions int
 }
 
@@ -36,7 +37,7 @@ func (s *bootstrapMachines) GlobalServiceAccountByID(_ context.Context, id uuid.
 }
 
 func (s *bootstrapMachines) CreateAPIToken(_ context.Context, token db.APITokenRecord) error {
-	if !s.exists || s.failInsert {
+	if !s.exists {
 		return errors.New("credential metadata unavailable")
 	}
 	s.tokens[token.ID] = token
@@ -64,23 +65,74 @@ func (s *bootstrapMachines) MachineCredentialExists(context.Context, uuid.UUID) 
 	return s.exists, nil
 }
 
-func newMachineBootstrapper(t *testing.T, withUser bool) (*Bootstrapper, *bootstrapMachines) {
+type bootstrapTestStore struct {
+	testPasswordLocker
+	userRepositoryFake
+	*bootstrapMachines
+	state        map[string][]byte
+	loadErr      error
+	environments []db.EnvironmentRecord
+}
+
+func (s *bootstrapTestStore) InTransaction(ctx context.Context, run func(context.Context) error) error {
+	return run(ctx)
+}
+
+func (s *bootstrapTestStore) LoadStates(context.Context, ...string) (map[string][]byte, error) {
+	return s.state, s.loadErr
+}
+
+func (s *bootstrapTestStore) SaveState(_ context.Context, key string, value []byte) error {
+	s.state[key] = value
+	return nil
+}
+
+func (s *bootstrapTestStore) HasBootstrapData(context.Context) (bool, error) {
+	return len(s.users)+len(s.accounts)+len(s.environments) > 0, nil
+}
+
+func (s *bootstrapTestStore) CreateEnvironment(_ context.Context, environment db.EnvironmentRecord) (db.EnvironmentRecord, error) {
+	s.environments = append(s.environments, environment)
+	return environment, nil
+}
+
+type bootstrapTestAuthority struct {
+	userPasswordFake
+	*bootstrapMachines
+}
+
+func (a *bootstrapTestAuthority) Exists(_ context.Context, identity LocalIdentity) (bool, error) {
+	return slices.Contains(a.created, identity), nil
+}
+
+type bootstrapRelationships struct {
+	granted       []authz.Principal
+	environmentID uuid.UUID
+}
+
+func (r *bootstrapRelationships) GrantInitialAccess(_ context.Context, environmentID uuid.UUID, principals []authz.Principal) error {
+	r.environmentID = environmentID
+	r.granted = append(r.granted, principals...)
+	return nil
+}
+
+func newMachineBootstrapper(t *testing.T, withUser bool) (*Bootstrapper, *bootstrapTestStore) {
 	t.Helper()
 	machines := &bootstrapMachines{accounts: make(map[uuid.UUID]db.ServiceAccountRecord), tokens: make(map[uuid.UUID]db.APITokenRecord)}
-	store := bootstrapTestStore{&bootstrapUsers{}, &bootstrapEnvironments{}, machines, &bootstrapState{values: make(map[string][]byte)}, bootstrapLocker{}}
-	configuration := config.BootstrapConfig{ServiceAccountName: "automation", EnvironmentName: "Default"}
+	store := &bootstrapTestStore{bootstrapMachines: machines, state: make(map[string][]byte)}
+	cfg := config.BootstrapConfig{ServiceAccountName: "automation", EnvironmentName: "Default"}
 	var password []byte
 	if withUser {
-		configuration.AdminEmail = "admin@example.test"
-		configuration.AdminDisplayName = "Administrator"
+		cfg.AdminEmail = "admin@example.test"
+		cfg.AdminDisplayName = "Administrator"
 		password = []byte(rand.Text())
 	}
-	bootstrap, err := NewBootstrapper(store, bootstrapTestAuthority{&bootstrapPasswords{}, machines}, &bootstrapRelationships{}, configuration,
+	bootstrap, err := NewBootstrapper(store, &bootstrapTestAuthority{bootstrapMachines: machines}, &bootstrapRelationships{}, cfg,
 		password, []byte(rand.Text()+rand.Text()), time.Minute, []string{"local"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return bootstrap, machines
+	return bootstrap, store
 }
 
 func TestBootstrapperCreatesServiceAccountAndOptionalUser(t *testing.T) {
@@ -100,36 +152,36 @@ func TestBootstrapperCreatesServiceAccountAndOptionalUser(t *testing.T) {
 			if len(store.accounts) != 1 || len(store.tokens) != 1 || !store.exists {
 				t.Fatal("bootstrap did not create the machine identity and credential")
 			}
-			if len(bootstrap.machineSecret) != 0 {
+			if len(bootstrap.machineSecret) != 0 || len(bootstrap.password) != 0 {
 				t.Fatal("bootstrap retained its client secret")
 			}
-			directory := bootstrap.store.(bootstrapTestStore)
-			if (len(directory.users) != 0) != withUser {
-				t.Fatal("bootstrap created an unexpected user")
+			token := store.tokens[bootstrapMachineTokenID()]
+			relationships := bootstrap.relationships.(*bootstrapRelationships)
+			if len(store.environments) != 1 {
+				t.Fatal("missing initial environment")
 			}
-			for id, account := range store.accounts {
-				if account.Name != "automation" || account.CreatedAt.IsZero() {
-					t.Fatal("invalid machine identity metadata")
-				}
-				principal := authz.ServiceAccount(id)
-				for _, target := range []struct {
-					relation authz.Relation
-					resource authz.Resource
-				}{
-					{authz.RelationAdmin, authz.System()},
-					{authz.RelationOwner, authz.Environment(directory.environments[0].ID)},
-				} {
-					allowed, err := bootstrap.relationships.(*bootstrapRelationships).Check(t.Context(), principal, target.relation, target.resource)
-					if err != nil || !allowed {
-						t.Fatal("bootstrap service account lacks administrator or owner access")
-					}
-				}
+			environment := store.environments[0]
+			if environment.Name != "Default" || environment.CreatedAt.IsZero() || !environment.CreatedAt.Equal(environment.UpdatedAt) ||
+				relationships.environmentID != environment.ID || string(store.state[bootstrapEnvironmentStateKey]) != environment.ID.String() {
+				t.Fatal("initial access did not target the reserved environment")
 			}
-			restarted := restartBootstrapper(t, bootstrap, bootstrap.config, nil, []byte(rand.Text()+rand.Text()))
+			grants := relationships.granted
+			account := store.accounts[token.ServiceAccountID]
+			if account.Name != "automation" || account.CreatedAt.IsZero() || token.Status != db.APITokenActive || !slices.Contains(grants, authz.ServiceAccount(token.ServiceAccountID)) {
+				t.Fatal("bootstrap credential missing its administrator account")
+			}
+			if (len(store.users) != 0) != withUser || withUser && (!store.users[0].MustChangePassword || !slices.Contains(grants, authz.User(store.users[0].ID))) {
+				t.Fatal("incorrect initial user, password gate or administrator grant")
+			}
+			restarted, err := NewBootstrapper(store, bootstrap.authority, relationships, bootstrap.config, nil,
+				[]byte(rand.Text()+rand.Text()), time.Minute, bootstrap.providers)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if err := restarted.Start(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			if store.provisions != 1 || len(store.tokens) != 1 || len(store.accounts) != 1 {
+			if store.provisions != 1 || len(relationships.granted) != len(grants) {
 				t.Fatal("restart re-provisioned the bootstrap credential")
 			}
 		})
@@ -139,45 +191,66 @@ func TestBootstrapperCreatesServiceAccountAndOptionalUser(t *testing.T) {
 func TestBootstrapperResumesServiceAccountWithoutClaimingExistingAccounts(t *testing.T) {
 	bootstrap, store := newMachineBootstrapper(t, false)
 	store.fail = true
-	if err := bootstrap.Start(t.Context()); !errors.Is(err, ErrBootstrapFailed) {
-		t.Fatal("credential failure did not stop startup")
+	if err := bootstrap.Start(t.Context()); !errors.Is(err, ErrBootstrapFailed) || strings.Contains(err.Error(), "credential authority unavailable") {
+		t.Fatal("credential failure lost its classification or leaked the dependency message", err)
 	}
 	if len(store.tokens) != 0 {
 		t.Fatal("failed native provisioning recorded a credential")
 	}
-	store.fail, store.failInsert = false, true
-	if err := bootstrap.Start(t.Context()); !errors.Is(err, ErrBootstrapFailed) || !store.exists || len(store.tokens) != 0 {
-		t.Fatal("metadata failure did not leave the native credential available to retry", err)
+	id := string(store.state[bootstrapServiceAccountStateKey])
+	store.fail = false
+	bootstrap.config.ServiceAccountName = ""
+	if err := bootstrap.Start(t.Context()); !errors.Is(err, ErrBootstrapRequired) || store.exists {
+		t.Fatal("removing configuration completed an interrupted bootstrap", err)
 	}
-	store.failInsert = false
-	store.tokens[bootstrapMachineTokenID()] = db.APITokenRecord{ServiceAccountID: uuid.New(), Status: db.APITokenActive}
-	if err := bootstrap.Start(t.Context()); !errors.Is(err, ErrBootstrapConflict) || store.provisions != 1 {
-		t.Fatal("conflicting metadata did not stop bootstrap before provisioning", err)
+	bootstrap.config.ServiceAccountName = "another"
+	if err := bootstrap.Start(t.Context()); !errors.Is(err, ErrBootstrapRequired) || store.exists {
+		t.Fatal("partial bootstrap accepted a different owner", err)
 	}
-	delete(store.tokens, bootstrapMachineTokenID())
-	if err := bootstrap.Start(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if len(store.accounts) != 1 || len(store.tokens) != 1 || store.tokens[bootstrapMachineTokenID()].Status != db.APITokenActive {
-		t.Fatal("resume did not record exactly one active service account credential")
+	bootstrap.config.ServiceAccountName = "automation"
+	if err := bootstrap.Start(t.Context()); err != nil || store.tokens[bootstrapMachineTokenID()].ServiceAccountID.String() != id {
+		t.Fatal("retry did not reuse the original reservation", err)
 	}
 	other, existing := newMachineBootstrapper(t, false)
 	existing.accounts[uuid.New()] = db.ServiceAccountRecord{Name: "existing", Status: "active"}
 	if err := other.Start(t.Context()); !errors.Is(err, ErrBootstrapConflict) {
 		t.Fatal("bootstrap claimed an existing directory")
 	}
-	partial, failing := newMachineBootstrapper(t, false)
-	failing.fail = true
-	if err := partial.Start(t.Context()); err == nil {
-		t.Fatal("expected partial bootstrap")
-	}
-	restarted := restartBootstrapper(t, partial, config.BootstrapConfig{}, nil, nil)
-	if err := restarted.Start(t.Context()); !errors.Is(err, ErrBootstrapConflict) {
-		t.Fatal("removing configuration completed a partial bootstrap")
-	}
 }
 
-func TestCompletedMachineBootstrapPreservesLifecycleChanges(t *testing.T) {
+func TestCompletedBootstrapPreservesLifecycleChanges(t *testing.T) {
+	t.Run("local administrator after transfer", func(t *testing.T) {
+		bootstrap, store := newMachineBootstrapper(t, true)
+		if err := bootstrap.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		initial := bootstrap.config
+		bootstrap.config = config.BootstrapConfig{}
+		authority := bootstrap.authority.(*bootstrapTestAuthority)
+		authority.created = nil
+		if err := bootstrap.Start(t.Context()); !errors.Is(err, ErrBootstrapCompletion) {
+			t.Fatal("active administrator missing from Dex did not fail closed", err)
+		}
+		store.users[0].Status = "disabled"
+		if err := bootstrap.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		original := store.users[0].ID
+		replacement := authz.User(uuid.New())
+		store.users = []db.UserRecord{{ID: replacement.ID, Status: "active"}}
+		relationships := bootstrap.relationships.(*bootstrapRelationships)
+		relationships.granted = []authz.Principal{replacement}
+		store.environments = nil
+		for _, cfg := range []config.BootstrapConfig{{}, initial} {
+			bootstrap.config = cfg
+			if err := bootstrap.Start(t.Context()); err != nil || len(store.users) != 1 || store.users[0].ID != replacement.ID ||
+				len(store.environments) != 0 || len(authority.created) != 0 || !slices.Equal(relationships.granted, []authz.Principal{replacement}) ||
+				string(store.state[bootstrapUserStateKey]) != original.String() {
+				t.Fatal("restart restored the original administrator", err)
+			}
+		}
+	})
+
 	for _, state := range []string{"deleted", "disabled", "revoked", "missing credential"} {
 		t.Run(state, func(t *testing.T) {
 			bootstrap, store := newMachineBootstrapper(t, false)
@@ -200,8 +273,8 @@ func TestCompletedMachineBootstrapPreservesLifecycleChanges(t *testing.T) {
 				store.tokens[token.ID] = token
 			}
 			store.exists = false
-			restarted := restartBootstrapper(t, bootstrap, config.BootstrapConfig{}, nil, nil)
-			err := restarted.Start(t.Context())
+			bootstrap.config = config.BootstrapConfig{}
+			err := bootstrap.Start(t.Context())
 			if state == "missing credential" {
 				if !errors.Is(err, ErrBootstrapCompletion) {
 					t.Fatal("active credential missing from Dex did not fail closed")

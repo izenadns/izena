@@ -38,20 +38,22 @@ export function AuditResourceDetails({ event }: { event: AuditEvent }) {
     ),
   )
   const environmentName = event.environment_name
-  const zoneName = auditDetail(event, 'zone_name')
+  const parentName = event.parent_name ?? auditDetail(event, 'parent_name')
+  const itemName = auditDetail(event, 'item_name')
   const context = Object.fromEntries(
     [
       [
         environmentName ? 'environment_name' : 'environment_id',
         environmentName ?? event.environment_id,
       ],
+      ['parent_kind', event.parent?.kind ?? auditDetail(event, 'parent_kind')],
       [
-        event.server_name ? 'server_name' : 'server_id',
-        event.server_name ?? event.server_id,
+        parentName ? 'parent_name' : 'parent_id',
+        parentName ?? event.parent?.id ?? auditDetail(event, 'parent_id'),
       ],
       [
-        zoneName ? 'zone_name' : 'zone_id',
-        zoneName ?? event.zone_id ?? auditDetail(event, 'zone_id'),
+        itemName ? 'item_name' : 'item_id',
+        itemName ?? event.item_id ?? auditDetail(event, 'item_id'),
       ],
       ['resource_type', event.resource_type],
       [
@@ -79,7 +81,7 @@ export function AuditResourceDetails({ event }: { event: AuditEvent }) {
         <AuditDetails details={context} />
       </div>
       <details className="text-text-muted mt-1.5 text-[11px]">
-        <summary className="focus-visible:outline-primary-deep w-fit cursor-pointer font-semibold focus-visible:outline-2 focus-visible:outline-offset-2">
+        <summary className="audit-summary w-fit cursor-pointer font-semibold">
           Details
         </summary>
         <div className="mt-2 [overflow-wrap:anywhere]">

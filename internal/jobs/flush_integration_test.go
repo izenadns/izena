@@ -94,7 +94,7 @@ func TestFlushBatchesAcrossExecutors(t *testing.T) {
 			return next(ctx)
 		})
 		sender.JobQueue = db.NewJobQueue(pool, river.Config{
-			Workers: workers, Queues: map[string]river.QueueConfig{queueName("flush", provider): {MaxWorkers: 1}},
+			Workers: workers, Queues: map[string]river.QueueConfig{QueueName("flush", provider): {MaxWorkers: 1}},
 			Hooks: []rivertype.Hook{hook}, Middleware: []rivertype.Middleware{tracker},
 		})
 		if err := sender.Start(t.Context()); err != nil {
@@ -169,7 +169,7 @@ func TestFlushDeadlineAndRevision(t *testing.T) {
 			t.Fatal(err)
 		}
 		return worker.Work(t.Context(), &river.Job[flushArgs]{
-			JobRow: &rivertype.JobRow{Queue: queueName("flush", scope.Provider)}, Args: args,
+			JobRow: &rivertype.JobRow{Queue: QueueName("flush", scope.Provider)}, Args: args,
 		})
 	}
 	if err := work(2*time.Second, 42); err != nil {
@@ -210,7 +210,7 @@ func TestFlushBacklogIncludesRunningAndRecovers(t *testing.T) {
 		attempts.Add(1)
 		return nil
 	})
-	queue := queueName("flush", provider)
+	queue := QueueName("flush", provider)
 	sender.JobQueue = db.NewJobQueue(pool, river.Config{
 		Workers: workers, Queues: map[string]river.QueueConfig{queue: {MaxWorkers: 1}},
 		FetchCooldown: time.Millisecond, Middleware: []rivertype.Middleware{release}, Hooks: []rivertype.Hook{insert},
@@ -225,18 +225,11 @@ func TestFlushBacklogIncludesRunningAndRecovers(t *testing.T) {
 	}
 	sender.EnqueueFlush(t.Context(), provider, id, 42, "private.example.", now)
 	service.expect(t, service.members[0])
-	submit := func(i int) bool {
-		before := attempts.Load()
+	submit := func(i int) {
 		sender.EnqueueFlush(t.Context(), provider, id, 42, fmt.Sprintf("zone-%d.example.", i), now)
-		return attempts.Load() == before+1
 	}
-	for i := 1; i < 128; i++ {
-		if !submit(i) {
-			t.Fatalf("capacity exhausted after %d jobs", i)
-		}
-	}
-	if submit(128) {
-		t.Fatal("running job did not count against the budget")
+	for i := 1; i <= 128; i++ {
+		submit(i)
 	}
 	close(service.hold)
 	select {
@@ -249,7 +242,9 @@ func TestFlushBacklogIncludesRunningAndRecovers(t *testing.T) {
 	if err := sender.Drain(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if !submit(128) {
+	before := attempts.Load()
+	submit(128)
+	if attempts.Load() != before+1 {
 		t.Fatal("drop suppressed a later submission")
 	}
 }

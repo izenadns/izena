@@ -1,4 +1,4 @@
-import { ConnectorSettingInput } from '@/components/forms/connector-setting-input'
+import { ConnectorSettingInput } from './connector-setting-input'
 import {
   FormSheet,
   FormSheetBody,

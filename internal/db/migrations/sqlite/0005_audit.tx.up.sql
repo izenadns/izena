@@ -7,10 +7,9 @@ create table audit_events (
     action text not null,
     resource_type text not null,
     resource_id text,
-    server_id uuid_text,
-    zone_id text,
-    rrset_name text,
-    rrset_type text,
+    parent_kind text,
+    parent_id uuid_text,
+    item_id text,
     status text not null,
     request_id text not null,
     details json_text not null default '{}',
@@ -23,6 +22,7 @@ create table audit_events (
     constraint audit_events_actor_reference_check
         check ((actor_kind = 'system' and actor_id is null)
             or (actor_kind in ('user', 'service_account') and actor_id is not null)),
+    constraint audit_events_parent_check check ((parent_kind is null) = (parent_id is null)),
     constraint audit_events_completion_check
         check ((status = 'started' and completed_at is null)
             or (status in ('succeeded', 'failed') and completed_at is not null))
@@ -34,14 +34,14 @@ create index audit_events_created_idx
 create index audit_events_environment_created_idx
     on audit_events (environment_id, created_at desc, id desc);
 
-create index audit_events_server_created_idx
-    on audit_events (server_id, created_at desc, id desc);
+create index audit_events_parent_created_idx
+    on audit_events (parent_kind, parent_id, created_at desc, id desc);
 
-create index audit_events_zone_created_idx
-    on audit_events (zone_id, created_at desc, id desc);
+create index audit_events_item_created_idx
+    on audit_events (item_id, created_at desc, id desc);
 
 create index audit_events_scope_created_idx
-    on audit_events (environment_id, server_id, zone_id, created_at desc, id desc);
+    on audit_events (environment_id, parent_kind, parent_id, item_id, created_at desc, id desc);
 
 create index audit_events_actor_created_idx
     on audit_events (actor_id, created_at desc, id desc);

@@ -17,6 +17,7 @@ import (
 	connectorhost "github.com/izenadns/izena/internal/connector"
 	"github.com/izenadns/izena/internal/connectortest"
 	"github.com/izenadns/izena/internal/db"
+	"github.com/izenadns/izena/internal/dbtest"
 )
 
 type auditMemoryStore struct {
@@ -43,12 +44,9 @@ func (s *auditMemoryStore) EnvironmentByID(_ context.Context, id uuid.UUID) (db.
 	return record, nil
 }
 
-func (s *auditMemoryStore) ServerByID(_ context.Context, id uuid.UUID) (db.ServerRecord, error) {
-	record, ok := s.servers[id]
-	if !ok {
-		return db.ServerRecord{}, db.ErrServerNotFound
-	}
-	return record, nil
+func (s *auditMemoryStore) AuditParent(_ context.Context, parent db.ParentRef) (db.AuditParent, error) {
+	record := s.servers[parent.ID]
+	return db.AuditParent{EnvironmentID: record.EnvironmentID, Name: record.Name, Detail: record.ProviderID}, nil
 }
 
 func (*auditMemoryStore) UserByID(context.Context, uuid.UUID) (db.UserRecord, error) {
@@ -68,14 +66,7 @@ func (s *auditMemoryStore) CreateAuditEvent(_ context.Context, event db.AuditEve
 }
 
 func (s *auditMemoryStore) FinalizeAuditEvent(_ context.Context, id uuid.UUID, finalization db.AuditEventFinalization) (db.AuditEventRecord, error) {
-	for i := range s.events {
-		event := &s.events[i]
-		if event.ID == id && event.Status == "started" {
-			err := event.ApplyFinalization(finalization)
-			return *event, err
-		}
-	}
-	return db.AuditEventRecord{}, db.ErrAuditEventNotFound
+	return dbtest.FinalizeAuditEvent(s.events, id, finalization)
 }
 
 func TestZoneMutationAuditsStartedAndFinalizedEvents(t *testing.T) {
@@ -98,7 +89,7 @@ func TestZoneMutationAuditsStartedAndFinalizedEvents(t *testing.T) {
 			if store.events[0].Status != string(audit.StatusSucceeded) || store.events[0].CompletedAt == nil {
 				t.Fatalf("finalized event = %#v", store.events[0])
 			}
-			if event := store.events[0]; event.ZoneID == nil || *event.ZoneID != test.zoneID || event.ResourceID == nil || *event.ResourceID != "example.org." {
+			if event := store.events[0]; event.ItemID == nil || *event.ItemID != test.zoneID || event.ResourceID == nil || *event.ResourceID != "example.org." {
 				t.Fatalf("created zone identity = %#v; want authoritative scope ID and original requested name", event)
 			}
 		})
@@ -135,10 +126,10 @@ func TestZoneAuditFinalizationRetainsHumanSnapshots(t *testing.T) {
 	if err := json.Unmarshal(event.Details, &details); err != nil {
 		t.Fatal(err)
 	}
-	if details["environment_name"] != "Production" || details["server_name"] != "Primary DNS" || details["zone_name"] != "example.org." || details["zone_kind"] != "primary" {
+	if details["environment_name"] != "Production" || details["parent_name"] != "Primary DNS" || details["parent_provider"] != "fixture-rrsets" || details["item_name"] != "example.org." || details["zone_kind"] != "primary" {
 		t.Fatalf("finalized details = %#v; want names captured before deletion", details)
 	}
-	if event.Status != string(audit.StatusSucceeded) || event.ZoneID == nil || *event.ZoneID != zoneID || event.ResourceID == nil || *event.ResourceID != zoneID {
+	if event.Status != string(audit.StatusSucceeded) || event.ItemID == nil || *event.ItemID != zoneID || event.ResourceID == nil || *event.ResourceID != zoneID {
 		t.Fatalf("finalized deletion = %#v; want original opaque zone identity and success", event)
 	}
 }
@@ -202,7 +193,7 @@ func TestFailedZoneOperationsRetainKnownMetadata(t *testing.T) {
 			if err := json.Unmarshal(event.Details, &details); err != nil {
 				t.Fatal(err)
 			}
-			if event.ZoneID == nil || *event.ZoneID != zoneID || details["zone_id"] != zoneID || details["zone_name"] != zone.Name || details["zone_kind"] != test.kind {
+			if event.ItemID == nil || *event.ItemID != zoneID || details["item_id"] != zoneID || details["item_name"] != zone.Name || details["zone_kind"] != test.kind {
 				t.Fatalf("failed event = %#v / %#v; want original identifier and known metadata", event, details)
 			}
 		})
@@ -345,8 +336,9 @@ func TestRRsetAuditResourceIDFallsBackToBoundedFields(t *testing.T) {
 			if test.omitID && event.ResourceID != nil || !test.omitID && (event.ResourceID == nil || *event.ResourceID != longName+"/A") {
 				t.Fatalf("resource id = %v, omit = %t", event.ResourceID, test.omitID)
 			}
-			if event.RRsetName == nil || *event.RRsetName != longName || event.RRsetType == nil || *event.RRsetType != "A" {
-				t.Fatalf("rrset identity = %#v/%#v, want dedicated fields", event.RRsetName, event.RRsetType)
+			var details map[string]string
+			if err := json.Unmarshal(event.Details, &details); err != nil || details["rrset_name"] != longName || details["rrset_type"] != "A" {
+				t.Fatalf("audit lost RRset name or type: %+v, %v", details, err)
 			}
 		})
 	}

@@ -1,8 +1,12 @@
 // @vitest-environment jsdom
 import { parseAccessSearch } from '@/features/access/search'
 import { parseIdentitySearch } from '@/features/identities/identity-search'
-import { parseDnsSearch } from '@/features/zones/search'
-import { createMemoryHistory } from '@tanstack/react-router'
+import { cleanup, render } from '@testing-library/react'
+import { AuditTrailLink } from '@/features/audit/components/audit-trail-link'
+import {
+  createMemoryHistory,
+  RouterContextProvider,
+} from '@tanstack/react-router'
 
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test'
 
@@ -10,9 +14,10 @@ import { getRouter } from '@/app/router'
 
 const environmentId = '11111111-1111-4111-8111-111111111111'
 
-const serverId = '22222222-2222-4222-8222-222222222222'
-
-afterEach(() => vi.restoreAllMocks())
+afterEach(() => {
+  cleanup()
+  vi.restoreAllMocks()
+})
 
 describe('frontend route contracts', () => {
   it.each([
@@ -54,19 +59,28 @@ describe('frontend route contracts', () => {
     })
   })
 
-  it('builds typed environment, server and zone transitions', () => {
-    const router = getRouter()
-
-    expect(
-      router.buildLocation({
-        to: '/environments/$environmentId/zones',
-        params: { environmentId },
-        search: { server: serverId, zone: 'opaque/zone?one,two' },
-      }).href,
-    ).toBe(
-      `/environments/${environmentId}/zones?server=${serverId}&zone=opaque%2Fzone%3Fone%2Ctwo`,
-    )
-  })
+  it.each([undefined, 'opaque/item?part,one'])(
+    'opens the selected parent audit with item %s',
+    (item) => {
+      const parent = 'fixture:22222222-2222-4222-8222-222222222222'
+      const { getByRole } = render(
+        <RouterContextProvider router={getRouter()}>
+          <AuditTrailLink
+            environmentId={environmentId}
+            parent={parent}
+            {...(item ? { itemId: item } : {})}
+          />
+        </RouterContextProvider>,
+      )
+      const link = getByRole('link', {
+        name: 'View audit',
+      }) as HTMLAnchorElement
+      const url = new URL(link.href)
+      expect(url.pathname).toBe(`/environments/${environmentId}/audit`)
+      expect(url.searchParams.get('parent')).toBe(parent)
+      expect(url.searchParams.get('item_id')).toBe(item ?? null)
+    },
+  )
 })
 
 describe('list search contracts', () => {
@@ -107,30 +121,6 @@ describe('list search contracts', () => {
       pageSize: 20,
       principal: 'all',
       sort: '-principal',
-    })
-  })
-
-  it('keeps opaque DNS selection separate from the sidebar and record filters', () => {
-    expect(
-      parseDnsSearch({
-        server: 'server-id',
-        zone: 'opaque/zone?one,two',
-        zoneQ: 'example',
-        kind: 'primary',
-        q: 'www',
-        type: 'A',
-        state: 'enabled',
-        sort: '-ttl,name,type',
-      }),
-    ).toMatchObject({
-      server: 'server-id',
-      zone: 'opaque/zone?one,two',
-      zoneQ: 'example',
-      kind: 'primary',
-      q: 'www',
-      type: 'A',
-      state: 'enabled',
-      sort: '-ttl,name,type',
     })
   })
 })

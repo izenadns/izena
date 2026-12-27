@@ -10,7 +10,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/izenadns/izena/internal/config"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/otlptranslator"
 	"go.opentelemetry.io/otel/attribute"
@@ -21,6 +20,8 @@ import (
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
 	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
+
+	"github.com/izenadns/izena/internal/config"
 )
 
 // DBPoolStats is the small database health projection needed by metrics. It
@@ -94,11 +95,10 @@ func newMeterProvider(ctx context.Context, otlp config.SignalConfig, prometheusE
 // Metrics records application activity on one OpenTelemetry meter.
 // Duration histogram counts give the number of operations.
 type Metrics struct {
-	httpDuration        metric.Float64Histogram
-	dnsProviderDuration metric.Float64Histogram
-	jobWait             metric.Float64Histogram
-	jobDuration         metric.Float64Histogram
-	authzDuration       metric.Float64Histogram
+	requestMetrics
+	jobWait       metric.Float64Histogram
+	jobDuration   metric.Float64Histogram
+	authzDuration metric.Float64Histogram
 
 	mu            sync.RWMutex
 	dbStats       func() DBPoolStats
@@ -108,15 +108,10 @@ type Metrics struct {
 func newMetrics(meter metric.Meter) (*Metrics, error) {
 	m := &Metrics{}
 	var err error
-	if m.httpDuration, err = meter.Float64Histogram("http.server.request.duration",
-		metric.WithUnit("s"), metric.WithDescription("Duration of HTTP server requests."),
-		metric.WithExplicitBucketBoundaries(requestDurationBuckets...)); err != nil {
-		return nil, err
-	}
-	if m.dnsProviderDuration, err = meter.Float64Histogram("izena.dns_provider.request.duration",
-		metric.WithUnit("s"), metric.WithDescription("Duration of requests from DNS connectors to their providers."),
-		metric.WithExplicitBucketBoundaries(requestDurationBuckets...)); err != nil {
-		return nil, err
+	for _, register := range requestMeters {
+		if err := register(m, meter); err != nil {
+			return nil, err
+		}
 	}
 	jobBuckets := slices.Concat(requestDurationBuckets, []float64{30, 60, 120, 300, 600, 1200})
 	if m.jobWait, err = meter.Float64Histogram("izena.job.wait.duration",
@@ -199,6 +194,14 @@ func (m *Metrics) auditFinalizationFailures() uint64 {
 	return provider()
 }
 
+func (m *Metrics) registerHTTP(meter metric.Meter) error {
+	var err error
+	m.httpDuration, err = meter.Float64Histogram("http.server.request.duration",
+		metric.WithUnit("s"), metric.WithDescription("Duration of HTTP server requests."),
+		metric.WithExplicitBucketBoundaries(requestDurationBuckets...))
+	return err
+}
+
 func (m *Metrics) ObserveHTTP(ctx context.Context, method, scheme, route string, status int, duration time.Duration) {
 	if m == nil {
 		return
@@ -212,25 +215,6 @@ func (m *Metrics) ObserveHTTP(ctx context.Context, method, scheme, route string,
 		attributes = append(attributes, semconv.HTTPRoute(route))
 	}
 	m.httpDuration.Record(ctx, duration.Seconds(), metric.WithAttributes(attributes...))
-}
-
-// ObserveDNSProvider records one provider request. The status is zero when no
-// response arrived, and errorType names the failure, or is empty on success.
-func (m *Metrics) ObserveDNSProvider(ctx context.Context, provider, operation string, status int, errorType string, duration time.Duration) {
-	if m == nil {
-		return
-	}
-	attributes := []attribute.KeyValue{
-		attribute.String("izena.dns_provider.id", boundedLabel(provider, 100, "unknown")),
-		attribute.String("izena.dns_provider.operation", boundedLabel(operation, 64, "unknown")),
-	}
-	if status > 0 {
-		attributes = append(attributes, semconv.HTTPResponseStatusCode(status))
-	}
-	if errorType != "" {
-		attributes = append(attributes, semconv.ErrorTypeKey.String(boundedLabel(errorType, 64, semconv.ErrorTypeOther.Value.AsString())))
-	}
-	m.dnsProviderDuration.Record(ctx, duration.Seconds(), metric.WithAttributes(attributes...))
 }
 
 // ObserveJob uses only the configured queue name as a workload label.

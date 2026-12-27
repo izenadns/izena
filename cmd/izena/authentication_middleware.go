@@ -147,61 +147,26 @@ func csrfToken(r *http.Request) string {
 	return ""
 }
 
-func allowsBrowserPrincipal(ctx context.Context, principal authz.Principal) bool {
+func requiresMutationProof(ctx context.Context) bool {
 	route, _ := ctx.Value(validatedRouteKey{}).(*routers.Route)
-	user, ok := session.VerifiedBrowserUser(ctx, route == nil || unsafeMethod(route.Method))
+	return route == nil || unsafeMethod(route.Method)
+}
+
+func allowsBrowserPrincipal(ctx context.Context, principal authz.Principal) bool {
+	user, ok := session.VerifiedBrowserUser(ctx, requiresMutationProof(ctx))
 	return ok && authz.User(user.ID) == principal
 }
 
 // browserMutationLocker checks the original session after waiting for account
 // resets and other identity mutations to finish.
 type browserMutationLocker struct {
-	locker interface {
-		locking.Locker
-		LockAdmission(context.Context, func(context.Context) error) error
-	}
+	locker   locking.Locker
 	sessions *session.Service
 }
 
 type mutationSessionError struct{ error }
 
 func (e mutationSessionError) Unwrap() error { return e.error }
-
-// DNS reads recheck the issuing session without renewing it. Unsafe routes
-// need a fresh proof for authorization, even when the operation is a probe.
-func (l browserMutationLocker) WithDNSAccess(ctx context.Context, actor authz.Principal, check func(context.Context) error) error {
-	principal, ok := requestPrincipal(ctx)
-	if !ok || principal != actor {
-		return authz.ErrForbidden
-	}
-	ctx = authz.FreshRead(ctx)
-	route, _ := ctx.Value(validatedRouteKey{}).(*routers.Route)
-	if locking.MutationLockHeld(ctx) {
-		return l.WithVerifiedSession(ctx, check)
-	}
-	if route == nil || unsafeMethod(route.Method) {
-		return l.locker.LockAdmission(ctx, func(ctx context.Context) error {
-			return l.WithVerifiedSession(ctx, check)
-		})
-	}
-	if actor.CredentialID == uuid.Nil {
-		browser, ok := session.BrowserSessionFromContext(ctx)
-		if !ok || authz.User(browser.User.ID) != actor {
-			return authz.ErrForbidden
-		}
-		current, err := l.sessions.Recheck(ctx, browser)
-		if err != nil {
-			return mutationSessionError{err}
-		}
-		if current.User.MustChangePassword {
-			return mutationSessionError{identity.ErrPasswordChangeRequired}
-		}
-		if current.User.Status != "active" {
-			return authz.ErrForbidden
-		}
-	}
-	return check(ctx)
-}
 
 func (l browserMutationLocker) Lock(ctx context.Context, mutate func(context.Context) error) error {
 	return l.locker.Lock(ctx, func(ctx context.Context) error {

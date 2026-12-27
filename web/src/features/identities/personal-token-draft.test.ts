@@ -7,6 +7,12 @@ import {
   validateTokenPermissions,
 } from './personal-token-draft'
 
+const parent = (id: string) => ({ kind: 'fixture', id })
+const target = (id: string, item_id: string) => ({
+  parent: parent(id),
+  item_id,
+})
+
 describe('personal token permission drafts', () => {
   it('uses an empty grant list for all current permissions', () => {
     expect(personalTokenGrants(true, [newGrantDraft()])).toEqual([])
@@ -21,24 +27,28 @@ describe('personal token permission drafts', () => {
       status: 'active',
       grants: [
         { environment_id: 'env-1', role: 'viewer' },
-        { environment_id: 'env-2', role: 'operator', server_id: 'server-2' },
+        {
+          environment_id: 'env-2',
+          role: 'operator',
+          parent: parent('parent-2'),
+        },
         {
           environment_id: 'env-3',
           role: 'admin',
-          server_id: 'server-3',
-          zone_id: 'example.test.',
+          parent: parent('parent-3'),
+          item_id: 'item:central/4',
         },
       ],
     })
     expect(restored.allAccess).toBe(false)
     expect(restored.grants.map(({ scope }) => scope)).toEqual([
       'environment',
-      'servers',
-      'zones',
+      'parents',
+      'items',
     ])
-    expect(restored.grants[1]?.selectedServers).toEqual(['server-2'])
+    expect(restored.grants[1]?.selectedParents).toEqual([parent('parent-2')])
     expect(restored.grants[2]?.selectedTargets).toEqual([
-      JSON.stringify(['server-3', 'example.test.']),
+      target('parent-3', 'item:central/4'),
     ])
   })
 
@@ -55,7 +65,7 @@ describe('personal token permission drafts', () => {
     ).toEqual({ allAccess: true, grants: [] })
   })
 
-  it.each(['servers', 'zones'] as const)(
+  it.each(['parents', 'items'] as const)(
     'restores a saved multi-selection as one %s editor',
     (scope) => {
       const draft = {
@@ -63,9 +73,11 @@ describe('personal token permission drafts', () => {
         environmentId: 'production',
         role: 'operator' as const,
         scope,
-        selectedServers: Array.from({ length: 100 }, (_, i) => `server-${i}`),
+        selectedParents: Array.from({ length: 100 }, (_, i) =>
+          parent(`parent-${i}`),
+        ),
         selectedTargets: Array.from({ length: 100 }, (_, i) =>
-          JSON.stringify([`server-${i % 2}`, `zone-${i}.example.`]),
+          target(`parent-${i % 2}`, `item-${i}`),
         ),
       }
       const grants = personalTokenGrants(false, [draft])
@@ -87,37 +99,37 @@ describe('personal token permission drafts', () => {
       {
         environment_id: 'production',
         role: 'viewer' as const,
-        server_id: 'primary',
-        zone_id: 'same.example.',
+        parent: parent('primary'),
+        item_id: 'shared/identifier',
       },
       { environment_id: 'production', role: 'viewer' as const },
       {
         environment_id: 'production',
         role: 'operator' as const,
-        server_id: 'primary',
-        zone_id: 'same.example.',
+        parent: parent('primary'),
+        item_id: 'shared/identifier',
       },
       {
         environment_id: 'production',
         role: 'viewer' as const,
-        server_id: 'secondary',
-        zone_id: 'same.example.',
+        parent: parent('secondary'),
+        item_id: 'shared/identifier',
       },
       {
         environment_id: 'production',
         role: 'viewer' as const,
-        server_id: 'primary',
+        parent: parent('primary'),
       },
       {
         environment_id: 'missing',
         role: 'viewer' as const,
-        server_id: 'missing-server',
-        zone_id: 'opaque/zone?one,two',
+        parent: parent('missing-parent'),
+        item_id: 'opaque/item?one,two',
       },
       {
         environment_id: 'production',
         role: 'viewer' as const,
-        server_id: 'secondary',
+        parent: parent('secondary'),
       },
     ]
     const restored = grantDraftsFromToken({
@@ -136,8 +148,8 @@ describe('personal token permission drafts', () => {
       expect.arrayContaining(grants),
     )
     expect(restored.grants[0]?.selectedTargets).toEqual([
-      JSON.stringify(['primary', 'same.example.']),
-      JSON.stringify(['secondary', 'same.example.']),
+      target('primary', 'shared/identifier'),
+      target('secondary', 'shared/identifier'),
     ])
     expect(validateTokenPermissions(restored)).toBeUndefined()
   })
@@ -147,16 +159,16 @@ describe('personal token permission drafts', () => {
     {
       environment_id: 'production',
       role: 'viewer' as const,
-      server_id: 'primary',
+      parent: parent('primary'),
     },
     {
       environment_id: 'production',
       role: 'viewer' as const,
-      server_id: 'primary',
-      zone_id: 'same.example.',
+      parent: parent('primary'),
+      item_id: 'shared/identifier',
     },
   ])(
-    'preserves duplicate permission validation for $server_id $zone_id',
+    'preserves duplicate permission validation for $parent $item_id',
     (grant) => {
       const restored = grantDraftsFromToken({
         id: 'token',
@@ -171,8 +183,8 @@ describe('personal token permission drafts', () => {
     },
   )
 
-  it('creates separate environment and selected-zone grants', () => {
-    const zoneTarget = JSON.stringify(['server-id', 'example.test'])
+  it('creates separate environment and selected-item grants', () => {
+    const itemTarget = target('parent-id', 'item:central/5')
     expect(
       personalTokenGrants(false, [
         {
@@ -184,15 +196,15 @@ describe('personal token permission drafts', () => {
           ...newGrantDraft(),
           environmentId: 'production',
           role: 'operator',
-          scope: 'servers',
-          selectedServers: ['server-id'],
+          scope: 'parents',
+          selectedParents: [parent('parent-id')],
         },
         {
           ...newGrantDraft(),
           environmentId: 'production',
           role: 'admin',
-          scope: 'zones',
-          selectedTargets: [zoneTarget],
+          scope: 'items',
+          selectedTargets: [itemTarget],
         },
       ]),
     ).toEqual([
@@ -200,37 +212,32 @@ describe('personal token permission drafts', () => {
       {
         environment_id: 'production',
         role: 'operator',
-        server_id: 'server-id',
+        parent: parent('parent-id'),
       },
       {
         environment_id: 'production',
         role: 'admin',
-        server_id: 'server-id',
-        zone_id: 'example.test',
+        parent: parent('parent-id'),
+        item_id: 'item:central/5',
       },
     ])
   })
 
-  it('rejects incomplete and duplicate grants', () => {
+  it('rejects incomplete grants', () => {
     expect(
       validateTokenPermissions({
         allAccess: false,
         grants: [newGrantDraft()],
       }),
     ).toMatch(/Choose an environment/)
-    const zoneTarget = JSON.stringify(['server-id', 'example.test'])
-    const grant = {
-      ...newGrantDraft(),
-      environmentId: 'production',
-      scope: 'zones' as const,
-      selectedTargets: [zoneTarget],
+    for (const scope of ['items', 'parents'] as const) {
+      expect(
+        validateTokenPermissions({
+          allAccess: false,
+          grants: [{ ...newGrantDraft(), environmentId: 'production', scope }],
+        }),
+      ).toMatch(/complete each permission grant/)
     }
-    expect(
-      validateTokenPermissions({
-        allAccess: false,
-        grants: [grant, { ...grant, key: 'another-row' }],
-      }),
-    ).toMatch(/duplicate/)
   })
   it('validates permission editing without inventing a token name', () => {
     expect(

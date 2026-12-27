@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/google/uuid"
+
 	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/db"
@@ -94,7 +95,10 @@ func (h apiHandler) ReplacePersonalTokenGrants(ctx context.Context, request api.
 func personalTokenGrants(values []api.PersonalTokenGrant) []db.CredentialGrant {
 	grants := make([]db.CredentialGrant, len(values))
 	for i, grant := range values {
-		grants[i] = db.CredentialGrant{EnvironmentID: grant.EnvironmentId, ServerID: grant.ServerId, ZoneID: grant.ZoneId, Role: string(grant.Role)}
+		grants[i] = db.CredentialGrant{EnvironmentID: grant.EnvironmentId, ItemID: grant.ItemId, Role: string(grant.Role)}
+		if grant.Parent != nil {
+			grants[i].Parent = &db.ParentRef{ID: grant.Parent.Id, Kind: grant.Parent.Kind}
+		}
 	}
 	return grants
 }
@@ -105,10 +109,10 @@ func personalTokenResponse(record db.APITokenRecord) (api.PersonalToken, error) 
 	}
 	grants := make([]api.PersonalTokenGrant, len(record.Grants))
 	for i, grant := range record.Grants {
-		if grant.EnvironmentID == uuid.Nil || grant.ZoneID != nil && grant.ServerID == nil {
+		if grant.EnvironmentID == uuid.Nil || grant.Parent != nil && !grant.Parent.Valid() || grant.ItemID != nil && (grant.Parent == nil || !authz.ValidItemID(*grant.ItemID)) {
 			return api.PersonalToken{}, httpserver.ErrOperationUnavailable
 		}
-		grants[i] = api.PersonalTokenGrant{EnvironmentId: grant.EnvironmentID, ServerId: grant.ServerID, ZoneId: grant.ZoneID, Role: api.PersonalTokenGrantRole(grant.Role)}
+		grants[i] = api.PersonalTokenGrant{EnvironmentId: grant.EnvironmentID, Parent: parentResponse(grant.Parent), ItemId: grant.ItemID, Role: api.PersonalTokenGrantRole(grant.Role)}
 	}
 	return api.PersonalToken{Id: record.ID, UserId: record.UserID, Name: record.Name,
 		CreatedAt: record.CreatedAt, Status: api.APITokenStatus(record.Status), DisabledAt: record.DisabledAt, Grants: grants}, nil

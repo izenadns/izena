@@ -58,7 +58,7 @@ func TestListResumesAfterLastReturnedEvent(t *testing.T) {
 	}
 	service := testAuditService(t, store, allowEnvironmentChecker{allowed: true})
 	actor := authz.User(uuid.New())
-	filter := Filter{Limit: 1, Query: strings.Repeat("界", 200), ZoneID: strings.Repeat("界", 255)}
+	filter := Filter{Limit: 1, Query: strings.Repeat("界", 200), ItemID: strings.Repeat("界", 255)}
 	first, err := service.List(t.Context(), actor, environmentID, filter)
 	if err != nil || len(first.Items) != 1 || first.Items[0].ID != store.events[0].ID || first.NextCursor == "" || store.lastFilter.Limit != 2 {
 		t.Fatalf("first page = %#v, %v", first, err)
@@ -71,8 +71,8 @@ func TestListResumesAfterLastReturnedEvent(t *testing.T) {
 		t.Fatalf("second page = %#v, %v", second, err)
 	}
 	query := store.lastFilter
-	if query.Query != filter.Query || query.ZoneID != filter.ZoneID {
-		t.Fatalf("store query = %#v, want unchanged multibyte query and zone ID", query)
+	if query.Query != filter.Query || query.ItemID != filter.ItemID {
+		t.Fatalf("store query = %#v, want unchanged multibyte query and item ID", query)
 	}
 	if query.EnvironmentID == nil || *query.EnvironmentID != environmentID || query.Limit != 21 || query.BeforeTime == nil || !query.BeforeTime.Equal(last.CreatedAt) || query.BeforeID == nil || *query.BeforeID != last.ID {
 		t.Fatalf("next query = %+v, want the default page after the last visible event", query)
@@ -151,9 +151,9 @@ func TestListRejectsInvalidFiltersBeforeReadingStore(t *testing.T) {
 		"invalid status":     {Status: "unknown"},
 		"long query":         {Query: strings.Repeat("界", 201)},
 		"invalid utf8":       {Query: string([]byte{0xff})},
-		"zone id":            {ZoneID: "zone\n"},
-		"long zone":          {ZoneID: strings.Repeat("界", 256)},
-		"invalid zone utf8":  {ZoneID: string([]byte{0xff})},
+		"item id":            {ItemID: "item\n"},
+		"long item":          {ItemID: strings.Repeat("界", 256)},
+		"invalid item utf8":  {ItemID: string([]byte{0xff})},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := service.ListSystem(t.Context(), authz.User(uuid.New()), filter)
@@ -185,24 +185,24 @@ func TestListSuppressesMalformedErrorCode(t *testing.T) {
 	}
 }
 
-func TestScopedEnvironmentHistoryRestrictsServersAndZonesAndDeniesDetachedGrants(t *testing.T) {
+func TestScopedEnvironmentHistoryRestrictsParentsAndItemsAndDeniesDetachedGrants(t *testing.T) {
 	environmentID, otherEnvironmentID := uuid.New(), uuid.New()
-	serverWhole, serverScoped, serverDetached, serverOther := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	parentWhole, parentScoped, parentDetached, parentOther := testParent(), testParent(), testParent(), testParent()
 	store := &auditQueryStub{}
 	store.environment = map[uuid.UUID]db.EnvironmentRecord{environmentID: {ID: environmentID}}
-	store.servers = map[uuid.UUID]db.ServerRecord{
-		serverWhole:  {ID: serverWhole, EnvironmentID: environmentID},
-		serverScoped: {ID: serverScoped, EnvironmentID: environmentID},
-		serverOther:  {ID: serverOther, EnvironmentID: otherEnvironmentID},
+	store.parents = map[db.ParentRef]db.AuditParent{
+		parentWhole:  {EnvironmentID: environmentID},
+		parentScoped: {EnvironmentID: environmentID},
+		parentOther:  {EnvironmentID: otherEnvironmentID},
 	}
 	checker := allowEnvironmentChecker{
 		allowed: false,
 		paths: map[authz.Resource]authz.Relation{
-			authz.Server(environmentID, serverWhole):                                                       authz.RelationViewer,
-			authz.Zone(environmentID, authz.ZoneTarget{ServerID: serverWhole, ZoneID: "redundant.test."}):  authz.RelationViewer,
-			authz.Zone(environmentID, authz.ZoneTarget{ServerID: serverScoped, ZoneID: "allowed.test."}):   authz.RelationViewer,
-			authz.Zone(environmentID, authz.ZoneTarget{ServerID: serverDetached, ZoneID: "removed.test."}): authz.RelationViewer,
-			authz.Zone(environmentID, authz.ZoneTarget{ServerID: serverOther, ZoneID: "foreign.test."}):    authz.RelationViewer,
+			authz.Parent(environmentID, parentWhole):                                                         authz.RelationViewer,
+			authz.Item(environmentID, authz.ResourceTarget{Parent: parentWhole, ItemID: "redundant.test."}):  authz.RelationViewer,
+			authz.Item(environmentID, authz.ResourceTarget{Parent: parentScoped, ItemID: "allowed.test."}):   authz.RelationViewer,
+			authz.Item(environmentID, authz.ResourceTarget{Parent: parentDetached, ItemID: "removed.test."}): authz.RelationViewer,
+			authz.Item(environmentID, authz.ResourceTarget{Parent: parentOther, ItemID: "foreign.test."}):    authz.RelationViewer,
 		},
 	}
 	service := testAuditService(t, store, checker)
@@ -210,37 +210,37 @@ func TestScopedEnvironmentHistoryRestrictsServersAndZonesAndDeniesDetachedGrants
 	if _, err := service.List(t.Context(), actor, environmentID, Filter{Limit: 10}); err != nil {
 		t.Fatal(err)
 	}
-	want := db.EnvironmentTargets{serverWhole: nil, serverScoped: {"allowed.test.": true}}
+	want := db.EnvironmentTargets{parentWhole: nil, parentScoped: {"allowed.test.": true}}
 	if store.lastFilter == nil || !reflect.DeepEqual(store.lastFilter.Scope, want) {
 		t.Fatalf("audit filter = %+v, want only current grants", store.lastFilter)
 	}
-	if _, err := service.FilterChoices(t.Context(), actor, environmentID, ChoiceFilter{Dimension: ChoiceServer}); err != nil {
+	if _, err := service.FilterChoices(t.Context(), actor, environmentID, ChoiceFilter{Dimension: ChoiceParent}); err != nil {
 		t.Fatal(err)
 	}
 	if store.lastChoiceFilter == nil || !reflect.DeepEqual(store.lastChoiceFilter.Filter.Scope, want) {
 		t.Fatalf("scoped choice filter = %+v", store.lastChoiceFilter)
 	}
 
-	if _, err := service.ListServer(t.Context(), actor, environmentID, serverScoped, Filter{Limit: 10}); err != nil {
-		t.Fatalf("ListServer(serverScoped) error = %v", err)
+	if _, err := service.ListParent(t.Context(), actor, environmentID, parentScoped, Filter{Limit: 10}); err != nil {
+		t.Fatalf("ListParent(parentScoped) error = %v", err)
 	}
-	if query := store.lastFilter; query == nil || query.ServerID == nil || *query.ServerID != serverScoped {
-		t.Fatalf("server history query = %+v, want the authorized server", query)
+	if query := store.lastFilter; query == nil || query.Parent == nil || *query.Parent != parentScoped {
+		t.Fatalf("parent history query = %+v, want the authorized parent", query)
 	}
 	store.lastFilter = nil
-	for _, id := range []uuid.UUID{uuid.New(), serverDetached} {
-		if _, err := service.ListServer(t.Context(), actor, environmentID, id, Filter{Limit: 10}); !errors.Is(err, authz.ErrForbidden) || store.lastFilter != nil {
-			t.Fatalf("ListServer(%v) = %v, query = %+v, want forbidden without a read", id, err, store.lastFilter)
+	for _, id := range []db.ParentRef{testParent(), parentDetached} {
+		if _, err := service.ListParent(t.Context(), actor, environmentID, id, Filter{Limit: 10}); !errors.Is(err, authz.ErrForbidden) || store.lastFilter != nil {
+			t.Fatalf("ListParent(%v) = %v, query = %+v, want forbidden without a read", id, err, store.lastFilter)
 		}
 	}
 
-	// If every granted server was detached, the principal must be denied before reading events.
+	// If every granted parent was detached, the principal must be denied before reading events.
 	detachedStore := &auditQueryStub{}
 	detachedStore.environment = map[uuid.UUID]db.EnvironmentRecord{environmentID: {ID: environmentID}}
 	detachedChecker := allowEnvironmentChecker{
 		allowed: false,
 		paths: map[authz.Resource]authz.Relation{
-			authz.Zone(environmentID, authz.ZoneTarget{ServerID: serverDetached, ZoneID: "removed.test."}): authz.RelationViewer,
+			authz.Item(environmentID, authz.ResourceTarget{Parent: parentDetached, ItemID: "removed.test."}): authz.RelationViewer,
 		},
 	}
 	detachedService := testAuditService(t, detachedStore, detachedChecker)

@@ -1,3 +1,8 @@
+import { useBoundedPageIndex } from '@/hooks/use-bounded-page-index'
+import { formatAge } from '@/lib/format/date'
+import { useParentAudit } from '@/features/audit/queries'
+import { parentKey } from '@/lib/resources'
+import { serverParent } from '@/features/servers/server-parent'
 import {
   ServerRemovalDialog,
   type ServerRemoval,
@@ -28,7 +33,6 @@ import {
 } from '@/components/collections/data-table'
 import { TableActions } from '@/components/ui/table'
 import { RecentAuditActivity } from '@/features/audit/components/recent-audit-activity'
-import { useServerAudit } from '@/features/audit/queries'
 import { useEnvironmentCatalog } from '@/features/environments/queries'
 import type { ServerSearch } from '@/features/servers/search'
 import type { Zone } from '@/features/zones/api'
@@ -44,6 +48,7 @@ import { useNow } from '@/hooks/use-now'
 import { isApiError } from '@/lib/api/errors'
 import {
   sortingSearch,
+  paginationSearch,
   tablePagination,
   tableSorting,
 } from '@/lib/routing/table-search'
@@ -61,7 +66,7 @@ import {
   tableFeatures,
   useTable,
 } from '@tanstack/react-table'
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { Server } from '../api'
 import { NoServersState } from '../components/no-servers-state'
 import { ServerActionButtons } from '../components/server-action-buttons'
@@ -70,7 +75,6 @@ import { ServerRelationshipsSection } from '../components/server-relationships-s
 import { ServerFormSheet } from '../components/server-form-sheet'
 import { useServerInventory, useTestServer, useTestServers } from '../queries'
 import {
-  formatProbeAge,
   formatProbeDate,
   isServerReadEligible,
   serverConnectionStatus,
@@ -223,9 +227,9 @@ function ServerLandingContent({
     zoneReadsEnabled && active ? active : { id: '' },
   ])[0]!
   const zonesQuery = zonePages.first
-  const auditQuery = useServerAudit(
+  const auditQuery = useParentAudit(
     environment ? (environmentId ?? '') : '',
-    active?.id ?? '',
+    serverParent(active?.id ?? ''),
     {
       limit: 5,
     },
@@ -414,30 +418,23 @@ function ServerLandingContent({
     getRowId: (zone) => zone.id,
     onPaginationChange: (updater) => {
       const next = functionalUpdate(updater, zonePagination)
-      void onSearchChange({ page: next.pageIndex + 1, pageSize: next.pageSize })
+      void onSearchChange(paginationSearch(next))
     },
     autoResetPageIndex: false,
     state: { pagination: zonePagination, sorting: zoneSorting },
     onSortingChange: (updater) => {
-      void onSearchChange({
-        sort: sortingSearch(functionalUpdate(updater, zoneSorting)),
-        page: 1,
-      })
+      void onSearchChange(sortingSearch(functionalUpdate(updater, zoneSorting)))
     },
     sortDescFirst: false,
     enableSortingRemoval: false,
     enableMultiSort: false,
   })
-  const lastZonePageIndex = Math.max(0, zonesTable.getPageCount() - 1)
-  useEffect(() => {
-    if (zonesQuery.isSuccess && zonePagination.pageIndex > lastZonePageIndex)
-      void onSearchChange({ page: lastZonePageIndex + 1 })
-  }, [
-    zonesQuery.isSuccess,
+  useBoundedPageIndex(
     zonePagination.pageIndex,
-    lastZonePageIndex,
+    zonesTable.getPageCount(),
+    zonesQuery.isSuccess,
     onSearchChange,
-  ])
+  )
 
   const openForm = (environmentId: string, server?: Server) =>
     onOpenEditor({
@@ -617,7 +614,7 @@ function ServerLandingContent({
             server.degraded,
           )
           const checkAge = server.last_test_status
-            ? formatProbeAge(server.last_tested_at, now)
+            ? formatAge(server.last_tested_at, now)
             : undefined
           return (
             <ResourceIndexItem
@@ -834,7 +831,7 @@ function ServerLandingContent({
           <RecentAuditActivity
             query={auditQuery}
             environmentId={environmentId}
-            serverId={active.id}
+            parent={parentKey(serverParent(active.id))}
           />
           {active.can_remove ? (
             <InspectorSection title="Remove server">

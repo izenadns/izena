@@ -10,10 +10,12 @@ import (
 	"github.com/izenadns/izena/internal/db"
 )
 
-func TestGroupTextRejectsNUL(t *testing.T) {
+func TestGroupTextRejectsNULAndMalformedUTF8(t *testing.T) {
 	for _, input := range []struct{ name, description string }{
-		{"Operators\x00DNS", "Directory group"},
+		{"Operators\x00Team", "Directory group"},
 		{"Operators", "Directory\x00group"},
+		{"Operators\xffTeam", "Directory group"},
+		{"Operators", "Directory\xffgroup"},
 	} {
 		if _, _, err := normalize(input.name, input.description); !errors.Is(err, ErrInvalid) {
 			t.Errorf("normalize(%q, %q) = %v, want invalid group input", input.name, input.description, err)
@@ -51,7 +53,7 @@ func (groupSearchAuthorizer) RequireGlobalAdministrator(context.Context, authz.P
 
 func TestGroupSearchRejectsInvalidText(t *testing.T) {
 	service := &Service{repository: groupSearchRepository{}, authorizer: groupSearchAuthorizer{}}
-	for _, search := range []string{"Operators\x00DNS", "Operators\xffDNS"} {
+	for _, search := range []string{"Operators\x00Team", "Operators\xffTeam"} {
 		if _, err := service.List(t.Context(), authz.User(uuid.New()), search, 50, 0); !errors.Is(err, ErrInvalid) {
 			t.Errorf("search %q = %v, want invalid group input", search, err)
 		}

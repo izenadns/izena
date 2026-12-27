@@ -12,7 +12,7 @@ import (
 
 func (h apiHandler) GetServerCapabilities(ctx context.Context, request api.GetServerCapabilitiesRequestObject) (api.GetServerCapabilitiesResponseObject, error) {
 	principal, _ := requestPrincipal(ctx)
-	value, err := h.servers.GetCapabilities(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId))
+	value, err := h.Servers.GetCapabilities(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId))
 	if err != nil {
 		switch {
 		case errors.Is(err, connector.ErrUnsupported):

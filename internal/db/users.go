@@ -17,8 +17,7 @@ var (
 // IdentityStatusDeleting fences human and machine identities during permanent deletion.
 const IdentityStatusDeleting = "deleting"
 
-// UserRecord is the project-owned representation of an Izena user. Local
-// credentials belong to Dex.
+// UserRecord represents a directory user. Local credentials belong to Dex.
 type UserRecord struct {
 	ID                 uuid.UUID
 	Email              string

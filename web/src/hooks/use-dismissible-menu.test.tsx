@@ -9,10 +9,10 @@ afterEach(cleanup)
 
 function Menu() {
   const [open, setOpen] = useState(true)
-  const { containerRef, triggerRef } = useDismissibleMenu(open, setOpen)
+  const { containerRef, triggerRef, onBlur } = useDismissibleMenu(open, setOpen)
   return (
     <div>
-      <div ref={containerRef}>
+      <div ref={containerRef} onBlur={onBlur}>
         <button ref={triggerRef} onClick={() => setOpen(true)}>
           Open menu
         </button>
@@ -55,6 +55,17 @@ describe('useDismissibleMenu', () => {
     fireEvent.pointerDown(screen.getByRole('button', { name: 'Menu item' }))
     expect(screen.getByRole('button', { name: 'Menu item' })).toBeDefined()
     fireEvent.pointerDown(screen.getByRole('button', { name: 'Outside' }))
+    expect(screen.queryByRole('button', { name: 'Menu item' })).toBeNull()
+  })
+
+  it('keeps focus transfers inside and closes on blur without a destination', () => {
+    render(<Menu />)
+    const item = screen.getByRole('button', { name: 'Menu item' })
+    fireEvent.blur(item, {
+      relatedTarget: screen.getByRole('button', { name: 'Open menu' }),
+    })
+    expect(screen.getByRole('button', { name: 'Menu item' })).toBe(item)
+    fireEvent.blur(item, { relatedTarget: null })
     expect(screen.queryByRole('button', { name: 'Menu item' })).toBeNull()
   })
 

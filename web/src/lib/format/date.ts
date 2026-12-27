@@ -50,3 +50,21 @@ export function formatUTCTimestamp(value: string): string {
   if (Number.isNaN(date.getTime())) return 'Unknown time'
   return utcTimestampFormatter.format(date) + ' UTC'
 }
+
+const relativeTime = new Intl.RelativeTimeFormat('en', { style: 'short' })
+
+export function formatAge(
+  value: string | null | undefined,
+  now: number,
+): string | undefined {
+  if (!value) return undefined
+  const timestamp = Date.parse(value)
+  if (Number.isNaN(timestamp)) return undefined
+
+  const minutes = Math.floor((now - timestamp) / 60_000)
+  if (minutes < 1) return 'just now'
+  if (minutes < 60) return relativeTime.format(-minutes, 'minute')
+  const hours = Math.floor(minutes / 60)
+  if (hours < 24) return relativeTime.format(-hours, 'hour')
+  return relativeTime.format(-Math.floor(hours / 24), 'day')
+}

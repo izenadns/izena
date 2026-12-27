@@ -10,7 +10,7 @@ export function useAuditFilterChoices(
   environmentId: string,
   filters: AuditFilters,
 ) {
-  const dimensions = ['actor', 'action', 'server', 'status'] as const
+  const dimensions = ['actor', 'action', 'parent', 'status'] as const
   const [opened, setOpened] = useState(() => ({
     environmentId,
     dimensions: new Set<AuditChoiceDimension>(),
@@ -22,7 +22,7 @@ export function useAuditFilterChoices(
   const selected = {
     actor: Boolean(filters.actor || filters.actorKind),
     action: Boolean(filters.action),
-    server: Boolean(filters.serverId),
+    parent: Boolean(filters.parent),
     status: Boolean(filters.status),
   }
   const requested = dimensions.map(
@@ -34,7 +34,7 @@ export function useAuditFilterChoices(
       enabled: Boolean(environmentId && requested[index]),
     })),
   })
-  const [actor, action, server, status] = results.map((query, index) =>
+  const [actor, action, parent, status] = results.map((query, index) =>
     requested[index] ? query : undefined,
   )
   const failed = results.filter(
@@ -43,7 +43,7 @@ export function useAuditFilterChoices(
   return {
     actor,
     action,
-    server,
+    parent,
     status,
     failed: failed.length > 0,
     error: failed[0]?.error,

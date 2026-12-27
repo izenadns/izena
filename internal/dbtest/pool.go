@@ -20,10 +20,10 @@ import (
 // Start leaves schema initialization to migration tests.
 func Start(t *testing.T, url string, maxConns int) *db.Pool {
 	t.Helper()
-	return start(t, url, maxConns)
+	return start(t, url, maxConns, false)
 }
 
-func start(t *testing.T, url string, maxConns int) *db.Pool {
+func start(t *testing.T, url string, maxConns int, withParents bool) *db.Pool {
 	t.Helper()
 	pool, err := db.NewPool(url, config.DatabaseConfig{
 		MaxConns: maxConns, MinConns: 1, ConnMaxLifetime: time.Minute, ConnMaxIdleTime: time.Minute,
@@ -31,6 +31,9 @@ func start(t *testing.T, url string, maxConns int) *db.Pool {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if withParents {
+		pool.UseTestParents()
 	}
 	if err := pool.Start(t.Context()); err != nil {
 		t.Fatal(err)
@@ -47,12 +50,20 @@ func start(t *testing.T, url string, maxConns int) *db.Pool {
 
 func Open(t *testing.T, url string, maxConns int) *db.Pool {
 	t.Helper()
-	return open(t, url, maxConns)
+	return open(t, url, maxConns, false)
 }
 
-func open(t *testing.T, url string, maxConns int) *db.Pool {
+// OpenWithParents adds an isolated, typed resource catalog to the test pool.
+func OpenWithParents(t *testing.T, url string, maxConns int) *db.Pool {
 	t.Helper()
-	pool := start(t, url, maxConns)
+	pool := open(t, url, maxConns, true)
+	pool.CreateTestParents(t)
+	return pool
+}
+
+func open(t *testing.T, url string, maxConns int, withParents bool) *db.Pool {
+	t.Helper()
+	pool := start(t, url, maxConns, withParents)
 	if err := pool.Migrate(t.Context()); err != nil {
 		t.Fatal(err)
 	}

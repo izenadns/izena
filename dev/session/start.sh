@@ -74,13 +74,12 @@ export COMPOSE_PROFILES=
 IZENA_POSTGRES_PASSWORD=${IZENA_POSTGRES_PASSWORD:-$(openssl rand -hex 24)}
 IZENA_POSTGRES_ADMIN_PASSWORD=$(openssl rand -hex 24)
 export IZENA_POSTGRES_PASSWORD IZENA_POSTGRES_ADMIN_PASSWORD IZENA_POSTGRES_DB=izena
-IFS=: read -r database_engine DNS_PROVIDERS PDNS_VERSION TELEMETRY IZENA_DEV_REPLICAS IZENA_DEV_LOCAL_LOGIN \
+IFS=: read -r database_engine TELEMETRY IZENA_DEV_REPLICAS IZENA_DEV_LOCAL_LOGIN \
   IZENA_HTTP_PORT IZENA_WEB_PORT IZENA_POSTGRES_HOST_PORT IZENA_OIDC_HOST_PORT IZENA_LDAP_HOST_PORT \
-  IZENA_GRAFANA_HOST_PORT IZENA_OTLP_HOST_PORT IZENA_PDNS_HOST_PORT IZENA_PDNS_DNS_HOST_PORT \
-  IZENA_PDNS_PRIMARY_HOST_PORT IZENA_PDNS_SECONDARY_HOST_PORT IZENA_PDNS_PEER_HOST_PORT IZENA_PDNS_EDGE_HOST_PORT <<EOF
+  IZENA_GRAFANA_HOST_PORT IZENA_OTLP_HOST_PORT fixture_options <<EOF
 $selection
 EOF
-export TELEMETRY DNS_PROVIDERS IZENA_DEV_REPLICAS IZENA_DEV_LOCAL_LOGIN IZENA_HTTP_PORT IZENA_WEB_PORT IZENA_POSTGRES_HOST_PORT
+export TELEMETRY IZENA_DEV_REPLICAS IZENA_DEV_LOCAL_LOGIN IZENA_HTTP_PORT IZENA_WEB_PORT IZENA_POSTGRES_HOST_PORT
 export IZENA_DEV_SESSION_DIR="$fixture_dir"
 export IZENA_PUBLIC_URL="http://127.0.0.1:$IZENA_WEB_PORT"
 export IZENA_OIDC_HOST_PORT IZENA_LDAP_HOST_PORT
@@ -101,30 +100,9 @@ if [ "$IZENA_DEV_REPLICAS" -gt 1 ]; then
   set -- "$@" --config "$fixture_dir/replicas.yaml"
   export IZENA_LOG_LEVEL="${IZENA_LOG_LEVEL:-debug}"
 fi
-case ",${DNS_PROVIDERS}," in
-  *,powerdns,*)
-    COMPOSE_PROFILES="${COMPOSE_PROFILES:+$COMPOSE_PROFILES,}powerdns"
-    set -- "$@" --namespace powerdns
-    PDNS_VERSION=${PDNS_VERSION:-5.0}
-    IZENA_PDNS_IMAGE=$("${project_root}/dev/pdns-image.sh" "${PDNS_VERSION}")
-    export PDNS_VERSION IZENA_PDNS_IMAGE
-    export IZENA_PDNS_HOST_PORT IZENA_PDNS_DNS_HOST_PORT IZENA_PDNS_PRIMARY_HOST_PORT
-    export IZENA_PDNS_SECONDARY_HOST_PORT IZENA_PDNS_PEER_HOST_PORT IZENA_PDNS_EDGE_HOST_PORT
-    export IZENA_DEV_DISPOSABLE_PDNS_KEY=false
-    if [ -z "${IZENA_PDNS_API_KEY:-}" ]; then
-      IZENA_PDNS_API_KEY=$(openssl rand -hex 24)
-      export IZENA_PDNS_API_KEY IZENA_DEV_DISPOSABLE_PDNS_KEY=true
-    fi
-    export IZENA_PDNS_DB_PASSWORD="$(openssl rand -hex 24)"
-    export IZENA_PDNS_PRIMARY_IP="${IZENA_PDNS_PRIMARY_IP:-10.253.0.10}"
-    export IZENA_PDNS_SECONDARY_IP="${IZENA_PDNS_SECONDARY_IP:-10.253.0.11}"
-    export IZENA_PDNS_URL="http://127.0.0.1:$IZENA_PDNS_HOST_PORT"
-    export IZENA_PDNS_PEER_URL="http://127.0.0.1:$IZENA_PDNS_PEER_HOST_PORT"
-    export IZENA_PDNS_PRIMARY_URL="http://127.0.0.1:$IZENA_PDNS_PRIMARY_HOST_PORT"
-    export IZENA_PDNS_EDGE_URL="http://127.0.0.1:$IZENA_PDNS_EDGE_HOST_PORT"
-    export IZENA_PDNS_SECONDARY_URL="http://127.0.0.1:$IZENA_PDNS_SECONDARY_HOST_PORT"
-    ;;
-esac
+if [ -n "$fixture_options" ]; then
+  . ./dev/session/start-fixtures.sh
+fi
 if [ "$TELEMETRY" = lgtm ]; then
   COMPOSE_PROFILES="${COMPOSE_PROFILES:+$COMPOSE_PROFILES,}lgtm"
   set -- "$@" --namespace telemetry
@@ -249,17 +227,6 @@ if [ -n "${IZENA_BOOTSTRAP_SERVICE_ACCOUNT_SECRET_FILE:-}" ]; then
   export IZENA_BOOTSTRAP_SERVICE_ACCOUNT_NAME="${IZENA_BOOTSTRAP_SERVICE_ACCOUNT_NAME:-development-seeder}"
 fi
 
-case ",${DNS_PROVIDERS}," in
-  *,powerdns,*)
-    # Initialize the shared native store with the selected PowerDNS version's schema.
-    compose_project=$COMPOSE_PROJECT_NAME
-    run docker compose --env-file /dev/null up -d --wait --wait-timeout 90 pdns-store
-    docker run --rm --network none --platform linux/amd64 --entrypoint cat "${IZENA_PDNS_IMAGE}" \
-      /usr/local/share/doc/pdns/schema.pgsql.sql >"${fixture_dir}/pdns.sql"
-    compose exec -T pdns-store psql -v ON_ERROR_STOP=1 -q -U pdns -d pdns <"${fixture_dir}/pdns.sql"
-    ;;
-esac
-
 if [ -n "$COMPOSE_PROFILES" ]; then
   compose_project=$COMPOSE_PROJECT_NAME
   run docker compose --env-file /dev/null up -d --wait --wait-timeout 150
@@ -270,8 +237,8 @@ fi
 if [ "$IZENA_POSTGRES_HOST_PORT" -gt 0 ]; then
   encoded=$(python3 -c 'import os, urllib.parse; print(urllib.parse.quote(os.environ["IZENA_POSTGRES_PASSWORD"], safe=""))')
   IZENA_DATABASE_URL="postgres://izena:$encoded@127.0.0.1:$IZENA_POSTGRES_HOST_PORT/izena?sslmode=disable"
-elif [ -z "${IZENA_DATABASE_URL:-}" ]; then
-  IZENA_DATABASE_URL=$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve().as_uri())' "$fixture_dir/database")
+elif [ "$database_engine" != postgresql ] && [ -z "${IZENA_DATABASE_URL:-}" ]; then
+  IZENA_DATABASE_URL=$(python3 -B dev/session/product.py "$database_engine" "$fixture_dir" main)
 fi
 export IZENA_DATABASE_URL
 export IZENA_DEV_MODE=true

@@ -5,12 +5,13 @@ import (
 	"errors"
 
 	"github.com/google/uuid"
+	openapi_types "github.com/oapi-codegen/runtime/types"
+
 	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/httpserver"
 	"github.com/izenadns/izena/internal/identity"
-	openapi_types "github.com/oapi-codegen/runtime/types"
 )
 
 func (h apiHandler) ListUsers(ctx context.Context, request api.ListUsersRequestObject) (api.ListUsersResponseObject, error) {

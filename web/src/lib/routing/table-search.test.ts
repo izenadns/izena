@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vite-plus/test'
 import {
+  paginationSearch,
   parsePaginationSearch,
   parseSortingSearch,
   sortingSearch,
@@ -15,6 +16,10 @@ describe('list URL state', () => {
       pageIndex: 2,
       pageSize: 50,
     })
+    expect(paginationSearch({ pageIndex: 0, pageSize: 10 })).toEqual({
+      page: 1,
+      pageSize: 10,
+    })
     for (const page of [-1, 0, 1.5, Infinity, 'invalid', 2147483648])
       expect(parsePaginationSearch({ page }).page).toBe(1)
     expect(parsePaginationSearch({ pageSize: 17 }).pageSize).toBe(20)
@@ -28,7 +33,7 @@ describe('list URL state', () => {
       { id: 'status', desc: true },
       { id: 'name', desc: false },
     ])
-    expect(sortingSearch(sorting)).toBe('-status,name')
+    expect(sortingSearch(sorting)).toEqual({ sort: '-status,name', page: 1 })
     for (const invalid of [
       'name,name',
       'name,-name',

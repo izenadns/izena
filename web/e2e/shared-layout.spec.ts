@@ -4,126 +4,22 @@ import {
   mockEmptyDirectory,
   session,
   environmentId,
-  environmentList,
 } from './helpers/application'
+
 import {
-  directoryPage,
-  zoneDirectory,
-  primaryServer,
-  serverCensus,
-} from './helpers/dns'
-import { mockEnvironmentCatalog } from './helpers/environment-catalog'
-import { zoneCapabilities } from './helpers/dns-capabilities'
-import { expect, test, type Locator, type Page } from '@playwright/test'
-
-const serverId = '22222222-2222-4222-8222-222222222222'
-const zoneId = 'example.test.'
-const prefix = `/api/v1/environments/${environmentId}`
-
-async function layoutFixture(
-  page: Page,
-  environmentCount = 1,
-  isSystemAdmin = true,
-) {
-  await mockApplicationReads(page, isSystemAdmin)
-  await mockEmptyDirectory(page)
-  if (environmentCount === 0) return
-  await mockEnvironmentCatalog(page, environmentList(environmentCount))
-  const server = { ...primaryServer, id: serverId, name: 'Primary' }
-  const rrsets = Array.from({ length: 40 }, (_, index) => ({
-    name: `host-${String(index).padStart(2, '0')}.${zoneId}`,
-    type: 'A',
-    ttl: 300,
-    records: [{ content: `192.0.2.${index + 1}`, disabled: false }],
-    comments: [],
-  }))
-  const zones = Array.from({ length: 40 }, (_, index) => ({
-    role: 'owner',
-    id: index ? `zone-${String(index).padStart(2, '0')}.test.` : zoneId,
-    name: index ? `zone-${String(index).padStart(2, '0')}.test.` : zoneId,
-    kind: 'native',
-    capabilities: zoneCapabilities('native'),
-    dnssec: false,
-    serial: 1,
-    rrsets: [],
-  }))
-  await page.route(`**${prefix}/**`, (route) => {
-    const url = new URL(route.request().url()),
-      path = decodeURIComponent(url.pathname)
-    if (path === `${prefix}/census`)
-      return route.fulfill({
-        json: {
-          ...serverCensus(
-            server,
-            { signed: 0, unsigned: zones.length, unknown: 0 },
-            [
-              { type: 'A', count: zones.length * rrsets.length - 41 },
-              { type: 'TXT', count: 35 },
-              { type: 'CAA', count: 5 },
-              { type: 'PTR', count: 1 },
-            ],
-          ),
-          audit_activity: Array.from({ length: 20 }, (_, index) => ({
-            day: `2025-12-${String(index + 12).padStart(2, '0')}`,
-            succeeded: index === 18 ? 16 : index === 19 ? 3 : 0,
-            failed: index === 19 ? 1 : 0,
-            started: 0,
-            total: index === 18 ? 16 : index === 19 ? 4 : 0,
-          })),
-          audit_by_resource: [
-            { key: 'zones', count: 16 },
-            { key: 'records', count: 4 },
-          ],
-        },
-      })
-    if (path === `${prefix}/servers`)
-      return route.fulfill({
-        json: { items: [server], total: 1, limit: 100, offset: 0 },
-      })
-    if (path === `${prefix}/servers/${serverId}`)
-      return route.fulfill({ json: server })
-    if (zoneDirectory(url)) {
-      const term = url.searchParams.get('search') ?? ''
-      return route.fulfill({
-        json: directoryPage(
-          serverId,
-          zones.filter((zone) => zone.name.includes(term)),
-        ),
-      })
-    }
-    if (path === `${prefix}/servers/${serverId}/zones`)
-      return route.fulfill({ json: { items: zones } })
-    if (path.includes('/audit-events'))
-      return route.fulfill({
-        json: {
-          items: Array.from({ length: 20 }, (_, index) => ({
-            id: `event-${index}`,
-            environment_id: environmentId,
-            actor_kind: 'user',
-            actor_id: environmentId,
-            actor_name: 'Reviewer',
-            action: 'zone.update',
-            resource_type: 'zone',
-            resource_id: `audit-zone-${index}.test.`,
-            status: 'succeeded',
-            created_at: '2026-01-01T00:00:00Z',
-            details: {},
-            server_id: serverId,
-          })).slice(0, Number(url.searchParams.get('limit') ?? 20)),
-          next_cursor: null,
-        },
-      })
-    const zone = zones.find(
-      (item) => path === `${prefix}/servers/${serverId}/zones/${item.id}`,
-    )
-    if (zone)
-      return route.fulfill({
-        json: { ...zone, zone_context: 'A'.repeat(43), rrsets },
-      })
-    return route.fallback()
-  })
-}
-
+  layoutFixture,
+  expectTableScroll,
+  expectFirstRowBelowHeader,
+  expectIndexMetadata,
+  expectTreemapLayout,
+  expectPointerTooltip,
+  compactViewports,
+  dashboardViewports,
+  sectionLayout,
+  expectInDocument,
+} from './helpers/layout'
+import { expect, test } from '@playwright/test'
+import { product } from './helpers/product'
 for (const width of [320, 1024]) {
   test(`global navigation contains the Identities link at ${width}px`, async ({
     page,
@@ -177,9 +73,11 @@ for (const width of [320, 1024]) {
       expect(globalBox.x + globalBox.width).toBeLessThanOrEqual(envBox.x)
       expect(envBox.x + envBox.width).toBeLessThanOrEqual(profileBox.x)
     } else {
-      await expect(
-        primary.getByRole('link', { name: 'DNS', exact: true }),
-      ).toBeVisible()
+      for (const name of ['Audit', ...product.environmentLinks]) {
+        await expect(
+          primary.getByRole('link', { name, exact: true }),
+        ).toBeVisible()
+      }
       const disclosure = global.getByRole('button', {
         name: 'Environment Environment 1',
         exact: true,
@@ -337,40 +235,16 @@ for (const isSystemAdmin of [true, false]) {
   })
 }
 
-for (const viewport of [
-  { width: 375, height: 667 },
-  { width: 1280, height: 500 },
-]) {
-  for (const surface of ['audit', 'zones', 'servers'] as const) {
-    test(`${surface} keeps results reachable in document flow at ${viewport.width}x${viewport.height}`, async ({
-      page,
-    }) => {
-      await page.setViewportSize(viewport)
-      await layoutFixture(page)
-      await page.goto(`/environments/${environmentId}/${surface}`)
-      const result =
-        surface === 'audit'
-          ? page.getByText('audit-zone-19.test.', { exact: true })
-          : surface === 'zones'
-            ? page.getByText('host-19', { exact: true })
-            : page.getByText('zone-19.test.', { exact: true })
-      await result.scrollIntoViewIfNeeded()
-      await expect(result).toBeInViewport({ ratio: 0.9 })
-      await expect(page.getByRole('main')).toHaveCount(1)
-      expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(0)
-      if (surface !== 'audit') {
-        const index = page.getByRole('navigation', {
-          name: surface === 'zones' ? 'DNS zones' : 'Configured servers',
-        })
-        await expectIndexMetadata(index, surface === 'zones' ? 3 : 2)
-
-        await expectFirstRowBelowHeader(page)
-      }
-      expect(
-        await page.evaluate(() => document.documentElement.scrollWidth),
-      ).toBe(viewport.width)
-    })
-  }
+for (const viewport of compactViewports) {
+  test(`audit keeps results reachable in document flow at ${viewport.width}x${viewport.height}`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport)
+    await layoutFixture(page)
+    await page.goto(`/environments/${environmentId}/audit`)
+    const result = page.getByText('audit-resource-19', { exact: true })
+    await expectInDocument(page, result, viewport.width)
+  })
 }
 
 for (const viewport of [
@@ -548,44 +422,6 @@ test('ordinary list tables scroll horizontally inside the results on mobile', as
   )
 })
 
-test('the compact DNS index can clear an active search', async ({ page }) => {
-  await layoutFixture(page)
-  await page.goto(`/environments/${environmentId}/zones`)
-  const search = page.getByRole('searchbox', { name: 'Zone search' })
-  await search.fill('zone-19')
-  const clear = page.getByRole('button', { name: 'Clear', exact: true })
-  await expect(clear).toBeEnabled()
-  await clear.click()
-  await expect(search).toHaveValue('')
-})
-
-async function expectTableScroll(
-  page: Page,
-  header: Locator,
-  search: Locator,
-  lastRow: Locator,
-  scroll: 'document' | 'rows',
-) {
-  await expect(header).toBeVisible()
-  await expect(search).toBeVisible()
-  await expect(lastRow).toBeVisible()
-  await expect(lastRow).not.toBeInViewport()
-  const beforeHeader = (await header.boundingBox())!
-  const beforeSearch = (await search.boundingBox())!
-  await lastRow.scrollIntoViewIfNeeded()
-  await expect(lastRow).toBeInViewport({ ratio: 0.9 })
-  if (scroll === 'document') {
-    await expect(page.getByRole('main')).toHaveCount(1)
-    expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(0)
-    return
-  }
-  const afterHeader = (await header.boundingBox())!
-  const afterSearch = (await search.boundingBox())!
-  expect(afterHeader.y).toBe(beforeHeader.y)
-  expect(afterSearch.y).toBe(beforeSearch.y)
-  expect(await page.evaluate(() => window.scrollY)).toBe(0)
-}
-
 for (const { height, title } of [
   {
     height: 500,
@@ -631,41 +467,6 @@ for (const { height, title } of [
   })
 }
 
-test('roomy desktop keeps DNS workbench headers fixed while rows scroll', async ({
-  page,
-}) => {
-  await page.setViewportSize({ width: 1280, height: 900 })
-  await layoutFixture(page)
-  await page.goto(`/environments/${environmentId}/zones`)
-  await expectTableScroll(
-    page,
-    page.getByRole('columnheader', { name: /^Name/ }),
-    page.getByRole('searchbox', { name: 'Search', exact: true }),
-    page.getByText('host-19', { exact: true }),
-    'rows',
-  )
-})
-
-test('tooltips follow the pointer within a single DNS tile or ring slice', async ({
-  page,
-}) => {
-  await page.setViewportSize({ width: 1440, height: 1000 })
-  await layoutFixture(page)
-  await page.goto(`/environments/${environmentId}`)
-  for (const [name, shape, label] of [
-    [/Proportional treemap/, '[data-treemap-tile="A"] rect', 'Records'],
-    [/Zone distribution by DNS provider/, '.recharts-sector', 'Zones'],
-  ] as const) {
-    await expectPointerTooltip(page.getByRole('img', { name }), shape, label)
-  }
-
-  const treemap = page.getByRole('img', { name: /Proportional treemap/ })
-  await treemap.locator('[data-treemap-tile="TXT"] rect').hover()
-  const tooltip = treemap.locator('.recharts-tooltip-wrapper')
-  await expect(tooltip.getByText('TXT', { exact: true })).toBeVisible()
-  await expect(tooltip.getByText('35', { exact: true })).toBeVisible()
-})
-
 test('write charts preview the whole band and shade matches from the legend', async ({
   page,
 }) => {
@@ -697,7 +498,7 @@ test('write charts preview the whole band and shade matches from the legend', as
   for (const text of ['3', '75%']) {
     await expect(tooltip.getByText(text, { exact: true })).toHaveCSS(
       'font-family',
-      /IBM Plex Mono/,
+      product.monoFont,
     )
   }
   // Counts follow their own labels, so the longer label pushes its count farther right.
@@ -723,37 +524,35 @@ test('write charts preview the whole band and shade matches from the legend', as
   const resources = page.getByRole('img', {
     name: /grouped by target resource/,
   })
-  const records = resources.locator('[data-category-bar="records"]')
-  const zones = resources.locator('[data-category-bar="zones"]')
-  const row = (await records.boundingBox())!
+  const access = resources.locator('[data-category-bar="access"]')
+  const environments = resources.locator('[data-category-bar="environment"]')
+  const row = (await access.boundingBox())!
   await page.mouse.move(row.x + row.width + 10, row.y + row.height / 2)
   await expect(resources.locator('.recharts-tooltip-wrapper')).toContainText(
-    'Records',
+    'Access',
   )
-  await expect(page.getByRole('button', { name: /^Records 4/ })).toContainClass(
+  await expect(page.getByRole('button', { name: /^Access 4/ })).toContainClass(
     'bg-surface-muted',
   )
-  await expect(zones).toHaveAttribute('fill-opacity', '0.22')
-  await records.hover()
+  await expect(environments).toHaveAttribute('fill-opacity', '0.22')
+  await access.hover()
   await expect(resources.locator('.recharts-tooltip-wrapper')).toContainText(
     'Writes',
   )
-  await expect(zones).toHaveAttribute('fill-opacity', '0.22')
-  await page.getByRole('button', { name: /^Zones 16/ }).hover()
+  await expect(environments).toHaveAttribute('fill-opacity', '0.22')
+  await page.getByRole('button', { name: /^Environment 16/ }).hover()
   const band = resources.locator('.recharts-reference-area-rect')
   await expect(band).toBeVisible()
-  const zone = (await zones.boundingBox())!
+  const environment = (await environments.boundingBox())!
   const shade = (await band.boundingBox())!
-  expect(shade.y + shade.height / 2).toBeCloseTo(zone.y + zone.height / 2, 0)
+  // Recharts snaps the inset to a whole pixel even when the band is odd.
+  expect(environment.y - shade.y).toBeCloseTo(
+    Math.round((shade.height - environment.height) / 2),
+    1,
+  )
 })
 
-for (const { layout, ...viewport } of [
-  { width: 1920, height: 1080, layout: 'wide' },
-  { width: 1280, height: 900, layout: 'desktop' },
-  { width: 1024, height: 900, layout: 'desktop' },
-  { width: 768, height: 900, layout: 'tablet' },
-  { width: 320, height: 667, layout: 'phone' },
-]) {
+for (const { layout, ...viewport } of dashboardViewports) {
   test(`dashboard has one operational summary and bounded layout at ${viewport.width}px`, async ({
     page,
   }) => {
@@ -766,66 +565,16 @@ for (const { layout, ...viewport } of [
     await expect(
       page.getByRole('link', { name: 'View audit', exact: true }),
     ).toHaveCount(1)
-    await expect(
-      page.getByRole('link', { name: 'Open DNS workbench', exact: true }),
-    ).toHaveAttribute('href', `/environments/${environmentId}/zones`)
-    const serversHeading = page.getByRole('heading', {
-      name: 'Zones by configured server',
-      exact: true,
-    })
-    await expect(serversHeading).toBeVisible()
-    const status = page.getByRole('img', { name: 'Connection healthy' })
-    expect((await status.boundingBox())!.x).toBeCloseTo(
-      (await serversHeading.boundingBox())!.x,
-      0,
+    const writes = await sectionLayout(page, 'Administrative writes')
+    const resources = await sectionLayout(
+      page,
+      'Administrative writes by resource',
     )
-    const treemap = page.getByRole('img', {
-      name: 'Proportional treemap of DNS records by type',
-      exact: true,
-    })
-    await expectTreemapLayout(treemap, 'A', 'TXT', 'CAA')
-
-    const sectionLayout = (name: string) =>
-      page.getByRole('heading', { name, exact: true }).evaluate((heading) => {
-        const section = heading.closest('section')!
-        const bounds = heading.getBoundingClientRect()
-        const plot = section
-          .querySelector('[role="img"], [role="application"]')!
-          .getBoundingClientRect()
-        const { left, width } = section.getBoundingClientRect()
-        return {
-          top: bounds.top,
-          width,
-          style: {
-            height: bounds.height,
-            fontSize: getComputedStyle(heading).fontSize,
-            titleInset: bounds.left - left,
-            plotInset: plot.left - left,
-          },
-        }
-      })
-    const writes = await sectionLayout('Administrative writes')
-    const resources = await sectionLayout('Administrative writes by resource')
+    expect(writes.style).toEqual(resources.style)
     expect(writes.width).toBeCloseTo(resources.width, 0)
     expect(writes.top === resources.top).toBe(
       layout === 'wide' || layout === 'desktop',
     )
-
-    const records = await sectionLayout('Records by DNS type')
-    const provider = await sectionLayout('Zones by provider')
-    expect(provider.style).toEqual(records.style)
-    if (layout === 'wide') {
-      expect(records.top).toBe(provider.top)
-      expect(records.width).toBeCloseTo(writes.width, 0)
-    } else {
-      expect(provider.top).toBeGreaterThan(records.top)
-    }
-    for (const name of ['Zone kinds', 'DNSSEC posture']) {
-      const ring = await sectionLayout(name)
-      expect(ring.style).toEqual(records.style)
-      expect(ring.width).toBeCloseTo(provider.width, 0)
-      expect(ring.top === provider.top).toBe(layout !== 'phone')
-    }
 
     const truncatedLegends = await page.evaluate(() =>
       Array.from(document.querySelectorAll('button span.truncate'))
@@ -849,82 +598,6 @@ for (const { layout, ...viewport } of [
       expect(aside!.y + aside!.height).toBe(viewport.height)
     }
   })
-}
-
-async function expectFirstRowBelowHeader(page: Page) {
-  const head = (await page.locator('thead').boundingBox())!
-  const row = (await page.locator('tbody tr').first().boundingBox())!
-  expect(row.y).toBeGreaterThanOrEqual(head.y + head.height)
-}
-
-async function expectIndexMetadata(row: Locator, count: number) {
-  const marker = row.getByRole('img').first()
-  await expect(marker).toHaveCSS('width', '8px')
-  await expect(marker).toHaveCSS('height', '8px')
-  const metadata = row.locator('[data-slot="resource-index-metadata"]').first()
-  const items = metadata.locator(':scope > span')
-  await expect(items).toHaveCount(count)
-  await expect(items.first()).toHaveCSS('text-align', 'left')
-  await expect(items.last()).toHaveCSS('text-align', 'right')
-  const line = (await metadata.boundingBox())!
-  const right = (await items.last().boundingBox())!
-  expect((await items.first().boundingBox())!.x).toBeCloseTo(line.x)
-  expect(right.x + right.width).toBeCloseTo(line.x + line.width)
-  if (count === 3) {
-    const center = (await items.nth(1).boundingBox())!
-    expect(center.x + center.width / 2).toBeCloseTo(line.x + line.width / 2, 0)
-  }
-}
-
-async function expectTreemapLayout(
-  chart: Locator,
-  large: string,
-  medium: string,
-  small: string,
-) {
-  const bounds = (await chart.boundingBox())!
-  const tiles = await chart.locator('[data-treemap-tile] rect').all()
-  expect(tiles.length).toBeGreaterThanOrEqual(3)
-  for (const tile of tiles) {
-    const box = (await tile.boundingBox())!
-    expect(box.x).toBeGreaterThanOrEqual(bounds.x - 0.5)
-    expect(box.y).toBeGreaterThanOrEqual(bounds.y - 0.5)
-    expect(box.x + box.width).toBeLessThanOrEqual(bounds.x + bounds.width + 0.5)
-    expect(box.y + box.height).toBeLessThanOrEqual(
-      bounds.y + bounds.height + 0.5,
-    )
-  }
-  const area = async (label: string) => {
-    const box = (await chart
-      .locator(`[data-treemap-tile="${label}"] rect`)
-      .boundingBox())!
-    return box.width * box.height
-  }
-  const middle = await area(medium)
-  expect(await area(large)).toBeGreaterThan(middle)
-  expect(middle).toBeGreaterThan(await area(small))
-}
-
-async function expectPointerTooltip(
-  chart: Locator,
-  shape: string,
-  label: string,
-) {
-  const target = chart.locator(shape).first()
-  await target.scrollIntoViewIfNeeded()
-  const box = (await target.boundingBox())!
-  const x = box.x + box.width / 2 + 4
-  const mouse = chart.page().mouse
-  await mouse.move(x, box.y + 8)
-  const tooltip = chart.locator('.recharts-tooltip-wrapper')
-  await expect(tooltip).toBeVisible()
-  await expect(tooltip).toContainText(label)
-  const before = (await tooltip.boundingBox())!
-  await mouse.move(x + 12, box.y + 11)
-  await expect
-    .poll(async () => (await tooltip.boundingBox())?.x)
-    .toBeCloseTo(before.x + 12, 0)
-  expect((await tooltip.boundingBox())!.y).toBeCloseTo(before.y + 3, 0)
 }
 
 test.describe('shared controls', () => {

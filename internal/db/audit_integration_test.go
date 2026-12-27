@@ -15,11 +15,12 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/db"
+	"github.com/izenadns/izena/internal/dbtest"
 )
 
 func TestAuditEventsFinalizeAndPreserveHistoricalData(t *testing.T) {
 	ctx := t.Context()
-	p := repository(t)
+	p := dbtest.OpenWithParents(t, db.TestDatabaseURL(t), 4)
 	sqlDB := p.SQLDB(t)
 	eventID, actorID := uuid.New(), uuid.New()
 	t.Cleanup(func() {
@@ -146,11 +147,11 @@ func TestAuditEventsFinalizeAndPreserveHistoricalData(t *testing.T) {
 	}
 
 	t.Run("source deletion preserves the complete historical event", func(t *testing.T) {
-		environmentID, serverID := uuid.New(), uuid.New()
+		environmentID, parent := uuid.New(), db.ParentRef{Kind: "fixture", ID: uuid.New()}
 		t.Cleanup(func() {
 			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
-			_ = p.DeleteServer(cleanup, environmentID, serverID)
+			_ = p.DetachTestParent(cleanup, parent)
 			_ = p.DeleteEnvironment(cleanup, environmentID)
 			_ = p.DeleteUser(cleanup, actorID)
 		})
@@ -158,13 +159,9 @@ func TestAuditEventsFinalizeAndPreserveHistoricalData(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CreateEnvironment(history) error = %v", err)
 		}
-		server, err := p.CreateServer(ctx, db.ServerRecord{
-			ID: serverID, EnvironmentID: environmentID, Name: "Historical server", ProviderID: "fixture-rrsets", TargetKey: "fixture", Settings: map[string]string{"base_url": "https://dns.example.test", "server_id": "localhost"},
-			EncryptedSecrets: map[string]db.ServerSecret{"api_key": {Version: 1, Nonce: []byte("nonce"), Ciphertext: []byte("opaque-test-ciphertext")}},
-			CreatedAt:        createdAt, UpdatedAt: createdAt, ConfigurationUpdatedAt: createdAt,
-		})
-		if err != nil {
-			t.Fatalf("CreateServer(history) error = %v", err)
+		const parentName = "Historical parent"
+		if err := p.RegisterTestParent(ctx, parent, environmentID, parentName); err != nil {
+			t.Fatal(err)
 		}
 		actor, err := p.CreateUser(ctx, db.UserRecord{
 			ID: actorID, Email: actorID.String() + "@example.test", NormalizedEmail: actorID.String() + "@example.test",
@@ -173,35 +170,35 @@ func TestAuditEventsFinalizeAndPreserveHistoricalData(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CreateUser(history) error = %v", err)
 		}
-		zoneID, rrsetName, rrsetType := "opaque-zone-id", "www.example.test.", "A"
+		itemID, resourceName := "opaque-item-id", "display name"
 		details, err := json.Marshal(map[string]string{
-			"environment_name": environment.Name, "server_name": server.Name,
-			"actor_name": actor.DisplayName, "actor_email": actor.Email, "resource_name": rrsetName,
+			"environment_name": environment.Name, "parent_name": parentName,
+			"actor_name": actor.DisplayName, "actor_email": actor.Email, "resource_name": resourceName,
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		historical, err := p.CreateAuditEvent(ctx, db.AuditEventRecord{
-			ID: uuid.New(), EnvironmentID: &environmentID, ServerID: &serverID, ActorKind: "user", ActorID: &actorID,
-			Action: "rrset.replace", ResourceType: "rrset", ResourceID: &rrsetName, ZoneID: &zoneID, RRsetName: &rrsetName, RRsetType: &rrsetType,
+			ID: uuid.New(), EnvironmentID: &environmentID, Parent: &parent, ActorKind: "user", ActorID: &actorID,
+			Action: "item.replace", ResourceType: "item", ResourceID: &resourceName, ItemID: &itemID,
 			Status: "started", RequestID: uuid.NewString(), Details: details, CreatedAt: createdAt,
 		})
 		if err != nil {
 			t.Fatalf("CreateAuditEvent(history) error = %v", err)
 		}
-		otherEnvironmentID, otherServerID, otherZoneID := uuid.New(), uuid.New(), "another-opaque-zone"
+		otherEnvironmentID, otherParent, otherItemID := uuid.New(), db.ParentRef{Kind: "other", ID: parent.ID}, "another-opaque-item"
 		historical, err = p.FinalizeAuditEvent(ctx, historical.ID, db.AuditEventFinalization{
 			Status: "succeeded", Details: json.RawMessage(`{}`), CompletedAt: createdAt.Add(time.Second),
-			EnvironmentID: &otherEnvironmentID, ServerID: &otherServerID, ZoneID: &otherZoneID, ResourceID: new("other"),
+			EnvironmentID: &otherEnvironmentID, Parent: &otherParent, ItemID: &otherItemID, ResourceID: new("other"),
 		})
 		if err != nil {
 			t.Fatalf("FinalizeAuditEvent(history) error = %v", err)
 		}
-		if historical.EnvironmentID == nil || *historical.EnvironmentID != environmentID || historical.ServerID == nil || *historical.ServerID != serverID || historical.ZoneID == nil || *historical.ZoneID != zoneID || historical.ResourceID == nil || *historical.ResourceID != rrsetName {
+		if historical.EnvironmentID == nil || *historical.EnvironmentID != environmentID || historical.Parent == nil || *historical.Parent != parent || historical.ItemID == nil || *historical.ItemID != itemID || historical.ResourceID == nil || *historical.ResourceID != resourceName {
 			t.Fatalf("completion changed known historical scope: %#v", historical)
 		}
-		if err := p.DeleteServer(ctx, environmentID, serverID); err != nil {
-			t.Fatalf("DeleteServer(history) error = %v", err)
+		if err := p.DetachTestParent(ctx, parent); err != nil {
+			t.Fatalf("DetachTestParent(history) error = %v", err)
 		}
 		if err := p.DeleteEnvironment(ctx, environmentID); err != nil {
 			t.Fatalf("DeleteEnvironment(history) error = %v", err)
@@ -210,7 +207,7 @@ func TestAuditEventsFinalizeAndPreserveHistoricalData(t *testing.T) {
 			t.Fatalf("DeleteUser(history) error = %v", err)
 		}
 		rows, err := p.ListAuditEvents(ctx, db.AuditEventFilter{
-			EnvironmentID: &environmentID, ServerID: &serverID, ActorID: &actorID, ZoneID: zoneID, Limit: 1,
+			EnvironmentID: &environmentID, Parent: &parent, ActorID: &actorID, ItemID: itemID, Limit: 1,
 		})
 		if err != nil {
 			t.Fatalf("ListAuditEvents(history) error = %v", err)
@@ -265,39 +262,39 @@ func TestAuditEventsFinalizeAndPreserveHistoricalData(t *testing.T) {
 			t.Fatalf("rolled-back environment audit rows = %#v, error = %v", rows, err)
 		}
 	})
-	t.Run("zone completion keeps opaque identifiers and unknown failures", func(t *testing.T) {
-		environmentID, serverID := uuid.New(), uuid.New()
-		opaqueZoneID := "opaque%2Fzone=example."
+	t.Run("item completion keeps opaque identifiers and unknown failures", func(t *testing.T) {
+		environmentID, parent := uuid.New(), db.ParentRef{Kind: "fixture", ID: uuid.New()}
+		opaqueItemID := "opaque%2Fitem=example."
 		for _, completion := range []struct {
 			status string
-			zoneID *string
+			itemID *string
 		}{
-			{status: "succeeded", zoneID: &opaqueZoneID},
+			{status: "succeeded", itemID: &opaqueItemID},
 			{status: "failed"},
 		} {
 			started, err := p.CreateAuditEvent(ctx, db.AuditEventRecord{
-				ID: uuid.New(), EnvironmentID: &environmentID, ServerID: &serverID, ActorKind: "user", ActorID: &actorID,
-				Action: "zone.create", ResourceType: "zone", Status: "started", RequestID: uuid.NewString(), Details: json.RawMessage(`{}`), CreatedAt: createdAt,
+				ID: uuid.New(), EnvironmentID: &environmentID, Parent: &parent, ActorKind: "user", ActorID: &actorID,
+				Action: "item.create", ResourceType: "item", Status: "started", RequestID: uuid.NewString(), Details: json.RawMessage(`{}`), CreatedAt: createdAt,
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if started.ZoneID != nil {
-				t.Fatalf("started creation has an unknown zone: %#v", started)
+			if started.ItemID != nil {
+				t.Fatalf("started creation has an unknown item: %#v", started)
 			}
 			finished, err := p.FinalizeAuditEvent(ctx, started.ID, db.AuditEventFinalization{
-				Status: completion.status, Details: json.RawMessage(`{}`), CompletedAt: createdAt.Add(time.Second), ZoneID: completion.zoneID,
+				Status: completion.status, Details: json.RawMessage(`{}`), CompletedAt: createdAt.Add(time.Second), ItemID: completion.itemID,
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !reflect.DeepEqual(finished.ZoneID, completion.zoneID) {
-				t.Fatalf("%s creation zone = %v, want %v", completion.status, finished.ZoneID, completion.zoneID)
+			if !reflect.DeepEqual(finished.ItemID, completion.itemID) {
+				t.Fatalf("%s creation item = %v, want %v", completion.status, finished.ItemID, completion.itemID)
 			}
 		}
-		rows, err := p.ListAuditEvents(ctx, db.AuditEventFilter{EnvironmentID: &environmentID, ServerID: &serverID, ZoneID: opaqueZoneID, Limit: 2})
+		rows, err := p.ListAuditEvents(ctx, db.AuditEventFilter{EnvironmentID: &environmentID, Parent: &parent, ItemID: opaqueItemID, Limit: 2})
 		if err != nil || len(rows) != 1 || rows[0].Status != "succeeded" {
-			t.Fatalf("opaque zone filter = %#v, %v; want only completed creation", rows, err)
+			t.Fatalf("opaque item filter = %#v, %v; want only completed creation", rows, err)
 		}
 	})
 }

@@ -67,7 +67,7 @@ func TestConnectorZoneDeletionAcrossRegistrations(t *testing.T) {
 	}
 	member := authz.User(f.member.ID)
 	for _, id := range []string{"zone-1", "zone-2"} {
-		targets := []authz.ZoneTarget{{ServerID: primary.ID, ZoneID: id}, {ServerID: alias.ID, ZoneID: id}}
+		targets := []authz.ResourceTarget{{Parent: db.ServerParent(primary.ID), ItemID: id}, {Parent: db.ServerParent(alias.ID), ItemID: id}}
 		if err := f.authorization.ChangeEnvironmentGrant(f.ctx, member, "", authz.RelationOperator, env.Id, nil, targets); err != nil {
 			t.Fatal(err)
 		}
@@ -86,7 +86,7 @@ func TestConnectorZoneDeletionAcrossRegistrations(t *testing.T) {
 				res := f.do(http.MethodDelete, path, "", expected)
 				problem := decodeResponse[api.Problem](t, apiResponse(t, res, 503))
 				if upstream.calls.Load() != before+1 || problem.Code != "provider_busy" || res.Header().Get("Retry-After") == "" ||
-					(problem.ZoneGrantsRemoved != nil && *problem.ZoneGrantsRemoved) != afterCleanup {
+					(problem.GrantsRemoved != nil && *problem.GrantsRemoved) != afterCleanup {
 					t.Fatalf("incorrect deferred deletion after cleanup=%t: %s", afterCleanup, problem.Code)
 				}
 				revisions, err := f.pool.InventoryRevisions(f.ctx, []uuid.UUID{primary.ID, alias.ID})
@@ -106,7 +106,7 @@ func TestConnectorZoneDeletionAcrossRegistrations(t *testing.T) {
 		} else {
 			upstream.failDelete.Store(true)
 			failure := decodeResponse[api.Problem](t, apiResponse(t, f.do(http.MethodDelete, path, "", expected), 502))
-			if failure.ZoneGrantsRemoved == nil || !*failure.ZoneGrantsRemoved || failure.Code != "dns_provider_outcome_unknown" {
+			if failure.GrantsRemoved == nil || !*failure.GrantsRemoved || failure.Code != "dns_provider_outcome_unknown" {
 				t.Fatal("uncertain deletion lost its grant cleanup warning or outcome")
 			}
 			apiResponse(t, f.doAs(member, http.MethodGet, path, ""), 403)
@@ -160,7 +160,7 @@ func TestConnectorZoneMutations(t *testing.T) {
 	}
 	f.assertAuditEvent(response, audit.ActionZoneCreate)
 	var count int
-	if err := f.auditDB.QueryRowContext(f.ctx, "SELECT count(*) FROM audit_events WHERE server_id = $1 AND action = $2 AND resource_id = $3 AND zone_id = $4", registered.Id, audit.ActionZoneCreate, created.Name, created.Id).Scan(&count); err != nil || count != 1 {
+	if err := f.auditDB.QueryRowContext(f.ctx, "SELECT count(*) FROM audit_events WHERE parent_kind='dns.server' AND parent_id = $1 AND action = $2 AND resource_id = $3 AND item_id = $4", registered.Id, audit.ActionZoneCreate, created.Name, created.Id).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("expected one creation audit with the requested name and returned zone ID, got %d: %v", count, err)
 	}
 	apiResponse(t, f.do("POST", zones, body), 409)
@@ -256,7 +256,7 @@ func TestConnectorZoneMutations(t *testing.T) {
 		res := f.doAs(member, http.MethodDelete, p+rrDelete, "", version)
 		apiResponse(t, res, http.StatusForbidden)
 		err := f.auditDB.QueryRowContext(f.ctx, `SELECT count(*) FROM audit_events WHERE request_id = $1
-			AND action = $2 AND status='failed' AND resource_id='www.new.test./A' AND rrset_name='www.new.test.' AND rrset_type='A'`,
+			AND action = $2 AND status='failed' AND resource_id='www.new.test./A' AND details->>'rrset_name'='www.new.test.' AND details->>'rrset_type'='A'`,
 			res.Header().Get(httpserver.RequestIDHeader), audit.ActionRRsetDelete).Scan(&count)
 		if err != nil || count != 1 {
 			t.Fatalf("denied RRset deletion audit count = %d, %v", count, err)
@@ -279,9 +279,9 @@ func TestConnectorZoneMutations(t *testing.T) {
 	deleted := f.do("DELETE", path, "", expected)
 	apiResponse(t, deleted, 204)
 	f.assertAuditEvent(deleted, audit.ActionZoneDelete)
-	var audited string
-	if err := f.auditDB.QueryRowContext(f.ctx, "SELECT details->>'zone_name' FROM audit_events WHERE request_id = $1 AND action = $2", deleted.Header().Get(httpserver.RequestIDHeader), audit.ActionZoneDelete).Scan(&audited); err != nil || audited != created.Name {
-		t.Fatalf("zone deletion audit name = %q, %v", audited, err)
+	var audited, provider string
+	if err := f.auditDB.QueryRowContext(f.ctx, "SELECT details->>'item_name', details->>'parent_provider' FROM audit_events WHERE request_id = $1 AND action = $2", deleted.Header().Get(httpserver.RequestIDHeader), audit.ActionZoneDelete).Scan(&audited, &provider); err != nil || audited != created.Name || provider != registered.Provider {
+		t.Fatalf("zone deletion audit name = %q, provider = %q, %v", audited, provider, err)
 	}
 	apiResponse(t, f.do("GET", path, ""), 404)
 
@@ -291,7 +291,7 @@ func TestConnectorZoneMutations(t *testing.T) {
 	if replacement.Id != created.Id {
 		t.Fatal("fixture did not reuse the deleted zone ID")
 	}
-	target := []authz.ZoneTarget{{ServerID: registered.Id, ZoneID: replacement.Id}}
+	target := []authz.ResourceTarget{{Parent: db.ServerParent(registered.Id), ItemID: replacement.Id}}
 	if err := f.authorization.ChangeEnvironmentGrant(f.ctx, member, "", authz.RelationViewer, env.Id, nil, target); err != nil {
 		t.Fatal(err)
 	}
@@ -414,7 +414,7 @@ func TestSharedZoneBrowsing(t *testing.T) {
 	path := base + "/" + registered.Id.String() + "/zones/zone-1"
 	other := base + "/" + alias.Id.String() + "/zones/zone-1"
 	viewer := authz.User(f.member.ID)
-	target := []authz.ZoneTarget{{ServerID: registered.Id, ZoneID: "zone-1"}}
+	target := []authz.ResourceTarget{{Parent: db.ServerParent(registered.Id), ItemID: "zone-1"}}
 	if err := f.authorization.ChangeEnvironmentGrant(f.ctx, viewer, "", authz.RelationViewer, env.Id, nil, target); err != nil {
 		t.Fatal(err)
 	}

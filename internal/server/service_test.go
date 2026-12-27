@@ -16,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena-connector-interface/connector"
+	"github.com/izenadns/izena/internal/access"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/secrets"
@@ -316,7 +317,7 @@ func (r *serverTestRelationships) DeleteResourceGrants(ctx context.Context, _ ..
 func (r *serverTestRelationships) ResourceRole(_ context.Context, _ authz.Principal, resource authz.Resource, _ ...authz.Relation) (authz.Relation, error) {
 	r.roleReads++
 	role := r.roles[resource]
-	if role == "" && resource.Kind == authz.ResourceServer {
+	if role == "" && resource.Kind == authz.ResourceParent {
 		role = r.roles[authz.Environment(resource.EnvironmentID)]
 	}
 	return role, r.readErr
@@ -375,11 +376,11 @@ func TestServerListFiltersScopedAncestorsBeforePagination(t *testing.T) {
 		ids[index] = id
 		store.records[id] = db.ServerRecord{ID: id, EnvironmentID: environmentID, Name: "server"}
 	}
-	detached := authz.Server(environmentID, uuid.New())
+	detached := authz.Parent(environmentID, db.ServerParent(uuid.New()))
 	relationships := &serverTestScopedRelationships{grants: map[authz.Resource]authz.Relation{
-		authz.Zone(environmentID, authz.ZoneTarget{ServerID: ids[1003], ZoneID: "selected.example."}): authz.RelationOperator,
-		authz.Server(environmentID, ids[1104]):                                                        authz.RelationViewer,
-		detached:                                                                                      authz.RelationViewer,
+		authz.Item(environmentID, authz.ResourceTarget{Parent: db.ServerParent(ids[1003]), ItemID: "selected.example."}): authz.RelationOperator,
+		authz.Parent(environmentID, db.ServerParent(ids[1104])):                                                          authz.RelationViewer,
+		detached: authz.RelationViewer,
 	}}
 	service := newServerTestService(t, store, serverTestAuthorizer{hiddenErr: authz.ErrNotFound}, relationships)
 	page, err := service.List(t.Context(), authz.User(uuid.New()), environmentID, 1, 1)
@@ -428,12 +429,12 @@ func TestServerHierarchyReadsPreserveScopeAndOperationBoundaries(t *testing.T) {
 				grants:                  map[authz.Resource]authz.Relation{},
 			}
 			if test.server != "" {
-				server := authz.Server(environmentID, selectedID)
+				server := authz.Parent(environmentID, db.ServerParent(selectedID))
 				relationships.roles[server] = test.server
 				relationships.grants[server] = test.server
 			}
 			if test.zone != "" {
-				zone := authz.Zone(environmentID, authz.ZoneTarget{ServerID: selectedID, ZoneID: "selected.example."})
+				zone := authz.Item(environmentID, authz.ResourceTarget{Parent: db.ServerParent(selectedID), ItemID: "selected.example."})
 				relationships.grants[zone] = test.zone
 			}
 			// Operation admission deliberately denies all requests. Metadata
@@ -529,7 +530,7 @@ func newServerTestService(t *testing.T, store Store, auth authorizer, relationsh
 	return service
 }
 
-func (l serverTestLocker) WithDNSAccess(ctx context.Context, _ authz.Principal, check func(context.Context) error) error {
+func (l serverTestLocker) WithResourceAccess(ctx context.Context, _ authz.Principal, check func(context.Context) error) error {
 	if l.beforeRead != nil {
 		l.beforeRead()
 	}
@@ -645,19 +646,19 @@ func testZoneReader(t *testing.T, store Store, client *zoneReadClient, authorize
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.ServerID = saved.ID
+	r.Parent.ID = saved.ID
 	return s, r
 }
 
 func TestGetZoneFollowsTheRecordModel(t *testing.T) {
 	client := &zoneReadClient{model: connector.RecordModelRRsets}
 	s, r := testZoneReader(t, &serverTestStore{}, client, serverTestAuthorizer{})
-	zone, err := s.GetZone(t.Context(), r.Actor, r.EnvironmentID, r.ServerID, r.ZoneID, false)
-	if err != nil || zone.ID != r.ZoneID || zone.Records != nil || zone.RRsets == nil {
+	zone, err := s.GetZone(t.Context(), r.Actor, r.EnvironmentID, r.Parent.ID, r.ItemID, false)
+	if err != nil || zone.ID != r.ItemID || zone.Records != nil || zone.RRsets == nil {
 		t.Fatalf("empty RRset zone = %+v, %v", zone, err)
 	}
 	client.model = connector.RecordModelIndividual
-	zone, err = s.GetZone(t.Context(), r.Actor, r.EnvironmentID, r.ServerID, r.ZoneID, false)
+	zone, err = s.GetZone(t.Context(), r.Actor, r.EnvironmentID, r.Parent.ID, r.ItemID, false)
 	if err != nil || len(zone.Records) != 1 || zone.Records[0].ID != "opaque-id" {
 		t.Fatalf("read-only individual records = %+v, %v", zone, err)
 	}
@@ -687,10 +688,10 @@ func TestLiveZoneReadRechecksTargetAtDelivery(t *testing.T) {
 				}
 			}}
 			s, r := testZoneReader(t, store, client, auth)
-			row = store.records[r.ServerID]
+			row = store.records[r.Parent.ID]
 			row.StorageConfirmed, row.LastTestStatus = true, new("passed")
 			row.Members = []db.ServerEndpoint{row.Endpoint(), {ID: uuid.New(), LastTestStatus: new("passed")}}
-			store.records[r.ServerID] = row
+			store.records[r.Parent.ID] = row
 			var detail *zoneDetail
 			if !test.metadata {
 				detail = &zoneDetail{}
@@ -759,31 +760,39 @@ func TestZoneTargetValidationReadsOnlyRequestedServers(t *testing.T) {
 		}
 		return client, nil
 	}))
-	targets := []authz.ZoneTarget{{ServerID: created.ID, ZoneID: "opaque/zone?one"}, {ServerID: created.ID, ZoneID: "second.example."}}
-	exists := func(environmentID uuid.UUID, targets []authz.ZoneTarget) (bool, error) {
-		check, err := service.ValidateZoneTargets(t.Context(), authz.User(uuid.New()), authz.RelationAdmin, environmentID, targets)
-		if err != nil || check == nil {
+	targets := []authz.ResourceTarget{{Parent: db.ServerParent(created.ID), ItemID: "opaque/zone?one"}, {Parent: db.ServerParent(created.ID), ItemID: "second.example."}}
+	exists := func(environmentID uuid.UUID, targets []authz.ResourceTarget) (bool, error) {
+		validation, err := service.PrepareTargets(t.Context(), authz.User(uuid.New()), authz.RelationAdmin, environmentID, targets)
+		if err != nil {
 			return false, err
 		}
-		return check(t.Context())
+		if ok, err := validation.Validate(t.Context()); !ok || err != nil {
+			return false, err
+		}
+		return validation.Current(t.Context())
+	}
+	foreign := targets[0]
+	foreign.Parent.Kind = "other"
+	if found, err := exists(environmentID, []authz.ResourceTarget{foreign}); found || !errors.Is(err, access.ErrInvalid) || store.listCalls != 0 || client.existenceReads.Load() != 0 {
+		t.Fatalf("unrelated parent kind reached the DNS catalog: %t, %v", found, err)
 	}
 	found, err := exists(environmentID, targets)
 	if err != nil || !found || store.listCalls != 2 || client.zoneReads != 0 || client.metadataReads != 0 || client.existenceReads.Load() != 2 {
 		t.Fatalf("requested zones = %t, %v, registration reads=%d, zone reads=%d, existence reads=%d", found, err, store.listCalls, client.zoneReads, client.existenceReads.Load())
 	}
-	store.pendingDeletes = []db.PendingZone{{ServerID: created.ID, ZoneID: targets[0].ZoneID}}
-	if found, err := exists(environmentID, targets); found || !errors.Is(err, ErrServerChanged) || client.existenceReads.Load() != 2 {
+	store.pendingDeletes = []db.PendingZone{{ServerID: created.ID, ZoneID: targets[0].ItemID}}
+	if found, err := exists(environmentID, targets); found || !errors.Is(err, access.ErrTargetsChanged) || client.existenceReads.Load() != 2 {
 		t.Fatalf("grant during interrupted write = %t, %v", found, err)
 	}
 	if found, err := exists(environmentID, targets[1:]); !found || err != nil {
 		t.Fatalf("grant for an unrelated zone = %t, %v", found, err)
 	}
 	store.pendingDeletes = nil
-	targets[0].ZoneID = "missing.example."
+	targets[0].ItemID = "missing.example."
 	if exists, err := exists(environmentID, targets); err != nil || exists {
 		t.Fatalf("missing zone = %t, %v", exists, err)
 	}
-	if exists, err := exists(uuid.New(), targets); err != nil || exists {
+	if exists, err := exists(uuid.New(), targets); !errors.Is(err, access.ErrInvalid) || exists {
 		t.Fatalf("cross-environment server = %t, %v", exists, err)
 	}
 	failed := store.records[created.ID]
@@ -791,7 +800,7 @@ func TestZoneTargetValidationReadsOnlyRequestedServers(t *testing.T) {
 	failed.LastTestStatus = &status
 	store.records[created.ID] = failed
 	reads := client.existenceReads.Load()
-	targets[0].ZoneID = "opaque/zone?one"
+	targets[0].ItemID = "opaque/zone?one"
 	if exists, err := exists(environmentID, targets); err != nil || !exists {
 		t.Fatalf("recovered server with failed diagnostics = %t, %v", exists, err)
 	}
@@ -833,7 +842,7 @@ func TestListZonesChecksScopeBeforeProviderObservationAndDelivery(t *testing.T) 
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
-	zone := authz.Zone(environmentID, authz.ZoneTarget{ServerID: created.ID, ZoneID: zoneID})
+	zone := authz.Item(environmentID, authz.ResourceTarget{Parent: db.ServerParent(created.ID), ItemID: zoneID})
 	relationships.grants = map[authz.Resource]authz.Relation{zone: authz.RelationAdmin}
 	other, err := service.Create(context.Background(), authz.User(uuid.New()), environmentID, fixtureCreate("other", "https://other.example.test", "localhost", "secret"))
 	if err != nil {
@@ -862,7 +871,7 @@ func TestListZonesChecksScopeBeforeProviderObservationAndDelivery(t *testing.T) 
 			wholeServerRole := test.environment
 			if test.server != "" {
 				actor.CredentialID = uuid.New()
-				server := authz.Server(environmentID, created.ID)
+				server := authz.Parent(environmentID, db.ServerParent(created.ID))
 				relationships.roles[server] = test.server
 				relationships.grants[server] = test.server
 				wholeServerRole = test.server
@@ -1419,7 +1428,7 @@ func (r *serverTestRelationships) ListEnvironmentPaths(context.Context, authz.Pr
 func (c *serverTestClient) ListZonesPage(context.Context, connector.PageInput) (connector.Page[connector.ZoneMetadata], error) {
 	return connector.Page[connector.ZoneMetadata]{}, c.err
 }
-func (a serverTestAuthorizer) AuthorizeZoneRead(context.Context, authz.Principal, uuid.UUID, authz.ZoneTarget) (authz.Relation, error) {
+func (a serverTestAuthorizer) AuthorizeItemRead(context.Context, authz.Principal, uuid.UUID, authz.ResourceTarget) (authz.Relation, error) {
 	if a.onZoneRead != nil {
 		a.onZoneRead()
 	}

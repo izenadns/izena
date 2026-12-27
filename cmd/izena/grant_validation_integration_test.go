@@ -69,10 +69,10 @@ func testZoneGrantValidationConcurrentChange(t *testing.T, separateTarget, revok
 	provider := &grantZone{checked: make(chan struct{}), resume: make(chan struct{})}
 	releaseCheck := sync.OnceFunc(func() { close(provider.resume) })
 	defer releaseCheck()
-	app := newEnvironmentHTTPFixture(t, provider)
+	app := newDNSHTTPFixture(t, provider)
 	record, base := dispatchTarget(t, app, provider)
 	grantPath := "/api/v1/environments/" + record.EnvironmentID.String() + "/grants"
-	grantBody := fmt.Sprintf(`{"principal_kind":"user","principal_id":%q,"role":"viewer","scope":"selected_zones","zone_targets":[{"server_id":%q,"zone_id":%q}]}`, app.member.ID, record.ID, zoneID)
+	grantBody := fmt.Sprintf(`{"principal_kind":"user","principal_id":%q,"role":"viewer","scope":"selected_items","targets":[{"parent":{"kind":"dns.server","id":%q},"item_id":%q}]}`, app.member.ID, record.ID, zoneID)
 	member := authz.User(app.member.ID)
 	t.Cleanup(func() { _ = app.authorization.DeletePrincipalGrants(app.ctx, member) })
 	actor := app.adminPrincipal
@@ -122,7 +122,7 @@ func testZoneGrantValidationConcurrentChange(t *testing.T, separateTarget, revok
 	releaseCheck()
 	select {
 	case response := <-grantDone:
-		if body := apiResponse(t, response, want); want == http.StatusConflict && !strings.Contains(string(body), "zone_targets_changed") {
+		if body := apiResponse(t, response, want); want == http.StatusConflict && !strings.Contains(string(body), "targets_changed") {
 			t.Fatalf("grant conflict = %s", body)
 		}
 	case <-time.After(5 * time.Second):

@@ -8,24 +8,23 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/izenadns/izena-connector-interface/connector"
+	openapi_types "github.com/oapi-codegen/runtime/types"
+
 	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/audit"
 	"github.com/izenadns/izena/internal/auth/session"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/dns"
+	"github.com/izenadns/izena/internal/dbtest"
 	"github.com/izenadns/izena/internal/group"
 	"github.com/izenadns/izena/internal/httpserver"
 	"github.com/izenadns/izena/internal/serviceaccount"
-	openapi_types "github.com/oapi-codegen/runtime/types"
 )
 
 type auditHTTPChecker struct {
@@ -52,7 +51,9 @@ func unavailableTestCredential(context.Context, uuid.UUID, bool) (db.APITokenRec
 }
 
 type auditHTTPStore struct {
+	parents      map[db.ParentRef]db.AuditParent
 	events       []db.AuditEventRecord
+	createErr    error
 	finalizeErr  error
 	lastFilter   *db.AuditEventFilter
 	choiceFilter *db.AuditFilterChoiceFilter
@@ -65,12 +66,13 @@ func (s *auditHTTPStore) BeginLocked(context.Context) (*db.Transaction, error) {
 func (s *auditHTTPStore) EnvironmentByID(_ context.Context, id uuid.UUID) (db.EnvironmentRecord, error) {
 	return db.EnvironmentRecord{ID: id}, nil
 }
-func (s *auditHTTPStore) ServerParents(context.Context, []uuid.UUID) (map[uuid.UUID]uuid.UUID, error) {
-	return map[uuid.UUID]uuid.UUID{}, nil
+func (s *auditHTTPStore) ResourceParents(context.Context, []db.ParentRef) (map[db.ParentRef]uuid.UUID, error) {
+	return nil, nil
 }
-func (s *auditHTTPStore) ServerByID(context.Context, uuid.UUID) (db.ServerRecord, error) {
-	return db.ServerRecord{}, db.ErrServerNotFound
+func (s *auditHTTPStore) AuditParent(_ context.Context, parent db.ParentRef) (db.AuditParent, error) {
+	return s.parents[parent], nil
 }
+
 func (s *auditHTTPStore) UserByID(context.Context, uuid.UUID) (db.UserRecord, error) {
 	return db.UserRecord{}, db.ErrUserNotFound
 }
@@ -87,6 +89,9 @@ func (s *auditHTTPStore) ListAuditFilterChoices(_ context.Context, filter db.Aud
 }
 
 func (s *auditHTTPStore) CreateAuditEvent(_ context.Context, event db.AuditEventRecord) (db.AuditEventRecord, error) {
+	if s.createErr != nil {
+		return db.AuditEventRecord{}, s.createErr
+	}
 	s.events = append(s.events, event)
 	return event, nil
 }
@@ -95,31 +100,47 @@ func (s *auditHTTPStore) FinalizeAuditEvent(_ context.Context, id uuid.UUID, fin
 	if s.finalizeErr != nil {
 		return db.AuditEventRecord{}, s.finalizeErr
 	}
-	for i := range s.events {
-		event := &s.events[i]
-		if event.ID == id && event.Status == "started" {
-			err := event.ApplyFinalization(finalization)
-			return *event, err
-		}
-	}
-	return db.AuditEventRecord{}, db.ErrAuditEventNotFound
+	return dbtest.FinalizeAuditEvent(s.events, id, finalization)
 }
 func (s *auditHTTPStore) ListAuditEvents(_ context.Context, filter db.AuditEventFilter) ([]db.AuditEventRecord, error) {
 	s.lastFilter = &filter
 	return s.events, nil
 }
 
+func TestRecordAuditFailureRetainsMissingParent(t *testing.T) {
+	store := &auditHTTPStore{}
+	writer, err := audit.NewWriter(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := uuid.New()
+	parent := db.ParentRef{Kind: "fixture.parent", ID: uuid.New()}
+	input := audit.Input{
+		EnvironmentID: &env, Parent: &parent, Actor: authz.User(uuid.New()),
+		Action: audit.ActionEnvironmentGrantUpdate, ResourceType: "grant", RequestID: uuid.NewString(),
+	}
+	recordAuditFailure(t.Context(), writer, input, "operation_failed")
+	if len(store.events) != 1 {
+		t.Fatalf("audit events = %d, want one failure event", len(store.events))
+	}
+	event := store.events[0]
+	if event.Status != string(audit.StatusFailed) || event.Parent == nil || *event.Parent != parent || event.EnvironmentID == nil || *event.EnvironmentID != env {
+		t.Fatal("failure lost the requested scope when the parent could no longer be resolved")
+	}
+}
+
 func TestListAuditEventsHandlerAppliesCursorAndFilters(t *testing.T) {
-	environmentID, eventID, serverID := uuid.New(), uuid.New(), uuid.New()
-	store := &auditHTTPStore{events: []db.AuditEventRecord{{ID: eventID, EnvironmentID: &environmentID, ServerID: &serverID, ActorKind: "user", Action: string(audit.ActionEnvironmentCreate), ResourceType: "environment", Status: string(audit.StatusSucceeded), RequestID: uuid.NewString(), Details: json.RawMessage(`{"environment_name":"Example"}`), CreatedAt: time.Now().UTC()}}}
+	environmentID, eventID := uuid.New(), uuid.New()
+	parent := db.ParentRef{Kind: "fixture", ID: uuid.New()}
+	value := parent.Kind + ":" + parent.ID.String()
+	store := &auditHTTPStore{events: []db.AuditEventRecord{{ID: eventID, EnvironmentID: &environmentID, Parent: &parent, ItemID: new("opaque/item"), ActorKind: "user", Action: string(audit.ActionEnvironmentCreate), ResourceType: "environment", Status: string(audit.StatusSucceeded), RequestID: uuid.NewString(), Details: json.RawMessage(`{"environment_name":"Example"}`), CreatedAt: time.Now().UTC()}}}
 	service, _ := testHTTPAudits(t, store, true)
 	principalID := uuid.New()
 	ctx := withRequestPrincipal(context.Background(), authz.User(principalID))
 	action := api.AuditAction(audit.ActionEnvironmentCreate)
-	server := api.AuditServerID(serverID)
 	cursorTime, cursorID := time.Now().UTC(), uuid.New()
 	cursor := audit.EncodeCursor(cursorTime, cursorID)
-	response, err := (apiHandler{audits: service}).ListAuditEvents(ctx, api.ListAuditEventsRequestObject{EnvironmentId: api.EnvironmentId(environmentID), Params: api.ListAuditEventsParams{Cursor: &cursor, Action: &action, ServerId: &server}})
+	response, err := (apiHandler{audits: service}).ListAuditEvents(ctx, api.ListAuditEventsRequestObject{EnvironmentId: api.EnvironmentId(environmentID), Params: api.ListAuditEventsParams{Cursor: &cursor, Action: &action, Parent: &value}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,8 +151,20 @@ func TestListAuditEventsHandlerAppliesCursorAndFilters(t *testing.T) {
 	if filter := store.lastFilter; filter == nil || filter.BeforeID == nil || *filter.BeforeID != cursorID || filter.BeforeTime == nil || !filter.BeforeTime.Equal(cursorTime) {
 		t.Fatalf("audit cursor not forwarded: %+v", filter)
 	}
-	if store.lastFilter.ServerID == nil || *store.lastFilter.ServerID != serverID {
-		t.Fatalf("audit filter server_id = %#v, want %s", store.lastFilter, serverID)
+	if store.lastFilter.Action != string(action) {
+		t.Errorf("action filter = %q, want %q", store.lastFilter.Action, action)
+	}
+	if item := page.Items[0].ItemId; item == nil || *item != "opaque/item" {
+		t.Errorf("item response = %v, want opaque/item", item)
+	}
+	if p := store.lastFilter.Parent; p == nil || *p != parent {
+		t.Fatalf("parent filter = %#v, want %v", p, parent)
+	}
+	if p := page.Items[0].Parent; p == nil || p.Id != parent.ID || p.Kind != parent.Kind {
+		t.Fatalf("parent response = %#v, want %v", p, parent)
+	}
+	if store.lastFilter.EnvironmentID == nil || *store.lastFilter.EnvironmentID != environmentID {
+		t.Fatalf("audit filter environment_id = %#v, want %s", store.lastFilter, environmentID)
 	}
 }
 
@@ -158,52 +191,34 @@ func TestAuditInputKeepsParentAndTargetIdentitiesDistinct(t *testing.T) {
 		if operation != "createGlobalServiceAccountToken" {
 			params["token_id"] = tokenID
 		}
-		input := auditInputForOperation(mutationPolicies[operation], params)
+		input := resources.auditInputForOperation(mutationPolicies[operation], params)
 		if input.ResourceID != target || input.Details["service_account_id"] != accountID {
 			t.Errorf("%s input = %#v, want account %s and resource %s", operation, input, accountID, target)
 		}
 	}
 	principalID := uuid.NewString()
 	for _, kind := range []string{"user", "group", "service_account"} {
-		input := auditInputForOperation(mutationPolicies["grantGlobalAdministrator"], map[string]string{"principal_kind": kind, "principal_id": principalID})
+		input := resources.auditInputForOperation(mutationPolicies["grantGlobalAdministrator"], map[string]string{"principal_kind": kind, "principal_id": principalID})
 		if input.ResourceID != principalID || input.Details["principal_kind"] != kind {
 			t.Errorf("grant input = %#v, want principal %s/%s", input, kind, principalID)
 		}
 	}
 }
 
-func TestAuditInputKeepsParentAndTargetDNSIdentitiesDistinct(t *testing.T) {
-	environmentID, serverID := uuid.New(), uuid.New()
-	for _, test := range []struct {
-		operation string
-		params    map[string]string
-		wantID    string
-	}{
-		{"createServer", map[string]string{"environment_id": environmentID.String()}, ""},
-		{"notifyZone", map[string]string{"environment_id": environmentID.String(), "server_id": serverID.String(), "zone_id": "opaque=2Fzone."}, "opaque=2Fzone."},
-		{"replaceRRset", map[string]string{"environment_id": environmentID.String(), "server_id": serverID.String(), "zone_id": "opaque=2Fzone."}, ""},
-		{"createZone", map[string]string{"environment_id": environmentID.String(), "server_id": serverID.String()}, ""},
-		{"notifyZone", map[string]string{"environment_id": environmentID.String(), "server_id": serverID.String(), "zone_id": strings.Repeat("界", 255)}, strings.Repeat("界", 255)},
+func TestAuditPathPreservesOnlyValidOpaqueItems(t *testing.T) {
+	routes := resourceRoutes{itemParameter: "item_id"}
+	policy := auditMutationPolicy{ResourceIDParameter: "item_id"}
+	for raw, want := range map[string]string{
+		"opaque%2Fname%250A":     "opaque/name%0A",
+		strings.Repeat("界", 255): strings.Repeat("界", 255),
+		strings.Repeat("x", 256): "",
+		"line%0Afeed":            "",
+		"%ff":                    "",
 	} {
-		t.Run(test.operation, func(t *testing.T) {
-			policy, ok := auditPolicyForOperation(test.operation)
-			if !ok {
-				t.Fatal("operation has no audit policy")
-			}
-			input := auditInputForOperation(policy, test.params)
-			if input.ResourceID != test.wantID {
-				t.Fatalf("resource ID = %q, want %q", input.ResourceID, test.wantID)
-			}
-			if expected := test.params["environment_id"]; expected != "" && (input.EnvironmentID == nil || input.EnvironmentID.String() != expected) {
-				t.Fatalf("environment ID = %v, want %q", input.EnvironmentID, expected)
-			}
-			if expected := test.params["server_id"]; expected != "" && (input.ServerID == nil || input.ServerID.String() != expected) {
-				t.Fatalf("server ID = %v, want %q", input.ServerID, expected)
-			}
-			if input.ZoneID != test.params["zone_id"] {
-				t.Fatalf("zone ID = %q, want %q", input.ZoneID, test.params["zone_id"])
-			}
-		})
+		input := routes.auditInputForOperation(policy, map[string]string{"item_id": raw})
+		if input.ItemID != want || input.ResourceID != want {
+			t.Errorf("path %q yielded item %q, resource %q, want %q", raw, input.ItemID, input.ResourceID, want)
+		}
 	}
 }
 
@@ -225,239 +240,6 @@ func testHTTPAudits(t *testing.T, store audit.QueryStore, allowed bool) (*audit.
 		t.Fatal(err)
 	}
 	return service, authorizer
-}
-
-func rejectedDNSWrite(t *testing.T, provider actionHandlerServerProvider, method, path, body, expected string, status int) (api.Problem, db.AuditEventRecord) {
-	t.Helper()
-	actorID, environmentID, serverID := uuid.New(), uuid.New(), uuid.New()
-	store := &auditReferenceStore{auditHTTPStore: &auditHTTPStore{}, environmentID: environmentID, serverID: serverID, serverPresent: true}
-	audits, _ := testHTTPAudits(t, store, true)
-	zones, err := dns.NewService(provider, dns.Options{Dispatches: testDispatches{}, Audit: audits.Writer(), ZoneGrantCleaner: provider})
-	if err != nil {
-		t.Fatal(err)
-	}
-	handler := newHTTPServer(&config.Config{}, t.Context(), httpDependencies{
-		Zones: zones, Audits: audits, Bearer: &testBearer{principal: authz.User(actorID)},
-	}).Handler
-	base := "/api/v1/environments/" + environmentID.String() + "/servers/" + serverID.String() + "/zones/"
-	request := httptest.NewRequestWithContext(t.Context(), method, base+path, strings.NewReader(body))
-	request.Header.Set("Izena-Expected-Version", expected)
-	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("Authorization", "Bearer fixture")
-	response := httptest.NewRecorder()
-	handler.ServeHTTP(response, request)
-	if response.Code != status || len(store.events) != 1 {
-		t.Fatalf("HTTP %d, events %d, want HTTP %d and one event", response.Code, len(store.events), status)
-	}
-	event := store.events[0]
-	if event.ActorID == nil || *event.ActorID != actorID || event.EnvironmentID == nil || *event.EnvironmentID != environmentID || event.ServerID == nil || *event.ServerID != serverID {
-		t.Fatal("audit event lost actor or parent references")
-	}
-	var problem api.Problem
-	if err := json.Unmarshal(response.Body.Bytes(), &problem); err != nil {
-		t.Fatal(err)
-	}
-	if event.Status != string(audit.StatusFailed) || event.ErrorCode == nil || *event.ErrorCode == "" {
-		t.Fatalf("want a failed event with an error code, got %s", event.Status)
-	}
-	return problem, event
-}
-
-func TestAuditIdentifiesDeniedDNSWrites(t *testing.T) {
-	const recordID = "12345678901234567890123456789012"
-	for _, op := range []struct {
-		method, suffix, body string
-		action               audit.Action
-		id, concealedCode    string
-	}{
-		{"PUT", "/rrsets", `{"name":"www.example.test.","type":"A","ttl":300,"records":[{"content":"192.0.2.1"}],"comments":[]}`, audit.ActionRRsetReplace, "www.example.test./A", "rrset_not_found"},
-		{"DELETE", "/rrsets?name=www.example.test.&type=A", "", audit.ActionRRsetDelete, "www.example.test./A", ""},
-		{"DELETE", "/records/" + recordID, "", audit.ActionRecordDelete, recordID, "record_not_found"},
-		{"DELETE", "", "", audit.ActionZoneDelete, "opaque", ""},
-		{"PATCH", "", `{"kind":"hosted"}`, audit.ActionZoneUpdate, "opaque", "server_not_found"},
-	} {
-		t.Run(string(op.action), func(t *testing.T) {
-			_, event := rejectedDNSWrite(t, actionHandlerServerProvider{err: authz.ErrForbidden}, op.method, "opaque"+op.suffix, op.body, testZoneContext, http.StatusForbidden)
-			if *event.ErrorCode != "forbidden" || event.Action != string(op.action) || event.ZoneID == nil || *event.ZoneID != "opaque" || event.ResourceID == nil || *event.ResourceID != op.id {
-				t.Errorf("denied %s lost target %q", op.action, op.id)
-			}
-			if op.concealedCode != "" {
-				problem, _ := rejectedDNSWrite(t, actionHandlerServerProvider{err: authz.ErrNotFound}, op.method, "opaque"+op.suffix, op.body, testZoneContext, http.StatusNotFound)
-				if problem.Code != op.concealedCode {
-					t.Errorf("concealed target returned %s, want %s", problem.Code, op.concealedCode)
-				}
-			}
-			switch op.action {
-			case audit.ActionRRsetReplace, audit.ActionRRsetDelete:
-				if event.RRsetName == nil || *event.RRsetName != "www.example.test." || event.RRsetType == nil || *event.RRsetType != "A" {
-					t.Error("missing RRset identity")
-				}
-			case audit.ActionRecordDelete:
-				var details map[string]string
-				if err := json.Unmarshal(event.Details, &details); err != nil || details["record_id"] != recordID {
-					t.Error("missing record ID")
-				}
-			}
-		})
-	}
-}
-
-func TestAuditRecordsRejectedDNSWritesWithPathContext(t *testing.T) {
-	for _, test := range []struct {
-		name, method, suffix, body, zoneID, resourceType, resourceID string
-		wantZoneID                                                   string
-	}{
-		{"rrset", http.MethodPut, "/rrsets", `{"name":"www.example.test.","type":"A","ttl":"invalid","records":[]}`, "opaque=2Fzone.", "rrset", "", "opaque=2Fzone."},
-		{"zone", http.MethodPatch, "", `{"kind":42}`, "opaque=2Fzone.", "zone", "opaque=2Fzone.", "opaque=2Fzone."},
-		{"dnssec", http.MethodPut, "/dnssec", `{"enabled":"invalid"}`, "opaque=2Fzone.", "dnssec", "opaque=2Fzone.", "opaque=2Fzone."},
-		{"escaped percent", http.MethodPatch, "", `{"kind":42}`, "literal%0A.example.", "zone", "literal%0A.example.", "literal%0A.example."},
-		{"oversized zone", http.MethodPatch, "", `{"kind":42}`, strings.Repeat("z", 256), "zone", "", ""},
-		{"control character", http.MethodPatch, "", `{"kind":42}`, "zone\nname", "zone", "", ""},
-		{"invalid utf8", http.MethodPatch, "", `{"kind":42}`, "zone\xffname", "zone", "", ""},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			_, event := rejectedDNSWrite(t, actionHandlerServerProvider{}, test.method, url.PathEscape(test.zoneID)+test.suffix, test.body, testZoneContext, http.StatusBadRequest)
-			zoneID, resourceID := "", ""
-			if event.ZoneID != nil {
-				zoneID = *event.ZoneID
-			}
-			if event.ResourceID != nil {
-				resourceID = *event.ResourceID
-			}
-			if zoneID != test.wantZoneID || event.ResourceType != test.resourceType || resourceID != test.resourceID {
-				t.Fatalf("zone %q, resource %s/%q; want zone %q, resource %s/%q", zoneID, event.ResourceType, resourceID, test.wantZoneID, test.resourceType, test.resourceID)
-			}
-			if *event.ErrorCode != "invalid_request" {
-				t.Fatalf("audit outcome = %s/%v, want failed/invalid_request", event.Status, event.ErrorCode)
-			}
-		})
-	}
-}
-
-type auditRRsetRejection struct {
-	connector.ZoneMutator
-	err error
-}
-
-func (m auditRRsetRejection) GetZone(_ context.Context, id string) (connector.Zone, error) {
-	return connector.Zone{ID: id, RRsets: []connector.RRset{}, Capabilities: &connector.ZoneCapabilities{RecordModel: connector.RecordModelRRsets, WriteRRsets: true, RecordTypes: []string{"A"}}}, nil
-}
-
-func (m auditRRsetRejection) ReplaceRRset(context.Context, string, connector.RRsetReplaceInput) error {
-	return m.err
-}
-
-func TestAuditKeepsPublicRRsetRejectionDetail(t *testing.T) {
-	for _, test := range []struct {
-		name, content, wantDetail string
-		wantStatus                int
-		connectorErr              error
-	}{
-		{
-			name: "invalid A record", content: "not-an-address",
-			wantDetail: "The RRset request is invalid", wantStatus: http.StatusBadRequest,
-		},
-		{
-			name: "connector rejects record", content: "192.0.2.1",
-			wantDetail: "An A record conflicts with a CNAME at this name.", wantStatus: http.StatusUnprocessableEntity,
-			connectorErr: &connector.Error{
-				Kind: connector.ErrValidation, StatusCode: 422,
-				Detail: "An A record conflicts with a CNAME at this name.",
-			},
-		},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			provider := actionHandlerServerProvider{mutator: auditRRsetRejection{err: test.connectorErr}}
-			body := `{"name":"www.example.test.","type":"A","ttl":300,"records":[{"content":"` + test.content + `"}],"comments":[]}`
-			problem, event := rejectedDNSWrite(t, provider, http.MethodPut, "example.test./rrsets", body, "create."+testZoneContext, test.wantStatus)
-			var details map[string]string
-			if err := json.Unmarshal(event.Details, &details); err != nil {
-				t.Fatal(err)
-			}
-			if problem.Code != "invalid_rrset" || problem.Detail != test.wantDetail || details["error_detail"] != problem.Detail {
-				t.Fatalf("API detail %q, audit detail %q, want %q in both", problem.Detail, details["error_detail"], test.wantDetail)
-			}
-		})
-	}
-}
-
-func TestAuditMutationMiddlewareDoesNotDuplicateOwnedProviderEvent(t *testing.T) {
-	store := &auditHTTPStore{}
-	writer, err := audit.NewWriter(store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	actorID := uuid.New()
-	environmentID, serverID := uuid.New(), uuid.New()
-	request := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/v1/environments/"+environmentID.String()+"/servers/"+serverID.String()+"/zones/example.test./actions/notify", nil)
-	request.Header.Set("Izena-Expected-Version", testZoneContext)
-	next := http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
-		marker := request.Context().Value(auditMiddlewareMarkerKey{}).(*auditMiddlewareMarker)
-		marker.actor = authz.User(actorID)
-		if _, err := writer.Record(request.Context(), audit.Input{
-			EnvironmentID: &environmentID, ServerID: &serverID, Actor: authz.User(actorID),
-			Action: audit.ActionZoneNotify, ResourceType: "zone", ResourceID: "example.test.", ZoneID: "example.test.",
-			RequestID: uuid.NewString(),
-		}, audit.StatusSucceeded, ""); err != nil {
-			t.Fatalf("owned audit record = %v", err)
-		}
-		response.WriteHeader(http.StatusOK)
-	})
-	nextHandler := openAPIValidationMiddlewareWithSpec(next, loadOpenAPIContract())
-	auditMutationMiddleware(nextHandler, writer, nil, nil).ServeHTTP(httptest.NewRecorder(), request)
-	if len(store.events) != 1 {
-		t.Fatalf("audit events = %d, want one owned provider event", len(store.events))
-	}
-}
-
-type auditReferenceStore struct {
-	*auditHTTPStore
-	environmentID uuid.UUID
-	serverID      uuid.UUID
-	serverPresent bool
-}
-
-func (s *auditReferenceStore) EnvironmentByID(context.Context, uuid.UUID) (db.EnvironmentRecord, error) {
-	return db.EnvironmentRecord{ID: s.environmentID}, nil
-}
-
-func (s *auditReferenceStore) ServerByID(context.Context, uuid.UUID) (db.ServerRecord, error) {
-	if !s.serverPresent {
-		return db.ServerRecord{}, db.ErrServerNotFound
-	}
-	return db.ServerRecord{ID: s.serverID, EnvironmentID: s.environmentID}, nil
-}
-
-func TestRecordAuditFailurePreservesDeletedServerID(t *testing.T) {
-	environmentID, serverID := uuid.New(), uuid.New()
-	store := &auditReferenceStore{auditHTTPStore: &auditHTTPStore{}, environmentID: environmentID, serverID: serverID, serverPresent: true}
-	writer, err := audit.NewWriter(store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	input := audit.Input{EnvironmentID: &environmentID, ServerID: &serverID, Actor: authz.User(uuid.New()), Action: audit.ActionServerUpdate, ResourceType: "server", RequestID: uuid.NewString()}
-	event, err := writer.Record(context.Background(), input, audit.StatusStarted, "")
-	if err != nil || event.ServerID == nil {
-		t.Fatalf("initial event = %#v, %v; want server reference", event, err)
-	}
-	store.serverPresent = false
-	store.events = nil
-	recordAuditFailure(context.Background(), writer, input, "operation_failed")
-	if len(store.events) != 1 {
-		t.Fatalf("audit events = %d, want one failure event", len(store.events))
-	}
-	if store.events[0].ServerID == nil || *store.events[0].ServerID != serverID || store.events[0].EnvironmentID == nil || *store.events[0].EnvironmentID != environmentID {
-		t.Fatalf("failure event references = environment %v, server %v; want the requested identifiers retained", store.events[0].EnvironmentID, store.events[0].ServerID)
-	}
-}
-
-func TestAuditFinalizationDetailsCarriesCreatedResourceID(t *testing.T) {
-	serverID := uuid.New()
-	response := api.CreateServer201JSONResponse{Id: openapi_types.UUID(serverID), Name: "Primary DNS", Provider: "fixture-rrsets"}
-	details := auditCompletion(audit.ActionServerCreate, response, authz.Principal{}).Details
-	if details["server_id"] != serverID.String() || details["server_name"] != "Primary DNS" || details["server_provider"] != "fixture-rrsets" {
-		t.Fatalf("details = %#v; want created server id", details)
-	}
 }
 
 func TestAuditCompletionRetainsResolvedTarget(t *testing.T) {
@@ -509,67 +291,34 @@ func TestAuditCompletionIdentifiesEnvironmentGrantPrincipal(t *testing.T) {
 	}
 }
 
-func TestAuditPagePreservesServerVocabulary(t *testing.T) {
-	serverID := uuid.New()
-	page := auditPage(audit.Page{Items: []audit.Event{{
-		ID: uuid.New(), ActorKind: "system", Action: audit.Action("server.detach"), ResourceType: "server",
-		ResourceID: serverID.String(), ServerID: &serverID, Details: audit.Details{"server_id": serverID.String(), "server_name": "Legacy DNS"},
-		Status: audit.StatusSucceeded, RequestID: uuid.NewString(), CreatedAt: time.Now().UTC(),
-	}}})
-	if len(page.Items) != 1 {
-		t.Fatalf("page = %#v; want one event", page)
-	}
-	event := page.Items[0]
-	if event.Action != "server.detach" || event.ResourceType != "server" || event.ServerId == nil || uuid.UUID(*event.ServerId) != serverID {
-		t.Fatalf("server event = %#v; want server vocabulary and id", event)
-	}
-	if event.Details["server_name"] != "Legacy DNS" {
-		t.Fatalf("server details = %#v; want server_name snapshot", event.Details)
-	}
-}
-
-func TestAuditPageExposesCreationScopeSnapshots(t *testing.T) {
-	environmentID, serverID := uuid.New(), uuid.New()
-	store := &auditHTTPStore{}
-	writer, err := audit.NewWriter(store)
+func createdAuditItem(t *testing.T, input audit.Input, response any) api.AuditEvent {
+	t.Helper()
+	service, _ := testHTTPAudits(t, &auditHTTPStore{}, true)
+	input.Actor = authz.Principal{Kind: authz.PrincipalSystem}
+	input.RequestID = uuid.NewString()
+	handle, err := service.Writer().Start(t.Context(), input)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, test := range []struct {
-		action        audit.Action
-		resourceType  string
-		environmentID *uuid.UUID
-		result        any
-	}{
-		{audit.ActionEnvironmentCreate, "environment", nil, api.CreateEnvironment201JSONResponse{Id: environmentID, Name: "Production"}},
-		{audit.ActionServerCreate, "server", &environmentID, api.CreateServer201JSONResponse{Id: serverID, Name: "Primary DNS", Provider: "fixture-rrsets"}},
-	} {
-		handle, err := writer.Start(t.Context(), audit.Input{Actor: authz.Principal{Kind: authz.PrincipalSystem}, Action: test.action, ResourceType: test.resourceType, EnvironmentID: test.environmentID, RequestID: uuid.NewString()})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := writer.Finalize(t.Context(), handle, audit.StatusSucceeded, "", auditCompletion(test.action, test.result, authz.Principal{})); err != nil {
-			t.Fatal(err)
-		}
+	completion := auditCompletion(input.Action, response, input.Actor)
+	if err := service.Writer().Finalize(t.Context(), handle, audit.StatusSucceeded, "", completion); err != nil {
+		t.Fatal(err)
 	}
-	events := make([]audit.Event, 0, len(store.events))
-	for _, record := range store.events {
-		var details audit.Details
-		if err := json.Unmarshal(record.Details, &details); err != nil {
-			t.Fatal(err)
-		}
-		events = append(events, audit.Event{EnvironmentID: record.EnvironmentID, ServerID: record.ServerID, Details: details})
+	page, err := service.ListSystem(t.Context(), authz.User(uuid.New()), audit.Filter{})
+	if err != nil || len(page.Items) != 1 {
+		t.Fatalf("created audit items = %d, %v", len(page.Items), err)
 	}
-	page := auditPage(audit.Page{Items: events})
-	environment, server := page.Items[0], page.Items[1]
+	return auditPage(page).Items[0]
+}
+
+func TestAuditPageExposesCreationScopeSnapshots(t *testing.T) {
+	environmentID := uuid.New()
+	environment := createdAuditItem(t, audit.Input{Action: audit.ActionEnvironmentCreate, ResourceType: "environment"}, api.CreateEnvironment201JSONResponse{Id: environmentID, Name: "Production"})
 	if environment.EnvironmentId == nil || uuid.UUID(*environment.EnvironmentId) != environmentID || environment.EnvironmentName == nil || *environment.EnvironmentName != "Production" {
 		t.Fatalf("created environment = %#v; want the finalized id and name", environment)
 	}
 	if environment.Details["environment_name"] != "Production" {
 		t.Fatalf("environment details = %#v, want environment identity keys", environment.Details)
-	}
-	if server.EnvironmentId == nil || uuid.UUID(*server.EnvironmentId) != environmentID || server.ServerId == nil || uuid.UUID(*server.ServerId) != serverID || server.ServerName == nil || *server.ServerName != "Primary DNS" {
-		t.Fatalf("created server = %#v; want its environment and finalized id and name", server)
 	}
 }
 
@@ -584,35 +333,6 @@ func TestAuditPageExposesFirstClassHumanIdentitySnapshots(t *testing.T) {
 	event := page.Items[0]
 	if event.ServiceAccountName == nil || *event.ServiceAccountName != "automation" || event.ServiceAccountId == nil || uuid.UUID(*event.ServiceAccountId) != accountID {
 		t.Fatalf("service-account snapshot = %#v/%#v, want first-class id and name", event.ServiceAccountId, event.ServiceAccountName)
-	}
-}
-
-func TestAuditCapturesFailedProbeDespiteSuccessfulHTTPStatus(t *testing.T) {
-	for _, code := range []*string{nil, new("dns_provider_unavailable")} {
-		store := &auditHTTPStore{}
-		writer, err := audit.NewWriter(store)
-		if err != nil {
-			t.Fatal(err)
-		}
-		next := func(context.Context, http.ResponseWriter, *http.Request, any) (any, error) {
-			return api.TestServer200JSONResponse{Status: api.ServerTestResultStatusFailed, Code: code}, nil
-		}
-		input := audit.Input{Actor: authz.User(uuid.New()), ServerID: new(uuid.New()), Action: audit.ActionServerTest, ResourceType: "server", RequestID: uuid.NewString()}
-		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", nil)
-		if _, err := strictAuditStandalone(writer, next, t.Context(), httptest.NewRecorder(), req, nil, input); err != nil {
-			t.Fatal(err)
-		}
-		want := "server_test_failed"
-		if code != nil {
-			want = *code
-		}
-		if len(store.events) != 1 || store.events[0].Status != string(audit.StatusFailed) || store.events[0].ErrorCode == nil || *store.events[0].ErrorCode != want {
-			t.Fatalf("want one failed server test with code %q", want)
-		}
-		var details audit.Details
-		if err := json.Unmarshal(store.events[0].Details, &details); err != nil || details["status"] != "failed" || (code != nil && details["test_code"] != *code) {
-			t.Fatalf("missing probe status or diagnostic for %q: %v", want, err)
-		}
 	}
 }
 
@@ -646,6 +366,7 @@ func TestAuditAuthenticatesMutationOnce(t *testing.T) {
 	}{
 		{"successful write", `{"name":"example"}`, "succeeded", "", "", http.StatusCreated, nil, false},
 		{"authorization denied", `{"name":"example"}`, "failed", "forbidden", "forbidden", http.StatusForbidden, nil, true},
+		{"authorization precedes provider availability", `{"name":"example","directory_source":{"provider":"oidc","group":"ops"}}`, "failed", "forbidden", "forbidden", http.StatusForbidden, nil, true},
 		{"unconfigured directory source", `{"name":"example","directory_source":{"provider":"oidc","group":"ops"}}`, "failed", "invalid_group", "invalid_request", http.StatusBadRequest, nil, false},
 		{"early validation error", `{"name":42}`, "failed", "invalid_request", "invalid_request", http.StatusBadRequest, nil, false},
 		{"authentication unavailable", `{"name":"example"}`, "", "dependency_unavailable", "", http.StatusServiceUnavailable, serviceaccount.ErrBearerUnavailable, false},
@@ -701,6 +422,13 @@ func TestAuditAuthenticatesMutationOnce(t *testing.T) {
 				}
 			} else if event.ResourceID != nil {
 				t.Fatal("failed creation recorded a resource that does not exist")
+			}
+			if test.httpStatus == http.StatusBadRequest {
+				var problem api.Problem
+				var details map[string]string
+				if json.Unmarshal(response.Body.Bytes(), &problem) != nil || json.Unmarshal(event.Details, &details) != nil || problem.Detail == "" || details["error_detail"] != problem.Detail {
+					t.Fatal("audit did not retain the public rejection detail")
+				}
 			}
 			if test.auditCode != "" && (event.ErrorCode == nil || *event.ErrorCode != test.auditCode) {
 				t.Fatalf("error code = %v, want %q", event.ErrorCode, test.auditCode)
@@ -833,22 +561,90 @@ func TestAuditBrowserMutationOutcomes(t *testing.T) {
 	}
 }
 
-func TestStrictAuditStandalonePreservesOperationResultOnFinalizationFailure(t *testing.T) {
-	store := &auditHTTPStore{finalizeErr: errors.New("audit unavailable")}
+func TestUnconfirmedAccessChangesKeepTheirAuditOpen(t *testing.T) {
+	lost := errors.Join(authz.ErrAuthorizationStore, authz.ErrWriteUnconfirmed)
+	for _, test := range []struct {
+		operation string
+		err       error
+	}{
+		{"grantGlobalAdministrator", globalAdminError(lost, "grant")},
+		{"replaceGroupMembers", groupError(errors.Join(lost, context.Canceled), "replace_members")},
+		{"updateEnvironmentGrant", environmentGrantMutationError(lost, http.MethodPatch)},
+		{"deleteEnvironment", deleteEnvironmentError(lost)},
+	} {
+		store := &auditHTTPStore{}
+		writer, err := audit.NewWriter(store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		policy, _ := auditPolicyForOperation(test.operation)
+		marker := &auditMiddlewareMarker{policy: policy, actor: authz.User(uuid.New()), input: resources.auditInputForOperation(policy, nil)}
+		ctx := context.WithValue(audit.WithRequestMarker(t.Context()), auditMiddlewareMarkerKey{}, marker)
+		next := func(context.Context, http.ResponseWriter, *http.Request, any) (any, error) {
+			return nil, test.err
+		}
+		_, err = strictAuditMiddleware(writer)(next, test.operation)(ctx, httptest.NewRecorder(), nil, nil)
+		if problem := handlerProblem(t, err); problem.Status != 503 || problem.Code != "authorization_write_unconfirmed" {
+			t.Fatalf("%s problem = %+v", test.operation, problem)
+		}
+		if !audit.RequestRecorded(ctx) || len(store.events) != 1 || store.events[0].Status != "started" ||
+			store.events[0].CompletedAt != nil || store.events[0].ErrorCode != nil {
+			t.Fatalf("%s expected one unfinished audit event, got %+v", test.operation, store.events)
+		}
+	}
+}
+
+func TestAuditMutationMiddlewareRecordsOwnedEventOnce(t *testing.T) {
+	store := &auditHTTPStore{}
+	writer, err := audit.NewWriter(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actor, requestID := authz.User(uuid.New()), uuid.NewString()
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodDelete, "/api/v1/groups/"+uuid.NewString(), nil)
+	owner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		marker := ctx.Value(auditMiddlewareMarkerKey{}).(*auditMiddlewareMarker)
+		marker.actor, marker.policy.DomainOwned = actor, true
+		w.Header().Set(httpserver.RequestIDHeader, requestID)
+		handle := func(ctx context.Context, _ http.ResponseWriter, _ *http.Request, _ any) (any, error) {
+			return writer.Record(ctx, marker.input, audit.StatusSucceeded, "")
+		}
+		if _, err := strictAuditMiddleware(writer)(handle, "deleteGroup")(ctx, w, r, nil); err != nil {
+			t.Fatal(err)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	next := openAPIValidationMiddlewareWithSpec(owner, loadOpenAPIContract())
+	auditMutationMiddleware(next, writer, nil, nil).ServeHTTP(httptest.NewRecorder(), request)
+	if len(store.events) != 1 || store.events[0].RequestID != requestID || store.events[0].ActorID == nil || *store.events[0].ActorID != actor.ID {
+		t.Fatalf("want one event carrying the actor and request ID, got %+v", store.events)
+	}
+}
+
+func TestStrictAuditStandaloneFailuresBeforeAndAfterDispatch(t *testing.T) {
+	store := &auditHTTPStore{createErr: errors.New("audit unavailable")}
 	writer, err := audit.NewWriter(store)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx := t.Context()
+	input := audit.Input{
+		Actor: authz.User(uuid.New()), Action: audit.ActionGroupDelete, ResourceType: "group", RequestID: uuid.NewString(),
+	}
 	want := problemError(http.StatusNotFound, "not_found", "Resource not found")
+	calls := 0
 	next := func(context.Context, http.ResponseWriter, *http.Request, any) (any, error) {
+		calls++
 		return nil, want
 	}
 	request := httptest.NewRequestWithContext(ctx, http.MethodDelete, "/api/v1/groups/"+uuid.NewString(), nil)
-	got, err := strictAuditStandalone(writer, next, ctx, httptest.NewRecorder(), request, nil, audit.Input{
-		Actor: authz.User(uuid.New()), Action: audit.ActionGroupDelete, ResourceType: "group", RequestID: uuid.NewString(),
-	})
-	if writer.FinalizationFailureCount() != 1 || !errors.Is(err, want) || got != nil || len(store.events) != 1 || store.events[0].Status != string(audit.StatusStarted) {
+	if _, err := strictAuditStandalone(writer, next, ctx, httptest.NewRecorder(), request, nil, input); !errors.Is(err, audit.ErrAuditUnavailable) || calls != 0 || len(store.events) != 0 {
+		t.Fatalf("failed audit start: %v, %d calls, %d events", err, calls, len(store.events))
+	}
+	store.finalizeErr, store.createErr = store.createErr, nil
+	got, err := strictAuditStandalone(writer, next, ctx, httptest.NewRecorder(), request, nil, input)
+	if calls != 1 || writer.FinalizationFailureCount() != 1 || !errors.Is(err, want) || got != nil || len(store.events) != 1 || store.events[0].Status != string(audit.StatusStarted) {
 		t.Fatalf("expected the original response and one started event, got %#v / %#v", got, store.events)
 	}
 }

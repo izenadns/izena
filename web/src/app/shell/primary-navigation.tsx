@@ -1,3 +1,4 @@
+import { product } from '@/lib/product'
 import { useRouterState } from '@tanstack/react-router'
 import { useState } from 'react'
 
@@ -90,16 +91,9 @@ export function PrimaryNavigation({
   ]
 
   if (environmentId) {
-    items.push({
-      to: '/environments/$environmentId/servers',
-      params: { environmentId },
-      label: 'Servers',
-    })
-    items.push({
-      to: '/environments/$environmentId/zones',
-      params: { environmentId },
-      label: 'DNS',
-    })
+    for (const link of product.navigation ?? []) {
+      items.push({ ...link, params: { environmentId } })
+    }
     if (wholeEnvironment) {
       items.push({
         to: '/environments/$environmentId/access',

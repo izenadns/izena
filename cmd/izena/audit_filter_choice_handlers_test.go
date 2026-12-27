@@ -89,13 +89,13 @@ func TestSystemAuditReadsApplyCommonFilters(t *testing.T) {
 				t.Fatalf("lost a contextual audit filter in %#v", filter)
 			}
 			store.events, store.choices = nil, nil
-			serverID := uuid.New()
-			items, filter = readPage("actor_kind=system&limit=2&server_id=" + serverID.String())
+			parent := db.ParentRef{Kind: "fixture", ID: uuid.New()}
+			items, filter = readPage("actor_kind=system&limit=2&parent=fixture:" + parent.ID.String())
 			if filter.ActorKind != "system" || filter.ActorID != nil {
 				t.Fatalf("system actor filter = %#v, want system without an ID", filter)
 			}
-			if filter.EnvironmentID != nil || filter.ServerID == nil || *filter.ServerID != serverID {
-				t.Fatalf("system server filter lost: %+v", filter)
+			if filter.EnvironmentID != nil || filter.Parent == nil || *filter.Parent != parent {
+				t.Fatalf("system parent filter lost: %+v", filter)
 			}
 			if len(items) != 0 {
 				t.Fatal("empty results did not return an empty array")
@@ -142,17 +142,18 @@ func auditChoiceHandler(t *testing.T, allowed bool) (apiHandler, *auditHTTPStore
 
 func TestAuditChoiceHandlersRetainScopeAndReturnTerminalNullCursor(t *testing.T) {
 	handler, store, ctx := auditChoiceHandler(t, true)
-	environmentID, serverID, actorID := uuid.New(), uuid.New(), uuid.New()
+	environmentID, actorID := uuid.New(), uuid.New()
+	parent := db.ParentRef{Kind: "fixture", ID: uuid.New()}
 	kind := api.AuditActorKindUser
-	actor, server := api.AuditActor(actorID), api.AuditServerID(serverID)
+	actor, value := api.AuditActor(actorID), parent.Kind+":"+parent.ID.String()
 	store.choices = []db.AuditFilterChoiceRecord{{Value: "user:" + actorID.String(), Name: "Historical administrator"}}
-	params := api.ListEnvironmentAuditFilterChoicesParams{Dimension: api.AuditFilterChoiceDimensionActor, Actor: &actor, ActorKind: &kind, ServerId: &server}
+	params := api.ListEnvironmentAuditFilterChoicesParams{Dimension: api.Actor, Actor: &actor, ActorKind: &kind, Parent: &value}
 	response, err := handler.ListEnvironmentAuditFilterChoices(ctx, api.ListEnvironmentAuditFilterChoicesRequestObject{EnvironmentId: api.EnvironmentId(environmentID), Params: params})
 	if err != nil {
 		t.Fatal(err)
 	}
 	page, ok := response.(api.ListEnvironmentAuditFilterChoices200JSONResponse)
-	if !ok || len(page.Items) != 1 || page.NextCursor != nil || store.choiceFilter == nil || store.choiceFilter.Filter.ActorKind != "user" || store.choiceFilter.Filter.ActorID == nil || *store.choiceFilter.Filter.ActorID != actorID || store.choiceFilter.Filter.ServerID == nil || *store.choiceFilter.Filter.ServerID != serverID || store.choiceFilter.Filter.EnvironmentID == nil || *store.choiceFilter.Filter.EnvironmentID != environmentID {
+	if !ok || len(page.Items) != 1 || page.NextCursor != nil || store.choiceFilter == nil || store.choiceFilter.Filter.ActorKind != "user" || store.choiceFilter.Filter.ActorID == nil || *store.choiceFilter.Filter.ActorID != actorID || store.choiceFilter.Filter.Parent == nil || *store.choiceFilter.Filter.Parent != parent || store.choiceFilter.Filter.EnvironmentID == nil || *store.choiceFilter.Filter.EnvironmentID != environmentID {
 		t.Fatalf("environment choice scope/response incorrect: %T %+v", response, store.choiceFilter)
 	}
 	recorder := httptest.NewRecorder()
@@ -183,9 +184,9 @@ func TestEnvironmentAuditHandlersRejectInvalidFiltersBeforeStoreRead(t *testing.
 	cursor := api.AuditFilterChoiceCursor("not-a-choice-cursor")
 	for name, params := range map[string]api.ListEnvironmentAuditFilterChoicesParams{
 		"unknown dimension":  {Dimension: "unsupported"},
-		"unknown actor kind": {Dimension: api.AuditFilterChoiceDimensionActor, ActorKind: &unknown},
-		"system and UUID":    {Dimension: api.AuditFilterChoiceDimensionActor, ActorKind: &kind, Actor: &actor},
-		"invalid cursor":     {Dimension: api.AuditFilterChoiceDimensionActor, Cursor: &cursor},
+		"unknown actor kind": {Dimension: api.Actor, ActorKind: &unknown},
+		"system and UUID":    {Dimension: api.Actor, ActorKind: &kind, Actor: &actor},
+		"invalid cursor":     {Dimension: api.Actor, Cursor: &cursor},
 	} {
 		t.Run(name, func(t *testing.T) {
 			handler, store, ctx := auditChoiceHandler(t, true)
@@ -200,7 +201,7 @@ func TestEnvironmentAuditHandlersRejectInvalidFiltersBeforeStoreRead(t *testing.
 
 func TestAuditChoiceHandlersRequireAuthorization(t *testing.T) {
 	handler, store, ctx := auditChoiceHandler(t, false)
-	request := api.ListEnvironmentAuditFilterChoicesRequestObject{EnvironmentId: api.EnvironmentId(uuid.New()), Params: api.ListEnvironmentAuditFilterChoicesParams{Dimension: api.AuditFilterChoiceDimensionActor}}
+	request := api.ListEnvironmentAuditFilterChoicesRequestObject{EnvironmentId: api.EnvironmentId(uuid.New()), Params: api.ListEnvironmentAuditFilterChoicesParams{Dimension: api.Actor}}
 	_, err := handler.ListEnvironmentAuditFilterChoices(ctx, request)
 	body := handlerProblem(t, err)
 	if body.Status != 403 || store.choiceFilter != nil {

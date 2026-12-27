@@ -37,25 +37,27 @@ type environment
     define credential_operator: operator and operator from credential_scope
     define credential_viewer: viewer and viewer from credential_scope
 
-# A zone is a live DNS provider object. Its identifier is a bounded digest of the
-# environment id, server id and opaque provider zone id; the original values are
+# An item is identified by its verified parent and opaque identifier within an
+# environment. The original values used to construct the object digest are
 # carried in the relationship condition context by the application adapter.
-type zone
+type item
   relations
     define environment: [environment]
-    define zone_admin: [user with server_zone_scope, service_account with server_zone_scope, group#member with server_zone_scope]
-    define zone_operator: [user with server_zone_scope, service_account with server_zone_scope, group#member with server_zone_scope]
-    define zone_viewer: [user with server_zone_scope, service_account with server_zone_scope, group#member with server_zone_scope]
+    define item_admin: [user with resource_scope, service_account with resource_scope, group#member with resource_scope]
+    define item_operator: [user with resource_scope, service_account with resource_scope, group#member with resource_scope]
+    define item_viewer: [user with resource_scope, service_account with resource_scope, group#member with resource_scope]
     define owner: owner from environment
-    define admin: admin from environment or zone_admin
-    define operator: operator from environment or zone_operator or admin
-    define viewer: viewer from environment or zone_viewer or operator
+    define admin: admin from environment or item_admin
+    # Environment roles already include stronger environment grants. Only
+    # exact item grants need to be added at each level.
+    define operator: operator from environment or item_operator or item_admin
+    define viewer: viewer from environment or item_viewer or item_operator or item_admin
     define credential_scope: [personal_credential]
     define credential_owner: owner and owner from credential_scope
     define credential_admin: admin and admin from credential_scope
     define credential_operator: operator and operator from credential_scope
     define credential_viewer: viewer and viewer from credential_scope
 
-condition server_zone_scope(grant_environment: string, grant_server: string, grant_zone: string, requested_environment: string, requested_server: string, requested_zone: string) {
-  grant_environment == requested_environment && grant_server == requested_server && grant_zone == requested_zone
+condition resource_scope(grant_environment: string, grant_kind: string, grant_parent: string, grant_item: string, requested_environment: string, requested_kind: string, requested_parent: string, requested_item: string) {
+  grant_environment == requested_environment && grant_kind == requested_kind && grant_parent == requested_parent && grant_item == requested_item
 }

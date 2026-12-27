@@ -5,6 +5,13 @@ import (
 	"context"
 )
 
+// NeedsResourcePaths reports whether narrower grants can change list visibility
+// or the strongest role. A personal credential can cap individual parents
+// even when its environment role is admin.
+func (role Relation) NeedsResourcePaths(actor Principal, kind ResourceKind) bool {
+	return role != RelationOwner && (role != RelationAdmin || kind == ResourceEnvironment && actor.UsesPersonalCredential())
+}
+
 // ResourceRoles returns the effective role for each resource OpenFGA allows.
 func (a *RelationshipAdapter) ResourceRoles(ctx context.Context, principal Principal, resources []Resource, relations ...Relation) (map[Resource]Relation, error) {
 	if err := ctx.Err(); err != nil {
@@ -20,11 +27,11 @@ func (a *RelationshipAdapter) ResourceRoles(ctx context.Context, principal Princ
 // ResourceRole returns the first allowed role in the requested order, or the
 // strongest environment role when no order is specified.
 func (a *RelationshipAdapter) ResourceRole(ctx context.Context, principal Principal, resource Resource, relations ...Relation) (Relation, error) {
-	// Zone reads resolve the strongest role several times per request.
+	// Item reads resolve the strongest role several times per request.
 	// Owner implies admin and operator implies viewer, so only one of
 	// the outer roles can still affect the answer after this batch.
 	resources := []Resource{resource}
-	if resource.Kind != ResourceZone || len(relations) != 0 {
+	if resource.Kind != ResourceItem || len(relations) != 0 {
 		roles, err := a.ResourceRoles(ctx, principal, resources, relations...)
 		return roles[resource], err
 	}

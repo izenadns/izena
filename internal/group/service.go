@@ -1,6 +1,5 @@
 // Package group owns global directory groups and their OpenFGA membership
-// tuples. Groups are never scoped to an environment; environment roles are
-// grants on the group userset and are managed by the access API.
+// tuples. The access service manages grants on each group's member userset.
 package group
 
 import (
@@ -120,7 +119,7 @@ func (s *Service) Create(ctx context.Context, actor authz.Principal, name, descr
 	}
 	record := db.GroupRecord{Name: name, Description: description}
 	if source != nil {
-		if !claims.ValidKey(source.Group) || !slices.Contains(s.providers, source.Provider) {
+		if !claims.ValidKey(source.Group) || !claims.ValidKey(source.Provider) {
 			return Group{}, ErrInvalid
 		}
 		record.DirectoryProvider, record.DirectoryGroup = source.Provider, source.Group
@@ -129,6 +128,9 @@ func (s *Service) Create(ctx context.Context, actor authz.Principal, name, descr
 	err = s.locker.Lock(ctx, func(lockContext context.Context) error {
 		if err := s.authorizer.RequireGlobalAdministrator(lockContext, actor); err != nil {
 			return err
+		}
+		if record.DirectoryProvider != "" && !slices.Contains(s.providers, record.DirectoryProvider) {
+			return ErrInvalid
 		}
 		now := time.Now().UTC()
 		record.ID, record.CreatedAt, record.UpdatedAt = uuid.New(), now, now
@@ -287,7 +289,8 @@ func (s *Service) memberIDs(ctx context.Context, group db.GroupRecord) ([]uuid.U
 
 func normalize(name, description string) (string, string, error) {
 	name, description = strings.TrimSpace(name), strings.TrimSpace(description)
-	if name == "" || strings.ContainsRune(name, '\x00') || strings.ContainsRune(description, '\x00') || !utf8.ValidString(name) || utf8.RuneCountInString(name) > 200 || utf8.RuneCountInString(description) > 1000 {
+	if name == "" || !utf8.ValidString(name) || strings.ContainsRune(name, '\x00') || utf8.RuneCountInString(name) > 200 ||
+		!utf8.ValidString(description) || strings.ContainsRune(description, '\x00') || utf8.RuneCountInString(description) > 1000 {
 		return "", "", ErrInvalid
 	}
 	return name, description, nil

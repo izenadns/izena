@@ -19,7 +19,7 @@ type ActionResult struct {
 }
 
 func (s *Service) RunZoneAction(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID, expected string, endpoint *uuid.UUID, required connector.ZoneAction) (ActionResult, error) {
-	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidZoneID(zoneID) {
+	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidItemID(zoneID) {
 		return ActionResult{}, ErrZoneInput
 	}
 	var auditAction audit.Action
@@ -37,7 +37,7 @@ func (s *Service) RunZoneAction(ctx context.Context, actor authz.Principal, envi
 		return ActionResult{}, ErrZoneInput
 	}
 	op := s.mutation(actor, environmentID, serverID, zoneID, expected, effect)
-	event := audit.Input{Action: auditAction, ResourceType: "zone", ResourceID: zoneID, Details: map[string]string{"zone_id": zoneID}}
+	event := audit.Input{Action: auditAction, ResourceType: "zone", ResourceID: zoneID, Details: map[string]string{"item_id": zoneID}}
 	op.endpointAction, op.endpoint = true, endpoint
 	return runMutation(ctx, op, event, func(ctx context.Context) (ActionResult, error) {
 		return op.zoneAction(ctx, required, action, status)
@@ -51,7 +51,7 @@ func (s *execution) zoneAction(ctx context.Context, required connector.ZoneActio
 	if err != nil {
 		return ActionResult{}, mapReaderError(err)
 	}
-	details := map[string]string{"zone_name": metadata.Name, "zone_kind": metadata.Kind}
+	details := map[string]string{"item_name": metadata.Name, "zone_kind": metadata.Kind}
 	s.completion.Details = details
 	if !slices.Contains(metadata.Actions, required) {
 		return ActionResult{}, unavailableZoneMutation(metadata)

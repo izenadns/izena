@@ -44,6 +44,7 @@ func fixtureConnectors(t *testing.T) connectorLoader {
 }
 
 type connectorFixture struct {
+	close            func()
 	url              string
 	calls            atomic.Int32
 	featureUses      atomic.Int32
@@ -219,10 +220,11 @@ func newConnectorFixture(t *testing.T) *connectorFixture {
 	}))
 	t.Cleanup(endpoint.Close)
 	f.url = endpoint.URL
+	f.close = endpoint.Close
 	return f
 }
 
-func connectorHTTPFixture(t *testing.T) (*environmentHTTPFixture, *connectorFixture, api.Environment, *connectorhost.Provider) {
+func connectorHTTPFixture(t *testing.T) (*dnsHTTPFixture, *connectorFixture, api.Environment, *connectorhost.Provider) {
 	t.Helper()
 	return connectorHTTPFixtureWithBudget(t, nil)
 }
@@ -248,7 +250,7 @@ func (b *fixtureBudget) AdmitProvider(ctx context.Context, key string, interval 
 	return b.Store.AdmitProvider(ctx, key, interval, burst)
 }
 
-func connectorHTTPFixtureWithBudget(t *testing.T, budget *fixtureBudget) (*environmentHTTPFixture, *connectorFixture, api.Environment, *connectorhost.Provider) {
+func connectorHTTPFixtureWithBudget(t *testing.T, budget *fixtureBudget) (*dnsHTTPFixture, *connectorFixture, api.Environment, *connectorhost.Provider) {
 	t.Helper()
 	upstream := newConnectorFixture(t)
 	options := connectorhost.HTTPOptions{}
@@ -261,7 +263,7 @@ func connectorHTTPFixtureWithBudget(t *testing.T, budget *fixtureBudget) (*envir
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = provider.Close(context.WithoutCancel(t.Context())) })
-	f := newEnvironmentHTTPFixture(t, provider)
+	f := newDNSHTTPFixture(t, provider)
 	if budget != nil {
 		budget.Store = f.pool
 	}
@@ -273,7 +275,7 @@ func connectorHTTPFixtureWithBudget(t *testing.T, budget *fixtureBudget) (*envir
 	return f, upstream, env, provider
 }
 
-func registerConnector(t *testing.T, f *environmentHTTPFixture, servers, name, endpoint string) api.Server {
+func registerConnector(t *testing.T, f *dnsHTTPFixture, servers, name, endpoint string) api.Server {
 	t.Helper()
 	response := f.do(http.MethodPost, servers, registrationBody(name, endpoint, rand.Text()))
 	registered := decodeResponse[api.Server](t, apiResponse(t, response, http.StatusCreated))
@@ -287,7 +289,7 @@ func registrationBody(name, endpoint, token string) string {
 	return fmt.Sprintf(`{"name":%q,"connection":{"provider":"fixture","settings":{"endpoint":%q},"secrets":{"token":%q}}}`, name, endpoint, token)
 }
 
-func zoneEditCondition(t *testing.T, f *environmentHTTPFixture, path string) string {
+func zoneEditCondition(t *testing.T, f *dnsHTTPFixture, path string) string {
 	t.Helper()
 	detail := decodeResponse[api.Zone](t, apiResponse(t, f.do(http.MethodGet, path, ""), http.StatusOK))
 	if detail.ZoneContext == nil || *detail.ZoneContext == "" {

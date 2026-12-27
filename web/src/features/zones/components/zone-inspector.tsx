@@ -1,3 +1,5 @@
+import { parentKey } from '@/lib/resources'
+import { serverParent } from '@/features/servers/server-parent'
 import { InspectorSection } from '@/components/layout/inspector-section'
 import { MetadataList } from '@/components/data-display/metadata-list'
 import { StatusMark } from '@/components/feedback/status-mark'
@@ -187,8 +189,8 @@ export function ZoneInspector({
       <RecentAuditActivity
         query={auditQuery}
         environmentId={environmentId}
-        serverId={server.id}
-        zoneId={zone.id}
+        parent={parentKey(serverParent(server.id))}
+        itemId={zone.id}
         empty="No recent changes on this zone."
       />
       {canDelete ? (

@@ -1,5 +1,5 @@
 import type { Page } from '@playwright/test'
-import type { Zone } from '../../src/lib/api/openapi.gen'
+import type { EnvironmentCensus, Zone } from '../../src/lib/api/openapi.gen'
 import { emptyCensus, environmentId } from './application'
 import { zoneCapabilities } from './dns-capabilities'
 
@@ -86,29 +86,32 @@ export function serverCensus(
   const count = dnssec.signed + dnssec.unsigned + dnssec.unknown
   return {
     ...emptyCensus,
-    servers: [
-      {
-        id: server.id,
-        name: server.name,
-        provider: server.provider,
-        provider_name: server.provider_name,
-        test_status: 'passed',
-        test_code: 'ok',
-        zones_read: true,
-        incomplete: false,
-        zone_count: count,
-        record_count: types.reduce((sum, item) => sum + item.count, 0),
-        record_model: 'rrsets',
+    inventory: {
+      ...emptyCensus.inventory,
+      servers: [
+        {
+          id: server.id,
+          name: server.name,
+          provider: server.provider,
+          provider_name: server.provider_name,
+          test_status: 'passed',
+          test_code: 'ok',
+          zones_read: true,
+          incomplete: false,
+          zone_count: count,
+          record_count: types.reduce((sum, item) => sum + item.count, 0),
+          record_model: 'rrsets',
+        },
+      ],
+      zones: {
+        complete: true,
+        dnssec,
+        by_provider: count ? [{ key: server.provider, count }] : [],
+        by_kind: count ? [{ key: 'native', count }] : [],
       },
-    ],
-    zones: {
-      complete: true,
-      dnssec,
-      by_provider: count ? [{ key: server.provider, count }] : [],
-      by_kind: count ? [{ key: 'native', count }] : [],
+      records: { complete: true, models: ['rrsets'], by_type: types },
     },
-    records: { complete: true, models: ['rrsets'], by_type: types },
-  }
+  } satisfies EnvironmentCensus
 }
 
 export async function mockDNSReads(page: Page, role = 'owner') {

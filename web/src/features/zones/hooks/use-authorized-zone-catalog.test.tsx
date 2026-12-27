@@ -4,6 +4,8 @@ import { cleanup, renderHook, waitFor } from '@testing-library/react'
 import type { ReactNode } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test'
 
+import { serverParent } from '@/features/servers/server-parent'
+import { targetKey } from '@/lib/resources'
 import { useAuthorizedZoneCatalog } from './use-authorized-zone-catalog'
 import { zoneChoiceOptions } from '../zone-choice-options'
 
@@ -41,8 +43,14 @@ afterEach(() => {
 describe('authorized zone choices', () => {
   it('retains missing selected targets without duplicating known choices', () => {
     const missingServer = '33333333-3333-4333-8333-333333333333'
-    const known = JSON.stringify([server.id, zone.id])
-    const missing = JSON.stringify([missingServer, zone.id])
+    const known = targetKey({
+      parent: serverParent(server.id),
+      item_id: zone.id,
+    })
+    const missing = targetKey({
+      parent: serverParent(missingServer),
+      item_id: zone.id,
+    })
     expect(
       zoneChoiceOptions(
         [{ server_id: server.id, server_name: server.name, zone }],
@@ -59,7 +67,10 @@ describe('authorized zone choices', () => {
   })
 
   it('keeps the known connection name for a selected zone outside the loaded choices', () => {
-    const retained = JSON.stringify([server.id, zone.id])
+    const retained = targetKey({
+      parent: serverParent(server.id),
+      item_id: zone.id,
+    })
     expect(zoneChoiceOptions([], [retained], [server])).toEqual([
       { value: retained, label: zone.id, group: server.name },
     ])

@@ -16,7 +16,7 @@ type RequestState struct {
 	principalKind string
 	principalID   string
 	environmentID string
-	serverID      string
+	parentID      string
 	route         string
 	traceID       string
 	spanID        string
@@ -88,12 +88,12 @@ func (s *RequestState) SetPrincipal(kind, id string) {
 	s.mu.Unlock()
 }
 
-func (s *RequestState) SetScope(environmentID, serverID string) {
+func (s *RequestState) SetScope(environmentID, parentID string) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
-	s.environmentID, s.serverID = safeField(environmentID, 128), safeField(serverID, 128)
+	s.environmentID, s.parentID = safeField(environmentID, 128), safeField(parentID, 128)
 	s.mu.Unlock()
 }
 
@@ -135,7 +135,7 @@ func (s *RequestState) SetErrorCode(code string) {
 
 type requestSnapshot struct {
 	requestID, principalKind, principalID string
-	environmentID, serverID               string
+	environmentID, parentID               string
 	traceID, spanID                       string
 	errorCode                             string
 }
@@ -148,7 +148,7 @@ func (s *RequestState) snapshot() requestSnapshot {
 	defer s.mu.RUnlock()
 	return requestSnapshot{
 		requestID: s.requestID, principalKind: s.principalKind, principalID: s.principalID,
-		environmentID: s.environmentID, serverID: s.serverID, traceID: s.traceID, spanID: s.spanID,
+		environmentID: s.environmentID, parentID: s.parentID, traceID: s.traceID, spanID: s.spanID,
 		errorCode: s.errorCode,
 	}
 }

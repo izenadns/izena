@@ -103,18 +103,18 @@ func TestUserLifecycleUsesDatabaseAndOpenFGA(t *testing.T) {
 			t.Fatal(err)
 		}
 		serverID := uuid.New()
-		target := authz.ZoneTarget{ServerID: serverID, ZoneID: "selected.example."}
+		target := authz.ResourceTarget{Parent: db.ServerParent(serverID), ItemID: "selected.example."}
 		if _, err := projectPool.CreateServer(ctx, db.ServerRecord{
 			ID: serverID, EnvironmentID: environmentID, Name: "Primary", ProviderID: "fixture-rrsets", TargetKey: "fixture", Settings: map[string]string{"base_url": "https://dns.example.test", "server_id": "localhost"},
 			EncryptedSecrets: map[string]db.ServerSecret{"api_key": {Version: 1, Nonce: []byte{1}, Ciphertext: []byte{1}}}, CreatedAt: now, UpdatedAt: now, ConfigurationUpdatedAt: now,
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if err := authorization.ChangeEnvironmentGrant(ctx, firstPrincipal, "", authz.RelationAdmin, environmentID, nil, []authz.ZoneTarget{target}); err != nil {
+		if err := authorization.ChangeEnvironmentGrant(ctx, firstPrincipal, "", authz.RelationAdmin, environmentID, nil, []authz.ResourceTarget{target}); err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() {
-			_ = authorization.ChangeEnvironmentGrant(ctx, firstPrincipal, authz.RelationAdmin, "", environmentID, []authz.ZoneTarget{target}, nil)
+			_ = authorization.ChangeEnvironmentGrant(ctx, firstPrincipal, authz.RelationAdmin, "", environmentID, []authz.ResourceTarget{target}, nil)
 			_ = projectPool.DeleteServer(ctx, environmentID, serverID)
 			_ = projectPool.DeleteEnvironment(ctx, environmentID)
 		})
@@ -147,7 +147,7 @@ func TestUserLifecycleUsesDatabaseAndOpenFGA(t *testing.T) {
 		}
 		credential := firstPrincipal
 		credential.CredentialID = uuid.New()
-		grants := []db.CredentialGrant{{EnvironmentID: environmentID, ServerID: &serverID, ZoneID: &target.ZoneID, Role: string(authz.RelationViewer)}}
+		grants := []db.CredentialGrant{{EnvironmentID: environmentID, Parent: &target.Parent, ItemID: &target.ItemID, Role: string(authz.RelationViewer)}}
 		tokenID := credential.CredentialID
 		if err := projectPool.CreateAPIToken(ctx, db.APITokenRecord{Status: db.APITokenActive, ID: tokenID, UserID: firstPrincipal.ID, Name: "scoped", CreatedAt: time.Now(), Grants: grants}); err != nil {
 			t.Fatal(err)
@@ -300,12 +300,12 @@ func TestUserLifecycleUsesDatabaseAndOpenFGA(t *testing.T) {
 	})
 
 	t.Run("enable restores retained exact-zone grants", func(t *testing.T) {
-		target := authz.ZoneTarget{ServerID: uuid.New(), ZoneID: "opaque-zone-id"}
-		if err := authorization.ChangeEnvironmentGrant(ctx, firstPrincipal, "", authz.RelationViewer, environmentID, nil, []authz.ZoneTarget{target}); err != nil {
+		target := authz.ResourceTarget{Parent: db.ParentRef{ID: uuid.New(), Kind: "fixture"}, ItemID: "opaque-zone-id"}
+		if err := authorization.ChangeEnvironmentGrant(ctx, firstPrincipal, "", authz.RelationViewer, environmentID, nil, []authz.ResourceTarget{target}); err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() {
-			_ = authorization.ChangeEnvironmentGrant(ctx, firstPrincipal, authz.RelationViewer, "", environmentID, []authz.ZoneTarget{target}, nil)
+			_ = authorization.ChangeEnvironmentGrant(ctx, firstPrincipal, authz.RelationViewer, "", environmentID, []authz.ResourceTarget{target}, nil)
 		})
 		now := time.Now().UTC()
 		if _, err := projectPool.SetUserStatus(ctx, firstUser, "disabled", &now); err != nil {

@@ -14,7 +14,13 @@ describe('audit filter requests', () => {
     await listAuditFilterChoices(
       'env',
       'actor',
-      { actorKind: 'system', serverId: 'server', query: 'history', limit: 20 },
+      {
+        actorKind: 'system',
+        parent: 'fixture:22222222-2222-4222-8222-222222222222',
+        itemId: 'opaque/?one,two',
+        query: 'history',
+        limit: 20,
+      },
       'choices-only',
       signal,
     )
@@ -27,7 +33,8 @@ describe('audit filter requests', () => {
       limit: '100',
       cursor: 'choices-only',
       actor_kind: 'system',
-      server_id: 'server',
+      parent: 'fixture:22222222-2222-4222-8222-222222222222',
+      item_id: 'opaque/?one,two',
       q: 'history',
     })
     expect(init?.signal).toBe(signal)

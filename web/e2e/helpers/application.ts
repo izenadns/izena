@@ -1,8 +1,12 @@
+import { inventorySample } from '../../src/lib/product-fixture'
 import { randomUUID } from 'node:crypto'
-import { mockServerProviders } from './server-providers'
-import type { Problem, Session } from '../../src/lib/api/openapi.gen'
+import { product } from './product'
+import type {
+  EnvironmentCensus,
+  Problem,
+  Session,
+} from '../../src/lib/api/openapi.gen'
 import type { Page } from '@playwright/test'
-import { serverCapabilities } from './dns-capabilities'
 import { mockEnvironmentCatalog } from './environment-catalog'
 export const environmentId = '11111111-1111-4111-8111-111111111111'
 
@@ -19,7 +23,17 @@ export function environmentList(count: number) {
   }))
 }
 
-export const applicationName = 'Izena'
+export type ProductFixture = {
+  monoFont: RegExp
+  environmentLinks: string[]
+  emptyHeading?: string
+  inventory: EnvironmentCensus['inventory']
+  mockReads?: (page: Page) => Promise<void>
+  directory?: RegExp
+  parentLabel?: string
+}
+
+export { applicationName } from '../../src/lib/product-fixture'
 export const emptyOverviewHeading = 'No environments configured'
 
 const lifetime = {
@@ -67,20 +81,7 @@ export function problem(status: number, detail?: string): Problem {
 }
 
 export const emptyCensus = {
-  refresh_pending: false,
-  collected_at: '2026-01-01T00:00:00Z',
-  servers: [],
-  zones: {
-    complete: true,
-    dnssec: { signed: 0, unsigned: 0, unknown: 0 },
-    by_provider: [],
-    by_kind: [],
-  },
-  records: {
-    complete: true,
-    models: [],
-    by_type: [],
-  },
+  inventory: product.inventory,
   audit_activity: [],
   audit_by_resource: [],
 }
@@ -109,12 +110,8 @@ export async function mockApplicationReads(page: Page, isSystemAdmin = false) {
   await page.route('**/api/v1/session', (route) =>
     route.fulfill({ json: session }),
   )
-  await mockServerProviders(page)
+  await product.mockReads?.(page)
   await mockSystemCapabilities(page, isSystemAdmin)
-  await page.route(
-    /\/api\/v1\/environments\/[^/]+\/servers\/[^/]+\/capabilities$/,
-    (route) => route.fulfill({ json: serverCapabilities }),
-  )
   await mockEnvironmentCatalog(page, [])
   await page.route('**/api/v1/**/audit-filter-choices?*', (route) =>
     route.fulfill({ json: { items: [], next_cursor: null } }),
@@ -123,22 +120,16 @@ export async function mockApplicationReads(page: Page, isSystemAdmin = false) {
   // exercising an unrelated workflow. Keep those reads deterministic;
   // individual tests register more specific handlers for their scenario.
   await page.route(
-    (url) => {
-      const pathname = new URL(url).pathname
-      return /^\/api\/v1\/environments\/[^/]+\/(census|servers|audit-events|servers\/[^/]+\/audit-events)$/.test(
-        pathname,
-      )
-    },
+    (url) =>
+      /^\/api\/v1\/environments\/[^/]+\/(census|(?:parents\/[^/]+\/)?audit-events)$/.test(
+        url.pathname,
+      ),
     (route) => {
       if (route.request().method() !== 'GET') return route.fallback()
       const pathname = new URL(route.request().url()).pathname
       if (pathname.endsWith('/census'))
         return route.fulfill({ json: emptyCensus })
-      if (pathname.endsWith('/audit-events'))
-        return route.fulfill({ json: { items: [], next_cursor: null } })
-      return route.fulfill({
-        json: { items: [], total: 0, limit: 100, offset: 0 },
-      })
+      return route.fulfill({ json: { items: [], next_cursor: null } })
     },
   )
 }
@@ -153,5 +144,11 @@ export async function mockEmptyDirectory(page: Page) {
   }
   await page.route('**/api/v1/system/administrators', (route) =>
     route.fulfill({ json: [] }),
+  )
+}
+
+export async function mockPopulatedOverview(page: Page) {
+  await page.route(`**/api/v1/environments/${environmentId}/census`, (route) =>
+    route.fulfill({ json: { ...emptyCensus, inventory: inventorySample } }),
   )
 }

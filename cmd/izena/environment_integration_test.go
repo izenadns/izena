@@ -23,7 +23,7 @@ import (
 )
 
 func TestEnvironmentAdministrationUsesOpenFGAAndHTTP(t *testing.T) {
-	fixture := newEnvironmentHTTPFixture(t)
+	fixture := newActivityFixture(t)
 	ctx, adminContext := fixture.ctx, fixture.adminContext
 	pool, auditDB := fixture.pool, fixture.auditDB
 	adminPrincipal, memberID := fixture.adminPrincipal, fixture.member.ID
@@ -61,10 +61,10 @@ func TestEnvironmentAdministrationUsesOpenFGAAndHTTP(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, input := range []struct{ operation, text string }{
-			{"create", "Production\x00DNS"},
-			{"rename", "Production\x00DNS"},
-			{"search NUL", "Production\x00DNS"},
-			{"search invalid UTF-8", "Production\xffDNS"},
+			{"create", "Production\x00Team"},
+			{"rename", "Production\x00Team"},
+			{"search NUL", "Production\x00Team"},
+			{"search invalid UTF-8", "Production\xffTeam"},
 		} {
 			t.Run(input.operation, func(t *testing.T) {
 				var err error
@@ -136,9 +136,19 @@ func TestEnvironmentAdministrationUsesOpenFGAAndHTTP(t *testing.T) {
 		{http.MethodPatch, "", `{"name":"Missing environment"}`},
 		{http.MethodGet, "/grants", ""},
 		{http.MethodGet, "/grantable-identities", ""},
-		{http.MethodPost, "/grants", fmt.Sprintf(`{"principal_kind":"user","principal_id":%q,"role":"owner","scope":"all_zones"}`, memberID)},
+		{http.MethodPost, "/grants", fmt.Sprintf(`{"principal_kind":"user","principal_id":%q,"role":"owner","scope":"environment"}`, memberID)},
 	} {
 		response := do(request.method, missingAccessPath+request.path, request.body)
+		if request.method == http.MethodPatch {
+			var events, matched int
+			err := auditDB.QueryRowContext(ctx, `SELECT count(*), count(*) FILTER (
+				WHERE environment_id=$2 AND actor_id=$3 AND action='environment.update'
+				AND status='failed' AND error_code='not_found')
+				FROM audit_events WHERE request_id=$1`, response.Header().Get(httpserver.RequestIDHeader), missingEnvironment, adminID).Scan(&events, &matched)
+			if err != nil || events != 1 || matched != 1 {
+				t.Fatalf("missing environment audit: events=%d matched=%d error=%v", events, matched, err)
+			}
+		}
 		if response.Code != http.StatusNotFound || !strings.Contains(response.Body.String(), `"code":"environment_not_found"`) {
 			t.Fatalf("%s %s for missing environment = %d %s; want 404", request.method, request.path, response.Code, response.Body.String())
 		}
@@ -176,10 +186,11 @@ func TestEnvironmentAdministrationUsesOpenFGAAndHTTP(t *testing.T) {
 		f, viewer := fixture, authz.User(memberID)
 		assertProblem(t, f.doAs(viewer, http.MethodGet, base+"/census", ""), http.StatusForbidden, "forbidden")
 		assertProblem(t, f.do(http.MethodGet, "/api/v1/environments/"+uuid.NewString()+"/census", ""), http.StatusNotFound, "environment_not_found")
-		body := fmt.Sprintf(`{"principal_kind":"user","principal_id":%q,"role":"admin","scope":"all_zones"}`, memberID)
+		inconsistent := fmt.Sprintf(`{"principal_kind":"user","principal_id":%q,"role":"admin","scope":"environment","targets":[{"parent":{"kind":"fixture","id":%q},"item_id":"selected"}]}`, memberID, uuid.New())
+		assertProblem(t, f.do(http.MethodPost, base+"/grants", inconsistent), http.StatusBadRequest, "invalid_grant")
+		body := fmt.Sprintf(`{"principal_kind":"user","principal_id":%q,"role":"admin","scope":"environment"}`, memberID)
 		created := f.do(http.MethodPost, base+"/grants", body)
 		apiResponse(t, created, http.StatusCreated)
-		f.assertGrantPrincipal(t, created, audit.ActionEnvironmentGrantCreate)
 		f.assertMemberEnvironment(t, parsedEnvironmentID)
 		history := decodeResponse[api.AuditPage](t, apiResponse(t, f.doAs(viewer, http.MethodGet, base+"/audit-events", ""), http.StatusOK))
 		view := decodeResponse[api.EnvironmentCensus](t, apiResponse(t, f.doAs(viewer, http.MethodGet, base+"/census", ""), http.StatusOK))
@@ -190,14 +201,47 @@ func TestEnvironmentAdministrationUsesOpenFGAAndHTTP(t *testing.T) {
 		if writes == 0 || writes != int64(len(history.Items)) || len(view.AuditByResource) != 2 {
 			t.Fatalf("charts disagree with granted history: %d writes, %d events, buckets %v", writes, len(history.Items), view.AuditByResource)
 		}
-		revoked := f.do(http.MethodDelete, base+"/grants/user/"+memberID.String()+"/admin", "")
+		memberGrants := base + "/grants/user/" + memberID.String()
+		sibling := fmt.Sprintf(`{"principal_kind":"user","principal_id":%q,"role":"viewer","scope":"environment"}`, memberID)
+		apiResponse(t, f.do(http.MethodPost, base+"/grants", sibling), http.StatusCreated)
+		updated := f.do(http.MethodPatch, memberGrants+"/admin", `{"role":"operator","scope":"environment"}`)
+		apiResponse(t, updated, http.StatusOK)
+
+		target := authz.ResourceTarget{Parent: db.ParentRef{Kind: "fixture", ID: uuid.New()}, ItemID: "selected"}
+		if err := pool.RegisterTestParent(ctx, target.Parent, parsedEnvironmentID, "Parent"); err != nil {
+			t.Fatal(err)
+		}
+		if err := authorization.ChangeEnvironmentGrant(ctx, viewer, authz.RelationViewer, authz.RelationViewer, parsedEnvironmentID, nil, []authz.ResourceTarget{target}); err != nil {
+			t.Fatal(err)
+		}
+		token := f.scopedAdmin(t, db.CredentialGrant{EnvironmentID: parsedEnvironmentID, Role: string(authz.RelationViewer)})
+		grants := decodeResponse[[]api.EnvironmentGrant](t, apiResponse(t, f.doAs(token, http.MethodGet, base+"/grants", ""), http.StatusOK))
+		roles := make(map[api.EnvironmentRole]bool)
+		for _, grant := range grants {
+			if grant.PrincipalId == memberID {
+				if grant.Role == api.EnvironmentRoleViewer && (grant.Scope != api.EnvironmentGrantScopeSelectedItems || len(grant.Targets) != 1 ||
+					grant.Targets[0].Parent.Kind != target.Parent.Kind || grant.Targets[0].Parent.Id != target.Parent.ID || grant.Targets[0].ItemId != target.ItemID) {
+					t.Fatalf("listed grant lost its selected target: %+v", grant)
+				}
+				roles[grant.Role] = true
+			}
+		}
+		if len(roles) != 2 || !roles[api.EnvironmentRoleOperator] || !roles[api.EnvironmentRoleViewer] {
+			t.Fatalf("member roles after replacing admin: %v", roles)
+		}
+		removedViewer := f.do(http.MethodDelete, memberGrants+"/viewer", "")
+		apiResponse(t, removedViewer, http.StatusNoContent)
+		revoked := f.do(http.MethodDelete, memberGrants+"/operator", "")
 		apiResponse(t, revoked, http.StatusNoContent)
-		f.assertGrantPrincipal(t, revoked, audit.ActionEnvironmentGrantDelete)
+		f.assertGrantPrincipal(t, created, audit.ActionEnvironmentGrantCreate, "admin", "")
+		f.assertGrantPrincipal(t, updated, audit.ActionEnvironmentGrantUpdate, "operator", "admin")
+		f.assertGrantPrincipal(t, removedViewer, audit.ActionEnvironmentGrantDelete, "viewer", "")
+		f.assertGrantPrincipal(t, revoked, audit.ActionEnvironmentGrantDelete, "operator", "")
 	})
 	operators := fixture.testGroupAdministration(t)
 	operatorsPath := "/api/v1/groups/" + operators.Id.String()
 	groupGrantPath := "/api/v1/environments/" + environmentID + "/grants"
-	if response := do(http.MethodPost, groupGrantPath, fmt.Sprintf(`{"principal_kind":"group","principal_id":%q,"role":"viewer","scope":"all_zones"}`, operators.Id)); response.Code != http.StatusCreated {
+	if response := do(http.MethodPost, groupGrantPath, fmt.Sprintf(`{"principal_kind":"group","principal_id":%q,"role":"viewer","scope":"environment"}`, operators.Id)); response.Code != http.StatusCreated {
 		t.Fatalf("grant group access status = %d; body = %s", response.Code, response.Body.String())
 	}
 

@@ -6,15 +6,10 @@ import (
 	"github.com/izenadns/izena/internal/db/connection"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/openfga/openfga/pkg/storage/memory"
 )
 
-func newMemoryStorage() (*RelationshipAdapter, error) {
-	return newStorage(memory.New(memory.WithMaxTuplesPerWrite(maxEmbeddedRequestItems)))
-}
-
 func TestDatabaseURLWithSchemaPreservesConnectionAndAddsSearchPath(t *testing.T) {
-	const databaseURL = "postgres://user@example.test/izena?sslmode=verify-full&statement_timeout=5000&application_name=a+b&"
+	const databaseURL = "postgres://user@example.test/app?sslmode=verify-full&statement_timeout=5000&application_name=a+b&"
 	parsed, err := connection.ParseURL(databaseURL)
 	if err != nil {
 		t.Fatal(err)

@@ -10,8 +10,8 @@ import (
 func TestAuthorizationModelRoleMatrix(t *testing.T) {
 	adapter := newTestAdapter(t, activeTestPrincipals{})
 	ctx := t.Context()
-	server := Server(uuid.New(), testID("server-1"))
-	other := Server(uuid.New(), testID("server-2"))
+	parent := Parent(uuid.New(), testParent(testID("parent-1")))
+	other := Parent(uuid.New(), testParent(testID("parent-2")))
 	roles := []Relation{RelationViewer, RelationOperator, RelationAdmin, RelationOwner}
 	for _, test := range []struct {
 		name      string
@@ -26,12 +26,16 @@ func TestAuthorizationModelRoleMatrix(t *testing.T) {
 		{"service account viewer", ServiceAccount(testID("sa-viewer")), RelationViewer},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if err := adapter.ChangeEnvironmentGrant(ctx, test.principal, "", test.role, server.EnvironmentID, nil, nil); err != nil {
+			if err := adapter.ChangeEnvironmentGrant(ctx, test.principal, "", test.role, parent.EnvironmentID, nil, nil); err != nil {
 				t.Fatal(err)
+			}
+			item := Item(parent.EnvironmentID, ResourceTarget{Parent: parent.Parent, ItemID: "test."})
+			if got, err := adapter.ResourceRole(ctx, test.principal, item); err != nil || got != test.role {
+				t.Fatalf("effective item role = %q, %v; want %q", got, err, test.role)
 			}
 			for index, relation := range roles {
 				want := index <= slices.Index(roles, test.role)
-				if got, err := adapter.ResourceRole(ctx, test.principal, server, relation); err != nil || (got == relation) != want {
+				if got, err := adapter.ResourceRole(ctx, test.principal, parent, relation); err != nil || (got == relation) != want {
 					t.Errorf("role lookup for %s = %q, %v; want allowed = %t", relation, got, err, want)
 				}
 			}

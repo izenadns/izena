@@ -31,6 +31,9 @@ func (s *Service) SetGlobalAdministrator(ctx context.Context, actor, principal a
 		if err := s.authorizer.RequireGlobalAdministrator(lockContext, actor); err != nil {
 			return err
 		}
+		if !principal.ValidGrantTarget() {
+			return ErrInvalid
+		}
 		if !granted {
 			return s.relationships.DeleteGlobalAdministrator(lockContext, principal)
 		}

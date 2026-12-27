@@ -28,7 +28,7 @@ func relationshipError(err error) error {
 func (h apiHandler) GetServerRelationships(ctx context.Context, request api.GetServerRelationshipsRequestObject) (api.GetServerRelationshipsResponseObject, error) {
 	actor, _ := requestPrincipal(ctx)
 	env, id := request.EnvironmentId, request.ServerId
-	view, err := h.servers.Relationships(ctx, actor, env, id)
+	view, err := h.Servers.Relationships(ctx, actor, env, id)
 	if err != nil {
 		return nil, relationshipError(err)
 	}
@@ -47,7 +47,7 @@ func (h apiHandler) AttachServerMember(ctx context.Context, request api.AttachSe
 		return nil, relationshipError(server.ErrServerInput)
 	}
 	input := server.AttachInput{Revision: body.Revision, Name: body.Name, Connection: providerConfiguration(body.Connection)}
-	endpoint, apply, err := h.servers.PrepareAttach(ctx, actor, request.EnvironmentId, request.ServerId, input)
+	endpoint, apply, err := h.Servers.PrepareAttach(ctx, actor, request.EnvironmentId, request.ServerId, input)
 	if err != nil {
 		return nil, relationshipError(err)
 	}
@@ -67,7 +67,7 @@ func (h apiHandler) UpdateServerMember(ctx context.Context, request api.UpdateSe
 		configuration := providerConfiguration(*request.Body.Connection)
 		input.Connection = &configuration
 	}
-	apply, err := h.servers.PrepareUpdateMember(ctx, actor, request.EnvironmentId, request.ServerId, request.EndpointId, request.Body.Revision, input)
+	apply, err := h.Servers.PrepareUpdateMember(ctx, actor, request.EnvironmentId, request.ServerId, request.EndpointId, request.Body.Revision, input)
 	if err != nil {
 		return nil, relationshipError(err)
 	}
@@ -79,7 +79,7 @@ func (h apiHandler) UpdateServerMember(ctx context.Context, request api.UpdateSe
 
 func (h apiHandler) RemoveServerMember(ctx context.Context, request api.RemoveServerMemberRequestObject) (api.RemoveServerMemberResponseObject, error) {
 	actor, _ := requestPrincipal(ctx)
-	if err := h.servers.RemoveMember(ctx, actor, request.EnvironmentId, request.ServerId, request.EndpointId, request.Params.Revision); err != nil {
+	if err := h.Servers.RemoveMember(ctx, actor, request.EnvironmentId, request.ServerId, request.EndpointId, request.Params.Revision); err != nil {
 		return nil, relationshipError(err)
 	}
 	return api.RemoveServerMember204Response{}, nil
@@ -90,7 +90,7 @@ func (h apiHandler) ReplaceTransferListeners(ctx context.Context, request api.Re
 	if request.Body == nil || request.Body.Listeners == nil {
 		return nil, relationshipError(server.ErrServerInput)
 	}
-	if err := h.servers.ReplaceListeners(ctx, actor, request.EnvironmentId, request.ServerId, request.Body.Revision, request.Body.Listeners); err != nil {
+	if err := h.Servers.ReplaceListeners(ctx, actor, request.EnvironmentId, request.ServerId, request.Body.Revision, request.Body.Listeners); err != nil {
 		return nil, relationshipError(err)
 	}
 	return api.ReplaceTransferListeners204Response{}, nil
@@ -101,7 +101,7 @@ func (h apiHandler) SetStorageConfirmation(ctx context.Context, request api.SetS
 	if request.Body == nil {
 		return nil, relationshipError(server.ErrServerInput)
 	}
-	apply, err := h.servers.PrepareConfirmation(ctx, actor, request.EnvironmentId, request.ServerId, request.Body.Revision, request.Body.Confirmed)
+	apply, err := h.Servers.PrepareConfirmation(ctx, actor, request.EnvironmentId, request.ServerId, request.Body.Revision, request.Body.Confirmed)
 	if err != nil {
 		return nil, relationshipError(err)
 	}

@@ -1,7 +1,6 @@
 package authz
 
 import (
-	"bytes"
 	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/izenadns/izena/internal/db"
 
 	"github.com/google/uuid"
 	"github.com/openfga/openfga/pkg/tuple"
@@ -31,6 +32,7 @@ var (
 	ErrInvalidResource    = errors.New("invalid authorization resource")
 	ErrInvalidRelation    = errors.New("invalid authorization relation")
 	ErrAuthorizationStore = errors.New("authorization store unavailable")
+	ErrWriteUnconfirmed   = errors.New("authorization write unconfirmed")
 	ErrLastGlobalAdmin    = errors.New("authorization must retain a global administrator")
 	ErrLastOwner          = errors.New("environment must retain an owner")
 )
@@ -70,7 +72,7 @@ func Group(id uuid.UUID) Principal {
 type Resource struct {
 	Kind          ResourceKind
 	EnvironmentID uuid.UUID
-	ZoneTarget
+	ResourceTarget
 }
 
 // Relationship is a project-owned representation of a direct authorization
@@ -82,45 +84,45 @@ type Relationship struct {
 	Resource  Resource
 }
 
-// ZoneTarget identifies live DNS provider state without copying its contents.
-// A zone identifier is opaque and is unique only within one connection.
-type ZoneTarget struct {
-	ServerID uuid.UUID
-	ZoneID   string
+// ResourceTarget identifies a specific resource under a verified parent.
+// An item identifier is opaque and is unique only within one parent.
+type ResourceTarget struct {
+	Parent db.ParentRef
+	ItemID string
 }
 
-func (target ZoneTarget) Valid() bool {
-	return target.ServerID != uuid.Nil && ValidZoneID(target.ZoneID)
+func (target ResourceTarget) Valid() bool {
+	return target.Parent.Valid() && ValidItemID(target.ItemID)
 }
 
-func CompareZoneTargets(left, right ZoneTarget) int {
-	return cmp.Or(bytes.Compare(left.ServerID[:], right.ServerID[:]), cmp.Compare(left.ZoneID, right.ZoneID))
+func CompareResourceTargets(left, right ResourceTarget) int {
+	return cmp.Or(db.CompareParents(left.Parent, right.Parent), cmp.Compare(left.ItemID, right.ItemID))
 }
 
 func Environment(id uuid.UUID) Resource {
 	return Resource{Kind: ResourceEnvironment, EnvironmentID: id}
 }
 
-// Server takes its parent from the application's verified server registration.
-func Server(environmentID, id uuid.UUID) Resource {
-	return Resource{Kind: ResourceServer, EnvironmentID: environmentID, ZoneTarget: ZoneTarget{ServerID: id}}
+// Parent binds a verified parent to its environment.
+func Parent(environmentID uuid.UUID, parent db.ParentRef) Resource {
+	return Resource{Kind: ResourceParent, EnvironmentID: environmentID, ResourceTarget: ResourceTarget{Parent: parent}}
 }
 
 func System() Resource {
 	return Resource{Kind: ResourceSystem}
 }
 
-func Zone(environmentID uuid.UUID, target ZoneTarget) Resource {
-	return Resource{Kind: ResourceZone, EnvironmentID: environmentID, ZoneTarget: target}
+func Item(environmentID uuid.UUID, target ResourceTarget) Resource {
+	return Resource{Kind: ResourceItem, EnvironmentID: environmentID, ResourceTarget: target}
 }
 
-func zoneObject(environmentID uuid.UUID, target ZoneTarget) string {
-	digest := sha256.Sum256([]byte(environmentID.String() + "\x00" + target.ServerID.String() + "\x00" + target.ZoneID))
-	return tuple.BuildObject(string(ResourceZone), hex.EncodeToString(digest[:]))
+func itemObject(environmentID uuid.UUID, target ResourceTarget) string {
+	digest := sha256.Sum256([]byte(environmentID.String() + "\x00" + target.Parent.Kind + "\x00" + target.Parent.ID.String() + "\x00" + target.ItemID))
+	return tuple.BuildObject(string(ResourceItem), hex.EncodeToString(digest[:]))
 }
 
-// ValidZoneID checks the opaque identifier shared by grants and DNS operations.
-func ValidZoneID(value string) bool {
+// ValidItemID checks the opaque identifier shared by grants and resource operations.
+func ValidItemID(value string) bool {
 	return value != "" && utf8.ValidString(value) && utf8.RuneCountInString(value) <= 255 &&
 		strings.TrimSpace(value) == value && !strings.ContainsAny(value, "\x00\t\r\n")
 }
@@ -129,28 +131,33 @@ func (p Principal) validRequestSubject() bool {
 	return (p.Kind == PrincipalUser || p.Kind == PrincipalServiceAccount) && p.ID != uuid.Nil
 }
 
+// ValidGrantTarget accepts directory identities only. Credentials identify requests.
+func (p Principal) ValidGrantTarget() bool {
+	return p.CredentialID == uuid.Nil && (p.validRequestSubject() || p.Kind == PrincipalGroup && p.ID != uuid.Nil)
+}
+
 func (p Principal) tupleValue() (string, error) {
-	switch {
-	case p.validRequestSubject():
-		return tuple.BuildObject(string(p.Kind), p.ID.String()), nil
-	case p.Kind == PrincipalGroup && p.CredentialID == uuid.Nil && p.ID != uuid.Nil:
+	if !p.ValidGrantTarget() {
+		return "", ErrInvalidPrincipal
+	}
+	if p.Kind == PrincipalGroup {
 		return tuple.FromUserParts(string(p.Kind), p.ID.String(), string(RelationMember)), nil
 	}
-	return "", ErrInvalidPrincipal
+	return tuple.BuildObject(string(p.Kind), p.ID.String()), nil
 }
 
 func (r Resource) tupleValue() (string, error) {
 	switch r.Kind {
 	case ResourceSystem:
 		return systemObject, nil
-	case ResourceEnvironment, ResourceServer:
-		hasServer := r.ServerID != uuid.Nil
-		if r.EnvironmentID != uuid.Nil && r.ZoneID == "" && hasServer == (r.Kind == ResourceServer) {
+	case ResourceEnvironment, ResourceParent:
+		validScope := r.Kind == ResourceParent && r.Parent.Valid() || r.Kind == ResourceEnvironment && r.Parent == (db.ParentRef{})
+		if r.EnvironmentID != uuid.Nil && r.ItemID == "" && validScope {
 			return tuple.BuildObject(string(ResourceEnvironment), r.EnvironmentID.String()), nil
 		}
-	case ResourceZone:
+	case ResourceItem:
 		if r.EnvironmentID != uuid.Nil && r.Valid() {
-			return zoneObject(r.EnvironmentID, r.ZoneTarget), nil
+			return itemObject(r.EnvironmentID, r.ResourceTarget), nil
 		}
 	}
 	return "", ErrInvalidResource
@@ -176,9 +183,9 @@ const (
 const (
 	systemObject                     = "system:global"
 	ResourceEnvironment ResourceKind = "environment"
-	ResourceServer      ResourceKind = "server"
+	ResourceParent      ResourceKind = "parent"
 	ResourceSystem      ResourceKind = "system"
-	ResourceZone        ResourceKind = "zone"
+	ResourceItem        ResourceKind = "item"
 )
 
 const (

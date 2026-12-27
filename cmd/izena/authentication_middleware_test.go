@@ -75,7 +75,7 @@ func TestAuthenticationSpanEndsBeforeApplicationWork(t *testing.T) {
 		{http.MethodGet, "/api/v1/system/version", "GetSystemVersion", false},
 		{http.MethodGet, "/api/v1/groups", "ListGroups", true},
 		{http.MethodPost, "/api/v1/groups", "CreateGroup", true},
-		{http.MethodPost, "/api/v1/environments/environment/servers/server/zones", "CreateZone", true},
+		{http.MethodPost, "/api/v1/environments", "CreateEnvironment", true},
 	} {
 		t.Run(test.operation, func(t *testing.T) {
 			recorder := tracetest.NewSpanRecorder()

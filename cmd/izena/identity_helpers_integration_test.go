@@ -42,16 +42,13 @@ type identityHTTPFixture struct {
 	authorization  *authz.RelationshipAdapter
 	dependencies   httpDependencies
 	httpServer     *http.Server
-	do             func(string, string, string, ...string) *httptest.ResponseRecorder
-	doAs           func(authz.Principal, string, string, string, ...string) *httptest.ResponseRecorder
-	cachedZone     func(authz.Principal, string) *httptest.ResponseRecorder
+	send           func(authz.Principal, string, string, string, http.Header) *httptest.ResponseRecorder
 }
 
-func newIdentityHTTPFixture(t *testing.T) *identityHTTPFixture {
+func newIdentityHTTPFixture(t *testing.T, pool *db.Pool) *identityHTTPFixture {
 	t.Helper()
 	databaseURL := db.TestDatabaseURL(t)
 	ctx := context.WithoutCancel(t.Context())
-	pool := dbtest.Open(t, databaseURL, 4)
 	auditDB := dbtest.OpenSQL(t, databaseURL)
 	directory, err := identity.NewDirectory(pool, []string{"local"})
 	if err != nil {
@@ -135,14 +132,11 @@ func newIdentityHTTPFixture(t *testing.T) *identityHTTPFixture {
 			Sessions: sessions, Audits: auditService, Groups: groupService, Authorizer: requestAuthorizer,
 		},
 	}
-	send := func(principal authz.Principal, method, path, body string, allowCached bool, version ...string) *httptest.ResponseRecorder {
+	fixture.send = func(principal authz.Principal, method, path, body string, headers http.Header) *httptest.ResponseRecorder {
 		t.Helper()
 		request := httptest.NewRequestWithContext(ctx, method, identityHTTPOrigin+path, strings.NewReader(body))
-		if allowCached {
-			request.Header.Set("Izena-Allow-Cached", "true")
-		}
-		if len(version) != 0 {
-			request.Header.Set("Izena-Expected-Version", version[0])
+		if headers != nil {
+			request.Header = headers
 		}
 		if principal.CredentialID != uuid.Nil {
 			request.Header.Set("Authorization", "Bearer "+rand.Text())
@@ -165,15 +159,6 @@ func newIdentityHTTPFixture(t *testing.T) *identityHTTPFixture {
 		recorder := httptest.NewRecorder()
 		fixture.httpServer.Handler.ServeHTTP(recorder, request)
 		return recorder
-	}
-	fixture.cachedZone = func(actor authz.Principal, path string) *httptest.ResponseRecorder {
-		return send(actor, http.MethodGet, path, "", true)
-	}
-	fixture.doAs = func(principal authz.Principal, method, path, body string, version ...string) *httptest.ResponseRecorder {
-		return send(principal, method, path, body, false, version...)
-	}
-	fixture.do = func(method, path, body string, version ...string) *httptest.ResponseRecorder {
-		return fixture.doAs(adminPrincipal, method, path, body, version...)
 	}
 	return fixture
 }
@@ -260,6 +245,7 @@ func (fixture *identityHTTPFixture) testGroupAdministration(t *testing.T) api.Gr
 		status             int
 		problem, auditCode string
 	}{
+		{authz.User(memberID), http.StatusForbidden, "forbidden", "forbidden"},
 		{adminPrincipal, http.StatusBadRequest, "invalid_group", "invalid_request"},
 	} {
 		response := doAs(test.actor, http.MethodPost, "/api/v1/groups", directoryGroup)
@@ -330,4 +316,11 @@ func (fixture *identityHTTPFixture) testGroupAdministration(t *testing.T) api.Gr
 		t.Fatalf("set group members status = %d; body = %s", response.Code, response.Body.String())
 	}
 	return operators
+}
+
+func (f *identityHTTPFixture) doAs(actor authz.Principal, method, path, body string) *httptest.ResponseRecorder {
+	return f.send(actor, method, path, body, nil)
+}
+func (f *identityHTTPFixture) do(method, path, body string) *httptest.ResponseRecorder {
+	return f.doAs(f.adminPrincipal, method, path, body)
 }

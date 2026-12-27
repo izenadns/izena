@@ -7,7 +7,7 @@ import secrets
 import time
 import urllib.parse
 
-from seed_client import APIError, catalog
+from seed_client import APIError, catalog, cursor_items, ensure_environment
 
 
 FORWARD_ZONES = [
@@ -46,6 +46,43 @@ class DNSFixtures:
         self.servers = {}
         self.zones = {}
         self.added_rrsets = 0
+
+    def grants(self):
+        if not self.servers:
+            return
+
+        def targets(server, *zones):
+            parent = {"kind": "dns.server", "id": self.servers[server]["id"]}
+            return [{"parent": parent, "item_id": zone} for zone in zones]
+
+        yield "Production", "group", "Application Developers", "operator", targets(
+            "prod-auth-01", "platform.example.", "customer.example.")
+        yield "Production", "group", "Customer Support", "viewer", targets(
+            "prod-auth-01", "northstar.example.", "customer.example.")
+        yield "Production", "user", "morgan.hale", "viewer", targets("prod-auth-01", "edge.example.")
+        yield "Production", "service_account", "application-sync", "operator", targets(
+            "prod-auth-01", "northstar.example.", "platform.example.")
+        yield "Staging", "group", "Customer Support", "viewer", targets("staging-auth-01", STAGING_ZONES[0])
+        yield "Staging", "service_account", "legacy-importer", "operator", targets(
+            "staging-auth-01", "legacy.dev.example.")
+        yield "Staging", "service_account", "application-sync", "operator", targets(
+            "staging-auth-01", "preview.northstar.example.")
+
+    def workflows(self):
+        if self.servers:
+            yield "deployment-pipeline", "Demo staging deployment", lambda token: self.automation(
+                token, "staging-auth-01", STAGING_ZONES[0], "rollout", ['"rollout=ready"', '"rollout=complete"'])
+            yield "application-sync", "Demo production publisher", lambda token: self.automation(
+                token, "prod-auth-01", "northstar.example.", "deployment", ['"release=2026.11.0"', '"release=2026.11.1"'])
+
+    def finish(self, cloudflare):
+        if self.servers:
+            self.replicas()
+        if cloudflare:
+            self.seed_cloudflare(cloudflare)
+        if self.servers:
+            print(f"Added {self.added_rrsets} missing RRsets; existing record values were preserved.")
+            print("To test Staging failover, stop pdns or pdns-peer in the dev console.")
 
     def powerdns_connection(self, url):
         return {
@@ -102,25 +139,11 @@ class DNSFixtures:
     def zone_path(self, server, zone):
         return self.server_path(server) + "/zones/" + urllib.parse.quote(zone["id"], safe="")
 
-    def zone_inventory(self, path):
-        cursor = None
-        seen = set()
-        while True:
-            query = "?" + urllib.parse.urlencode({"cursor": cursor}) if cursor else ""
-            page = self.client.api(path + query)
-            yield from page["items"]
-            cursor = page.get("next_cursor")
-            if not cursor:
-                return
-            if cursor in seen:
-                raise RuntimeError("Zone inventory repeated a page cursor")
-            seen.add(cursor)
-
     def ensure_zone(self, server, name, kind, nameservers):
         if server not in self.zones:
             self.zones[server] = {
                 z["name"]: self.client.api(self.zone_path(server, z))
-                for z in self.zone_inventory(self.server_path(server) + "/zones")
+                for z in cursor_items(self.client, self.server_path(server) + "/zones")
             }
         if name not in self.zones[server]:
             created = self.client.api(
@@ -148,17 +171,14 @@ class DNSFixtures:
             "name": name, "type": kind, "ttl": ttl, "comments": comments,
             "records": [{"content": value, **({"options": {"disabled": {"boolean": True}}} if disabled else {})}
                         for value in values],
-        }, expected="create." + zone["zone_context"])
+        }, headers={"Izena-Expected-Version": "create." + zone["zone_context"]})
         zone["rrsets"].append(rrset)
         self.added_rrsets += 1
 
     def seed_cloudflare(self, settings):
         account, domain, token = settings
         api = self.client.api
-        environment_name = "Cloudflare Fixtures"
-        if environment_name not in self.environments:
-            self.environments[environment_name] = api("/environments", "POST", {"name": environment_name})
-        environment_id = self.environments[environment_name]["id"]
+        environment_id = ensure_environment(self.client, self.environments, "Cloudflare Fixtures")["id"]
         servers_path = f"/environments/{environment_id}/servers"
         name = "cloudflare-demo"
         server = catalog(self.client, servers_path, "name").get(name)
@@ -187,7 +207,7 @@ class DNSFixtures:
         zones_path = server_path + "/zones"
 
         def find_zone():
-            return next((zone for zone in self.zone_inventory(zones_path)
+            return next((zone for zone in cursor_items(self.client, zones_path)
                          if zone["name"].lower().removesuffix(".") == domain), None)
 
         zone = find_zone()
@@ -227,7 +247,7 @@ class DNSFixtures:
                 api(zone_path + "/records", "POST", {"name": owner, "type": kind,
                     "content": value, "ttl": 300, "comments": [],
                     "options": {"proxied": {"boolean": False}}},
-                    expected="create." + snapshot["zone_context"])
+                    headers={"Izena-Expected-Version": "create." + snapshot["zone_context"]})
             except APIError:
                 if record not in records(api(zone_path)):
                     raise
@@ -244,16 +264,16 @@ class DNSFixtures:
                 "name": zone["name"], "type": "SOA", "ttl": rrset["ttl"],
                 "records": [{"content": " ".join(fields)}],
                 "comments": [],
-            }, expected=rrset["resource_version"])
+            }, headers={"Izena-Expected-Version": rrset["resource_version"]})
 
     def secure(self, server, zone):
         path = self.zone_path(server, zone)
         if not self.client.api(path + "/dnssec")["enabled"]:
-            self.client.api(path + "/dnssec", "PUT", {"enabled": True}, expected=zone["zone_context"])
+            self.client.api(path + "/dnssec", "PUT", {"enabled": True}, headers={"Izena-Expected-Version": zone["zone_context"]})
             action = path + "/actions/rectify"
             if endpoints := self.servers[server].get("endpoints"):
                 action += "?endpoint_id=" + endpoints[0]["id"]
-            self.client.api(action, "POST", expected=zone["zone_context"])
+            self.client.api(action, "POST", headers={"Izena-Expected-Version": zone["zone_context"]})
 
     def dns(self):
         primary = "prod-auth-01"
@@ -351,7 +371,7 @@ class DNSFixtures:
         for value in values:
             body = {"name": owner + "." + zone, "type": "TXT", "ttl": 60,
                     "records": [{"content": value}], "comments": []}
-            saved = self.client.api(path + "/rrsets", "PUT", body, token=token, expected=expected)
+            saved = self.client.api(path + "/rrsets", "PUT", body, token=token, headers={"Izena-Expected-Version": expected})
             expected = saved["resource_version"]
 
     def replicas(self):
@@ -379,7 +399,7 @@ class DNSFixtures:
         for name, supplier, receiver in transfers:
             zone = self.ensure_zone(receiver, name, "secondary", [addresses[supplier]])
             path = self.zone_path(receiver, zone)
-            self.client.api(path + "/actions/axfr", "POST", expected=zone["zone_context"])
+            self.client.api(path + "/actions/axfr", "POST", headers={"Izena-Expected-Version": zone["zone_context"]})
             current = self.client.api(self.zone_path(supplier, self.zones[supplier][name]))
             deadline = time.monotonic() + 20
             while True:
@@ -399,7 +419,7 @@ class DNSFixtures:
         while True:
             grouped = {
                 (source["server_id"], source["zone_id"], copy["server_id"], copy["zone"]["id"])
-                for row in self.zone_inventory(directory) if not row["unresolved"]
+                for row in cursor_items(self.client, directory) if not row["unresolved"]
                 for copy in row["copies"] for source in copy.get("suppliers", [])
             }
             if expected <= grouped:

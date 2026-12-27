@@ -55,8 +55,12 @@ function setup(existing?: Group, refreshGate?: Promise<void>) {
   const accessKeys = [
     queryKeys.environments.detail('alpha'),
     queryKeys.environments.grants('alpha'),
-    queryKeys.servers.detail('alpha', 'server'),
-    queryKeys.zones.detail('alpha', 'server', 'example.'),
+    queryKeys.parents.detail('alpha', { kind: 'fixture', id: 'parent' }),
+    queryKeys.items.detail(
+      'alpha',
+      { kind: 'fixture', id: 'parent' },
+      'example',
+    ),
   ]
   const auditKeys = ['alpha', 'beta'].map((environmentId) => [
     ...queryKeys.audit.all(environmentId),

@@ -27,7 +27,7 @@ func (h apiHandler) ListEnvironmentZones(ctx context.Context, r api.ListEnvironm
 	if r.Params.Limit != nil {
 		q.Limit = *r.Params.Limit
 	}
-	page, err := h.census.Directory(ctx, actor, r.EnvironmentId, q)
+	page, err := h.Directory.Directory(ctx, actor, r.EnvironmentId, q)
 	if errors.Is(err, census.ErrDirectoryChanged) {
 		return nil, problemError(409, "zone_traversal_changed", "The directory changed. Restart at the first page.")
 	}
@@ -59,9 +59,9 @@ func (h apiHandler) ListEnvironmentZones(ctx context.Context, r api.ListEnvironm
 				entry.TransferRole = &role
 			}
 			if len(c.Suppliers) > 0 {
-				sources := make([]api.ZoneGrantTarget, 0, len(c.Suppliers))
+				sources := make([]api.ZoneSupplier, 0, len(c.Suppliers))
 				for _, source := range c.Suppliers {
-					sources = append(sources, api.ZoneGrantTarget{ServerId: source.ServerID, ZoneId: source.ZoneID})
+					sources = append(sources, api.ZoneSupplier{ServerId: source.ServerID, ZoneId: source.ZoneID})
 				}
 				entry.Suppliers = &sources
 			}
@@ -74,7 +74,7 @@ func (h apiHandler) ListEnvironmentZones(ctx context.Context, r api.ListEnvironm
 
 func (h apiHandler) RefreshEnvironmentZones(ctx context.Context, r api.RefreshEnvironmentZonesRequestObject) (api.RefreshEnvironmentZonesResponseObject, error) {
 	actor, _ := requestPrincipal(ctx)
-	if err := h.census.RefreshDirectory(ctx, actor, r.EnvironmentId); err != nil {
+	if err := h.Directory.RefreshDirectory(ctx, actor, r.EnvironmentId); err != nil {
 		return nil, environmentCensusError(err)
 	}
 	return api.RefreshEnvironmentZones202Response{}, nil

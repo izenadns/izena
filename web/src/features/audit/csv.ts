@@ -17,7 +17,7 @@ function csvCell(value: string): string {
 }
 
 export function createAuditCsv(rows: readonly AuditEvent[]): string {
-  const head = 'timestamp,actor,actor_kind,action,resource,server,result,detail'
+  const head = 'timestamp,actor,actor_kind,action,resource,parent,result,detail'
   const body = rows.map((event) => {
     return [
       event.created_at,
@@ -25,7 +25,11 @@ export function createAuditCsv(rows: readonly AuditEvent[]): string {
       event.actor_kind,
       event.action,
       auditResourceLabel(event),
-      event.server_name ?? event.server_id ?? '',
+      event.parent_name ??
+        auditDetail(event, 'parent_name') ??
+        event.parent?.id ??
+        auditDetail(event, 'parent_id') ??
+        '',
       event.status,
       `${formatAuditDetails(event.details)}${auditErrorLabel(event) && !auditDetail(event, 'error_detail') ? ` (${auditErrorLabel(event)})` : ''}`,
     ]

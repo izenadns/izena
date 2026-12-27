@@ -11,9 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/izenadns/izena/internal/buildinfo"
 	"github.com/izenadns/izena/internal/config"
-	"go.opentelemetry.io/otel/trace"
 )
 
 var testBuild = buildinfo.Info{Version: "test", Commit: "test"}
@@ -92,7 +93,6 @@ func TestDisabledTelemetryDoesNotCollectOrExposeRequests(t *testing.T) {
 		if trace.SpanContextFromContext(r.Context()).IsValid() {
 			t.Error("unexpected active span")
 		}
-		telemetry.Metrics().ObserveDNSProvider(r.Context(), "fixture-rrsets", "list_zones_page", http.StatusOK, "", time.Millisecond)
 		telemetry.Metrics().ObserveAuthz(r.Context(), "system.manage", "allow", time.Millisecond)
 		telemetry.MetricsHandler().ServeHTTP(w, r)
 	}))

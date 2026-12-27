@@ -1,8 +1,13 @@
 import { expect, test } from '@playwright/test'
-import { environmentId, mockApplicationReads } from './helpers/application'
-import { directoryPage, mockDNSReads, zoneDirectory } from './helpers/dns'
+import {
+  applicationName,
+  environmentId,
+  mockApplicationReads,
+  mockPopulatedOverview,
+} from './helpers/application'
 import { mockEnvironmentCatalog } from './helpers/environment-catalog'
-import { expectDisclosureNavigation } from './helpers/navigation'
+import { product } from './helpers/product'
+import { expectDisclosureNavigation, switchToBeta } from './helpers/navigation'
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off' })
 test.beforeEach(async ({ page }) => mockApplicationReads(page))
@@ -37,14 +42,14 @@ test('retains navigation after a failed catalog poll and clears a revoked select
       })
     },
   )
-  await page.goto(`/environments/${environmentId}/servers`)
+  await page.goto(`/environments/${environmentId}/audit`)
   const navigation = page.getByRole('navigation', {
     name: 'Primary navigation',
   })
   const selected = page.getByRole('button', { name: /Environment.*Alpha/ })
   await expect(selected).toBeVisible()
   await expect(
-    navigation.getByRole('link', { name: 'DNS', exact: true }),
+    navigation.getByRole('link', { name: 'Audit', exact: true }),
   ).toBeVisible()
 
   unavailable = true
@@ -54,7 +59,7 @@ test('retains navigation after a failed catalog poll and clears a revoked select
   await expect.poll(() => failedReads).toBeGreaterThan(1)
   await expect(selected).toBeVisible()
   await expect(
-    navigation.getByRole('link', { name: 'DNS', exact: true }),
+    navigation.getByRole('link', { name: 'Audit', exact: true }),
   ).toBeVisible()
 
   unavailable = false
@@ -65,7 +70,7 @@ test('retains navigation after a failed catalog poll and clears a revoked select
     page.getByRole('button', { name: /Environment.*No environment/ }),
   ).toBeVisible()
   await expect(
-    navigation.getByRole('link', { name: 'DNS', exact: true }),
+    navigation.getByRole('link', { name: 'Audit', exact: true }),
   ).toHaveCount(0)
 })
 
@@ -109,7 +114,7 @@ for (const outcome of ['success', 'failure'] as const) {
         })
       },
     )
-    await page.goto(`/environments/${beta}/servers`)
+    await page.goto(`/environments/${beta}/audit`)
     await page.getByRole('button', { name: /Environment.*Beta/ }).click()
     const switchRefresh = page.waitForResponse('**/api/v1/environments?*')
     await page.getByRole('button', { name: 'Alpha', exact: true }).click()
@@ -130,7 +135,7 @@ for (const outcome of ['success', 'failure'] as const) {
       await page.goBack()
       await expect.poll(() => heldReads).toBeGreaterThan(0)
       await page.clock.runFor(1_100)
-      await expect(page).toHaveURL(`/environments/${beta}/servers`)
+      await expect(page).toHaveURL(`/environments/${beta}/audit`)
     } finally {
       release()
     }
@@ -139,14 +144,14 @@ for (const outcome of ['success', 'failure'] as const) {
       await expect(
         page.getByText('Application request failed', { exact: true }),
       ).toBeVisible()
-      await expect(page).toHaveURL(`/environments/${beta}/servers`)
+      await expect(page).toHaveURL(`/environments/${beta}/audit`)
       failed = false
       await page.getByRole('button', { name: 'Try again', exact: true }).click()
     }
     await expect(
       page.getByRole('button', { name: /Environment.*Beta/ }),
     ).toBeVisible()
-    await expect(page).toHaveURL(`/environments/${beta}/servers`)
+    await expect(page).toHaveURL(`/environments/${beta}/audit`)
   })
 }
 
@@ -199,7 +204,7 @@ test('header disclosures keep ordinary Tab navigation and Escape focus return', 
   await mockEnvironmentCatalog(page, [
     { id: environmentId, name: 'Alpha', role: 'owner' },
   ])
-  await page.goto(`/environments/${environmentId}/servers`)
+  await page.goto(`/environments/${environmentId}/audit`)
 
   await expectDisclosureNavigation(
     page.getByRole('button', { name: /Environment.*Alpha/ }),
@@ -211,100 +216,20 @@ test('header disclosures keep ordinary Tab navigation and Escape focus return', 
   )
 })
 
-test('switches environment context from an opaque zone deep link and remembers the destination', async ({
+test('switches environment context from an audit deep link and remembers the destination', async ({
   page,
 }) => {
   const secondEnvironmentId = '22222222-2222-4222-8222-222222222222'
-  const serverId = '33333333-3333-4333-8333-333333333333'
-  const primaryServer = {
-    role: 'viewer' as const,
-    id: serverId,
-    environment_id: environmentId,
-    name: 'Primary DNS',
-    provider: 'fixture-dns',
-    provider_name: 'Fixture DNS',
-    settings: {
-      base_url: 'https://dns.example.test',
-      server_id: 'localhost',
-    },
-    credential_configured: true,
-    configured_fields: ['base_url', 'server_id', 'api_key'],
-    last_test_status: 'passed' as const,
-    last_test_code: 'ok',
-    last_tested_at: '2026-01-01T00:00:00Z',
-    created_at: '2026-01-01T00:00:00Z',
-    updated_at: '2026-01-01T00:00:00Z',
-  }
-  await page.route(
-    (url) => url.pathname === `/api/v1/environments/${environmentId}/servers`,
-    (route) =>
-      route.fulfill({
-        json: {
-          items: [primaryServer],
-          total: 1,
-          limit: 100,
-          offset: 0,
-        },
-      }),
-  )
   await mockEnvironmentCatalog(page, [
     { id: environmentId, name: 'Alpha', role: 'viewer' },
     { id: secondEnvironmentId, name: 'Beta', role: 'viewer' },
   ])
-  await page.route(
-    `**/api/v1/environments/${environmentId}/servers/${serverId}`,
-    (route) => route.fulfill({ json: primaryServer }),
-  )
-  const zone = {
-    role: 'viewer',
-    id: 'opaque/zone.',
-    name: 'opaque/zone.',
-    kind: 'native',
-    serial: 1,
-    rrsets: [],
-  }
-  await page.route(zoneDirectory, (route) =>
-    route.fulfill({ json: directoryPage(serverId, [zone]) }),
-  )
-  await page.route(
-    (url) =>
-      url.pathname ===
-      `/api/v1/environments/${environmentId}/servers/${serverId}/zones/${encodeURIComponent(zone.id)}`,
-    (route) =>
-      route.fulfill({ json: { ...zone, zone_context: 'A'.repeat(43) } }),
-  )
-  await page.goto(
-    `/environments/${environmentId}/zones?server=${encodeURIComponent(serverId)}&zone=${encodeURIComponent('opaque/zone.')}`,
-  )
+  await page.goto(`/environments/${environmentId}/audit?q=review`)
   await expect(
-    page.getByRole('heading', { name: 'opaque/zone.' }),
+    page.getByRole('heading', { name: 'Audit trail', exact: true }),
   ).toBeVisible()
-  await expect(page).toHaveTitle('DNS – Izena')
-  const environmentSwitcher = page.getByRole('button', {
-    name: /Environment.*Alpha/,
-  })
-  await expect(environmentSwitcher).toBeVisible()
-  await environmentSwitcher.click()
-  await page.getByRole('button', { name: /Beta/ }).click()
-  await expect(page).toHaveURL(`/environments/${secondEnvironmentId}`)
-  await expect(
-    page.getByRole('heading', {
-      name: 'No DNS connections configured',
-      exact: true,
-    }),
-  ).toBeVisible()
-  await expect(
-    page.getByRole('button', { name: /Environment.*Beta/ }),
-  ).toBeVisible()
-  await page.reload()
-  await expect(
-    page.getByRole('button', { name: /Environment.*Beta/ }),
-  ).toBeVisible()
-  expect(
-    await page.evaluate(() =>
-      localStorage.getItem('izena.selected-environment'),
-    ),
-  ).toBe(secondEnvironmentId)
+  await expect(page).toHaveTitle(`Audit – ${applicationName}`)
+  await switchToBeta(page, secondEnvironmentId)
 })
 
 test('keeps the authenticated header usable at the compact viewport width', async ({
@@ -338,7 +263,7 @@ test('scoped access retains overview and audit without environment administratio
 }) => {
   await page.setViewportSize({ width: 1280, height: 900 })
   await mockEnvironmentCatalog(page, [{ id: environmentId, name: 'Alpha' }])
-  await mockDNSReads(page, 'viewer')
+  await mockPopulatedOverview(page)
   await page.goto('/')
   await expect(page).toHaveURL('/')
   await expect(
@@ -348,7 +273,7 @@ test('scoped access retains overview and audit without environment administratio
   const navigation = page.getByRole('navigation', {
     name: 'Primary navigation',
   })
-  const scopedLinks = ['Overview', 'Servers', 'DNS', 'Audit']
+  const scopedLinks = ['Overview', ...product.environmentLinks, 'Audit']
   await expect(navigation.getByRole('link')).toHaveText(scopedLinks)
   await navigation.getByRole('link', { name: 'Audit', exact: true }).click()
   await expect(

@@ -72,9 +72,6 @@ func (s *UserService) EnabledProviderKinds() []string {
 }
 
 func (s *UserService) CreateWithProvider(ctx context.Context, actor authz.Principal, email, displayName, kind string, password []byte) (db.UserRecord, error) {
-	if kind == "local" && !slices.Contains(s.providers, "local") {
-		return db.UserRecord{}, ErrProviderUnavailable
-	}
 	var result db.UserRecord
 	err := s.locker.Lock(ctx, func(lockContext context.Context) error {
 		var err error
@@ -88,14 +85,14 @@ func (s *UserService) createWithProviderLocked(ctx context.Context, actor authz.
 	if err := s.authorizer.RequireGlobalAdministrator(ctx, actor); err != nil {
 		return db.UserRecord{}, err
 	}
-	if kind == "local" {
-		return s.createLocalUser(ctx, email, displayName, password)
-	}
-	if kind != "oidc" && kind != "ldap" || len(password) != 0 {
+	if kind != "local" && (len(password) != 0 || kind != "oidc" && kind != "ldap") {
 		return db.UserRecord{}, ErrInvalidUserInput
 	}
 	if !slices.Contains(s.providers, kind) {
 		return db.UserRecord{}, ErrProviderUnavailable
+	}
+	if kind == "local" {
+		return s.createLocalUser(ctx, email, displayName, password)
 	}
 	normalizedEmail, err := validateUserFields(email, displayName)
 	if err != nil {

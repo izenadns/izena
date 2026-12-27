@@ -12,17 +12,8 @@ import (
 
 func (h apiHandler) ListGroups(ctx context.Context, request api.ListGroupsRequestObject) (api.ListGroupsResponseObject, error) {
 	actor, _ := requestPrincipal(ctx)
-	search, limit, offset := "", 0, 0
-	if request.Params.Search != nil {
-		search = *request.Params.Search
-	}
-	if request.Params.Limit != nil {
-		limit = int(*request.Params.Limit)
-	}
-	if request.Params.Offset != nil {
-		offset = int(*request.Params.Offset)
-	}
-	page, err := h.groups.List(ctx, actor, search, limit, offset)
+	params := request.Params
+	page, err := h.groups.List(ctx, actor, stringValue(params.Search), intValue(params.Limit), intValue(params.Offset))
 	if err != nil {
 		return nil, groupError(err, "list")
 	}
@@ -42,10 +33,7 @@ func (h apiHandler) CreateGroup(ctx context.Context, request api.CreateGroupRequ
 	if request.Body == nil {
 		return nil, problemError(400, "invalid_group", "The group request is invalid")
 	}
-	description := ""
-	if request.Body.Description != nil {
-		description = *request.Body.Description
-	}
+	description := stringValue(request.Body.Description)
 	var source *group.DirectorySource
 	if provided := request.Body.DirectorySource; provided != nil {
 		source = &group.DirectorySource{Provider: string(provided.Provider), Group: provided.Group}
@@ -141,6 +129,8 @@ func groupError(err error, operation string) error {
 		return problemError(409, "directory_managed_group", "Membership is managed by the group's identity provider")
 	case operation == "replace_members" && errors.Is(err, group.ErrInvalid):
 		return problemError(400, "invalid_group_members", "The group member request is invalid")
+	case operation == "replace_members" && errors.Is(err, authz.ErrWriteUnconfirmed):
+		return err
 	}
 	code, detail := "group_service_unavailable", "The group service is temporarily unavailable"
 	if operation == "list_members" || operation == "replace_members" {
@@ -149,9 +139,7 @@ func groupError(err error, operation string) error {
 	switch operation {
 	case "list":
 		return problemError(503, code, detail)
-	case "create", "update":
-		return preserveSessionError(err, problemError(503, code, detail))
-	case "replace_members":
+	case "create", "update", "replace_members":
 		return preserveSessionError(err, problemError(503, code, detail))
 	default:
 		return operationFallbackError(err, code, detail)

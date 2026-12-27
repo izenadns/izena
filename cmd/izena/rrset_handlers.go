@@ -15,7 +15,7 @@ func (h apiHandler) ReplaceRRset(ctx context.Context, request api.ReplaceRRsetRe
 	if request.Body == nil {
 		return nil, problemError(400, "invalid_rrset", "The RRset request is invalid")
 	}
-	value, err := h.zones.ReplaceRRset(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, request.Params.IzenaExpectedVersion, dns.RRsetReplaceInput{
+	value, err := h.Zones.ReplaceRRset(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, request.Params.IzenaExpectedVersion, dns.RRsetReplaceInput{
 		Name: request.Body.Name, Type: request.Body.Type, TTL: request.Body.Ttl,
 		AutomaticTTL: request.Body.AutomaticTtl != nil && *request.Body.AutomaticTtl,
 		Records:      mapRRsetRecords(request.Body.Records), Comments: mapRRsetComments(request.Body.Comments),
@@ -60,7 +60,7 @@ func (h apiHandler) PatchRRsetMembers(ctx context.Context, request api.PatchRRse
 		}
 		patch.Changes = append(patch.Changes, member)
 	}
-	value, err := h.zones.PatchMembers(ctx, principal, request.EnvironmentId, request.ServerId, request.ZoneId, request.Params.IzenaExpectedVersion, patch)
+	value, err := h.Zones.PatchMembers(ctx, principal, request.EnvironmentId, request.ServerId, request.ZoneId, request.Params.IzenaExpectedVersion, patch)
 	if err != nil {
 		return nil, replaceRRsetError(err)
 	}
@@ -69,7 +69,7 @@ func (h apiHandler) PatchRRsetMembers(ctx context.Context, request api.PatchRRse
 
 func (h apiHandler) DeleteRRset(ctx context.Context, request api.DeleteRRsetRequestObject) (api.DeleteRRsetResponseObject, error) {
 	principal, _ := requestPrincipal(ctx)
-	if err := h.zones.DeleteRRset(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, request.Params.Name, request.Params.Type, request.Params.IzenaExpectedVersion); err != nil {
+	if err := h.Zones.DeleteRRset(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, request.Params.Name, request.Params.Type, request.Params.IzenaExpectedVersion); err != nil {
 		return nil, deleteRRsetError(err)
 	}
 	return api.DeleteRRset204Response{}, nil

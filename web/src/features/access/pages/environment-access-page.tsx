@@ -1,3 +1,4 @@
+import { useBoundedPageIndex } from '@/hooks/use-bounded-page-index'
 import {
   DataTable,
   type DataTableColumnMeta,
@@ -6,6 +7,7 @@ import type { AccessSearch } from '@/features/access/search'
 import { useEnvironmentCatalog } from '@/features/environments/queries'
 import {
   sortingSearch,
+  paginationSearch,
   tablePagination,
   tableSorting,
 } from '@/lib/routing/table-search'
@@ -21,7 +23,7 @@ import {
   tableFeatures,
   useTable,
 } from '@tanstack/react-table'
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 
 import { ConfirmDialog } from '@/components/feedback/confirm-dialog'
 import { ErrorState, RefreshError } from '@/components/feedback/error-state'
@@ -55,11 +57,13 @@ import {
 } from '../queries'
 
 import { GrantFormSheet } from '../components/grant-form-sheet'
-import { zoneChoiceValue } from '@/features/zones/zone-choice-options'
+import { targetKey } from '@/lib/resources'
+import { grantCatalog } from '../product-grants'
 import { GrantRoleGuide } from '../components/grant-role-guide'
 import { grantRoleOptions, kindLabels } from '../grant-draft'
 import { accessError } from '../mutation-error'
 
+const { selection: targetSelection } = grantCatalog
 const grantTableFeatures = tableFeatures({
   rowPaginationFeature,
   rowSortingFeature,
@@ -77,9 +81,7 @@ type Role = EnvironmentGrantCreateRequest['role']
 
 function grantKey(grant: EnvironmentGrant) {
   const targets =
-    grant.scope === 'selected_zones'
-      ? grant.zone_targets.map(zoneChoiceValue).sort()
-      : []
+    grant.scope === 'selected_items' ? grant.targets.map(targetKey).sort() : []
   return JSON.stringify([
     grant.principal_kind,
     grant.principal_id,
@@ -204,7 +206,7 @@ function EnvironmentAccessView({
                   if (readOnly || update.isPending) return
                   const nextRole = next as Role
                   const nextScope =
-                    nextRole === 'owner' ? 'all_zones' : grant.scope
+                    nextRole === 'owner' ? 'environment' : grant.scope
                   void updateGrant({
                     environmentId,
                     principalKind: grant.principal_kind,
@@ -213,8 +215,8 @@ function EnvironmentAccessView({
                     data: {
                       role: nextRole,
                       scope: nextScope,
-                      ...(nextScope === 'selected_zones'
-                        ? { zone_targets: grant.zone_targets }
+                      ...(nextScope === 'selected_items'
+                        ? { targets: grant.targets }
                         : {}),
                     },
                   }).catch(() => undefined)
@@ -244,15 +246,23 @@ function EnvironmentAccessView({
           header: 'Scope',
           cell: ({ row }) => {
             const grant = row.original
+            const selection =
+              targetSelection &&
+              grant.targets.every(
+                ({ parent }) => parent.kind === targetSelection.kind,
+              )
+                ? targetSelection
+                : undefined
+            const item = selection?.item ?? 'item'
 
             return (
               <div className="flex flex-wrap items-center gap-2">
                 <span className="secondary-note-compact">
-                  {grant.scope === 'all_zones'
-                    ? 'All zones'
-                    : `${grant.zone_targets.length} selected zone${grant.zone_targets.length === 1 ? '' : 's'}`}
+                  {grant.scope === 'environment'
+                    ? `All ${item}s`
+                    : `${grant.targets.length} selected ${item}${grant.targets.length === 1 ? '' : 's'}`}
                 </span>
-                {canManageAccess && grant.role !== 'owner' ? (
+                {selection && canManageAccess && grant.role !== 'owner' ? (
                   <Button
                     size="compact"
                     variant="outline"
@@ -261,9 +271,9 @@ function EnvironmentAccessView({
                       setDialog({ mode: 'edit', grant })
                     }}
                   >
-                    {grant.scope === 'selected_zones'
-                      ? 'Edit zones'
-                      : 'Limit zones'}
+                    {grant.scope === 'selected_items'
+                      ? `Edit ${selection.item}s`
+                      : `Limit ${selection.item}s`}
                   </Button>
                 ) : null}
               </div>
@@ -325,28 +335,23 @@ function EnvironmentAccessView({
     getRowId: grantKey,
     state: { pagination, sorting },
     onSortingChange: (updater) => {
-      onSearchChange({
-        sort: sortingSearch(functionalUpdate(updater, sorting)),
-        page: 1,
-      })
+      onSearchChange(sortingSearch(functionalUpdate(updater, sorting)))
     },
     sortDescFirst: false,
     enableSortingRemoval: false,
     enableMultiSort: false,
     onPaginationChange: (updater) => {
       const next = functionalUpdate(updater, pagination)
-      onSearchChange({ page: next.pageIndex + 1, pageSize: next.pageSize })
+      onSearchChange(paginationSearch(next))
     },
     autoResetPageIndex: false,
   })
-  const currentPageIndex = Math.min(
+  const currentPageIndex = useBoundedPageIndex(
     pageIndex,
-    Math.max(0, table.getPageCount() - 1),
+    table.getPageCount(),
+    grants.isSuccess,
+    onSearchChange,
   )
-  useEffect(() => {
-    if (grants.isSuccess && currentPageIndex !== pageIndex)
-      onSearchChange({ page: currentPageIndex + 1 })
-  }, [grants.isSuccess, currentPageIndex, pageIndex, onSearchChange])
 
   const revokeError = accessError(remove.error, 'Request failed')
   const roleNotice = update.isError ? (

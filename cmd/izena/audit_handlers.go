@@ -5,10 +5,12 @@ import (
 	"errors"
 
 	"github.com/google/uuid"
+	openapi_types "github.com/oapi-codegen/runtime/types"
+
 	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/audit"
 	"github.com/izenadns/izena/internal/authz"
-	openapi_types "github.com/oapi-codegen/runtime/types"
+	"github.com/izenadns/izena/internal/db"
 )
 
 func (h apiHandler) ListSystemAuditEvents(ctx context.Context, request api.ListSystemAuditEventsRequestObject) (api.ListSystemAuditEventsResponseObject, error) {
@@ -37,36 +39,47 @@ func (h apiHandler) ListAuditEvents(ctx context.Context, request api.ListAuditEv
 	return api.ListAuditEvents200JSONResponse(auditPage(page)), nil
 }
 
-func (h apiHandler) ListServerAuditEvents(ctx context.Context, request api.ListServerAuditEventsRequestObject) (api.ListServerAuditEventsResponseObject, error) {
+func (h apiHandler) ListParentAuditEvents(ctx context.Context, request api.ListParentAuditEventsRequestObject) (api.ListParentAuditEventsResponseObject, error) {
 	principal, _ := requestPrincipal(ctx)
-	serverID := uuid.UUID(request.ServerId)
+	parent, err := audit.ParseParent(request.Parent)
+	if err != nil {
+		return nil, environmentAuditError(err)
+	}
 	params := request.Params
 	filter, err := auditFilter(api.ListAuditEventsParams{
 		Actor: params.Actor, ActorKind: params.ActorKind, Action: params.Action,
-		ServerId: &serverID, ZoneId: params.ZoneId, ResourceType: params.ResourceType,
+		ItemId: params.ItemId, ResourceType: params.ResourceType,
 		Status: params.Status, Q: params.Q, From: params.From, To: params.To,
 		Limit: params.Limit, Cursor: params.Cursor,
 	})
 	if err != nil {
 		return nil, environmentAuditError(err)
 	}
-	page, err := h.audits.ListServer(ctx, principal, uuid.UUID(request.EnvironmentId), serverID, filter)
+	page, err := h.audits.ListParent(ctx, principal, uuid.UUID(request.EnvironmentId), parent, filter)
 	if err != nil {
 		return nil, environmentAuditError(err)
 	}
-	return api.ListServerAuditEvents200JSONResponse(auditPage(page)), nil
+	return api.ListParentAuditEvents200JSONResponse(auditPage(page)), nil
 }
 
 func auditFilter(params api.ListAuditEventsParams) (audit.Filter, error) {
-	if params.Actor != nil && *params.Actor == uuid.Nil || params.ServerId != nil && *params.ServerId == uuid.Nil {
+	if params.Actor != nil && *params.Actor == uuid.Nil {
 		return audit.Filter{}, audit.ErrInvalidEvent
 	}
 	if params.From != nil && params.To != nil && !params.From.Before(*params.To) {
 		return audit.Filter{}, audit.ErrInvalidEvent
 	}
+	var parent *db.ParentRef
+	if params.Parent != nil {
+		value, err := audit.ParseParent(*params.Parent)
+		if err != nil {
+			return audit.Filter{}, err
+		}
+		parent = &value
+	}
 	return audit.Filter{
 		ActorID: params.Actor, ActorKind: stringValue(params.ActorKind),
-		ServerID: params.ServerId, ZoneID: stringValue(params.ZoneId),
+		Parent: parent, ItemID: stringValue(params.ItemId),
 		Action: stringValue(params.Action), ResourceType: stringValue(params.ResourceType),
 		Status: stringValue(params.Status), Query: stringValue(params.Q),
 		CreatedAfter: params.From, CreatedBefore: params.To,
@@ -81,15 +94,15 @@ func auditPage(page audit.Page) api.AuditPage {
 		items = append(items, api.AuditEvent{
 			Id: event.ID, ActorKind: api.AuditEventActorKind(event.ActorKind), ActorId: event.ActorID,
 			Action: string(event.Action), ResourceType: event.ResourceType, ResourceId: optionalStringPointer(event.ResourceID),
-			EnvironmentId: event.EnvironmentID, ServerId: event.ServerID,
+			EnvironmentId: event.EnvironmentID, Parent: parentResponse(event.Parent),
 			EnvironmentName: optionalStringPointer(event.Details["environment_name"]),
 			ActorName:       optionalStringPointer(event.Details["actor_name"]), ActorEmail: optionalStringPointer(event.Details["actor_email"]),
-			ServerName:       optionalStringPointer(event.Details["server_name"]),
+			ParentName:       optionalStringPointer(event.Details["parent_name"]),
 			ServiceAccountId: auditDetailUUID(event.Details, "service_account_id"), ServiceAccountName: optionalStringPointer(event.Details["service_account_name"]), UserId: auditDetailUUID(event.Details, "user_id"),
 			UserName: optionalStringPointer(event.Details["user_name"]), UserEmail: optionalStringPointer(event.Details["user_email"]),
 			ResourceName: optionalStringPointer(event.Details["resource_name"]),
-			ZoneId:       optionalStringPointer(event.ZoneID),
-			RrsetName:    optionalStringPointer(event.RRsetName), RrsetType: optionalStringPointer(event.RRsetType), Status: api.AuditEventStatus(event.Status), RequestId: event.RequestID,
+			ItemId:       optionalStringPointer(event.ItemID),
+			Status:       api.AuditEventStatus(event.Status), RequestId: event.RequestID,
 			Details: details, ErrorCode: optionalStringPointer(event.ErrorCode), CreatedAt: event.CreatedAt, CompletedAt: event.CompletedAt,
 		})
 	}

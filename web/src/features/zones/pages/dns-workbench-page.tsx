@@ -1,3 +1,6 @@
+import { useBoundedPageIndex } from '@/hooks/use-bounded-page-index'
+import { parentKey } from '@/lib/resources'
+import { serverParent } from '@/features/servers/server-parent'
 import { ErrorState } from '@/components/feedback/error-state'
 import { useReadDenied } from '@/hooks/use-read-denied'
 import { LoadingState } from '@/components/feedback/loading-state'
@@ -54,6 +57,7 @@ import { isApiError } from '@/lib/api/errors'
 import { formatDateTime } from '@/lib/format/date'
 import {
   sortingSearch,
+  paginationSearch,
   tablePagination,
   tableSorting,
 } from '@/lib/routing/table-search'
@@ -337,7 +341,11 @@ function DnsWorkbenchContent({
   const auditQuery = useEnvironmentAudit(
     selected ? environmentId : '',
     selected
-      ? { serverId: selected.server.id, zoneId: selected.zone.id, limit: 4 }
+      ? {
+          parent: parentKey(serverParent(selected.server.id)),
+          itemId: selected.zone.id,
+          limit: 4,
+        }
       : {},
   )
 
@@ -582,28 +590,26 @@ function DnsWorkbenchContent({
     },
     onPaginationChange: (updater) => {
       const next = functionalUpdate(updater, rrsetPagination)
-      void onSearchChange({ page: next.pageIndex + 1, pageSize: next.pageSize })
+      void onSearchChange(paginationSearch(next))
     },
     autoResetPageIndex: false,
     sortDescFirst: false,
     enableSortingRemoval: false,
     enableMultiSort: false,
     onSortingChange: (updater) =>
-      void onSearchChange({
-        sort: sortingSearch(
+      void onSearchChange(
+        sortingSearch(
           normalizeRRsetSorting(functionalUpdate(updater, rrsetSorting)),
         ),
-        page: 1,
-      }),
+      ),
   })
-  const currentRRsetPageIndex = Math.min(
+  const currentRRsetPageIndex = useBoundedPageIndex(
     rrsetPageIndex,
-    Math.max(0, rrsetTable.getPageCount() - 1),
+    rrsetTable.getPageCount(),
+    projectionReady,
+    onSearchChange,
   )
-  useEffect(() => {
-    if (projectionReady && currentRRsetPageIndex !== rrsetPageIndex)
-      void onSearchChange({ page: currentRRsetPageIndex + 1 })
-  }, [projectionReady, currentRRsetPageIndex, rrsetPageIndex, onSearchChange])
+
   const openNewZone = () =>
     operations.openNewZone(environmentId, creationServers)
 

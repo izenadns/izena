@@ -23,7 +23,7 @@ func (r *globalTokenTestRepository) ListAPITokensByUser(_ context.Context, id uu
 	return result, nil
 }
 
-func (*globalTokenTestRepository) ServerParents(context.Context, []uuid.UUID) (map[uuid.UUID]uuid.UUID, error) {
+func (*globalTokenTestRepository) ResourceParents(context.Context, []db.ParentRef) (map[db.ParentRef]uuid.UUID, error) {
 	return nil, nil
 }
 
@@ -91,7 +91,7 @@ type personalRelationships struct {
 	validationErr error
 }
 
-func (r *personalRelationships) ValidateCredentialGrants(context.Context, uuid.UUID, []db.CredentialGrant, map[uuid.UUID]uuid.UUID) error {
+func (r *personalRelationships) ValidateCredentialGrants(context.Context, uuid.UUID, []db.CredentialGrant, map[db.ParentRef]uuid.UUID) error {
 	return r.validationErr
 }
 

@@ -5,11 +5,21 @@ import (
 	"errors"
 
 	"github.com/google/uuid"
+	openapi_types "github.com/oapi-codegen/runtime/types"
+
 	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/environment"
-	openapi_types "github.com/oapi-codegen/runtime/types"
 )
+
+// Recheck the browser binding without extending the session. The service
+// revalidates bearer credentials together with the environment grants.
+func (h apiHandler) checkEnvironmentReader(ctx context.Context, principal authz.Principal) error {
+	if principal.CredentialID != uuid.Nil {
+		return nil
+	}
+	return h.sessions.CheckBrowser(ctx, principal.ID)
+}
 
 func (h apiHandler) ListEnvironments(ctx context.Context, request api.ListEnvironmentsRequestObject) (api.ListEnvironmentsResponseObject, error) {
 	principal, _ := requestPrincipal(ctx)
@@ -27,6 +37,9 @@ func (h apiHandler) ListEnvironments(ctx context.Context, request api.ListEnviro
 	page, err := h.environments.List(ctx, principal, search, limit, offset)
 	if err != nil {
 		return nil, listEnvironmentsError(err)
+	}
+	if err := h.checkEnvironmentReader(ctx, principal); err != nil {
+		return nil, err
 	}
 	items := make([]api.Environment, 0, len(page.Items))
 	for _, value := range page.Items {
@@ -52,6 +65,9 @@ func (h apiHandler) GetEnvironment(ctx context.Context, request api.GetEnvironme
 	value, err := h.environments.Get(ctx, principal, uuid.UUID(request.EnvironmentId))
 	if err != nil {
 		return nil, getEnvironmentError(err)
+	}
+	if err := h.checkEnvironmentReader(ctx, principal); err != nil {
+		return nil, err
 	}
 	return api.GetEnvironment200JSONResponse(environmentResponse(value)), nil
 }
@@ -89,7 +105,8 @@ func listEnvironmentsError(err error) error {
 	switch {
 	case errors.Is(err, environment.ErrEnvironmentInput):
 		return problemError(400, "invalid_environment_query", "The environment query is invalid")
-
+	case errors.Is(err, authz.ErrForbidden):
+		return problemError(403, "forbidden", "You are not allowed to view environments")
 	default:
 		return problemError(503, "environment_service_unavailable", "Environment service is temporarily unavailable")
 	}
@@ -113,7 +130,8 @@ func getEnvironmentError(err error) error {
 		return problemError(404, "environment_not_found", "Environment not found")
 	case errors.Is(err, environment.ErrEnvironmentInput):
 		return problemError(404, "environment_not_found", "Environment not found")
-
+	case errors.Is(err, authz.ErrForbidden):
+		return problemError(403, "forbidden", "You are not allowed to view environments")
 	default:
 		return problemError(503, "environment_service_unavailable", "Environment service is temporarily unavailable")
 	}
@@ -135,6 +153,8 @@ func updateEnvironmentError(err error) error {
 
 func deleteEnvironmentError(err error) error {
 	switch {
+	case errors.Is(err, authz.ErrWriteUnconfirmed):
+		return err
 	case errors.Is(err, environment.ErrEnvironmentInput):
 		return problemError(404, "environment_not_found", "Environment not found")
 	case errors.Is(err, environment.ErrEnvironmentNotFound), errors.Is(err, authz.ErrNotFound):

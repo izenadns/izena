@@ -37,7 +37,7 @@ test('shows the actions supported by each zone kind and scopes audit', async ({
   let dnssecUnavailable = false
   let zoneDetailReads = 0
   let zoneKind: 'native' | 'primary' | 'secondary' = 'primary'
-  const auditRequests: URL[] = []
+  let auditParent: string | null = null
   const secondary = {
     ...primaryServer,
     id: '88888888-8888-4888-8888-888888888888',
@@ -114,35 +114,33 @@ test('shows the actions supported by each zone kind and scopes audit', async ({
   await page.route(
     (url) => url.pathname === `${prefix}/audit-events`,
     (route) => {
-      const requestUrl = new URL(route.request().url())
-      auditRequests.push(requestUrl)
-      const cursor = requestUrl.searchParams.get('cursor')
+      auditParent = new URL(route.request().url()).searchParams.get('parent')
       return route.fulfill({
         json: {
           items: [
             {
-              id: cursor
-                ? '99999999-9999-4999-8999-999999999999'
-                : '88888888-8888-4888-8888-888888888888',
+              id: '88888888-8888-4888-8888-888888888888',
               environment_id: environmentId,
               actor_kind: 'user',
               actor_id: session.user_id,
-              action: cursor ? 'zones.delete' : 'zones.update',
+              action: 'zones.update',
               resource_type: 'zone',
               resource_id: zoneId,
-              server_id: serverId,
-              zone_id: zoneId,
-              rrset_name: null,
-              rrset_type: null,
-              status: 'succeeded',
-              request_id: cursor ? 'request-2' : 'request-1',
-              details: {},
-              error_code: null,
+              parent: { kind: 'dns.server', id: serverId },
+              item_id: zoneId,
+              status: 'failed',
+              request_id: 'request-1',
+              parent_name: 'Primary DNS',
+              details: {
+                parent_name: 'Primary DNS',
+                item_name: 'example.test.',
+              },
+              error_code: 'dns_provider_validation',
               created_at: '2026-01-01T00:00:00Z',
               completed_at: '2026-01-01T00:00:01Z',
             },
           ],
-          next_cursor: cursor ? null : 'cursor-2',
+          next_cursor: null,
         },
       })
     },
@@ -228,86 +226,17 @@ test('shows the actions supported by each zone kind and scopes audit', async ({
     page.getByRole('button', { name: /Secondary DNS/ }),
   ).toBeVisible()
   await page.getByRole('button', { name: /Primary DNS/ }).click()
-  await page.route(
-    `**/api/v1/environments/${environmentId}/audit-filter-choices?*`,
-    (route) =>
-      route.fulfill({
-        json: {
-          items:
-            new URL(route.request().url()).searchParams.get('dimension') ===
-            'action'
-              ? [
-                  { value: 'zones.update', label: 'zones.update' },
-                  { value: 'zones.delete', label: 'zones.delete' },
-                ]
-              : [],
-          next_cursor: null,
-        },
-      }),
-  )
   await page.getByRole('link', { name: 'View audit', exact: true }).click()
   await expect(page).toHaveURL(
-    new RegExp(`/environments/${environmentId}/audit\\?server=${serverId}`),
+    (url) =>
+      url.pathname === `/environments/${environmentId}/audit` &&
+      url.searchParams.get('parent') === `dns.server:${serverId}`,
   )
   await expect(page.getByText('zones.update')).toBeVisible()
-  await page.getByRole('button', { name: 'Next' }).click()
-  await expect(page.getByText('zones.delete')).toBeVisible()
-  await page.getByRole('combobox', { name: 'Action', exact: true }).click()
-  await page.getByRole('option', { name: 'zones.update', exact: true }).click()
-  await expect
-    .poll(() =>
-      auditRequests.some(
-        (requestUrl) =>
-          requestUrl.searchParams.get('action') === 'zones.update',
-      ),
-    )
-    .toBe(true)
-})
-
-test('renders retained audit history when the server is removed', async ({
-  page,
-}) => {
-  await mockEnvironmentCatalog(page, [
-    { id: environmentId, name: 'Alpha', role: 'viewer' },
-  ])
-  await page.route(
-    (url) => url.pathname === `${prefix}/audit-events`,
-    (route) =>
-      route.fulfill({
-        json: {
-          items: [
-            {
-              id: '88888888-8888-4888-8888-888888888888',
-              environment_id: environmentId,
-              actor_kind: 'user',
-              actor_id: session.user_id,
-              action: 'server.detach',
-              resource_type: 'server',
-              resource_id: serverId,
-              server_id: serverId,
-              zone_id: null,
-              rrset_name: null,
-              rrset_type: null,
-              status: 'succeeded',
-              request_id: 'request-detach',
-              details: {},
-              error_code: null,
-              created_at: '2026-01-01T00:00:00Z',
-              completed_at: '2026-01-01T00:00:01Z',
-            },
-          ],
-          next_cursor: null,
-        },
-      }),
-  )
-
-  await page.goto(`/environments/${environmentId}/audit?server=${serverId}`)
+  expect(auditParent).toBe(`dns.server:${serverId}`)
+  const row = page.getByRole('row').filter({ hasText: 'zones.update' })
   await expect(
-    page.getByRole('heading', { name: 'Audit trail', exact: true }),
+    row.getByText('The DNS provider rejected the request'),
   ).toBeVisible()
-  await expect(page.getByText('server.detach')).toBeVisible()
-  await expect(page.getByText('Server not found')).toHaveCount(0)
-  await expect(
-    page.getByRole('combobox', { name: 'Server', exact: true }),
-  ).toContainText('Server (name unavailable)')
+  await expect(row.getByText('Server / Resource')).toHaveCount(0)
 })

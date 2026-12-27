@@ -4,27 +4,17 @@ package authz
 
 import (
 	"context"
-	"os"
+	"sync"
 	"testing"
 	"time"
 
-	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
+	"github.com/izenadns/izena/internal/dbtest"
 )
 
 func TestBootstrapPersistsAndReusesModelState(t *testing.T) {
 	ctx := t.Context()
-	databaseURL := os.Getenv("IZENA_TEST_DATABASE_URL")
-	projectPool := integrationPool(t, databaseURL)
-
-	if err := projectPool.Migrate(ctx); err != nil {
-		t.Fatalf("project migrations error = %v", err)
-	}
-	runtime, err := NewRuntime(projectPool, databaseURL, 20*time.Second, activeTestPrincipals{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = runtime.Close(context.Background()) })
+	runtime := integrationRuntime(t)
 	if err := runtime.Start(ctx); err != nil {
 		t.Fatalf("first Runtime.Start() error = %v", err)
 	}
@@ -41,9 +31,15 @@ func TestBootstrapPersistsAndReusesModelState(t *testing.T) {
 	if err := runtime.Start(ctx); err != nil {
 		t.Fatalf("second Runtime.Start() error = %v", err)
 	}
-	if !runtime.Ready(ctx) {
-		t.Fatal("restarted runtime did not report ready")
+	var probes sync.WaitGroup
+	for range 8 {
+		probes.Go(func() {
+			if !runtime.Ready(ctx) {
+				t.Error("restarted runtime did not report ready")
+			}
+		})
 	}
+	probes.Wait()
 	second, err := runtime.Adapter()
 	if err != nil {
 		t.Fatalf("second Runtime.Adapter() error = %v", err)
@@ -53,18 +49,14 @@ func TestBootstrapPersistsAndReusesModelState(t *testing.T) {
 	}
 }
 
-func integrationPool(t *testing.T, databaseURL string) *db.Pool {
+func integrationRuntime(t *testing.T) *Runtime {
 	t.Helper()
-	pool, err := db.NewPool(databaseURL, config.DatabaseConfig{
-		MaxConns: 4, MinConns: 1, ConnMaxLifetime: time.Minute, ConnMaxIdleTime: time.Minute,
-		StartupTimeout: 20 * time.Second, QueryTimeout: 5 * time.Second,
-	})
+	databaseURL := db.TestDatabaseURL(t)
+	pool := dbtest.Open(t, databaseURL, 4)
+	runtime, err := NewRuntime(pool, databaseURL, 20*time.Second, activeTestPrincipals{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := pool.Start(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = pool.Close(context.Background()) })
-	return pool
+	t.Cleanup(func() { _ = runtime.Close(context.Background()) })
+	return runtime
 }

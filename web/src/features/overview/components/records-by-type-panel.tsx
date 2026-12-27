@@ -11,7 +11,7 @@ import {
   rrCategory,
   rrColor,
 } from '@/features/zones/record-types'
-import type { EnvironmentCensusRecords } from '../api'
+import type { EnvironmentCensusRecords } from '@/lib/api/openapi.gen'
 import { groupRecordTypes } from '../census-summary'
 
 export function RecordsByTypePanel({

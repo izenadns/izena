@@ -1,7 +1,22 @@
-import { describe, expect, it } from 'vite-plus/test'
+import { describe, expect, it, vi } from 'vite-plus/test'
 
 import type { AuditEvent } from './api'
-import { auditActorLabel, auditResourceLabel, auditStatusTone } from './display'
+import {
+  auditActorLabel,
+  auditErrorLabel,
+  auditResourceLabel,
+  auditStatusTone,
+} from './display'
+
+vi.mock('@/lib/product', () => ({
+  product: {
+    audit: {
+      parentType: 'catalog',
+      resourceDetails: ['entry_name'],
+      errors: { invalid_entry: 'Entry rejected' },
+    },
+  },
+}))
 
 const actorId = '11111111-1111-4111-8111-111111111111'
 const targetId = '22222222-2222-4222-8222-222222222222'
@@ -69,45 +84,50 @@ describe('historical audit actor labels', () => {
 })
 
 describe('historical audit resource labels', () => {
-  it('uses retained zone names before the containing server name', () => {
-    expect(
-      auditResourceLabel({
-        ...event,
-        action: 'zone.create',
-        resource_type: 'zone',
-        server_name: 'Primary PowerDNS',
-        details: { zone_name: 'example.test.', zone_id: 'opaque-zone' },
-      }),
-    ).toBe('example.test.')
-  })
-
-  it('uses retained RRset and opaque zone targets when top-level fields are absent', () => {
-    const historical = {
+  it('applies configured labels before generic IDs and keeps the recorded error detail', () => {
+    const parent = {
       ...event,
-      action: 'rrset.replace',
-      resource_type: 'rrset',
-      server_name: 'Primary PowerDNS',
-      details: { rrset_name: 'www.example.test.', zone_id: 'opaque-zone' },
+      resource_type: 'catalog',
+      resource_id: targetId,
+      parent_name: 'Primary',
+      error_code: 'invalid_entry',
     }
-    expect(auditResourceLabel(historical)).toBe('www.example.test.')
-    expect(
-      auditResourceLabel({
-        ...historical,
-        details: { zone_id: 'opaque-zone' },
-      }),
-    ).toBe('opaque-zone')
+    expect(auditResourceLabel(parent)).toBe('Primary')
+    expect(auditErrorLabel(parent)).toBe('Entry rejected')
+    const entry = {
+      ...parent,
+      resource_type: 'entry',
+      item_id: 'opaque',
+      details: { entry_name: 'Selected entry', error_detail: 'Missing value' },
+    }
+    expect(auditResourceLabel(entry)).toBe('Selected entry')
+    expect(auditErrorLabel(entry)).toBe('Missing value')
   })
 
-  it('uses the server name only when the resource is that server', () => {
+  it('uses the retained item name or ID before the containing parent name', () => {
+    const item = {
+      ...event,
+      action: 'item.create',
+      resource_type: 'item',
+      parent_name: 'Primary',
+      details: { item_id: 'opaque/item?part,one' },
+    }
+    expect(auditResourceLabel(item)).toBe('opaque/item?part,one')
+    expect(
+      auditResourceLabel({
+        ...item,
+        details: { ...item.details, item_name: 'Sample item' },
+      }),
+    ).toBe('Sample item')
+  })
+
+  it('uses the resource identifier instead of a containing parent name', () => {
     const contextual = {
       ...event,
       resource_id: targetId,
-      server_name: 'Containing server',
+      parent_name: 'Containing parent',
     }
     expect(auditResourceLabel(contextual)).toBe(targetId)
-    expect(auditResourceLabel({ ...contextual, resource_type: 'server' })).toBe(
-      'Containing server',
-    )
     expect(
       auditResourceLabel({ ...contextual, resource_name: 'Explicit resource' }),
     ).toBe('Explicit resource')

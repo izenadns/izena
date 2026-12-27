@@ -17,13 +17,13 @@ import (
 func (scope readScope) overrides() map[uuid.UUID]map[string]authz.Relation {
 	zones := make(map[uuid.UUID]map[string]authz.Relation)
 	for path, role := range scope.roles {
-		if path.Kind != authz.ResourceZone || role == scope.serverRole(path.ServerID) {
+		if path.Kind != authz.ResourceItem || path.Parent.Kind != db.ServerKind || role == scope.serverRole(path.Parent.ID) {
 			continue
 		}
-		if zones[path.ServerID] == nil {
-			zones[path.ServerID] = make(map[string]authz.Relation)
+		if zones[path.Parent.ID] == nil {
+			zones[path.Parent.ID] = make(map[string]authz.Relation)
 		}
-		zones[path.ServerID][path.ZoneID] = role
+		zones[path.Parent.ID][path.ItemID] = role
 	}
 	return zones
 }
@@ -43,7 +43,7 @@ func (s *Service) revision(purpose string, inputs ...any) (string, error) {
 
 func (s *Service) scopeRevision(actor authz.Principal, row db.ServerRecord, scope readScope, zones map[string]authz.Relation) (string, error) {
 	return s.revision("server-scope-v1", actor, row.EnvironmentID, row.ID,
-		scope.serverRole(row.ID), zones, scope.ceilings[uuid.Nil], scope.ceilings[row.ID])
+		scope.serverRole(row.ID), zones, scope.ceilings[db.ParentRef{}], scope.ceilings[db.ServerParent(row.ID)])
 }
 
 // Read revisions in bulk so a server page costs the same number of queries

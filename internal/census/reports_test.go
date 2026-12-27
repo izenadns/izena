@@ -143,8 +143,8 @@ func TestEncryptedProjectionUsesOnlyTheAuthorizedPair(t *testing.T) {
 	if data.Zones[1].counts(db.InventoryMark{}, now) != nil || empty == nil || empty.RecordCount() != 0 || empty.RRsetCount() == nil || *empty.RRsetCount() != 0 {
 		t.Fatal("incomplete and measured empty zones must remain distinct")
 	}
-	scope := db.EnvironmentTargets{id: {"scope/a": true}}
-	rows := db.CensusRows{Now: now, Environments: []db.EnvironmentRecord{{ID: env, Name: "test"}}, Servers: []db.ObservedServer{{
+	scope := db.EnvironmentTargets{db.ServerParent(id): {"scope/a": true}}
+	rows := db.InventoryRows{CensusRows: db.CensusRows{Now: now, Environments: []db.EnvironmentRecord{{ID: env, Name: "test"}}}, Servers: []db.ObservedServer{{
 		ServerRecord: db.ServerRecord{ID: id, EnvironmentID: env, ProviderID: "test", TargetKey: "test", ConfigurationUpdatedAt: configured}, ServerReport: report, Failures: 1,
 	}}}
 	view, _ := reader.project(t.Context(), rows, scope, new(publications), overviewView)
@@ -168,10 +168,10 @@ func TestEncryptedProjectionUsesOnlyTheAuthorizedPair(t *testing.T) {
 	if metricRecords(metrics) != 0 {
 		t.Fatal("dashboard observations leaked into current record gauges")
 	}
-	scope[id]["new"] = true
+	scope[db.ServerParent(id)]["new"] = true
 	for _, partial := range []bool{true, false} {
 		if !partial {
-			delete(scope[id], "scope/a")
+			delete(scope[db.ServerParent(id)], "scope/a")
 		}
 		for _, pending := range []bool{false, true} {
 			view.Servers[0].Pending = pending
@@ -189,7 +189,7 @@ func TestEncryptedProjectionUsesOnlyTheAuthorizedPair(t *testing.T) {
 func TestMetricRefreshReusesOnlyCurrentReports(t *testing.T) {
 	r := testReports(t)
 	now := time.Now().UTC().Truncate(time.Microsecond)
-	rows := db.CensusRows{Now: now}
+	rows := db.InventoryRows{CensusRows: db.CensusRows{Now: now}}
 	for i, completed := range []time.Time{now.Add(-db.ReportLifetime + 2*time.Second), now} {
 		id := uuid.New()
 		a := db.ServerAttempt{ServerID: id, Revision: 1, JobID: int64(i + 1), StartedAt: completed.UnixMicro()}
@@ -319,7 +319,7 @@ func TestInterruptedListingRetainsOnlyUnexpiredCountsForTheSameZone(t *testing.T
 	if data.Zones[0].counts(db.InventoryMark{}, now) != nil {
 		t.Fatal("the new serial inherited the old operational count")
 	}
-	rows := db.CensusRows{Now: now, Environments: []db.EnvironmentRecord{{ID: env}}, Servers: []db.ObservedServer{{
+	rows := db.InventoryRows{CensusRows: db.CensusRows{Now: now, Environments: []db.EnvironmentRecord{{ID: env}}}, Servers: []db.ObservedServer{{
 		ServerRecord: db.ServerRecord{ID: id, EnvironmentID: env, ProviderID: "test", TargetKey: "test", ConfigurationUpdatedAt: sampled}, ServerReport: report,
 	}}}
 	view, _ := r.project(t.Context(), rows, nil, new(publications), overviewView)

@@ -13,6 +13,7 @@ describe('api errors', () => {
         detail: 'Review the highlighted fields.',
         code: 'validation_failed',
         request_id: 'request-1',
+        grants_removed: true,
         errors: [
           {
             code: 'too_short',
@@ -26,6 +27,7 @@ describe('api errors', () => {
 
     expect(error).toBeInstanceOf(ApiError)
     expect(error.code).toBe('validation_failed')
+    expect(error.grantsRemoved).toBe(true)
     expect(error.fieldErrors).toEqual({
       password: 'Use at least 12 characters.',
     })
@@ -39,6 +41,7 @@ describe('api errors', () => {
       { message: 'database password' },
     )
     expect(error.kind).toBe('transient')
+    expect(error.grantsRemoved).toBe(false)
     expect(error.message).toContain('temporarily unavailable')
     expect(error.message).not.toContain('database')
   })

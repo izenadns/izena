@@ -1,3 +1,4 @@
+import { product } from '@/lib/product'
 import { disambiguateOptionLabels } from '@/components/forms/disambiguate-option-labels'
 import type {
   AuditActorKind,
@@ -44,7 +45,7 @@ export function auditChoiceContext(
     delete context.actorKind
   }
   if (dimension === 'action') delete context.action
-  if (dimension === 'server') delete context.serverId
+  if (dimension === 'parent') delete context.parent
   if (dimension === 'status') delete context.status
   return context
 }
@@ -85,13 +86,18 @@ export function isAuditUuid(value: string): boolean {
   )
 }
 
+export function isAuditParent(value: string): boolean {
+  const match = /^([a-z][a-z0-9._-]{0,62}):(.+)$/.exec(value)
+  return Boolean(match?.[2] && isAuditUuid(match[2]))
+}
+
 function auditChoiceLabel(
   choice: AuditChoice,
   dimension: AuditChoiceDimension,
 ): string {
-  if (dimension === 'server')
+  if (dimension === 'parent')
     return choice.label === choice.value || isAuditUuid(choice.label)
-      ? 'Server (name unavailable)'
+      ? `${product.audit?.parentLabel ?? 'Parent'} (name unavailable)`
       : choice.label
   if (dimension === 'status')
     return (

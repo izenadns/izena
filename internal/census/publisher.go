@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
 	"github.com/izenadns/izena/internal/db"
 )
 
@@ -20,11 +21,14 @@ type published struct {
 	until time.Time
 }
 
-// Only the publisher retains decoded reports between refreshes. Observable metric
-// callbacks see an immutable view and overview requests always go through SQL.
+// InventorySource attaches the installation-specific snapshot reader.
+type InventorySource interface{ configurePublisher(*Publisher) }
+
+// Observable metric callbacks see an immutable view. Overview requests read SQL directly.
 type Publisher struct {
-	reports   *Reports
-	cache     publications
+	pool      *db.Pool
+	read      func(context.Context) (Snapshot, map[uuid.UUID]string, error)
+	reset     func()
 	owner     uuid.UUID
 	epoch     int64
 	current   atomic.Pointer[published]
@@ -35,8 +39,15 @@ type Publisher struct {
 	nextAudit time.Time
 }
 
-func NewPublisher(reports *Reports) *Publisher {
-	return &Publisher{reports: reports, owner: uuid.New()}
+func NewPublisher(pool *db.Pool, sources ...InventorySource) *Publisher {
+	p := &Publisher{pool: pool, owner: uuid.New()}
+	p.read = func(ctx context.Context) (Snapshot, map[uuid.UUID]string, error) {
+		return activityView(ctx, pool, uuid.Nil, nil, 0)
+	}
+	for _, source := range sources {
+		source.configurePublisher(p)
+	}
+	return p
 }
 
 func (p *Publisher) Start(ctx context.Context) error {
@@ -67,7 +78,7 @@ func (p *Publisher) Close(ctx context.Context) error {
 	select {
 	case <-p.done:
 		if p.epoch != 0 {
-			return p.reports.pool.ReleasePublisherLease(ctx, p.owner, p.epoch)
+			return p.pool.ReleasePublisherLease(ctx, p.owner, p.epoch)
 		}
 		return nil
 	case <-ctx.Done():
@@ -87,10 +98,12 @@ func (p *Publisher) refresh(ctx context.Context) {
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, viewLifetime)
 	defer cancel()
-	epoch, err := p.reports.pool.TakePublisherLease(ctx, p.owner, p.epoch)
+	epoch, err := p.pool.TakePublisherLease(ctx, p.owner, p.epoch)
+	if p.reset != nil && (err != nil || epoch != p.epoch) {
+		p.reset()
+	}
 	if err != nil || epoch == 0 {
 		p.current.Store(nil)
-		p.cache = nil
 		p.epoch = 0
 		p.audit, p.auditAt, p.nextAudit = nil, time.Time{}, time.Time{}
 		if err != nil && ctx.Err() == nil {
@@ -98,29 +111,25 @@ func (p *Publisher) refresh(ctx context.Context) {
 		}
 		return
 	}
-	if epoch != p.epoch {
-		p.cache = nil
-	}
 	p.epoch = epoch
-	rows, err := p.reports.pool.ReadCensus(ctx, uuid.Nil, nil, 0, p.cache.nonces()...)
+	view, names, err := p.read(ctx)
 	if err != nil {
 		slog.Default().Warn("metric census unavailable")
 		return
 	}
-	view, names := p.reports.project(ctx, rows, nil, &p.cache, metricView)
 	view.PublisherEpoch = epoch
-	if !rows.Now.Before(p.nextAudit) {
-		p.nextAudit = rows.Now.Add(DefaultInterval)
+	if !view.AsOf.Before(p.nextAudit) {
+		p.nextAudit = view.AsOf.Add(DefaultInterval)
 		audit, stop := context.WithTimeout(ctx, publishInterval/2)
-		counts, err := p.reports.pool.CountAuditEvents(audit)
+		counts, err := p.pool.CountAuditEvents(audit)
 		stop()
 		if err == nil {
-			p.audit, p.auditAt = counts, rows.Now
+			p.audit, p.auditAt = counts, view.AsOf
 		} else {
 			slog.Default().Warn("audit metric counts unavailable")
 		}
 	}
-	if rows.Now.Sub(p.auditAt) < 2*DefaultInterval {
+	if view.AsOf.Sub(p.auditAt) < 2*DefaultInterval {
 		view.Audit = compactAuditCounts(p.audit, names)
 		view.AuditAsOf = p.auditAt
 	}

@@ -108,7 +108,7 @@ func (s *Service) routedPage(ctx context.Context, r read, record db.ServerRecord
 		return s.revision("zones-cursor", r.Scope, r.Configuration, input.Limit, id, cursor)
 	}
 	read := func(endpoint uuid.UUID, client connector.Client) (pageRead, error) {
-		items, err := scope.listZones(ctx, client, r.ServerID, input)
+		items, err := scope.listZones(ctx, client, r.Parent.ID, input)
 		page := pageRead{ZonePage: items, readRoute: readFrom(record, endpoint)}
 		if err != nil || page.NextCursor == "" {
 			return page, err

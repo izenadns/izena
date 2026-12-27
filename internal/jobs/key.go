@@ -13,7 +13,7 @@ import (
 
 const installation = "coordination.installation.v1"
 
-// InstallationKey binds the disposable reports and job payloads to this
+// InstallationKey verifies the master key and derives a work key for this
 // installation. Only a public random ID and its authenticator go into SQL.
 func InstallationKey(ctx context.Context, pool *db.Pool, key secrets.MasterKey) (secrets.MasterKey, error) {
 	var result secrets.MasterKey
@@ -24,8 +24,12 @@ func InstallationKey(ctx context.Context, pool *db.Pool, key secrets.MasterKey) 
 		}
 		marker, exists := state[installation]
 		if !exists {
-			if err := checkExistingCredential(ctx, pool, key); err != nil {
+			active, err := pool.HasInstallationState(ctx)
+			if err != nil {
 				return err
+			}
+			if active {
+				return secrets.ErrInvalidKey
 			}
 			id := uuid.New()
 			mac, err := key.KeyedDigest(installation, id[:])
@@ -53,31 +57,4 @@ func InstallationKey(ctx context.Context, pool *db.Pool, key secrets.MasterKey) 
 		return err
 	})
 	return result, err
-}
-
-// Before the first marker is written, an existing sealed connection field is
-// the only available check on an upgraded installation.
-func checkExistingCredential(ctx context.Context, pool *db.Pool, key secrets.MasterKey) error {
-	var after uuid.UUID
-	for {
-		records, err := pool.ListServerBatch(ctx, after, 128)
-		if err != nil {
-			return err
-		}
-		for i := range records {
-			record := &records[i]
-			for field, secret := range record.EncryptedSecrets {
-				plain, err := key.Decrypt(secrets.Envelope(secret), secrets.ConnectionFieldAAD(record.ID.String(), record.ProviderID, field))
-				clear(plain)
-				if err != nil {
-					return secrets.ErrInvalidKey
-				}
-				return nil
-			}
-			after = record.ID
-		}
-		if len(records) < 128 {
-			return nil
-		}
-	}
 }

@@ -1,13 +1,12 @@
 """Resolve development session settings and present the picker on a terminal."""
 
 import os
-from pathlib import Path
 import socket
-import subprocess
 import sys
 import textwrap
 
-from providers import PROVIDERS, parse_provider_selection, seed_configuration_errors
+from choices import change_choice, choice_label
+from product import DATABASES, FIXTURES
 
 try:
     import curses
@@ -15,23 +14,18 @@ except ImportError:
     curses = None
 
 
-DATABASES = {"postgresql": "PostgreSQL", "sqlite": "SQLite"}
 TELEMETRY = {"lgtm": "Grafana LGTM"}
 
 
 def configured_database():
     url = os.environ.get("IZENA_DATABASE_URL", "")
-    url_engine = ""
-    if url.startswith(("postgres://", "postgresql://")):
-        url_engine = "postgresql"
-    elif url.startswith("file:///"):
-        url_engine = "sqlite"
-    elif url:
-        raise ValueError("IZENA_DATABASE_URL must be a PostgreSQL URL or local file URL")
+    url_engine = next((name for name, (_, schemes, _) in DATABASES.items() if url.startswith(schemes)), "")
+    if url and not url_engine:
+        raise ValueError(f"IZENA_DATABASE_URL must select {' or '.join(DATABASES)}")
 
     engine = os.environ.get("DB_ENGINE") or url_engine
     if engine and engine not in DATABASES:
-        raise ValueError("DB_ENGINE must be postgresql or sqlite")
+        raise ValueError(f"DB_ENGINE must be {' or '.join(DATABASES)}")
     if url_engine and engine != url_engine:
         raise ValueError("DB_ENGINE and IZENA_DATABASE_URL select different backends")
     if url_engine and not os.environ.get("IZENA_ENCRYPTION_KEY_FILE"):
@@ -44,7 +38,7 @@ def configured_replicas(database):
     if not value.isascii() or not value.isdigit() or not 1 <= int(value) <= 65535:
         raise ValueError("REPLICAS must be a positive integer in the available port range")
     count = int(value)
-    if database == "sqlite" and count != 1:
+    if database != "postgresql" and count != 1:
         raise ValueError("Multiple Izena replicas require PostgreSQL")
     return count
 
@@ -68,8 +62,8 @@ def check_replica_ports(count, database, providers, telemetry):
         ("IZENA_GRAFANA_HOST_PORT", 23000, int(telemetry == "lgtm")),
         ("IZENA_OTLP_HOST_PORT", 24318, int(telemetry == "lgtm")),
     ]
-    for provider in providers:
-        settings.extend((f"IZENA_{name}", port, 1) for name, port in PROVIDERS[provider].ports)
+    if providers:
+        settings.extend(FIXTURES.ports(providers))
     ports = []
     reserved = {}
     for key, default, size in settings:
@@ -113,20 +107,12 @@ def configured_telemetry():
 
 def wants_picker():
     return (
-        "DNS_PROVIDERS" not in os.environ
+        (not FIXTURES or not FIXTURES.configured())
         and os.environ.get("DEV_TUI", "true") == "true"
         and os.environ.get("TERM", "dumb") not in ("", "dumb")
         and sys.stdin.isatty()
         and sys.stdout.isatty()
     )
-
-
-def change_choice(options, value, step):
-    return options[(options.index(value) + step) % len(options)]
-
-
-def choice_label(label, value, configured):
-    return f"{label}  {value} (configured)" if configured else f"{label}  < {value} >"
 
 
 def movable(kind):
@@ -142,32 +128,6 @@ def move_focus(fields, focused, step):
     return focused
 
 
-def menu_fields(
-    database, database_configured, selected, version, version_override, seed_errors, telemetry, telemetry_configured,
-    replicas, replicas_configured,
-):
-    fields = [
-        ("heading", "Infrastructure"),
-        ("database", choice_label("Database", DATABASES[database], database_configured)),
-        ("telemetry", choice_label("Telemetry", "Off" if not telemetry else TELEMETRY[telemetry], telemetry_configured)),
-        ("replicas", choice_label("Replicas", replicas, replicas_configured or database == "sqlite")),
-        ("blank", ""),
-        ("heading", "DNS providers"),
-    ]
-    warnings = []
-    for provider, fixture in PROVIDERS.items():
-        enabled = provider in selected
-        box = "[x]" if enabled else "[ ]"
-        warning = seed_errors.get(provider) if enabled else None
-        status = "  ! Missing seed settings" if warning else ""
-        fields.append((provider, f"{box} {fixture.name}{status}"))
-        if warning:
-            warnings.append(warning)
-        if provider == "powerdns" and enabled:
-            fields.append(("powerdns_version", choice_label("    Version", version, version_override)))
-    return fields, warnings
-
-
 def draw(screen, fields, focused, warnings):
     screen.erase()
     rows, columns = screen.getmaxyx()
@@ -175,7 +135,8 @@ def draw(screen, fields, focused, warnings):
     top = 3
     if rows > top + 1 and width > 0:
         screen.addnstr(0, 0, "Configure development environment", width, curses.A_BOLD)
-        screen.addnstr(1, 0, "Up/Down move  Left/Right change  Space toggle", width)
+        hints = "Up/Down move  Left/Right change"
+        screen.addnstr(1, 0, hints + ("  Space toggle" if FIXTURES else ""), width)
         warnings = [line for warning in warnings for line in textwrap.wrap(warning, width)][:rows - top - 2]
         visible = rows - top - 1 - len(warnings)
         first = max(0, min(focused - visible // 2, len(fields) - visible))
@@ -193,25 +154,25 @@ def draw(screen, fields, focused, warnings):
     screen.refresh()
 
 
-def configure(
-    screen, database, database_configured, version_override, versions, seed_errors, telemetry, telemetry_configured,
-    replicas=1, replicas_configured=False,
-):
+def configure(screen, database, database_configured, telemetry, telemetry_configured,
+              replicas, replicas_configured, fixtures=None):
     try:
         curses.curs_set(0)
     except curses.error:
         pass
     if hasattr(curses, "set_escdelay"):
         curses.set_escdelay(100)
-    version = version_override or versions[0]
     focused = None
-    selected = set()
+    database_configured = database_configured or len(DATABASES) == 1
 
     while True:
-        fields, warnings = menu_fields(
-            database, database_configured, selected, version, version_override, seed_errors, telemetry, telemetry_configured,
-            replicas, replicas_configured,
-        )
+        fields = [
+            ("heading", "Infrastructure"),
+            ("database", choice_label("Database", DATABASES[database][0], database_configured)),
+            ("telemetry", choice_label("Telemetry", "Off" if not telemetry else TELEMETRY[telemetry], telemetry_configured)),
+            ("replicas", choice_label("Replicas", replicas, replicas_configured or database != "postgresql")),
+        ]
+        warnings = fixtures.menu(fields) if fixtures else []
         if focused is None:
             focused = next(index for index, field in enumerate(fields) if movable(field[0]))
         draw(screen, fields, focused, warnings)
@@ -226,18 +187,18 @@ def configure(
             step = 1 if key == curses.KEY_RIGHT else -1
             if field == "database" and not database_configured:
                 database = change_choice(tuple(DATABASES), database, step)
-                if database == "sqlite":
+                if database != "postgresql":
                     replicas = 1
             elif field == "telemetry" and not telemetry_configured:
                 telemetry = change_choice(("", *TELEMETRY), telemetry, step)
             elif field == "replicas" and not replicas_configured and database == "postgresql":
                 replicas = max(1, replicas + step)
-            elif field == "powerdns_version" and not version_override:
-                version = change_choice(versions, version, step)
-        elif key == ord(" ") and field in PROVIDERS:
-            selected.symmetric_difference_update((field,))
+            elif fixtures:
+                fixtures.change(field, step)
+        elif key == ord(" ") and fixtures:
+            fixtures.toggle(field)
         elif key in (10, 13, curses.KEY_ENTER):
-            return database, [provider for provider in PROVIDERS if provider in selected], version, telemetry, replicas
+            return database, telemetry, replicas
         elif key in (4, 27):
             return None
 
@@ -247,15 +208,15 @@ def main():
         database_override = configured_database()
         database = database_override or "postgresql"
         replicas = configured_replicas(database)
-        version = os.environ.get("PDNS_VERSION", "")
         telemetry = configured_telemetry()
-        if wants_picker():
-            selection = interactive_selection(database, bool(database_override) or replicas > 1, version, telemetry, replicas)
+        interactive = wants_picker()
+        fixtures = FIXTURES.Selection(interactive) if FIXTURES else None
+        if interactive:
+            selection = interactive_selection(database, bool(database_override) or replicas > 1, telemetry, replicas, fixtures)
             if selection is None:
                 return 130
-            database, providers, version, telemetry, replicas = selection
-        else:
-            providers = parse_provider_selection(os.environ.get("DNS_PROVIDERS", ""))
+            database, telemetry, replicas = selection
+        providers = fixtures.providers if fixtures else []
         ports = check_replica_ports(replicas, database, providers, telemetry)
     except KeyboardInterrupt:
         return 130
@@ -263,27 +224,24 @@ def main():
         print(error, file=sys.stderr)
         return 2
 
-    for warning in seed_configuration_errors(providers).values():
-        print(f"Warning: {warning}", file=sys.stderr)
+    if providers:
+        for warning in FIXTURES.seed_configuration_errors(providers).values():
+            print(f"Warning: {warning}", file=sys.stderr)
     # The launcher uses stdout for the screen and fd 4 for the selection.
     with os.fdopen(4, "w", encoding="utf-8") as output:
-        print(
-            database, ",".join(providers), version, telemetry, replicas,
-            str(local_login_enabled()).lower(), *ports, sep=":", file=output,
-        )
+        options = fixtures.launcher_fields() if fixtures else ()
+        print(database, telemetry, replicas, str(local_login_enabled()).lower(),
+              *ports[:7], *options, *ports[7:], sep=":", file=output)
     return 0
 
 
-def interactive_selection(database, database_configured, version, telemetry, replicas):
+def interactive_selection(database, database_configured, telemetry, replicas, fixtures):
     error_message = "Could not open the development configurator. Set DEV_TUI=false."
     if curses is None:
         raise RuntimeError(error_message)
-    image_script = Path(__file__).resolve().parents[1] / "pdns-image.sh"
-    versions = subprocess.check_output([image_script, "--versions"], text=True).split()
     try:
-        return curses.wrapper(configure, database, database_configured, version, versions,
-                              seed_configuration_errors(PROVIDERS), telemetry, bool(telemetry),
-                              replicas, bool(os.environ.get("REPLICAS")))
+        return curses.wrapper(configure, database, database_configured, telemetry, bool(telemetry),
+                              replicas, bool(os.environ.get("REPLICAS")), fixtures)
     except curses.error as error:
         raise RuntimeError(error_message) from error
 

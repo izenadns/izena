@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { serverParent } from '@/features/servers/server-parent'
 import { clearCsrfToken, setCsrfToken } from '@/lib/api/client'
 
 import {
@@ -92,11 +93,11 @@ describe('zone mutations', () => {
         }).queryKey
       const keys = [
         detail(zoneId),
-        queryKeys.zones.all(environmentId, serverId),
+        queryKeys.items.all(environmentId, serverParent(serverId)),
         queryKeys.environments.census(environmentId),
-        queryKeys.servers.catalog(environmentId),
+        queryKeys.parents.catalog(environmentId),
         queryKeys.audit.environment(environmentId, {}),
-        queryKeys.audit.server(environmentId, serverId, {}),
+        queryKeys.audit.parent(environmentId, serverParent(serverId), {}),
       ]
       const sibling = detail('other.test.')
       for (const key of [...keys, sibling]) client.setQueryData(key, {})
@@ -140,7 +141,8 @@ describe('zone mutations', () => {
     const serverId = 'server'
     const zoneId = 'example.test.'
     const key = [
-      ...queryKeys.zones.settings(environmentId, serverId, zoneId),
+      ...queryKeys.items.detail(environmentId, serverParent(serverId), zoneId),
+      'settings',
       { scope: 'access', inventory: 'updated' },
     ]
     client.setQueryData(key, {})
@@ -212,16 +214,16 @@ describe('zone mutations', () => {
                 status,
                 code,
                 detail: 'Deletion failed',
-                zone_grants_removed: removed,
+                grants_removed: removed,
                 errors: [],
               },
               { status },
             ),
       )
       const client = new QueryClient()
-      const key = queryKeys.zones.detail(
+      const key = queryKeys.items.detail(
         'environment',
-        'server',
+        serverParent('server'),
         'example.test.',
       )
       const grants = ['environment', 'alias'].map(queryKeys.environments.grants)

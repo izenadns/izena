@@ -1,3 +1,4 @@
+import { product } from '@/lib/product'
 import { Link } from '@tanstack/react-router'
 import type { Session } from '@/features/auth/api'
 import type { useEnvironmentContext } from '@/features/environments/hooks/use-environment-context'
@@ -22,7 +23,11 @@ export function TopBar({
   }
   return (
     <header className="border-chrome-border bg-chrome text-chrome-text sticky top-0 z-30 flex h-11 shrink-0 flex-nowrap items-stretch border-b">
-      <Link to="/" className="flex shrink-0" aria-label="Izena overview">
+      <Link
+        to="/"
+        className="flex shrink-0"
+        aria-label={`${product.name} overview`}
+      >
         <BrandMark />
       </Link>
       <div className="border-chrome-border hidden shrink-0 items-center gap-3 border-r px-4 lg:flex">

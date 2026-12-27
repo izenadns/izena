@@ -22,7 +22,7 @@ type WriteTarget struct {
 // Admission is short. Wait for local capacity with no connection checked out,
 // then reauthorize the actual registration inside the mutation lock.
 func (s *Service) WithZoneWrite(ctx context.Context, actor authz.Principal, env, id uuid.UUID, zoneID string, role authz.Relation, run func(context.Context, WriteTarget) error) error {
-	resource := authz.Zone(env, authz.ZoneTarget{ServerID: id, ZoneID: zoneID})
+	resource := authz.Item(env, authz.ResourceTarget{Parent: db.ServerParent(id), ItemID: zoneID})
 	if role == authz.RelationOwner {
 		resource = authz.Environment(env)
 	}
@@ -35,7 +35,7 @@ func (s *Service) WithZoneWrite(ctx context.Context, actor authz.Principal, env,
 		record, err = s.serverRecord(ctx, env, id)
 		return err
 	}
-	if err := s.locker.WithDNSAccess(ctx, actor, resolve); err != nil {
+	if err := s.locker.WithResourceAccess(ctx, actor, resolve); err != nil {
 		return err
 	}
 	initial := record
@@ -56,7 +56,7 @@ func (s *Service) WithZoneWrite(ctx context.Context, actor authz.Principal, env,
 		lockKey = ""
 	}
 	return s.store.LockDNS(ctx, id, lockKey, func(ctx context.Context) error {
-		return s.locker.WithDNSAccess(ctx, actor, func(ctx context.Context) error {
+		return s.locker.WithResourceAccess(ctx, actor, func(ctx context.Context) error {
 			if err := resolve(ctx); err != nil {
 				return err
 			}
@@ -147,7 +147,7 @@ func (s *Service) GetZoneMetadata(ctx context.Context, actor authz.Principal, en
 }
 
 func (s *Service) GetCapabilities(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID) (connector.ServerCapabilities, error) {
-	return readClient(ctx, s, read{Actor: actor, Resource: authz.Server(environmentID, serverID)}, func(ctx context.Context, c connector.Client) (connector.ServerCapabilities, error) {
+	return readClient(ctx, s, read{Actor: actor, Resource: authz.Parent(environmentID, db.ServerParent(serverID))}, func(ctx context.Context, c connector.Client) (connector.ServerCapabilities, error) {
 		return c.Capabilities(ctx)
 	})
 }
@@ -183,7 +183,7 @@ func (s *Service) authorizedRecord(ctx context.Context, actor authz.Principal, r
 	if err != nil {
 		return db.ServerRecord{}, err
 	}
-	if err := s.authorizer.AuthorizeHidden(ctx, actor, relation, authz.Server(record.EnvironmentID, record.ID)); err != nil {
+	if err := s.authorizer.AuthorizeHidden(ctx, actor, relation, authz.Parent(record.EnvironmentID, db.ServerParent(record.ID))); err != nil {
 		return db.ServerRecord{}, err
 	}
 	return record, nil

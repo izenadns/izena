@@ -76,12 +76,12 @@ func validRequestID(value string) bool {
 // ProblemError carries an explicitly classified transport failure. Dependency
 // error text is never used as a public response.
 type ProblemError struct {
-	ZoneGrantsRemoved bool
-	RetryAfter        int
-	Status            int
-	Code              string
-	Detail            string
-	Errors            []api.ProblemError
+	GrantsRemoved bool
+	RetryAfter    int
+	Status        int
+	Code          string
+	Detail        string
+	Errors        []api.ProblemError
 }
 
 func (e *ProblemError) Error() string { return e.Detail }
@@ -98,8 +98,8 @@ func (p ProblemError) write(writer http.ResponseWriter, requestID string) {
 		Type: "about:blank", Title: p.Detail, Status: p.Status, Detail: p.Detail,
 		Code: p.Code, RequestId: requestID, Errors: append([]api.ProblemError{}, p.Errors...),
 	}
-	if p.ZoneGrantsRemoved {
-		body.ZoneGrantsRemoved = &p.ZoneGrantsRemoved
+	if p.GrantsRemoved {
+		body.GrantsRemoved = &p.GrantsRemoved
 	}
 	if p.RetryAfter > 0 {
 		writer.Header().Set("Retry-After", strconv.Itoa(p.RetryAfter))
@@ -140,6 +140,8 @@ func ClassifyError(err error) (status int, code, title string) {
 		return http.StatusForbidden, "csrf_failed", "CSRF validation failed"
 	case errors.Is(err, authz.ErrForbidden):
 		return http.StatusForbidden, "forbidden", "Forbidden"
+	case errors.Is(err, authz.ErrWriteUnconfirmed):
+		return http.StatusServiceUnavailable, "authorization_write_unconfirmed", "The access change may still take effect. Check current access before trying again."
 	case errors.Is(err, identity.ErrInvalidUserInput),
 		errors.Is(err, environment.ErrInvalidEnvironment), errors.Is(err, environment.ErrEnvironmentInput),
 		errors.Is(err, serviceaccount.ErrInvalidAPIToken), errors.Is(err, group.ErrInvalid):

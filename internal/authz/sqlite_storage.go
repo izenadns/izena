@@ -11,8 +11,8 @@ import (
 	"github.com/pressly/goose/v3"
 )
 
-func openSQLiteStorage(ctx context.Context, directory string) (*RelationshipAdapter, error) {
-	database, err := connection.Open(ctx, directory, connection.OpenFGAFile)
+func (r *Runtime) openSQLiteStorage(ctx context.Context) (*RelationshipAdapter, error) {
+	database, err := connection.Open(ctx, r.location.Directory, connection.OpenFGAFile)
 	if err != nil {
 		return nil, ErrUnavailable
 	}

@@ -141,16 +141,31 @@ trace.
 
 ### Bootstrap
 
-On an empty database, set an administrator, a service account, or both:
+On an empty database, configure a local administrator, a service account, or
+both. If local sign-in is disabled, including LDAP-only or OIDC-only setups,
+bootstrap a service account to establish initial access.
 
-- `IZENA_BOOTSTRAP_ADMIN_EMAIL` and `IZENA_BOOTSTRAP_ADMIN_PASSWORD_FILE`
-  (optional `IZENA_BOOTSTRAP_ADMIN_DISPLAY_NAME`)
-- `IZENA_BOOTSTRAP_SERVICE_ACCOUNT_NAME` and
-  `IZENA_BOOTSTRAP_SERVICE_ACCOUNT_SECRET_FILE` (32–256 character secret)
+- Set `IZENA_BOOTSTRAP_ADMIN_EMAIL` and `IZENA_BOOTSTRAP_ADMIN_PASSWORD_FILE`
+  for a local browser administrator. Set `IZENA_BOOTSTRAP_ADMIN_DISPLAY_NAME`
+  to customize the display name. Change the temporary password at first
+  sign-in. Local passwords default to 12–72 characters and always have a
+  72-byte UTF-8 limit. Set `IZENA_PASSWORD_MIN_LENGTH` and
+  `IZENA_PASSWORD_MAX_LENGTH` to adjust the character limits.
+- Set `IZENA_BOOTSTRAP_SERVICE_ACCOUNT_NAME` and
+  `IZENA_BOOTSTRAP_SERVICE_ACCOUNT_SECRET_FILE` for automation. Supply a random
+  secret of 32–256 characters. The initial OAuth client ID is
+  `izena-machine-00000000-0000-4000-8000-000000000001`.
+  See [API credentials](#api-credentials) for the token exchange.
 
-Both become global administrators and own the first environment
-(`IZENA_BOOTSTRAP_ENVIRONMENT_NAME`, default `Default`). Drop the bootstrap
-variables after the first successful start.
+Use an email address of at most 254 bytes and a service account name of at most
+128 characters. Passwords and service account secrets must be single lines
+without control characters.
+
+Each initial identity becomes a global administrator and owns the first
+environment (`IZENA_BOOTSTRAP_ENVIRONMENT_NAME`, default `Default`). Retry
+interrupted setup with the same identities, environment, secrets and key.
+Remove the bootstrap variables after the first successful start. Restarting
+preserves revocations, deletions and grant changes.
 
 ### Identity providers
 
@@ -194,15 +209,68 @@ OIDC needs HTTPS, verified email, and PKCE. The redirect URI is
 `IZENA_PUBLIC_URL` + `/callback`. LDAP uses LDAPS by default, or StartTLS when
 `start_tls` is true.
 
-Directory sign-in alone grants no access. Group mapping requires
-`groups_claim` (OIDC) or `group_search` (LDAP) and matching Izena groups
-with assigned roles. Keep at least one direct global administrator and
-one direct owner per environment.
+### Identities and access
+
+Open **Identities** as a system administrator to manage users, groups,
+service accounts and direct administrator grants. The same operations are
+available through the [HTTP API](api/openapi.yaml).
+
+- Local users must replace their initial password and any password reset
+  by an administrator. The session menu also offers a voluntary change.
+  External providers own their users’ profiles and passwords.
+- Izena identifies a directory account by provider, issuer and account ID.
+  A matching email alone never merges accounts across providers. An
+  administrator can reserve an email for a specific provider before sign-in.
+- Choose members for a local group. To link a directory group, configure
+  `groups_claim` for OIDC or `group_search` for LDAP. Izena refreshes each
+  user's linked memberships at sign-in. The same group name under another
+  provider represents a separate source.
+- Signing in through a directory alone grants no roles. A group can grant
+  global administration to its members. Retain at least one direct
+  administrator with a usable sign-in or service credential. A group grant
+  alone does not satisfy this check. Keep at least one usable direct owner
+  per environment.
+- Under **Access**, grant a viewer, operator, administrator or owner role
+  within an environment. Only owners can change ownership or delete it.
+  System administrators have owner access to every environment.
+  Grant creation and updates require `scope`. Use `environment` for the
+  whole environment or `selected_items` with explicit `targets`.
+  In Izena, each target pairs a `dns.server` parent with a zone ID.
+
+### API credentials
+
+Choose **Personal tokens** in the session menu or open a service account in
+**Identities**. The [HTTP API](api/openapi.yaml) accepts the same operations.
+Browser mutations require a same-origin request and the current session's
+`csrf_token` in `X-CSRF-Token`.
+
+- A signed-in user can create a personal token at `POST /api/v1/users/me/tokens`
+  with `{"name":"CLI","grants":[]}`. Personal tokens cannot administer the
+  directory or manage credentials. An empty grant list follows the owner's
+  current permissions. Each grant limits the token to an `environment_id`
+  and `role`, optionally narrowed to a registered `parent` or one `item_id`
+  within it.
+- Administrators manage service accounts at `/api/v1/service-accounts` and
+  issue credentials at `POST /api/v1/service-accounts/{id}/tokens` with
+  `{"name":"automation"}`. New accounts start without grants. Use
+  `PUT /api/v1/system/administrators/service_account/{id}` to grant global
+  administration and `DELETE` on the same path to revoke it.
+
+Creation returns an initial access token and the OAuth client secret once.
+Store the secret securely. To obtain another access token, send a form-encoded
+`POST /token` with `grant_type=client_credentials`, `client_id` and
+`client_secret`. Use `Authorization: Bearer <access_token>` on API requests.
+Izena checks the Dex client, credential status and owner on each request.
+Disabling a user or service account also disables its active credentials.
+Re-enabling the account leaves those credentials disabled until explicitly
+enabled.
 
 ### Audit history
 
-System administrators can query `GET /api/v1/audit-events` for
-identity, credential, grant, sign-out and DNS events across all environments.
+System administrators can query `GET /api/v1/audit-events` across all
+environments. For one environment, use **Audit** or the `audit-events` and
+`audit-filter-choices` endpoints under `/api/v1/environments/{id}`.
+Filter by `parent` using `kind:uuid` and by `item_id` within that parent.
 Use `action=identity.group.create&status=succeeded` to find successful
 group creations. The filter choices endpoint requires a `dimension`.
 To list actors for those same events, request

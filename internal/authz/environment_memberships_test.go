@@ -178,8 +178,8 @@ func TestEnvironmentOwnerRemovalIgnoresAlreadyDisabledOwners(t *testing.T) {
 	if affected, err := adapter.AffectedOwnerEnvironments(ctx, second, new(false)); err != nil || len(affected) != 0 {
 		t.Fatalf("known ineligible owner required another lookup: %v, %v", affected, err)
 	}
-	if err := adapter.checkTestOwnersAfterRemoval(ctx, second); !errors.Is(err, ErrInvalidPrincipal) {
-		t.Fatalf("activity lookup failure was hidden: %v", err)
+	if err := adapter.checkTestOwnersAfterRemoval(ctx, second); !errors.Is(err, ErrAuthorizationStore) || errors.Is(err, ErrInvalidPrincipal) {
+		t.Fatalf("activity lookup failure = %v, want ErrAuthorizationStore", err)
 	}
 }
 
@@ -198,9 +198,9 @@ func TestRelationshipAdapterReadsPersistedGrantsForCleanup(t *testing.T) {
 	if err != nil || len(otherEnvironment) != 1 || otherEnvironment[0] != (Relationship{Principal: principal, Relation: RelationOwner, Resource: Environment(firstEnvironment)}) {
 		t.Fatalf("environment-1 grants = %+v, %v; want only the direct owner role", otherEnvironment, err)
 	}
-	serverID := uuid.New()
-	untouched := ZoneTarget{ServerID: uuid.New(), ZoneID: "a.example."}
-	targets := []ZoneTarget{{ServerID: serverID, ZoneID: "z.example."}, {ServerID: serverID, ZoneID: "a.example."}, untouched}
+	parentID := uuid.New()
+	untouched := ResourceTarget{Parent: testParent(uuid.New()), ItemID: "item/a"}
+	targets := []ResourceTarget{{Parent: testParent(parentID), ItemID: "item/z"}, {Parent: testParent(parentID), ItemID: "item/a"}, untouched}
 	if err := adapter.ChangeEnvironmentGrant(ctx, principal, "", RelationOperator, secondEnvironment, nil, targets); err != nil {
 		t.Fatal(err)
 	}
@@ -208,20 +208,20 @@ func TestRelationshipAdapterReadsPersistedGrantsForCleanup(t *testing.T) {
 	if err != nil || len(grants) != 4 {
 		t.Fatalf("persisted grants = %+v, %v; want one broad and three scoped grants", grants, err)
 	}
-	if removed, err := adapter.DeleteResourceGrants(ctx, Server(secondEnvironment, uuid.Nil)); !errors.Is(err, ErrInvalidResource) || removed {
-		t.Fatalf("cleanup accepted a missing server ID: %t, %v", removed, err)
+	if removed, err := adapter.DeleteResourceGrants(ctx, Parent(secondEnvironment, testParent(uuid.Nil))); !errors.Is(err, ErrInvalidResource) || removed {
+		t.Fatalf("cleanup accepted a missing parent ID: %t, %v", removed, err)
 	}
-	server := Server(secondEnvironment, serverID)
-	if removed, err := adapter.DeleteResourceGrants(ctx, server); err != nil || !removed {
+	parent := Parent(secondEnvironment, testParent(parentID))
+	if removed, err := adapter.DeleteResourceGrants(ctx, parent); err != nil || !removed {
 		t.Fatalf("pending detached grants are unavailable to clean up: %v", err)
 	}
-	if removed, err := adapter.DeleteResourceGrants(ctx, server); err != nil || removed {
+	if removed, err := adapter.DeleteResourceGrants(ctx, parent); err != nil || removed {
 		t.Fatalf("cleanup left detached grants: %v", err)
 	}
 	grants, err = adapter.ReadEnvironmentGrants(ctx, secondEnvironment, principal)
 	if err != nil || len(grants) != 2 || grants[0].Relation != RelationViewer || grants[0].Resource != Environment(secondEnvironment) ||
-		grants[1].Relation != RelationOperator || grants[1].Resource != Zone(secondEnvironment, untouched) {
-		t.Fatalf("active grants after cleanup = %+v, %v; want environment viewer and the other server's grant", grants, err)
+		grants[1].Relation != RelationOperator || grants[1].Resource != Item(secondEnvironment, untouched) {
+		t.Fatalf("active grants after cleanup = %+v, %v; want environment viewer and the other parent's grant", grants, err)
 	}
 }
 

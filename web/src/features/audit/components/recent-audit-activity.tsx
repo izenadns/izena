@@ -15,8 +15,8 @@ export function RecentAuditActivity({
   ...scope
 }: {
   environmentId: string
-  serverId?: string
-  zoneId?: string
+  parent?: string
+  itemId?: string
   query: RecentEvents
   empty?: string
 }) {

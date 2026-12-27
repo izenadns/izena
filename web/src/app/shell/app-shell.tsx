@@ -1,3 +1,4 @@
+import { product } from '@/lib/product'
 import { Outlet, useMatches } from '@tanstack/react-router'
 import { ApplicationPending, ApplicationError } from '@/app/route-boundaries'
 import { usesAppShell } from '@/app/route-layout'
@@ -68,7 +69,7 @@ function AppShell() {
     else if (sessionQuery.isError)
       notice = isUnauthorized(sessionQuery.error)
         ? 'Your session ended.'
-        : 'Izena could not verify your session.'
+        : `${product.name} could not verify your session.`
     else if (session.password_change_required)
       notice = 'You need to change your password.'
   }

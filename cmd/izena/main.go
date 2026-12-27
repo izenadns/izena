@@ -16,7 +16,6 @@ import (
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/buildinfo"
 	"github.com/izenadns/izena/internal/config"
-	connectorhost "github.com/izenadns/izena/internal/connector"
 	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/identity"
 	"github.com/izenadns/izena/internal/observability"
@@ -59,7 +58,7 @@ func run() int {
 		logger.Warn("development mode is enabled for local use only")
 	}
 	logger.Info("starting izena", "version", info.Version, "commit", info.Commit, "build_date", info.BuildDate, "addr", cfg.HTTP.Addr)
-	dependencies, err := newDependencies(cfg, ctx, telemetry, connectorhost.Bundled)
+	dependencies, err := newDependencies(cfg, ctx, telemetry, loadResources)
 	if err != nil {
 		observability.LogStartupFailure(logger, startupCode(err))
 		shutdownContext, cancel := context.WithTimeout(context.Background(), cfg.HTTP.ShutdownTimeout)
@@ -82,7 +81,7 @@ func startupCode(err error) observability.StartupCode {
 	switch {
 	case errors.Is(err, config.ErrMissing), errors.Is(err, config.ErrInvalid), errors.Is(err, config.ErrUnreadable), errors.Is(err, config.ErrConflict):
 		return observability.StartupConfig
-	case errors.Is(err, db.ErrInvalidURL), errors.Is(err, db.ErrInvalidConfig), errors.Is(err, db.ErrStartup), errors.Is(err, db.ErrClosed), errors.Is(err, db.ErrQuery), errors.Is(err, db.ErrInvalidLock), errors.Is(err, db.ErrDirectoryInUse), errors.Is(err, db.ErrMigration), errors.Is(err, db.ErrFutureSchema):
+	case errors.Is(err, db.ErrInvalidURL), errors.Is(err, db.ErrInvalidConfig), errors.Is(err, db.ErrStartup), errors.Is(err, db.ErrClosed), errors.Is(err, db.ErrQuery), errors.Is(err, db.ErrInvalidLock), errors.Is(err, db.ErrMigration), errors.Is(err, db.ErrFutureSchema):
 		return observability.StartupDatabase
 	case errors.Is(err, identity.ErrPasswordUnavailable), errors.Is(err, dex.ErrProviderConfiguration), errors.Is(err, dex.ErrInvalidDatabaseURL), errors.Is(err, dex.ErrStorageStartup), errors.Is(err, dex.ErrStorageClosed), errors.Is(err, dex.ErrIssuerUnavailable), errors.Is(err, dex.ErrIssuerStartup):
 		return observability.StartupDex

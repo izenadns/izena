@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test'
 import {
+  applicationName,
   environmentId,
   mockApplicationReads,
   mockSystemCapabilities,
@@ -184,9 +185,7 @@ test('uses paged environment roles while the navigation catalog is unavailable',
   await expect(page.getByRole('dialog')).toContainText(items[0]!.id)
 })
 
-test('labels environments reached through server or zone access', async ({
-  page,
-}) => {
+test('labels environments reached through scoped access', async ({ page }) => {
   await page.route('**/api/v1/environments?*', (route) =>
     route.fulfill({
       json: {
@@ -345,8 +344,8 @@ test('paginates environment administration from the API total', async ({
     role: 'owner',
   }))
   await page.addInitScript(
-    (id) => localStorage.setItem('izena.selected-environment', id),
-    environments[51]!.id,
+    ({ slug, id }) => localStorage.setItem(`${slug}.selected-environment`, id),
+    { slug: applicationName.toLowerCase(), id: environments[51]!.id },
   )
   await mockEnvironmentCatalog(page, environments)
 

@@ -99,9 +99,9 @@ func (p *Pool) BeginDNSDispatch(ctx context.Context, d *DNSDispatch) error {
 		err := requireDispatchChange(q.ExecContext(ctx, `INSERT INTO dns_dispatch_targets (id, provider_id, target_key, deadline, zone_key, effect)
 			SELECT a.id, s.provider_id, s.target_key, ? + ?, ?, ?
 			FROM servers s
-			JOIN audit_events a ON a.server_id = s.id AND a.environment_id = s.environment_id
+			JOIN audit_events a ON a.parent_kind = ? AND a.parent_id = s.id AND a.environment_id = s.environment_id
 			WHERE s.id = ? AND s.target_key <> '' AND a.id = ? AND a.status = 'started'`,
-			p.clockMicros(), remaining, d.ZoneKey, d.Effect, d.ServerID, d.ID))
+			p.clockMicros(), remaining, d.ZoneKey, d.Effect, ServerKind, d.ServerID, d.ID))
 		if err != nil {
 			return err
 		}
@@ -144,9 +144,9 @@ func (p *Pool) PendingZoneDeletions(ctx context.Context, servers []uuid.UUID) ([
 		return nil, err
 	}
 	var zones []PendingZone
-	err = q.NewSelect().TableExpr("servers s").ColumnExpr("s.id AS server_id, a.zone_id").
+	err = q.NewSelect().TableExpr("servers s").ColumnExpr("s.id AS server_id, a.item_id AS zone_id").
 		Join("JOIN dns_dispatch_targets d ON d.provider_id = s.provider_id AND d.target_key = s.target_key").
-		Join("JOIN audit_events a ON a.id = d.id").
+		Join("JOIN audit_events a ON a.id = d.id AND a.parent_kind = ?", ServerKind).
 		Where("s.id IN (?) AND d.deadline > ? AND d.effect IN ('delete','deleting')", bun.List(servers), p.clockMicros()).
 		Scan(ctx, &zones)
 	return zones, queryError("check pending zone deletions", err)

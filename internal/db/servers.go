@@ -129,26 +129,23 @@ func (p *Pool) ServerByID(ctx context.Context, id uuid.UUID) (ServerRecord, erro
 	return recordResult("load DNS connection", row, err, ErrServerNotFound, ErrServerConflict)
 }
 
-// ServerParents returns the parents of only the requested live registrations.
-func (p *Pool) ServerParents(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]uuid.UUID, error) {
-	if len(ids) == 0 {
-		return nil, nil
+const ServerKind = "dns.server"
+
+func ServerParent(id uuid.UUID) ParentRef {
+	return ParentRef{Kind: ServerKind, ID: id}
+}
+
+func (t EnvironmentTargets) ServerIDs() []uuid.UUID {
+	if t == nil {
+		return nil
 	}
-	dbConn, err := p.queries(ctx)
-	if err != nil {
-		return nil, err
+	ids := make([]uuid.UUID, 0, len(t))
+	for _, parent := range t.Parents() {
+		if parent.Kind == ServerKind {
+			ids = append(ids, parent.ID)
+		}
 	}
-	var registrations []ServerRegistration
-	err = dbConn.NewSelect().Model((*ServerRecord)(nil)).
-		Column("id", "environment_id").Where("id IN (?)", bun.List(ids)).Scan(ctx, &registrations)
-	if err != nil {
-		return nil, queryError("load DNS connection registrations", err)
-	}
-	parents := make(map[uuid.UUID]uuid.UUID, len(registrations))
-	for _, registration := range registrations {
-		parents[registration.ID] = registration.EnvironmentID
-	}
-	return parents, nil
+	return ids
 }
 
 func (p *Pool) ServerRegistrationsByTarget(ctx context.Context, providerID, targetKey string) ([]ServerRegistration, error) {

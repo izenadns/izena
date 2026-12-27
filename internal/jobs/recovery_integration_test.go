@@ -48,7 +48,7 @@ func TestScheduledWorkAfterWorkerExit(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		queue := New(pool, interruptedInventory{&testProvider{t: t}}, census.NewReports(pool, jobKey(t)), Config{Providers: []string{record.ProviderID}, HealthTimeout: time.Second})
+		queue := NewDNS(pool, interruptedInventory{&testProvider{t: t}}, census.NewReports(pool, jobKey(t)), Config{Providers: []string{record.ProviderID}, HealthTimeout: time.Second})
 		if err := queue.Start(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -77,12 +77,12 @@ func TestScheduledWorkAfterWorkerExit(t *testing.T) {
 	}
 	defer func() { _ = pool.DeleteEnvironment(t.Context(), record.EnvironmentID) }()
 	defer func() { _ = pool.DeleteServer(t.Context(), record.EnvironmentID, record.ID) }()
-	before, err := pool.ReadCensus(ctx, record.EnvironmentID, nil, 0)
+	before, err := pool.ReadInventory(ctx, record.EnvironmentID, nil, 0)
 	if err != nil || len(before.Servers) != 1 || before.Servers[0].JobID != 0 {
 		t.Fatalf("unexpected publication after worker exit: %v", err)
 	}
 	service := &testProvider{t: t}
-	queue := New(pool, service, census.NewReports(pool, jobKey(t)), Config{Providers: []string{record.ProviderID}, HealthTimeout: time.Second})
+	queue := NewDNS(pool, service, census.NewReports(pool, jobKey(t)), Config{Providers: []string{record.ProviderID}, HealthTimeout: time.Second})
 	if err := queue.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +92,7 @@ func TestScheduledWorkAfterWorkerExit(t *testing.T) {
 		}
 	}()
 	for ctx.Err() == nil {
-		view, err := pool.ReadCensus(ctx, record.EnvironmentID, nil, 0)
+		view, err := pool.ReadInventory(ctx, record.EnvironmentID, nil, 0)
 		if err != nil || len(view.Servers) != 1 {
 			t.Fatalf("read registration: %v", err)
 		}

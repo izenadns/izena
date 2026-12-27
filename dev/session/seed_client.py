@@ -27,7 +27,7 @@ class Client:
         self.password_max_length = config["password_max_length"]
         self.opener = urllib.request.build_opener(NoRedirects(), urllib.request.ProxyHandler({}))
 
-    def api(self, path, method="GET", body=None, token=None, *, expected=None):
+    def api(self, path, method="GET", body=None, token=None, *, headers=None):
         url = urllib.parse.urljoin(self.origin, "/api/v1" + path)
         target, origin = urllib.parse.urlsplit(url), urllib.parse.urlsplit(self.origin)
         if (target.scheme, target.netloc) != (origin.scheme, origin.netloc):
@@ -35,9 +35,7 @@ class Client:
         credential = self.token if token is None else token
         if not credential:
             raise RuntimeError("The demo API client is not authenticated")
-        headers = {"Authorization": "Bearer " + credential}
-        if expected is not None:
-            headers["Izena-Expected-Version"] = expected
+        headers = {**(headers or {}), "Authorization": "Bearer " + credential}
         if body is not None:
             headers["Content-Type"] = "application/json"
             body = json.dumps(body).encode()
@@ -83,3 +81,24 @@ class Client:
 
 def catalog(client, path, key):
     return {value[key]: value for value in client.page(path)}
+
+
+def cursor_items(client, path):
+    cursor = None
+    seen = set()
+    while True:
+        query = "?" + urllib.parse.urlencode({"cursor": cursor}) if cursor else ""
+        page = client.api(path + query)
+        yield from page["items"]
+        cursor = page.get("next_cursor")
+        if not cursor:
+            return
+        if cursor in seen:
+            raise RuntimeError("API catalog repeated a page cursor")
+        seen.add(cursor)
+
+
+def ensure_environment(client, environments, name):
+    if name not in environments:
+        environments[name] = client.api("/environments", "POST", {"name": name})
+    return environments[name]

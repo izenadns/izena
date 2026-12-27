@@ -5,8 +5,8 @@ export type EnvironmentAuditSearch = {
   actor?: string
   actor_kind?: AuditActorKind
   action?: string
-  server?: string
-  zone?: string
+  parent?: string
+  item_id?: string
   status?: AuditStatus
   q?: string
   pageSize?: number
@@ -39,11 +39,11 @@ export function parseAuditSearch(
     ...(typeof search.action === 'string' && search.action
       ? { action: search.action }
       : {}),
-    ...(typeof search.server === 'string' && search.server
-      ? { server: search.server }
+    ...(typeof search.parent === 'string' && search.parent
+      ? { parent: search.parent }
       : {}),
-    ...(typeof search.zone === 'string' && search.zone
-      ? { zone: search.zone }
+    ...(typeof search.item_id === 'string' && search.item_id
+      ? { item_id: search.item_id }
       : {}),
     ...(status ? { status } : {}),
     ...(typeof search.q === 'string' && search.q ? { q: search.q } : {}),

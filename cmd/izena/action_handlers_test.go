@@ -22,7 +22,7 @@ func TestNotifyHandlerMapsAuthorizationFailureBeforeProviderCall(t *testing.T) {
 		t.Fatalf("dns.NewService() error = %v", err)
 	}
 	ctx := withRequestPrincipal(context.Background(), authz.User(uuid.New()))
-	handler := apiHandler{zones: service}
+	handler := apiHandler{resourceHandlers: resourceHandlers{Zones: service}}
 	_, err = handler.NotifyZone(ctx, api.NotifyZoneRequestObject{Params: api.NotifyZoneParams{IzenaExpectedVersion: testZoneContext}, EnvironmentId: api.EnvironmentId(uuid.New()), ServerId: api.ServerId(uuid.New()), ZoneId: api.ZoneId("example.org.")})
 	body := handlerProblem(t, err)
 	if body.Status != 403 || body.Code != "forbidden" {

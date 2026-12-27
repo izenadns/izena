@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena-connector-interface/connector"
+
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/server"
@@ -66,7 +67,7 @@ func TestDirectoryResolvesPerZoneAcrossRelaysAndAliases(t *testing.T) {
 	if err != nil || !page.Complete || len(page.Rows) != 3 || len(page.Rows[2].Copies) != 4 || page.Rows[2].Copies[0].ServerID != (uuid.UUID{1}) {
 		t.Fatalf("grouped rows %+v err=%v", page, err)
 	}
-	if sources := page.Rows[2].Copies[2].Suppliers; len(sources) != 2 || sources[0] != (authz.ZoneTarget{ServerID: uuid.UUID{3}, ZoneID: "red"}) {
+	if sources := page.Rows[2].Copies[2].Suppliers; len(sources) != 2 || sources[0] != (ZoneTarget{ServerID: uuid.UUID{3}, ZoneID: "red"}) {
 		t.Fatalf("lost relay: %+v", sources)
 	}
 	query := DirectoryQuery{ServerID: uuid.UUID{3}, Kind: connector.RoleSecondary, Search: "red"}
@@ -118,7 +119,7 @@ func TestAliasSigningDisagreementIsUnknown(t *testing.T) {
 		alias.ID, z.ServerID, z.DNSSEC = aliasID, aliasID, DNSSECUnsigned
 		v.Servers = append(v.Servers, alias)
 		v.Zones = append(v.Zones, z)
-		scope := db.EnvironmentTargets{v.Servers[0].ID: nil, v.Servers[2].ID: nil}
+		scope := db.EnvironmentTargets{db.ServerParent(v.Servers[0].ID): nil, db.ServerParent(v.Servers[2].ID): nil}
 		if got := summarizeScopedEnvironment(v, env, scope); got.Zones.DNSSEC.Signed != 1 {
 			t.Fatal("a receiver or hidden alias disputed the visible primary")
 		}
@@ -244,12 +245,34 @@ func TestDirectoryCursorTracksVisibleMembership(t *testing.T) {
 	}
 }
 
+func TestDirectoryCursorBindsSelectedItems(t *testing.T) {
+	view := mixedDirectory()
+	env, actor := view.Environments[0].ID, authz.User(uuid.New())
+	first, second := db.ServerParent(uuid.UUID{1}), db.ServerParent(uuid.UUID{2})
+	scope := db.EnvironmentTargets{first: {"red": true, "green": true}, second: {"blue": true}}
+	query := DirectoryQuery{Limit: 1}
+	page, err := directoryPage(view, env, scope, actor, query)
+	if err != nil || page.Next == "" {
+		t.Fatalf("first page: %v, %v", page, err)
+	}
+	query.Cursor = page.Next
+	same := db.EnvironmentTargets{second: {"blue": true}, first: {"green": true, "red": true}}
+	if _, err := directoryPage(view, env, same, actor, query); err != nil {
+		t.Fatalf("same selection in a different order: %v", err)
+	}
+	// The rows are unchanged. A now wider grant must still invalidate the cursor.
+	same[first]["absent"] = true
+	if _, err := directoryPage(view, env, same, actor, query); !errors.Is(err, ErrDirectoryChanged) {
+		t.Fatalf("cursor survived a change of selection: %v", err)
+	}
+}
+
 func TestHiddenRivalDoesNotAffectDirectory(t *testing.T) {
 	v := mixedDirectory()
 	env := v.Environments[0].ID
 	actor := authz.User(uuid.New())
 	a := uuid.UUID{1}
-	scope := db.EnvironmentTargets{a: {"red": true}, {3}: nil}
+	scope := db.EnvironmentTargets{db.ServerParent(a): {"red": true}, db.ServerParent(uuid.UUID{3}): nil}
 	q := DirectoryQuery{Search: "ReD", ServerID: uuid.UUID{3}}
 	for _, unique := range []bool{false, true} {
 		v.Zones[0].identity.Transfer.Unique = unique

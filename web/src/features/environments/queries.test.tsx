@@ -25,7 +25,7 @@ afterEach(() => {
 describe('environment mutations', () => {
   for (const operation of ['create', 'update'] as const) {
     it.each([200, 503])(
-      `${operation} refreshes metadata without staling DNS (HTTP %i)`,
+      `${operation} refreshes metadata without invalidating resources or sibling activity (HTTP %i)`,
       async (status) => {
         vi.spyOn(globalThis, 'fetch').mockResolvedValue(
           Response.json({ id: 'environment' }, { status }),
@@ -38,13 +38,23 @@ describe('environment mutations', () => {
           page: queryKeys.environments.list('', 20, 20),
           census: queryKeys.environments.census('environment'),
           activity: queryKeys.audit.all('environment'),
-          server: queryKeys.servers.detail('environment', 'server'),
-          zones: queryKeys.zones.all('environment', 'server'),
-          zone: queryKeys.zones.detail('environment', 'server', 'example.'),
+          parent: queryKeys.parents.detail('environment', {
+            kind: 'fixture',
+            id: 'parent',
+          }),
+          items: queryKeys.items.all('environment', {
+            kind: 'fixture',
+            id: 'parent',
+          }),
+          item: queryKeys.items.detail(
+            'environment',
+            { kind: 'fixture', id: 'parent' },
+            'example',
+          ),
           otherActivity: queryKeys.audit.all('other-environment'),
-          otherDNS: queryKeys.zones.detail(
+          otherItem: queryKeys.items.detail(
             'other-environment',
-            'server',
+            { kind: 'fixture', id: 'parent' },
             'other.',
           ),
         }
@@ -77,11 +87,11 @@ describe('environment mutations', () => {
             operation === 'update',
           )
           for (const name of [
-            'server',
-            'zones',
-            'zone',
+            'parent',
+            'items',
+            'item',
             'otherActivity',
-            'otherDNS',
+            'otherItem',
           ] as const)
             expect(client.getQueryState(keys[name])?.isInvalidated).toBe(false)
         } finally {
@@ -104,20 +114,27 @@ describe('environment mutations', () => {
       })
       const targetKeys = [
         queryKeys.environments.grants('environment'),
-        queryKeys.servers.catalog('environment'),
-        queryKeys.zones.detail('environment', 'server', 'example.'),
+        queryKeys.parents.catalog('environment'),
+        queryKeys.items.detail(
+          'environment',
+          { kind: 'fixture', id: 'parent' },
+          'example',
+        ),
         queryKeys.audit.all('environment'),
       ]
       const inventoryKeys = [
         queryKeys.environments.catalog,
         queryKeys.environments.list('', 20, 0),
       ]
-      const sibling = queryKeys.zones.detail(
-        'other-environment',
-        'server',
-        'other.',
-      )
-      for (const key of [...targetKeys, ...inventoryKeys, sibling])
+      const siblingKeys = [
+        queryKeys.environments.grants('other-environment'),
+        queryKeys.items.detail(
+          'other-environment',
+          { kind: 'fixture', id: 'parent' },
+          'other.',
+        ),
+      ]
+      for (const key of [...targetKeys, ...inventoryKeys, ...siblingKeys])
         client.setQueryData(key, [])
       const wrapper = ({ children }: { children: ReactNode }) => (
         <QueryClientProvider client={client}>{children}</QueryClientProvider>
@@ -138,7 +155,8 @@ describe('environment mutations', () => {
         }
         for (const inventory of inventoryKeys)
           expect(client.getQueryState(inventory)?.isInvalidated).toBe(true)
-        expect(client.getQueryState(sibling)?.isInvalidated).toBe(false)
+        for (const key of siblingKeys)
+          expect(client.getQueryState(key)?.isInvalidated).toBe(false)
       } finally {
         client.clear()
       }

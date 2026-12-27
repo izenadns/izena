@@ -5,7 +5,9 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"strings"
 
+	"github.com/oklog/ulid/v2"
 	openfgav1 "github.com/openfga/api/proto/openfga/v1"
 	"github.com/openfga/language/pkg/go/transformer"
 	"github.com/openfga/openfga/pkg/storage"
@@ -18,6 +20,7 @@ var modelSource string
 const (
 	storeName    = "izena"
 	stateStoreID = "openfga_store_id"
+	pendingStore = "pending:"
 )
 
 var ErrBootstrap = errors.New("authorization bootstrap failed")
@@ -26,6 +29,7 @@ var ErrBootstrap = errors.New("authorization bootstrap failed")
 type stateStore interface {
 	LoadStates(context.Context, ...string) (map[string][]byte, error)
 	SaveState(context.Context, string, []byte) error
+	HasBootstrapData(context.Context) (bool, error)
 }
 
 type modelState struct {
@@ -42,26 +46,28 @@ func bootstrap(ctx context.Context, adapter *RelationshipAdapter, state stateSto
 	}
 
 	values, err := state.LoadStates(ctx, stateStoreID)
+	if err != nil {
+		return modelState{}, fmt.Errorf("%w: load store", ErrBootstrap)
+	}
 	anchor, anchored := values[stateStoreID]
-	result := modelState{storeID: string(anchor)}
-	server := adapter.server
-	fresh := false
-	switch {
-	case err == nil && anchored:
-		_, err = server.GetStore(ctx, &openfgav1.GetStoreRequest{StoreId: result.storeID})
-	case err == nil:
-		var response *openfgav1.ListStoresResponse
-		response, err = server.ListStores(ctx, &openfgav1.ListStoresRequest{Name: storeName})
-		switch stores := response.GetStores(); {
-		case len(stores) > 1:
-			return modelState{}, fmt.Errorf("%w: multiple stores named %q", ErrBootstrap, storeName)
-		case len(stores) == 1:
-			result.storeID = stores[0].GetId()
-		case err == nil:
-			created, createErr := server.CreateStore(ctx, &openfgav1.CreateStoreRequest{Name: storeName})
-			result.storeID, err, fresh = created.GetId(), createErr, true
+	id, pending := strings.CutPrefix(string(anchor), pendingStore)
+	if !anchored || pending {
+		// An established installation must never acquire a new store after
+		// losing its anchor. Only a fresh installation can reserve a store.
+		if active, err := state.HasBootstrapData(ctx); err != nil || active {
+			return modelState{}, fmt.Errorf("%w: missing store anchor", ErrBootstrap)
 		}
 	}
+	if !anchored {
+		// Store names aren't unique. Reserve the ID on the lock owner
+		// before OpenFGA can write on a different connection.
+		id, pending = ulid.Make().String(), true
+		if err := state.SaveState(ctx, stateStoreID, []byte(pendingStore+id)); err != nil {
+			return modelState{}, fmt.Errorf("%w: reserve store", ErrBootstrap)
+		}
+	}
+	result := modelState{storeID: id}
+	fresh, err := adapter.ensureStore(ctx, id, pending)
 	if err != nil {
 		return modelState{}, fmt.Errorf("%w: resolve store", ErrBootstrap)
 	}
@@ -78,7 +84,7 @@ func bootstrap(ctx context.Context, adapter *RelationshipAdapter, state stateSto
 		}
 	}
 	if result.modelID == "" {
-		created, err := server.WriteAuthorizationModel(ctx, &openfgav1.WriteAuthorizationModelRequest{
+		created, err := adapter.server.WriteAuthorizationModel(ctx, &openfgav1.WriteAuthorizationModelRequest{
 			StoreId:         result.storeID,
 			SchemaVersion:   definition.GetSchemaVersion(),
 			TypeDefinitions: definition.GetTypeDefinitions(),
@@ -89,8 +95,30 @@ func bootstrap(ctx context.Context, adapter *RelationshipAdapter, state stateSto
 		}
 		result.modelID = created.GetAuthorizationModelId()
 	}
-	if !anchored && state.SaveState(ctx, stateStoreID, []byte(result.storeID)) != nil {
+	if pending && state.SaveState(ctx, stateStoreID, []byte(result.storeID)) != nil {
 		return modelState{}, fmt.Errorf("%w: persist store", ErrBootstrap)
 	}
 	return result, nil
+}
+
+// Only a pending store may be created. A replica finishing after lock loss
+// and its successor can race to insert the same reserved ID.
+func (a *RelationshipAdapter) ensureStore(ctx context.Context, id string, pending bool) (bool, error) {
+	parsed, err := ulid.ParseStrict(id)
+	if err != nil || parsed.IsZero() || parsed.String() != id {
+		return false, ErrBootstrap
+	}
+	store, err := a.datastore.GetStore(ctx, id)
+	fresh := false
+	if pending && errors.Is(err, storage.ErrNotFound) {
+		store, err = a.datastore.CreateStore(ctx, &openfgav1.Store{Id: id, Name: storeName})
+		fresh = err == nil
+		if errors.Is(err, storage.ErrCollision) {
+			store, err = a.datastore.GetStore(ctx, id)
+		}
+	}
+	if err != nil || store.GetId() != id || store.GetName() != storeName {
+		return false, ErrBootstrap
+	}
+	return fresh, nil
 }

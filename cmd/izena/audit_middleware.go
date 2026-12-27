@@ -2,10 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -13,6 +13,8 @@ import (
 	"github.com/getkin/kin-openapi/routers"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/google/uuid"
+	openapi_types "github.com/oapi-codegen/runtime/types"
+
 	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/audit"
 	"github.com/izenadns/izena/internal/auth/session"
@@ -21,7 +23,6 @@ import (
 	"github.com/izenadns/izena/internal/httpserver"
 	"github.com/izenadns/izena/internal/observability"
 	"github.com/izenadns/izena/internal/requestcontext"
-	openapi_types "github.com/oapi-codegen/runtime/types"
 )
 
 type auditMiddlewareMarker struct {
@@ -104,26 +105,22 @@ func strictAuditMiddleware(writer *audit.Writer) api.StrictMiddlewareFunc {
 			if marker == nil || marker.input.Action == "" {
 				return next(ctx, response, request, value)
 			}
+			if resources.requestDetails != nil {
+				resources.requestDetails(&marker.input, value)
+			}
+			marker.input.Actor = marker.actor
+			marker.input.RequestID = auditRequestID(ctx, response)
 			if marker.policy.DomainOwned {
-				if req, ok := value.(api.SetStorageConfirmationRequestObject); ok && req.Body != nil {
-					marker.input.Details["storage_confirmed"] = strconv.FormatBool(req.Body.Confirmed)
-				}
 				return next(ctx, response, request, value)
 			}
-			policy := marker.policy
 			input := marker.input
-			input.Actor = marker.actor
-			input.RequestID = auditRequestID(ctx, response)
-			if test, ok := value.(api.TestServerRequestObject); ok && test.Params.EndpointId != nil {
-				input.Details = audit.Details{"operation": "testServer", "endpoint_id": test.Params.EndpointId.String()}
-			}
 			if request, ok := value.(api.CreateEnvironmentGrantRequestObject); ok && request.Body != nil && request.Body.PrincipalId != uuid.Nil {
 				input.ResourceID = request.Body.PrincipalId.String()
 				input.Details = map[string]string{"principal_kind": string(request.Body.PrincipalKind)}
 			}
 			// Strict auditing owns the outcome even if its audit setup fails.
 			audit.MarkRequestRecorded(ctx)
-			if !policy.Transactional {
+			if !marker.policy.Transactional {
 				return strictAuditStandalone(writer, next, ctx, response, request, value, input)
 			}
 			return auditTransaction(ctx, writer, input, func(ctx context.Context) (any, error) {
@@ -140,6 +137,11 @@ func strictAuditStandalone(writer *audit.Writer, next api.StrictHandlerFunc, ctx
 		return nil, err
 	}
 	result, callErr := next(ctx, response, request, value)
+	if errors.Is(callErr, authz.ErrWriteUnconfirmed) {
+		// The transaction can still commit. Keep the original event open.
+		slog.WarnContext(ctx, "authorization write unconfirmed", "action", input.Action)
+		return result, callErr
+	}
 	status, errorCode, errorDetail := strictAuditOutcome(result, callErr)
 	completion := auditCompletion(input.Action, result, input.Actor)
 	completion.Details = auditErrorDetails(completion.Details, errorDetail)
@@ -157,11 +159,10 @@ func strictAuditOutcome(result any, callErr error) (audit.Status, string, string
 		status, _, detail := httpserver.ClassifyError(callErr)
 		return audit.StatusFailed, auditStatusCode(status), detail
 	}
-	if serverTest, ok := result.(api.TestServer200JSONResponse); ok && serverTest.Status == api.ServerTestResultStatusFailed {
-		if serverTest.Code != nil && *serverTest.Code != "" {
-			return audit.StatusFailed, *serverTest.Code, ""
+	if resources.failureCode != nil {
+		if code := resources.failureCode(result); code != "" {
+			return audit.StatusFailed, code, ""
 		}
-		return audit.StatusFailed, "server_test_failed", ""
 	}
 	return audit.StatusSucceeded, "", ""
 }
@@ -277,25 +278,20 @@ func auditCompletion(action audit.Action, result any, actor authz.Principal) aud
 		details["token_id"] = uuid.UUID(response.Id).String()
 	case api.EnablePersonalToken200JSONResponse:
 		details["token_id"] = uuid.UUID(response.Id).String()
-	case api.CreateServer201JSONResponse:
-		id := uuid.UUID(response.Id)
-		completion.ServerID = &id
-		details["server_id"] = id.String()
-		details["server_name"] = response.Name
-		details["server_provider"] = response.Provider
-		details["resource_name"] = response.Name
 	case api.CreateEnvironmentGrant201JSONResponse:
+		details["role"] = string(response.Role)
 		addGrantPrincipalDetails(details, response.PrincipalKind, response.PrincipalId, response.PrincipalName, response.PrincipalEmail)
 	case api.UpdateEnvironmentGrant200JSONResponse:
+		details["role"] = string(response.Role)
 		addGrantPrincipalDetails(details, response.PrincipalKind, response.PrincipalId, response.PrincipalName, response.PrincipalEmail)
 	case deletedEnvironmentGrant:
 		grant := response.grant
+		details["role"] = string(grant.Role)
 		addGrantPrincipalDetails(details, api.EnvironmentGrantPrincipalKind(grant.Principal.Kind), grant.Principal.ID,
 			optionalStringPointer(grant.PrincipalName), optionalStringPointer(openapi_types.Email(grant.PrincipalEmail)))
-	case api.TestServer200JSONResponse:
-		details["status"] = string(response.Status)
-		if response.Code != nil && *response.Code != "" {
-			details["test_code"] = *response.Code
+	default:
+		if resources.completeAudit != nil {
+			resources.completeAudit(&completion, result)
 		}
 	}
 	return completion
@@ -320,14 +316,18 @@ func addGrantPrincipalDetails(details map[string]string, kind api.EnvironmentGra
 
 func setRequestOperation(ctx context.Context, route *routers.Route, params map[string]string) {
 	if state := observability.RequestStateFromContext(ctx); state != nil {
-		environmentID, serverID := "", ""
+		environmentID, parentID := "", ""
 		if id := auditPathID(params["environment_id"]); id != nil {
 			environmentID = id.String()
 		}
-		if id := auditPathID(params["server_id"]); id != nil {
-			serverID = id.String()
+		if id := auditPathID(params[resources.parentParameter]); id != nil {
+			parentID = id.String()
+		} else if value, err := url.PathUnescape(params["parent"]); err == nil && value != "" {
+			if parent, err := audit.ParseParent(value); err == nil {
+				parentID = parent.ID.String()
+			}
 		}
-		state.SetScope(environmentID, serverID)
+		state.SetScope(environmentID, parentID)
 	}
 	marker, _ := ctx.Value(auditMiddlewareMarkerKey{}).(*auditMiddlewareMarker)
 	if marker == nil || marker.input.Action != "" {
@@ -336,29 +336,27 @@ func setRequestOperation(ctx context.Context, route *routers.Route, params map[s
 	if policy, ok := auditPolicyForOperation(route.Operation.OperationID); ok {
 		marker.route = route
 		marker.policy = policy
-		marker.input = auditInputForOperation(policy, params)
-		switch op := route.Operation.OperationID; op {
-		case "attachServerMember", "updateServerMember", "removeServerMember", "replaceTransferListeners", "setStorageConfirmation":
-			marker.input.Details = audit.Details{"operation": op}
-			if endpoint := auditPathID(params["endpoint_id"]); endpoint != nil {
-				marker.input.Details["endpoint_id"] = endpoint.String()
-			}
+		marker.input = resources.auditInputForOperation(policy, params)
+		if resources.operationDetails != nil {
+			resources.operationDetails(&marker.input, route.Operation.OperationID, params)
 		}
 	}
 }
 
-func auditInputForOperation(policy auditMutationPolicy, params map[string]string) audit.Input {
+func (r resourceRoutes) auditInputForOperation(policy auditMutationPolicy, params map[string]string) audit.Input {
 	input := audit.Input{
 		Action:        policy.Action,
 		ResourceType:  policy.ResourceType,
 		EnvironmentID: auditPathID(params["environment_id"]),
-		ServerID:      auditPathID(params["server_id"]),
 	}
-	if zoneID, err := url.PathUnescape(params["zone_id"]); err == nil && utf8.RuneCountInString(zoneID) <= 255 && utf8.ValidString(zoneID) && !strings.ContainsAny(zoneID, "\x00\r\n") {
-		input.ZoneID = zoneID
+	if id := auditPathID(params[r.parentParameter]); id != nil {
+		input.Parent = &db.ParentRef{ID: *id, Kind: r.parentKind}
 	}
-	if policy.ResourceIDParameter == "zone_id" {
-		input.ResourceID = input.ZoneID
+	if itemID, err := url.PathUnescape(params[r.itemParameter]); err == nil && utf8.RuneCountInString(itemID) <= 255 && utf8.ValidString(itemID) && !strings.ContainsAny(itemID, "\x00\r\n") {
+		input.ItemID = itemID
+	}
+	if r.itemParameter != "" && policy.ResourceIDParameter == r.itemParameter {
+		input.ResourceID = input.ItemID
 	} else if id := auditPathID(params[policy.ResourceIDParameter]); id != nil {
 		input.ResourceID = id.String()
 	}
@@ -368,6 +366,9 @@ func auditInputForOperation(policy auditMutationPolicy, params map[string]string
 			switch kind := authz.PrincipalKind(params["principal_kind"]); kind {
 			case authz.PrincipalUser, authz.PrincipalGroup, authz.PrincipalServiceAccount:
 				input.Details = map[string]string{"principal_kind": string(kind)}
+				if policy.Action == audit.ActionEnvironmentGrantUpdate && authz.IsEnvironmentRole(authz.Relation(params["role"])) {
+					input.Details["previous_role"] = params["role"]
+				}
 			}
 		}
 	case "service_account_token":
@@ -384,29 +385,6 @@ func auditPathID(value string) *uuid.UUID {
 		return nil
 	}
 	return &id
-}
-
-// Validate the member before acquiring the transaction lock.
-// Only the local change and its audit commit together.
-func (h apiHandler) applyMemberChange(ctx context.Context, endpoint uuid.UUID, apply func(context.Context) error) error {
-	marker, _ := ctx.Value(auditMiddlewareMarkerKey{}).(*auditMiddlewareMarker)
-	if marker == nil || h.audits == nil {
-		return audit.ErrAuditUnavailable
-	}
-	input := marker.input
-	input.Actor = marker.actor
-	input.RequestID = observability.RequestIDFromContext(ctx)
-	if input.RequestID == "" {
-		input.RequestID = uuid.NewString()
-	}
-	if endpoint != uuid.Nil {
-		input.Details["endpoint_id"] = endpoint.String()
-	}
-	audit.MarkRequestRecorded(ctx)
-	_, err := auditTransaction(ctx, h.audits.Writer(), input, func(ctx context.Context) (any, error) {
-		return nil, relationshipError(apply(ctx))
-	})
-	return err
 }
 
 func auditTransaction(ctx context.Context, writer *audit.Writer, input audit.Input, apply func(context.Context) (any, error)) (any, error) {

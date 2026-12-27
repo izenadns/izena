@@ -12,13 +12,13 @@ import (
 )
 
 type Filter struct {
-	ServerID      *uuid.UUID
+	Parent        *db.ParentRef
 	ActorID       *uuid.UUID
 	ActorKind     string
 	Action        string
 	ResourceType  string
 	Status        string
-	ZoneID        string
+	ItemID        string
 	Query         string
 	CreatedAfter  *time.Time
 	CreatedBefore *time.Time
@@ -53,10 +53,8 @@ func (s *Service) Writer() *Writer {
 	return s.writer
 }
 
-// List returns only events in the requested environment. Whole-environment reads
-// authorize the environment rather than a live server tuple so detached-server
-// history stays readable; scoped reads restrict results to live authorized servers
-// and zones.
+// List retains detached resource history for whole-environment readers.
+// Scoped readers see only events on their current parents or items.
 func (s *Service) List(ctx context.Context, actor authz.Principal, environmentID uuid.UUID, filter Filter) (Page, error) {
 	scope, err := s.authorizeEnvironmentHistory(ctx, actor, environmentID)
 	if err != nil {
@@ -65,21 +63,19 @@ func (s *Service) List(ctx context.Context, actor authz.Principal, environmentID
 	return s.list(ctx, filter, &environmentID, scope)
 }
 
-// ListServer returns audit events for one server in an environment. Whole-environment
-// readers may inspect detached-server history; scoped readers must hold live access on
-// the target server (directly or via at least one zone on that server).
-func (s *Service) ListServer(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, filter Filter) (Page, error) {
+// ListParent requires live access to the named parent for restricted readers.
+func (s *Service) ListParent(ctx context.Context, actor authz.Principal, environmentID uuid.UUID, parent db.ParentRef, filter Filter) (Page, error) {
 	scope, err := s.authorizeEnvironmentHistory(ctx, actor, environmentID)
 	if err != nil {
 		return Page{}, err
 	}
-	if serverID == uuid.Nil {
+	if !parent.Valid() {
 		return Page{}, ErrInvalidEvent
 	}
-	if _, visible := scope[serverID]; scope != nil && !visible {
+	if _, visible := scope[parent]; scope != nil && !visible {
 		return Page{}, authz.ErrForbidden
 	}
-	filter.ServerID = &serverID
+	filter.Parent = &parent
 	return s.list(ctx, filter, &environmentID, scope)
 }
 
@@ -90,7 +86,7 @@ func (s *Service) authorizeEnvironmentHistory(ctx context.Context, actor authz.P
 	} else if err != nil {
 		return nil, err
 	}
-	targets, err := readScope.Resolve(ctx, environmentID, s.store.ServerParents)
+	targets, err := readScope.Resolve(ctx, environmentID, s.store.ResourceParents)
 	if errors.Is(err, authz.ErrForbidden) {
 		return nil, err
 	}
@@ -155,10 +151,10 @@ func (s *Service) list(ctx context.Context, filter Filter, environmentID *uuid.U
 
 func normalizeFilter(filter Filter) (Filter, error) {
 	if !boundedAuditText(filter.Action, 100) || !boundedAuditText(filter.ResourceType, 100) ||
-		!boundedAuditText(filter.ZoneID, 255) || !boundedAuditText(filter.Query, 200) || !validFilterStatus(filter.Status) {
+		!boundedAuditText(filter.ItemID, 255) || !boundedAuditText(filter.Query, 200) || !validFilterStatus(filter.Status) {
 		return Filter{}, ErrInvalidEvent
 	}
-	if filter.ServerID != nil && *filter.ServerID == uuid.Nil || filter.ActorID != nil && *filter.ActorID == uuid.Nil {
+	if filter.Parent != nil && !filter.Parent.Valid() || filter.ActorID != nil && *filter.ActorID == uuid.Nil {
 		return Filter{}, ErrInvalidEvent
 	}
 	if filter.ActorKind != "" && filter.ActorKind != "user" && filter.ActorKind != "service_account" && filter.ActorKind != "system" || filter.ActorID != nil && (filter.ActorKind == "" || filter.ActorKind == "system") {
@@ -167,7 +163,7 @@ func normalizeFilter(filter Filter) (Filter, error) {
 	if filter.CreatedAfter != nil && filter.CreatedBefore != nil && !filter.CreatedAfter.Before(*filter.CreatedBefore) {
 		return Filter{}, ErrInvalidEvent
 	}
-	if filter.Action != "" && strings.TrimSpace(filter.Action) == "" || filter.ResourceType != "" && strings.TrimSpace(filter.ResourceType) == "" || filter.ZoneID != "" && strings.TrimSpace(filter.ZoneID) == "" || filter.Query != "" && strings.TrimSpace(filter.Query) == "" {
+	if filter.Action != "" && strings.TrimSpace(filter.Action) == "" || filter.ResourceType != "" && strings.TrimSpace(filter.ResourceType) == "" || filter.ItemID != "" && strings.TrimSpace(filter.ItemID) == "" || filter.Query != "" && strings.TrimSpace(filter.Query) == "" {
 		return Filter{}, ErrInvalidEvent
 	}
 	filter.Query = strings.TrimSpace(filter.Query)
@@ -180,8 +176,8 @@ func validFilterStatus(value string) bool {
 
 func databaseFilter(filter Filter, environmentID *uuid.UUID, scope db.EnvironmentTargets) db.AuditEventFilter {
 	return db.AuditEventFilter{
-		EnvironmentID: environmentID, Scope: scope, ServerID: filter.ServerID, ActorID: filter.ActorID, ActorKind: filter.ActorKind, Action: filter.Action,
-		ResourceType: filter.ResourceType, Status: filter.Status, ZoneID: filter.ZoneID, Query: filter.Query,
+		EnvironmentID: environmentID, Scope: scope, Parent: filter.Parent, ActorID: filter.ActorID, ActorKind: filter.ActorKind, Action: filter.Action,
+		ResourceType: filter.ResourceType, Status: filter.Status, ItemID: filter.ItemID, Query: filter.Query,
 		CreatedAfter: filter.CreatedAfter, CreatedBefore: filter.CreatedBefore,
 	}
 }

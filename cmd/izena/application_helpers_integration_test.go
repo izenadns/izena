@@ -78,7 +78,7 @@ func (s testApplicationListener) ListenAndServe() error {
 	return s.Serve(s.listener)
 }
 
-func startTestApplication(t *testing.T, address, publicURL string, loadConnectors connectorLoader) (string, func()) {
+func startTestApplication(t *testing.T, address, publicURL string, load resourceLoader) (string, func()) {
 	t.Helper()
 	var listenConfig net.ListenConfig
 	listener, err := listenConfig.Listen(t.Context(), "tcp4", address)
@@ -99,7 +99,7 @@ func startTestApplication(t *testing.T, address, publicURL string, loadConnector
 		t.Fatal("invalid replica fixture")
 	}
 	ctx, cancel := context.WithCancel(t.Context())
-	deps, err := newDependencies(cfg, ctx, nil, loadConnectors)
+	deps, err := newDependencies(cfg, ctx, nil, load)
 	if err != nil {
 		cancel()
 		t.Fatal(err)

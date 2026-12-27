@@ -70,7 +70,7 @@ type read struct {
 }
 
 func zoneRequest(actor authz.Principal, env, server uuid.UUID, id string) read {
-	return read{Actor: actor, Resource: authz.Zone(env, authz.ZoneTarget{ServerID: server, ZoneID: id})}
+	return read{Actor: actor, Resource: authz.Item(env, authz.ResourceTarget{Parent: db.ServerParent(server), ItemID: id})}
 }
 
 // Recheck the exact permission needed for this read at submission, execution
@@ -79,13 +79,13 @@ func (s *Service) readAccess(ctx context.Context, r *read) (db.ServerRecord, rea
 	var row db.ServerRecord
 	var scope readScope
 	var err error
-	a, env, id := r.Actor, r.EnvironmentID, r.ServerID
-	if env == uuid.Nil || id == uuid.Nil {
+	a, env, id := r.Actor, r.EnvironmentID, r.Parent.ID
+	if env == uuid.Nil || id == uuid.Nil || r.Parent.Kind != db.ServerKind {
 		return row, scope, ErrServerInput
 	}
 	var revision string
 	switch r.Kind {
-	case authz.ResourceServer:
+	case authz.ResourceParent:
 		if r.Page == nil {
 			row, err = s.authorizedRecord(ctx, a, authz.RelationViewer, env, id)
 		} else {
@@ -94,9 +94,9 @@ func (s *Service) readAccess(ctx context.Context, r *read) (db.ServerRecord, rea
 				revision, err = s.scopeRevision(a, row, scope, scope.overrides()[id])
 			}
 		}
-	case authz.ResourceZone:
+	case authz.ResourceItem:
 		if r.includeRole {
-			scope.role, err = s.authorizer.AuthorizeZoneRead(ctx, a, env, r.ZoneTarget)
+			scope.role, err = s.authorizer.AuthorizeItemRead(ctx, a, env, r.ResourceTarget)
 			revision = string(scope.role)
 		} else {
 			err = s.authorizer.Authorize(ctx, a, authz.RelationViewer, r.Resource)
@@ -122,7 +122,7 @@ func (s *Service) readAccess(ctx context.Context, r *read) (db.ServerRecord, rea
 }
 
 func (s *Service) recheckRead(ctx context.Context, r *read) (row db.ServerRecord, scope readScope, err error) {
-	err = s.locker.WithDNSAccess(ctx, r.Actor, func(ctx context.Context) error {
+	err = s.locker.WithResourceAccess(ctx, r.Actor, func(ctx context.Context) error {
 		var check error
 		row, scope, check = s.readAccess(ctx, r)
 		return check
@@ -230,7 +230,7 @@ func (s *Service) deliverZone(ctx context.Context, r read, initial db.ServerReco
 		return ErrServerChanged
 	}
 	if z.entry.Ciphertext == nil && !z.EditPending {
-		if err := s.observations.ObserveZone(ctx, row, r.ZoneID, z.entry.ID, observed); err != nil {
+		if err := s.observations.ObserveZone(ctx, row, r.ItemID, z.entry.ID, observed); err != nil {
 			return err
 		}
 	}
@@ -258,7 +258,7 @@ func (s *Service) deliverZone(ctx context.Context, r read, initial db.ServerReco
 	}
 	z.Role = scope.role
 	if !z.EditPending {
-		z.ZoneContext, err = s.ZoneContext(row, r.ZoneID, z.stamp)
+		z.ZoneContext, err = s.ZoneContext(row, r.ItemID, z.stamp)
 	}
 	return err
 }
@@ -270,19 +270,19 @@ func (s *Service) liveZone(ctx context.Context, r read, z *zoneRead) error {
 			var zone Zone
 			if z.detail == nil {
 				var metadata connector.ZoneMetadata
-				metadata, err = client.GetZoneMetadata(ctx, r.ZoneID)
+				metadata, err = client.GetZoneMetadata(ctx, r.ItemID)
 				zone = inventoryZone(metadata, scope.role)
 			} else {
 				readCtx := ctx
 				if z.detail.allowCached {
 					readCtx = requestcontext.WithZoneFeatures(ctx, z.revision)
 				}
-				zone, err = loadZone(readCtx, client, r.ZoneID)
+				zone, err = loadZone(readCtx, client, r.ItemID)
 			}
 			if err != nil {
 				return Zone{}, err
 			}
-			if zone.ID != r.ZoneID {
+			if zone.ID != r.ItemID {
 				return Zone{}, connector.ErrMalformed
 			}
 			zone.readRoute = readFrom(row, endpoint)
@@ -310,11 +310,11 @@ func (s *Service) probe(ctx context.Context, actor authz.Principal, provider str
 		return err
 	}
 	defer release()
-	if err := s.locker.WithDNSAccess(ctx, actor, check); err != nil {
+	if err := s.locker.WithResourceAccess(ctx, actor, check); err != nil {
 		return err
 	}
 	err = call()
-	if denied := s.locker.WithDNSAccess(ctx, actor, check); denied != nil {
+	if denied := s.locker.WithResourceAccess(ctx, actor, check); denied != nil {
 		return denied
 	}
 	return err

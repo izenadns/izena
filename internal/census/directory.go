@@ -13,10 +13,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/izenadns/izena/internal/db"
-
 	"github.com/google/uuid"
+
 	"github.com/izenadns/izena/internal/authz"
+	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/server"
 )
 
@@ -38,12 +38,17 @@ type DirectoryRow struct {
 	Copies                 []Copy
 	Unresolved, MoreCopies bool
 }
+type ZoneTarget struct {
+	ServerID uuid.UUID
+	ZoneID   string
+}
+
 type Copy struct {
-	authz.ZoneTarget
+	ZoneTarget
 	Name, Kind, TransferRole, View, DNSSEC string
 	Serial                                 *int64
 	Counts                                 *server.ObservedZoneCounts `json:"-"`
-	Suppliers                              []authz.ZoneTarget
+	Suppliers                              []ZoneTarget
 }
 
 // Both the response and its cursor use the same visible relationships.
@@ -59,28 +64,28 @@ func (z resolvedZone) link() Copy {
 	return c
 }
 
-func (s *Service) Directory(ctx context.Context, actor authz.Principal, env uuid.UUID, q DirectoryQuery) (Directory, error) {
-	return authorizedView(ctx, s, actor, env, 0, func(view Snapshot, scope db.EnvironmentTargets) (Directory, error) {
+func (s *DirectoryService) Directory(ctx context.Context, actor authz.Principal, env uuid.UUID, q DirectoryQuery) (Directory, error) {
+	return authorizedView(ctx, s.Service, actor, env, 0, func(view Snapshot, scope db.EnvironmentTargets) (Directory, error) {
 		return directoryPage(view, env, scope, actor, q)
 	})
 }
 
-func (s *Service) RefreshDirectory(ctx context.Context, actor authz.Principal, env uuid.UUID) error {
+func (s *DirectoryService) RefreshDirectory(ctx context.Context, actor authz.Principal, env uuid.UUID) error {
 	return s.locker.Lock(ctx, func(ctx context.Context) error {
 		// Refresh needs only whole-registration grants, never report contents.
 		scope, _, err := s.environmentScope(authz.FreshRead(ctx), actor, env)
 		if err != nil {
 			return err
 		}
-		if _, err := s.store.EnvironmentByID(ctx, env); errors.Is(err, db.ErrEnvironmentNotFound) {
+		if _, err := s.directory.EnvironmentByID(ctx, env); errors.Is(err, db.ErrEnvironmentNotFound) {
 			return authz.ErrNotFound
 		} else if err != nil {
 			return errors.Join(ErrUnavailable, err)
 		}
 		var ids []uuid.UUID
 		if scope != nil {
-			for id := range scope {
-				if scope.WholeServer(id) {
+			for _, id := range scope.ServerIDs() {
+				if scope.WholeParent(db.ServerParent(id)) {
 					ids = append(ids, id)
 				}
 			}
@@ -88,7 +93,7 @@ func (s *Service) RefreshDirectory(ctx context.Context, actor authz.Principal, e
 				return authz.ErrForbidden
 			}
 		}
-		if err = s.store.RequestZoneRefresh(ctx, env, ids); err != nil {
+		if err = s.directory.RequestZoneRefresh(ctx, env, ids); err != nil {
 			return errors.Join(ErrUnavailable, err)
 		}
 		return nil
@@ -156,8 +161,16 @@ func directoryPage(view Snapshot, env uuid.UUID, scope db.EnvironmentTargets, ac
 	q.Cursor = ""
 	h := sha256.New()
 	encoder := json.NewEncoder(h)
-	if err := encoder.Encode([]any{actor, env, q, scope}); err != nil {
+	// Parent references are composite keys. Keep the revision stable across
+	// map iteration orders and distinguish unrestricted from empty scope.
+	parents := scope.Parents()
+	if err := encoder.Encode([]any{actor, env, q, parents}); err != nil {
 		return Directory{}, err
+	}
+	for _, parent := range parents {
+		if err := encoder.Encode(scope[parent]); err != nil {
+			return Directory{}, err
+		}
 	}
 	for _, row := range rows {
 		if err := encoder.Encode(row[0].primary() == nil); err != nil {

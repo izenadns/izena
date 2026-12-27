@@ -48,7 +48,7 @@ describe('writes refresh audit choices', () => {
           principal_kind: 'user',
           principal_id: 'user',
           role: 'viewer',
-          scope: 'all_zones',
+          scope: 'environment',
         },
       })
     })
@@ -62,8 +62,12 @@ it('grant changes refresh mounted permissions before settling', async () => {
   const keys = [
     queryKeys.environments.detail('alpha'),
     queryKeys.environments.grants('alpha'),
-    queryKeys.servers.detail('alpha', 'server'),
-    queryKeys.zones.detail('alpha', 'server', 'example.'),
+    queryKeys.parents.detail('alpha', { kind: 'fixture', id: 'parent' }),
+    queryKeys.items.detail(
+      'alpha',
+      { kind: 'fixture', id: 'parent' },
+      'example',
+    ),
   ]
   let role = 'owner'
   const change = async () => {
@@ -94,7 +98,7 @@ it('grant changes refresh mounted permissions before settling', async () => {
         principal_kind: 'user',
         principal_id: 'user',
         role: 'viewer',
-        scope: 'all_zones',
+        scope: 'environment',
       },
     })
   })
@@ -114,8 +118,11 @@ it('global user changes invalidate inactive historical choices in every audit sc
     queryKeys.audit.environment('alpha', { limit: 5 }),
     [...queryKeys.audit.all('beta'), 'trail', {}],
     queryKeys.environments.catalog,
-    [...queryKeys.audit.serverAll('alpha', 'server'), { limit: 5 }],
-    queryKeys.servers.catalog('alpha'),
+    [
+      ...queryKeys.audit.parentAll('alpha', { kind: 'fixture', id: 'parent' }),
+      { limit: 5 },
+    ],
+    queryKeys.parents.catalog('alpha'),
   ]
   for (const key of keys) client.setQueryData(key, [])
   await invalidateAuthorizationQueries(client)

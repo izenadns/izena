@@ -36,14 +36,14 @@ func TestZoneReadBoundsRetiredFills(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	store.remaining = 1
-	zone, err := s.GetZone(ctx, r.Actor, r.EnvironmentID, r.ServerID, r.ZoneID, false)
-	if err != nil || zone.ID != r.ZoneID || client.reads != 2 {
+	zone, err := s.GetZone(ctx, r.Actor, r.EnvironmentID, r.Parent.ID, r.ItemID, false)
+	if err != nil || zone.ID != r.ItemID || client.reads != 2 {
 		t.Fatalf("live refresh: zone=%q, err=%v, reads=%d; want replacement", zone.ID, err, client.reads)
 	}
 	for _, allowCached := range []bool{true, false} {
 		store.remaining = 2
 		client.reads = 0
-		zone, err := s.GetZone(ctx, r.Actor, r.EnvironmentID, r.ServerID, r.ZoneID, allowCached)
+		zone, err := s.GetZone(ctx, r.Actor, r.EnvironmentID, r.Parent.ID, r.ItemID, allowCached)
 		if !errors.Is(err, db.ErrZoneReadBusy) || zone.ID != "" || client.reads != 2 {
 			t.Fatalf("allow cached=%t: zone=%q, err=%v, reads=%d; want busy after two reads", allowCached, zone.ID, err, client.reads)
 		}

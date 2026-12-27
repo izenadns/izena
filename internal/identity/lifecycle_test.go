@@ -60,8 +60,8 @@ func TestUserLifecycleDisableAndEnableRetainAssignments(t *testing.T) {
 	if err := f.relationships.Ensure(t.Context(), user, authz.RelationViewer, resource); err != nil {
 		t.Fatal(err)
 	}
-	target := authz.ZoneTarget{ServerID: uuid.New(), ZoneID: "zone-1"}
-	f.relationships.zoneGrants = []authz.Relationship{{Principal: user, Relation: authz.RelationViewer, Resource: authz.Zone(resource.EnvironmentID, target)}}
+	target := authz.ResourceTarget{Parent: db.ParentRef{ID: uuid.New(), Kind: "fixture"}, ItemID: "zone-1"}
+	f.relationships.zoneGrants = []authz.Relationship{{Principal: user, Relation: authz.RelationViewer, Resource: authz.Item(resource.EnvironmentID, target)}}
 	if _, err := f.service.Disable(t.Context(), f.actor, f.first); err != nil {
 		t.Fatal(err)
 	}

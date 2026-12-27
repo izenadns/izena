@@ -42,7 +42,7 @@ func TestCreationGuardAcrossAliases(t *testing.T) {
 	// No comparable apex. Discard both reports even on definite rejection.
 	withDispatch(t, p, first, event(), db.CreateDispatch, "", func(locked context.Context, d db.DNSDispatch) error {
 		for _, row := range []db.ServerRecord{first, alias} {
-			view, err := p.ReadCensus(locked, row.EnvironmentID, nil, 0)
+			view, err := p.ReadInventory(locked, row.EnvironmentID, nil, 0)
 			if err != nil || len(view.Servers) != 1 || view.Servers[0].JobID != 0 {
 				t.Fatalf("unscoped creation retained inventory: %v", err)
 			}
@@ -422,7 +422,7 @@ func TestRecordDispatchPreservesCatalogAndProtectsOnlyOverlappingWrites(t *testi
 	}); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := p.ReadCensus(ctx, alias.EnvironmentID, nil, 0)
+	rows, err := p.ReadInventory(ctx, alias.EnvironmentID, nil, 0)
 	if err != nil || len(rows.Servers) != 1 || rows.Servers[0].JobID != a.JobID || !rows.Servers[0].CountsPending() {
 		t.Fatalf("missing catalog or stale counts: %v", err)
 	}
@@ -438,7 +438,7 @@ func TestRecordDispatchPreservesCatalogAndProtectsOnlyOverlappingWrites(t *testi
 		_, err := p.FinishDNSDispatch(ctx, x, false, "", func(context.Context) error { return nil })
 		return err
 	})
-	rows, err = p.ReadCensus(ctx, alias.EnvironmentID, nil, 0)
+	rows, err = p.ReadInventory(ctx, alias.EnvironmentID, nil, 0)
 	if err != nil || len(rows.Servers) != 1 {
 		t.Fatalf("read signing change: %v", err)
 	}

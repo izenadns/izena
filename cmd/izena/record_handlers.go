@@ -16,7 +16,7 @@ func (h apiHandler) CreateRecord(ctx context.Context, request api.CreateRecordRe
 	if request.Body == nil {
 		return nil, recordMutationError(dns.ErrZoneInput)
 	}
-	record, err := h.zones.CreateRecord(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, request.Params.IzenaExpectedVersion, mapRecordInput(*request.Body))
+	record, err := h.Zones.CreateRecord(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, request.Params.IzenaExpectedVersion, mapRecordInput(*request.Body))
 	if err != nil {
 		return nil, recordMutationError(err)
 	}
@@ -30,7 +30,7 @@ func (h apiHandler) UpdateRecord(ctx context.Context, request api.UpdateRecordRe
 	if request.Body == nil {
 		return nil, recordMutationError(dns.ErrZoneInput)
 	}
-	record, err := h.zones.UpdateRecord(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, request.RecordId, request.Params.IzenaExpectedVersion, mapRecordInput(*request.Body))
+	record, err := h.Zones.UpdateRecord(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, request.RecordId, request.Params.IzenaExpectedVersion, mapRecordInput(*request.Body))
 	if err != nil {
 		return nil, recordMutationError(err)
 	}
@@ -41,7 +41,7 @@ func (h apiHandler) UpdateRecord(ctx context.Context, request api.UpdateRecordRe
 
 func (h apiHandler) DeleteRecord(ctx context.Context, request api.DeleteRecordRequestObject) (api.DeleteRecordResponseObject, error) {
 	principal, _ := requestPrincipal(ctx)
-	if err := h.zones.DeleteRecord(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, request.RecordId, request.Params.IzenaExpectedVersion); err != nil {
+	if err := h.Zones.DeleteRecord(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), request.ZoneId, request.RecordId, request.Params.IzenaExpectedVersion); err != nil {
 		return nil, recordMutationError(err)
 	}
 	return api.DeleteRecord204Response{}, nil

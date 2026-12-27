@@ -111,7 +111,16 @@ func TestPersonalCredentialsUseRealDexAndOpenFGA(t *testing.T) {
 		if err := authentication.Create(ctx, binding, []byte(password)); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _ = authentication.Delete(context.Background(), binding) })
+		t.Cleanup(func() {
+			cleanup := context.WithoutCancel(ctx)
+			if err := authorization.DeletePrincipalGrants(cleanup, authz.User(id)); err != nil {
+				t.Errorf("clean up user grants: %v", err)
+			}
+			if err := pool.DeleteUser(cleanup, id); err != nil && !errors.Is(err, db.ErrUserNotFound) {
+				t.Errorf("clean up user: %v", err)
+			}
+			_ = authentication.Delete(cleanup, binding)
+		})
 		if _, err := pool.CreateUser(ctx, db.UserRecord{
 			IdentityProvider: "local", ID: id,
 			Email: binding.Email, NormalizedEmail: binding.Email,
@@ -129,7 +138,7 @@ func TestPersonalCredentialsUseRealDexAndOpenFGA(t *testing.T) {
 		t.Fatal(err)
 	}
 	resource := authz.Environment(environmentID)
-	if err := authorization.ChangeEnvironmentGrant(ctx, owner, "", authz.RelationOperator, resource.EnvironmentID, nil, nil); err != nil {
+	if err := authorization.ChangeEnvironmentGrant(ctx, owner, "", authz.RelationAdmin, resource.EnvironmentID, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	sessions, err := session.NewService(pool, directory, authentication, session.Config{
@@ -225,16 +234,21 @@ func TestPersonalCredentialsUseRealDexAndOpenFGA(t *testing.T) {
 	if err := requestAuthorizer.Authorize(ctx, principal, authz.RelationViewer, resource); err != nil {
 		t.Fatal(err)
 	}
+	if err := mutationLocker.Lock(ownerCtx, func(checked context.Context) error {
+		return requestAuthorizer.Authorize(checked, owner, authz.RelationAdmin, resource)
+	}); err != nil {
+		t.Fatal("the credential owner must be able to administer the environment directly", err)
+	}
 	if err := requestAuthorizer.Authorize(ctx, principal, authz.RelationAdmin, resource); !errors.Is(err, authz.ErrForbidden) {
 		t.Fatal("credential escaped its viewer ceiling")
 	}
-	if err := authorization.ChangeEnvironmentGrant(ctx, owner, authz.RelationOperator, "", resource.EnvironmentID, nil, nil); err != nil {
+	if err := authorization.ChangeEnvironmentGrant(ctx, owner, authz.RelationAdmin, "", resource.EnvironmentID, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := requestAuthorizer.Authorize(ctx, principal, authz.RelationViewer, resource); !errors.Is(err, authz.ErrForbidden) {
 		t.Fatal("credential retained a revoked owner's grant")
 	}
-	if err := authorization.ChangeEnvironmentGrant(ctx, owner, "", authz.RelationOperator, resource.EnvironmentID, nil, nil); err != nil {
+	if err := authorization.ChangeEnvironmentGrant(ctx, owner, "", authz.RelationAdmin, resource.EnvironmentID, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	credentialRevoker, err := identity.NewCredentialRevoker(pool, authentication)

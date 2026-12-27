@@ -154,7 +154,7 @@ func readCatalog(ctx context.Context, reader connector.InventoryReader) (ServerI
 		}
 		model = page.RecordModel
 		for _, metadata := range page.Items {
-			if !authz.ValidZoneID(metadata.ID) {
+			if !authz.ValidItemID(metadata.ID) {
 				return ServerInventory{}, connector.ErrMalformed
 			}
 			zone := InventoryZone{

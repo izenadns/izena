@@ -1,3 +1,4 @@
+import { useBoundedPageIndex } from '@/hooks/use-bounded-page-index'
 import { ConfirmDialog } from '@/components/feedback/confirm-dialog'
 import { ErrorState } from '@/components/feedback/error-state'
 import { ForbiddenState } from '@/components/feedback/forbidden-state'
@@ -40,6 +41,7 @@ import { useOneTimeSecretGuard } from '@/contexts/one-time-secret-guard/use-one-
 import { ApiError, isReadDenied } from '@/lib/api/errors'
 import {
   directorySearchError,
+  paginationSearch,
   tablePagination,
 } from '@/lib/routing/table-search'
 import {
@@ -52,7 +54,7 @@ import {
   type PaginationState,
   type Updater,
 } from '@tanstack/react-table'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useMemo, useState } from 'react'
 import type { GlobalAdministrator, GlobalServiceAccount, Group } from '../api'
 import {
   useDeleteGroup,
@@ -649,7 +651,7 @@ function IdentityDirectory({
     state: { pagination },
     onPaginationChange: (updater: Updater<PaginationState>) => {
       const next = functionalUpdate(updater, pagination)
-      void onSearchChange({ page: next.pageIndex + 1, pageSize: next.pageSize })
+      void onSearchChange(paginationSearch(next))
     },
   }
   const userTable = useTable({
@@ -672,11 +674,13 @@ function IdentityDirectory({
   })
   const activeTable =
     tab === 'users' ? userTable : tab === 'groups' ? groupTable : accountTable
-  const lastPageIndex = Math.max(0, activeTable.getPageCount() - 1)
-  useEffect(() => {
-    if (active.isSuccess && pagination.pageIndex > lastPageIndex)
-      void onSearchChange({ page: lastPageIndex + 1 })
-  }, [active.isSuccess, pagination.pageIndex, lastPageIndex, onSearchChange])
+  useBoundedPageIndex(
+    pagination.pageIndex,
+    activeTable.getPageCount(),
+    active.isSuccess,
+    onSearchChange,
+  )
+
   const renderDirectory = () => {
     if (active.isError) {
       const error = active.error

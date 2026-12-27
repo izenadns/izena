@@ -1,42 +1,14 @@
 package db
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"errors"
-	"maps"
-	"slices"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/uptrace/bun"
-	"modernc.org/sqlite"
-	sqlitelib "modernc.org/sqlite/lib"
 )
-
-// EnvironmentTargets is nil for unrestricted access. Otherwise only listed
-// registrations are visible. A nil zone set selects the whole registration.
-type EnvironmentTargets map[uuid.UUID]map[string]bool
-
-func (t EnvironmentTargets) WholeServer(id uuid.UUID) bool {
-	zones, ok := t[id]
-	return t == nil || ok && zones == nil
-}
-
-func (t EnvironmentTargets) Allows(server uuid.UUID, zone string) bool {
-	return t.WholeServer(server) || t[server][zone]
-}
-
-func (t EnvironmentTargets) ServerIDs() []uuid.UUID {
-	if t == nil {
-		return nil
-	}
-	ids := slices.AppendSeq(make([]uuid.UUID, 0, len(t)), maps.Keys(t))
-	slices.SortFunc(ids, func(a, b uuid.UUID) int { return bytes.Compare(a[:], b[:]) })
-	return ids
-}
 
 type EnvironmentRecord struct {
 	ID        uuid.UUID
@@ -66,9 +38,9 @@ func (p *Pool) EnvironmentByID(ctx context.Context, id uuid.UUID) (EnvironmentRe
 	return recordResult("load environment", record, err, ErrEnvironmentNotFound, nil)
 }
 
-// ListEnvironments includes scoped ancestors only if the registered server
+// ListEnvironments includes scoped ancestors only if the registered parent
 // still belongs to the authorized environment. Filter before counting or paging.
-func (p *Pool) ListEnvironments(ctx context.Context, search string, allowedIDs []uuid.UUID, scoped []ServerRegistration, limit, offset int) ([]EnvironmentRecord, int64, error) {
+func (p *Pool) ListEnvironments(ctx context.Context, search string, allowedIDs []uuid.UUID, scoped []ResourceRegistration, limit, offset int) ([]EnvironmentRecord, int64, error) {
 	items := make([]EnvironmentRecord, 0)
 	dbConn, err := p.queries(ctx)
 	if err != nil {
@@ -76,12 +48,12 @@ func (p *Pool) ListEnvironments(ctx context.Context, search string, allowedIDs [
 	}
 	query := p.matchAny(dbConn.NewSelect().Model((*environmentRow)(nil)), search, "name")
 	if len(scoped) != 0 {
-		paths := make([][]uuid.UUID, 0, len(scoped))
+		paths := make([][3]any, 0, len(scoped))
 		for _, registration := range scoped {
-			paths = append(paths, []uuid.UUID{registration.EnvironmentID, registration.ID})
+			paths = append(paths, [3]any{registration.Parent.Kind, registration.Parent.ID, registration.EnvironmentID})
 		}
-		ancestors := dbConn.NewSelect().Table("servers").Column("environment_id").
-			Where("(environment_id, id) IN ?", bun.Tuple(paths))
+		ancestors := dbConn.NewSelect().TableExpr("(?) AS registrations", p.resourceParentQuery(dbConn)).Column("environment_id").
+			Where("(kind, id, environment_id) IN ?", bun.Tuple(paths))
 		query.WhereGroup(" AND ", func(query *bun.SelectQuery) *bun.SelectQuery {
 			return query.Where("e.id IN (?)", bun.List(allowedIDs)).WhereOr("e.id IN (?)", ancestors)
 		})
@@ -113,11 +85,7 @@ func (p *Pool) DeleteEnvironment(ctx context.Context, id uuid.UUID) error {
 	}
 	var deleted uuid.UUID
 	err = dbConn.NewDelete().Model((*environmentRow)(nil)).Where("id = ?", id).Returning("id").Scan(ctx, &deleted)
-	var pg *pgconn.PgError
-	var lite *sqlite.Error
-	// SQLite implements the servers foreign key's ON DELETE RESTRICT with a trigger.
-	if errors.As(err, &pg) && pg.Code == "23503" && pg.ConstraintName == "servers_environment_id_fkey" ||
-		errors.As(err, &lite) && lite.Code() == sqlitelib.SQLITE_CONSTRAINT_TRIGGER {
+	if p.environmentDependency(err) {
 		return ErrEnvironmentDependencies
 	}
 	_, err = recordResult("delete environment", deleted, err, ErrEnvironmentNotFound, nil)

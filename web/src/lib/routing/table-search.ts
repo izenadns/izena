@@ -51,6 +51,13 @@ export function tablePagination(search: PaginationSearch): PaginationState {
   return { pageIndex: search.page - 1, pageSize: search.pageSize }
 }
 
+export function paginationSearch({
+  pageIndex,
+  pageSize,
+}: PaginationState): PaginationSearch {
+  return { page: pageIndex + 1, pageSize }
+}
+
 export function tableSorting(sort: string): SortingState {
   return sort
     ? sort.split(',').map((value) => ({
@@ -60,8 +67,11 @@ export function tableSorting(sort: string): SortingState {
     : []
 }
 
-export function sortingSearch(sorting: SortingState): string {
-  return sorting.map(({ id, desc }) => `${desc ? '-' : ''}${id}`).join(',')
+export function sortingSearch(sorting: SortingState) {
+  const sort = sorting
+    .map(({ id, desc }) => `${desc ? '-' : ''}${id}`)
+    .join(',')
+  return { sort, page: 1 }
 }
 
 export function parseSortingSearch(

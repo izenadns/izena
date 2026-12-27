@@ -122,7 +122,7 @@ func (p *stubDNS) GetDNSSEC(context.Context, string) (connector.DNSSEC, error) {
 	return connector.DNSSEC{}, connector.ErrUnavailable
 }
 
-func dispatchTarget(t *testing.T, f *environmentHTTPFixture, provider connector.Provider) (db.ServerRecord, string) {
+func dispatchTarget(t *testing.T, f *dnsHTTPFixture, provider connector.Provider) (db.ServerRecord, string) {
 	t.Helper()
 	ctx, now := f.ctx, time.Now().UTC()
 	env, err := f.pool.CreateEnvironment(ctx, db.EnvironmentRecord{ID: uuid.New(), Name: uuid.NewString(), CreatedAt: now, UpdatedAt: now})
@@ -152,7 +152,7 @@ func dispatchTarget(t *testing.T, f *environmentHTTPFixture, provider connector.
 
 // These dispatch fixtures deliberately interrupt local execution.
 // Supply a condition for the fresh registration before injecting the fault.
-func dispatchCondition(t *testing.T, f *environmentHTTPFixture, row db.ServerRecord, id string) string {
+func dispatchCondition(t *testing.T, f *dnsHTTPFixture, row db.ServerRecord, id string) string {
 	t.Helper()
 	version, err := f.serverService.ZoneContext(row, id, "")
 	if err != nil {
@@ -161,25 +161,25 @@ func dispatchCondition(t *testing.T, f *environmentHTTPFixture, row db.ServerRec
 	return version
 }
 
-func expireDispatch(t *testing.T, f *environmentHTTPFixture, id uuid.UUID) {
+func expireDispatch(t *testing.T, f *dnsHTTPFixture, id uuid.UUID) {
 	t.Helper()
-	if _, err := f.auditDB.ExecContext(f.ctx, "UPDATE dns_dispatch_targets SET deadline = 0 WHERE id IN (SELECT id FROM audit_events WHERE server_id = $1)", id); err != nil {
+	if _, err := f.auditDB.ExecContext(f.ctx, "UPDATE dns_dispatch_targets SET deadline = 0 WHERE id IN (SELECT id FROM audit_events WHERE parent_kind='dns.server' AND parent_id = $1)", id); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func peerFixture(t *testing.T, f *environmentHTTPFixture, provider connector.Provider) *environmentHTTPFixture {
+func peerFixture(t *testing.T, f *dnsHTTPFixture, provider connector.Provider) *dnsHTTPFixture {
 	t.Helper()
 	_, engine := db.TestDatabase(t)
 	if engine == connection.PostgreSQL {
-		return newEnvironmentHTTPFixture(t, provider)
+		return newDNSHTTPFixture(t, provider)
 	}
 	return f
 }
 
-func startBackground(t *testing.T, f *environmentHTTPFixture, provider connector.Provider) {
+func startBackground(t *testing.T, f *dnsHTTPFixture, provider connector.Provider) {
 	t.Helper()
-	queue := jobs.New(f.pool, f.serverService, f.reports, jobs.Config{
+	queue := jobs.NewDNS(f.pool, f.serverService, f.reports, jobs.Config{
 		Providers: []string{provider.Describe().ID}, Key: f.workKey, HealthTimeout: time.Second, ActionTimeout: time.Minute,
 	})
 	if err := queue.Start(f.ctx); err != nil {

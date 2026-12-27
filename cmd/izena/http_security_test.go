@@ -363,30 +363,19 @@ func TestBrowserMutationRevalidatesSessionUnderLock(t *testing.T) {
 	}
 }
 
-func TestOpenAPIAcceptsEncodedProviderZoneIdentifier(t *testing.T) {
-	server := newHTTPServer(&config.Config{}, t.Context(), httpDependencies{})
-	path := "/api/v1/environments/" + uuid.NewString() + "/servers/" + uuid.NewString() + "/zones/opaque%2Fzone%3Fone%23two"
-	response := httptest.NewRecorder()
-	server.Handler.ServeHTTP(response, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil))
-	if response.Code != http.StatusUnauthorized {
-		t.Fatalf("encoded zone route status = %d, want 401", response.Code)
-	}
+type invalidRequest struct {
+	name, method, path, body string
+	headers                  http.Header
 }
 
 func TestOpenAPIValidationRejectsRequestsOutsideTheContract(t *testing.T) {
-	server := newHTTPServer(&config.Config{}, t.Context(), httpDependencies{})
 	environmentPath := "/api/v1/environments/" + uuid.NewString()
-	zonePath := environmentPath + "/servers/" + uuid.NewString() + "/zones/example.test."
-	cases := []struct {
-		name   string
-		method string
-		path   string
-		body   string
-	}{
+	assertInvalidRequests(t, []invalidRequest{
 		{name: "limit below minimum", method: http.MethodGet, path: "/api/v1/users?limit=0"},
 		{name: "unknown create field", method: http.MethodPost, path: "/api/v1/users", body: `{"email":"user@example.test","display_name":"User","identity_provider":"oidc","unexpected":true}`},
 		{name: "empty profile patch", method: http.MethodPatch, path: "/api/v1/users/" + uuid.New().String(), body: `{}`},
 		{name: "immutable login email", method: http.MethodPatch, path: "/api/v1/users/" + uuid.NewString(), body: `{"display_name":"User","email":"different@example.test"}`},
+		{name: "unknown scope must not grant an entire environment", method: http.MethodPost, path: environmentPath + "/grants", body: `{"principal_kind":"user","principal_id":"11111111-1111-4111-8111-111111111111","role":"viewer","scope":"environment","item_id":"other"}`},
 		{name: "missing environment name", method: http.MethodPatch, path: environmentPath, body: `{}`},
 		{name: "null environment name", method: http.MethodPatch, path: environmentPath, body: `{"name":null}`},
 		{name: "nul environment name", method: http.MethodPost, path: "/api/v1/environments", body: `{"name":"a\u0000b"}`},
@@ -402,16 +391,17 @@ func TestOpenAPIValidationRejectsRequestsOutsideTheContract(t *testing.T) {
 		{name: "nul group search", method: http.MethodGet, path: "/api/v1/groups?search=a%00b"},
 		{name: "nul service account search", method: http.MethodGet, path: "/api/v1/service-accounts?search=a%00b"},
 		{name: "nul grantable identity search", method: http.MethodGet, path: environmentPath + "/grantable-identities?search=a%00b"},
-		{name: "missing zone kind", method: http.MethodPatch, path: zonePath, body: `{}`},
-		{name: "old flat zone setting", method: http.MethodPost, path: zonePath[:strings.LastIndex(zonePath, "/")], body: `{"name":"example.test","kind":"native","nameservers":["ns.example.test."]}`},
-		{name: "null zone kind", method: http.MethodPatch, path: zonePath, body: `{"kind":null}`},
-		{name: "empty zone kind", method: http.MethodPatch, path: zonePath, body: `{"kind":""}`},
-	}
+	})
+}
+
+func assertInvalidRequests(t *testing.T, cases []invalidRequest) {
+	t.Helper()
+	server := newHTTPServer(&config.Config{}, t.Context(), httpDependencies{})
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
 			request := httptest.NewRequestWithContext(t.Context(), test.method, test.path, strings.NewReader(test.body))
-			if test.method == http.MethodPatch && test.path == zonePath {
-				request.Header.Set("Izena-Expected-Version", testZoneContext)
+			if test.headers != nil {
+				request.Header = test.headers.Clone()
 			}
 			if test.body != "" {
 				request.Header.Set("Content-Type", "application/json")
@@ -506,26 +496,35 @@ func TestEmbeddedContractMatchesAPIPrefix(t *testing.T) {
 	}
 }
 
+type routeScopeCase struct{ path, environment, parent string }
+
 func TestRequestLogScopeUsesMatchedResourceParameters(t *testing.T) {
+	const parent = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	const id = "11111111-1111-4111-8111-111111111111"
+	assertRequestLogScope(t, []routeScopeCase{
+		{"/api/v1/environments/" + id, id, ""},
+		{"/api/v1/environments/" + id + "/parents/fixture%3A" + parent + "/audit-events", id, parent},
+		{"/api/v1/environments/" + id + "/parents/invalid%3Ano-id/audit-events", id, ""},
+		{"/api/v1/environments/not-an-id", "", ""},
+		{"/auth/unmatched/environments/" + id, "", ""},
+	})
+}
+
+func assertRequestLogScope(t *testing.T, cases []routeScopeCase) {
+	t.Helper()
 	var output bytes.Buffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(observability.NewContextHandler(slog.NewJSONHandler(&output, nil))))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	server := newHTTPServer(&config.Config{PublicURL: "https://app.example.test"}, t.Context(), httpDependencies{})
-	const environmentID = "11111111-1111-4111-8111-111111111111"
-	const serverID = "22222222-2222-4222-8222-222222222222"
-	for _, test := range []struct{ path, environment, server string }{
-		{"/api/v1/environments/" + environmentID + "/servers/" + serverID, environmentID, serverID},
-		{"/api/v1/environments/not-an-id/servers/also-not-an-id", "", ""},
-		{"/auth/unmatched/environments/" + environmentID + "/servers/" + serverID, "", ""},
-	} {
+	for _, test := range cases {
 		output.Reset()
 		server.Handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(t.Context(), http.MethodGet, test.path, nil))
 		var record map[string]any
 		if err := json.Unmarshal(output.Bytes(), &record); err != nil {
 			t.Fatal(err)
 		}
-		for key, want := range map[string]string{"environment_id": test.environment, "server_id": test.server} {
+		for key, want := range map[string]string{"environment_id": test.environment, "parent_id": test.parent} {
 			if got, _ := record[key].(string); got != want {
 				t.Errorf("%s on %s = %q, want %q", key, test.path, got, want)
 			}

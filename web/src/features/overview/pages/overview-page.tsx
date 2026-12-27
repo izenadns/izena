@@ -94,7 +94,7 @@ export function OverviewPage({
     return (
       <EmptyState
         title="Choose an environment to continue"
-        description="Your account does not currently have access to an operational DNS environment."
+        description="Your account does not currently have access to any environment."
       />
     )
 

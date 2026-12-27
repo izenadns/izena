@@ -27,7 +27,7 @@ func TestModelGrantsGlobalAdministratorsResourceAccess(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, principal := range []Principal{admin, member, machine} {
-		for _, resource := range []Resource{Environment(environmentID), Server(environmentID, testID("primary"))} {
+		for _, resource := range []Resource{Environment(environmentID), Parent(environmentID, testParent(testID("primary")))} {
 			for _, relation := range membershipRelations {
 				role, err := adapter.ResourceRole(ctx, principal, resource, relation)
 				if err != nil || role != relation {
@@ -36,9 +36,9 @@ func TestModelGrantsGlobalAdministratorsResourceAccess(t *testing.T) {
 			}
 		}
 		for _, relation := range membershipRelations {
-			role, err := adapter.ResourceRole(ctx, principal, Zone(environmentID, ZoneTarget{ServerID: testID("primary"), ZoneID: "example.org."}), relation)
+			role, err := adapter.ResourceRole(ctx, principal, Item(environmentID, ResourceTarget{Parent: testParent(testID("primary")), ItemID: "item/example"}), relation)
 			if err != nil || role != relation {
-				t.Fatalf("model denied global administrator %s zone role %s: %v", principal.ID, relation, err)
+				t.Fatalf("model denied global administrator %s item role %s: %v", principal.ID, relation, err)
 			}
 		}
 	}
@@ -82,14 +82,14 @@ func TestEnvironmentDiscoveryUsesModelAndCredentialScope(t *testing.T) {
 	}
 	credential := user
 	credential.CredentialID = uuid.New()
-	zone := Zone(catalog[1], ZoneTarget{ServerID: uuid.New(), ZoneID: "selected.example."})
+	item := Item(catalog[1], ResourceTarget{Parent: testParent(uuid.New()), ItemID: "selected/item"})
 	grants := []db.CredentialGrant{
 		testCredentialGrant(catalog[0], uuid.Nil, "", RelationViewer),
-		testCredentialGrant(zone.EnvironmentID, zone.ServerID, zone.ZoneID, RelationViewer),
+		testCredentialGrant(item.EnvironmentID, item.Parent.ID, item.ItemID, RelationViewer),
 	}
 	paths, err = adapter.ListEnvironmentPaths(admitTestCredential(t, ctx, credential, grants), credential, uuid.Nil)
-	if err != nil || len(paths) != 2 || paths[Environment(catalog[0])] != RelationViewer || paths[zone] != RelationViewer {
-		t.Fatalf("credential catalog = %+v, %v; want one environment and one zone", paths, err)
+	if err != nil || len(paths) != 2 || paths[Environment(catalog[0])] != RelationViewer || paths[item] != RelationViewer {
+		t.Fatalf("credential catalog = %+v, %v; want one environment and one item", paths, err)
 	}
 	if err := adapter.EnsureGlobalAdministrator(ctx, User(testID("remaining-admin"))); err != nil {
 		t.Fatal(err)

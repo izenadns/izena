@@ -9,25 +9,25 @@ import (
 
 func TestPrincipalGrantCleanupPreservesOtherPrincipals(t *testing.T) {
 	detached := uuid.New()
-	for _, principal := range []Principal{User(testID("user-1")), Group(uuid.New()), ServiceAccount(testID("account-1"))} {
+	for _, principal := range []Principal{User(uuid.New()), Group(uuid.New()), ServiceAccount(uuid.New())} {
 		t.Run(string(principal.Kind), func(t *testing.T) {
 			adapter := newTestAdapter(t, activeTestPrincipals{})
 			ctx := t.Context()
 			environment := Environment(uuid.New())
-			target := ZoneTarget{ServerID: testID("server-1"), ZoneID: "example."}
-			other := User(testID("other-user"))
+			target := ResourceTarget{Parent: testParent(testID("parent-1")), ItemID: "example."}
+			other := User(uuid.New())
 			for _, subject := range []Principal{principal, other} {
 				if err := adapter.ChangeEnvironmentGrant(ctx, subject, "", RelationViewer, environment.EnvironmentID, nil, nil); err != nil {
 					t.Fatal(err)
 				}
-				if err := adapter.ChangeEnvironmentGrant(ctx, subject, "", RelationOperator, environment.EnvironmentID, nil, []ZoneTarget{target}); err != nil {
+				if err := adapter.ChangeEnvironmentGrant(ctx, subject, "", RelationOperator, environment.EnvironmentID, nil, []ResourceTarget{target}); err != nil {
 					t.Fatal(err)
 				}
 				if err := adapter.EnsureGlobalAdministrator(ctx, subject); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if err := adapter.ChangeEnvironmentGrant(ctx, principal, "", RelationViewer, detached, nil, []ZoneTarget{target}); err != nil {
+			if err := adapter.ChangeEnvironmentGrant(ctx, principal, "", RelationViewer, detached, nil, []ResourceTarget{target}); err != nil {
 				t.Fatal(err)
 			}
 			groupID := uuid.New()
@@ -54,8 +54,9 @@ func TestPrincipalGrantCleanupPreservesOtherPrincipals(t *testing.T) {
 					t.Fatalf("remaining grants in %s = %v, %v", id, grants, err)
 				}
 			}
-			if admin, err := adapter.ResourceRole(ctx, principal, System(), RelationAdmin); err != nil || admin != "" {
-				t.Fatalf("administrator after cleanup = %v, %v", admin, err)
+			admins, err := adapter.ListGlobalAdministrators(ctx)
+			if err != nil || !slices.Equal(admins, []Principal{other}) {
+				t.Fatalf("direct administrators after cleanup = %v, %v; want only %v", admins, err, other)
 			}
 			retained, err := adapter.ReadEnvironmentGrants(ctx, environment.EnvironmentID, other)
 			if err != nil || len(retained) != 2 {
@@ -83,12 +84,12 @@ func TestEnvironmentGrantRemovalIsScopedAndRepeatable(t *testing.T) {
 	adapter := newTestAdapter(t, activeTestPrincipals{})
 	ctx := t.Context()
 	owner := User(testID("owner"))
-	target := ZoneTarget{ServerID: testID("server-1"), ZoneID: "example."}
+	target := ResourceTarget{Parent: testParent(testID("parent-1")), ItemID: "example."}
 	for _, id := range []uuid.UUID{production, staging} {
 		if err := adapter.ChangeEnvironmentGrant(ctx, owner, "", RelationOwner, id, nil, nil); err != nil {
 			t.Fatal(err)
 		}
-		if err := adapter.ChangeEnvironmentGrant(ctx, owner, "", RelationOperator, id, nil, []ZoneTarget{target}); err != nil {
+		if err := adapter.ChangeEnvironmentGrant(ctx, owner, "", RelationOperator, id, nil, []ResourceTarget{target}); err != nil {
 			t.Fatal(err)
 		}
 	}

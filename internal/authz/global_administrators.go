@@ -23,6 +23,9 @@ func (a *RelationshipAdapter) EnsureGlobalAdministrator(ctx context.Context, pri
 
 // GrantInitialAccess installs the direct system and environment grants in one OpenFGA write.
 func (a *RelationshipAdapter) GrantInitialAccess(ctx context.Context, environmentID uuid.UUID, principals []Principal) error {
+	if len(principals) == 0 {
+		return ErrInvalidPrincipal
+	}
 	environment, err := Environment(environmentID).tupleValue()
 	if err != nil {
 		return err

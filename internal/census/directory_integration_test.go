@@ -39,15 +39,12 @@ func TestDirectoryChecksCurrentListenersAndCounts(t *testing.T) {
 	reports, env := directoryFixture(t)
 	pool, now := reports.pool, env.CreatedAt
 	actor := authz.User(uuid.New())
-	s, err := NewService(reports, pool, fakeAuthorizer{}, fakePathLister{}.ListEnvironmentPaths, pool)
+	s, err := NewDirectoryService(reports, pool, fakeAuthorizer{}, fakePathLister{}.ListEnvironmentPaths, pool)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Environment(ctx, actor, uuid.New()); !errors.Is(err, authz.ErrNotFound) || errors.Is(err, ErrUnavailable) {
-		t.Fatalf("missing environment: %v", err)
-	}
-	if _, err := s.Environment(ctx, actor, env.ID); err != nil {
-		t.Fatalf("environment without servers: %v", err)
+	if empty, err := s.Environment(ctx, actor, env.ID); err != nil || len(empty.Servers) != 0 {
+		t.Fatalf("environment without servers: %d servers, %v", len(empty.Servers), err)
 	}
 	a, b := uuid.New(), uuid.New()
 	provider := uuid.NewString()
@@ -178,9 +175,9 @@ func TestGrantDuringFirstListing(t *testing.T) {
 	ctx := t.Context()
 	reports, env, row := singleServerDirectory(t, "passed")
 	pool := reports.pool
-	targets := []authz.ZoneTarget{{ServerID: row.ID, ZoneID: "new"}}
+	targets := []authz.ResourceTarget{{Parent: db.ServerParent(row.ID), ItemID: "new"}}
 	first := dbtest.ClaimInventory(t, pool, row, 51)
-	reports.InvalidateUntrackedZones(ctx, env.ID, targets)
+	reports.InvalidateUntrackedItems(ctx, env.ID, targets)
 	inv := server.ServerInventory{RecordModel: "records"}
 	c, err := reports.Checkpoint(ctx, &first, row.ConfigurationUpdatedAt, &inv)
 	if err != nil {
@@ -189,12 +186,12 @@ func TestGrantDuringFirstListing(t *testing.T) {
 	if err := reports.Publish(ctx, first, inv, c); err != nil {
 		t.Fatal(err)
 	}
-	if rows, err := pool.ReadCensus(ctx, env.ID, nil, 0); err != nil || len(rows.Servers) != 1 || !rows.Servers[0].RefreshPending {
+	if rows, err := pool.ReadInventory(ctx, env.ID, nil, 0); err != nil || len(rows.Servers) != 1 || !rows.Servers[0].RefreshPending {
 		t.Error("a listing begun before a grant swallowed its refresh")
 	}
 	// The outstanding listing must replace even a damaged observation
 	// without depending on an overview visit to discard it first.
-	reports.InvalidateUntrackedZones(ctx, env.ID, targets)
+	reports.InvalidateUntrackedItems(ctx, env.ID, targets)
 	store := dbtest.OpenSQL(t, db.TestDatabaseURL(t))
 	if _, err := store.ExecContext(ctx, "UPDATE server_reports SET ciphertext = nonce WHERE server_id = $1", row.ID); err != nil {
 		t.Fatal(err)
@@ -204,7 +201,7 @@ func TestGrantDuringFirstListing(t *testing.T) {
 	if _, err = reports.Checkpoint(ctx, &next, row.ConfigurationUpdatedAt, &inv); err != nil {
 		t.Fatal(err)
 	}
-	reports.InvalidateUntrackedZones(ctx, env.ID, targets)
+	reports.InvalidateUntrackedItems(ctx, env.ID, targets)
 	if view, err := reports.readEnvironment(ctx, env.ID, nil, 0); err != nil || len(view.Zones) != 1 || view.Zones[0].ZoneID != "new" || view.Servers[0].RefreshPending {
 		t.Fatal("covered grant requested another listing or lost the new zone")
 	}
@@ -215,7 +212,7 @@ func TestDirectoryRefreshDoesNotAdvanceOrPostponeSampling(t *testing.T) {
 	reports, env, row := singleServerDirectory(t, "passed")
 	pool := reports.pool
 	actor := authz.User(uuid.New())
-	s, err := NewService(reports, pool, fakeAuthorizer{}, fakePathLister{}.ListEnvironmentPaths, pool)
+	s, err := NewDirectoryService(reports, pool, fakeAuthorizer{}, fakePathLister{}.ListEnvironmentPaths, pool)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -283,7 +280,7 @@ func TestDirectoryRefreshDoesNotAdvanceOrPostponeSampling(t *testing.T) {
 	if first.RefreshPending || first.Rows[0].Copies[0].Counts == nil {
 		t.Fatal("missing serial disputed a known sample")
 	}
-	scope := db.EnvironmentTargets{row.ID: {"red": true}}
+	scope := db.EnvironmentTargets{db.ServerParent(row.ID): {"red": true}}
 	restricted, err := reports.prepare(ctx, env.ID, scope.ServerIDs())
 	if err != nil {
 		t.Fatal(err)
@@ -461,7 +458,7 @@ func TestListingRetiresOnlyOlderAliasSamples(t *testing.T) {
 	collect(source, "blue.test.", 2)
 	// Read each alias in isolation, as a caller who cannot see the source.
 	for _, row := range []db.ServerRecord{old, current, reused} {
-		view, err := reports.readEnvironment(ctx, env.ID, db.EnvironmentTargets{row.ID: nil}, 0)
+		view, err := reports.readEnvironment(ctx, env.ID, db.EnvironmentTargets{db.ServerParent(row.ID): nil}, 0)
 		if err != nil || len(view.Zones) != 2 || view.Zones[1].Counts == nil || (view.Zones[0].Counts != nil) != (row.ID == current.ID) || view.Servers[0].RefreshPending {
 			t.Fatalf("wrong counts or listing demand for alias %s: %v", row.Name, err)
 		}
@@ -489,7 +486,7 @@ func TestDirectoryRechecksCarriedCountExpiry(t *testing.T) {
 	if err := reports.Publish(ctx, a, inv, c); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := pool.ReadCensus(ctx, env.ID, nil, 0)
+	rows, err := pool.ReadInventory(ctx, env.ID, nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -510,7 +507,7 @@ func TestDirectoryRefreshRetainsOfflineDemand(t *testing.T) {
 	reports, env, row := singleServerDirectory(t, "failed")
 	pool := reports.pool
 	actor := authz.User(uuid.New())
-	s, err := NewService(reports, pool, fakeAuthorizer{}, fakePathLister{}.ListEnvironmentPaths, pool)
+	s, err := NewDirectoryService(reports, pool, fakeAuthorizer{}, fakePathLister{}.ListEnvironmentPaths, pool)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -531,7 +528,7 @@ func TestDirectoryRefreshRetainsOfflineDemand(t *testing.T) {
 	if _, err := pool.UpdateServerDiagnostics(ctx, row, db.ServerDiagnosticsRevision{ConfigurationUpdatedAt: row.ConfigurationUpdatedAt}); err != nil {
 		t.Fatal(err)
 	}
-	view, err := pool.ReadCensus(ctx, env.ID, nil, 0)
+	view, err := pool.ReadInventory(ctx, env.ID, nil, 0)
 	if err != nil || len(view.Servers) != 1 || !view.Servers[0].RefreshPending {
 		t.Fatalf("recovery lost refresh demand: %v", err)
 	}

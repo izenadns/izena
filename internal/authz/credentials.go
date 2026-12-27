@@ -1,19 +1,21 @@
 package authz
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
 
 	"github.com/google/uuid"
-	"github.com/izenadns/izena/internal/db"
 	openfgav1 "github.com/openfga/api/proto/openfga/v1"
 	"github.com/openfga/openfga/pkg/tuple"
+
+	"github.com/izenadns/izena/internal/db"
 )
 
 func validCredentialGrant(grant db.CredentialGrant) bool {
-	return grant.EnvironmentID != uuid.Nil && (grant.ServerID == nil || *grant.ServerID != uuid.Nil) &&
-		(grant.ZoneID == nil || grant.ServerID != nil && ValidZoneID(*grant.ZoneID) && Relation(grant.Role) != RelationOwner) &&
+	return grant.EnvironmentID != uuid.Nil && (grant.Parent == nil || grant.Parent.Valid()) &&
+		(grant.ItemID == nil || grant.Parent != nil && ValidItemID(*grant.ItemID) && Relation(grant.Role) != RelationOwner) &&
 		IsEnvironmentRole(Relation(grant.Role))
 }
 
@@ -31,18 +33,18 @@ func credentialPrincipal(token db.APITokenRecord) Principal {
 
 type credentialScopeKey struct{}
 
-// CredentialCeilings groups the active token's grants for per-server revisions.
-// The zero ID contains grants inherited from the environment.
-func CredentialCeilings(ctx context.Context, actor Principal, env uuid.UUID) map[uuid.UUID][]string {
+// CredentialCeilings groups the active token's grants for per-parent revisions.
+// The zero parent contains grants inherited from the environment.
+func CredentialCeilings(ctx context.Context, actor Principal, env uuid.UUID) map[db.ParentRef][]string {
 	scope, ok := ctx.Value(credentialScopeKey{}).(admittedCredential)
 	if !ok || scope.principal != actor || !actor.UsesPersonalCredential() {
 		return nil
 	}
-	result := make(map[uuid.UUID][]string)
+	result := make(map[db.ParentRef][]string)
 	for path, grants := range scope.paths {
 		if path.EnvironmentID == env {
 			for _, grant := range grants {
-				result[path.ServerID] = append(result[path.ServerID], grant.GetRelation()+"\x00"+path.ZoneID)
+				result[path.Parent] = append(result[path.Parent], grant.GetRelation()+"\x00"+path.ItemID)
 			}
 		}
 	}
@@ -52,8 +54,8 @@ func CredentialCeilings(ctx context.Context, actor Principal, env uuid.UUID) map
 	return result
 }
 
-// FreshRead forces a new active-credential and ceiling lookup before a
-// result can leave a potentially long-running read.
+// FreshRead forces the next authorization check to reload the bearer credential
+// before returning the result of a potentially long-running read.
 func FreshRead(ctx context.Context) context.Context {
 	return context.WithValue(ctx, credentialScopeKey{}, admittedCredential{})
 }
@@ -74,14 +76,15 @@ func (a *RequestAuthorizer) ResolveBearerCredential(ctx context.Context, id uuid
 func (a *RequestAuthorizer) resolveCredential(ctx context.Context, id uuid.UUID, read bool, expected *Principal) (context.Context, Principal, error) {
 	withGrants := read || expected != nil
 	token, err := a.loadCredential(ctx, id, withGrants)
-	switch {
-	case errors.Is(err, db.ErrAPITokenNotFound):
+	if errors.Is(err, db.ErrAPITokenNotFound) {
 		return nil, Principal{}, ErrForbidden
-	case err != nil:
+	}
+	if err := cmp.Or(ctx.Err(), err); err != nil {
 		return nil, Principal{}, dependencyError(err)
 	}
 	principal := credentialPrincipal(token)
-	if id == uuid.Nil || token.ID != id || expected != nil && *expected != principal {
+	if id == uuid.Nil || token.ID != id || (token.ServiceAccountID == uuid.Nil) == (token.UserID == uuid.Nil) ||
+		expected != nil && *expected != principal {
 		return nil, Principal{}, ErrForbidden
 	}
 	if withGrants {
@@ -111,7 +114,10 @@ func contextWithCredential(ctx context.Context, principal Principal, grants []db
 }
 
 func authorizationSubject(ctx context.Context, principal Principal) (string, admittedCredential, error) {
-	user, err := principal.tupleValue()
+	if !principal.validRequestSubject() {
+		return "", admittedCredential{}, ErrInvalidPrincipal
+	}
+	user, err := principal.Identity().tupleValue()
 	if err != nil || principal.CredentialID == uuid.Nil {
 		return user, admittedCredential{}, err
 	}
@@ -122,9 +128,9 @@ func authorizationSubject(ctx context.Context, principal Principal) (string, adm
 	return user, scope, nil
 }
 
-// CredentialGrantServers validates a proposed ceiling and returns the server
+// CredentialGrantParents validates a proposed ceiling and returns the parent
 // identifiers the application needs to resolve before checking permissions.
-func CredentialGrantServers(grants []db.CredentialGrant) ([]uuid.UUID, error) {
+func CredentialGrantParents(grants []db.CredentialGrant) ([]db.ParentRef, error) {
 	if len(grants) > maxCredentialGrants {
 		return nil, ErrInvalidCredentialGrant
 	}
@@ -133,28 +139,28 @@ func CredentialGrantServers(grants []db.CredentialGrant) ([]uuid.UUID, error) {
 		role string
 	}
 	seen := make(map[grantKey]bool, len(grants))
-	var servers []uuid.UUID
+	var parents []db.ParentRef
 	for _, grant := range grants {
 		key := grantKey{scopedResource(grant), grant.Role}
 		if !validCredentialGrant(grant) || seen[key] {
 			return nil, ErrInvalidCredentialGrant
 		}
 		seen[key] = true
-		if grant.ServerID != nil {
-			servers = append(servers, *grant.ServerID)
+		if grant.Parent != nil {
+			parents = append(parents, *grant.Parent)
 		}
 	}
-	return servers, nil
+	return parents, nil
 }
 
 // ValidateCredentialGrants checks a validated ceiling against the owner's live
-// permissions using server parents resolved by the caller.
-func (a *RelationshipAdapter) ValidateCredentialGrants(ctx context.Context, ownerID uuid.UUID, grants []db.CredentialGrant, parents map[uuid.UUID]uuid.UUID) error {
+// permissions using parent bindings resolved by the caller.
+func (a *RelationshipAdapter) ValidateCredentialGrants(ctx context.Context, ownerID uuid.UUID, grants []db.CredentialGrant, parents map[db.ParentRef]uuid.UUID) error {
 	user := tuple.BuildObject(string(PrincipalUser), ownerID.String())
 	checks := make([]*openfgav1.BatchCheckItem, 0, len(grants))
 	var err error
 	for _, grant := range grants {
-		if grant.ServerID != nil && parents[*grant.ServerID] != grant.EnvironmentID {
+		if grant.Parent != nil && parents[*grant.Parent] != grant.EnvironmentID {
 			return ErrInvalidCredentialGrant
 		}
 		checks, err = appendResourceChecks(checks, user, scopedResource(grant), admittedCredential{}, Relation(grant.Role))
@@ -170,11 +176,11 @@ func (a *RelationshipAdapter) ValidateCredentialGrants(ctx context.Context, owne
 }
 
 func scopedResource(grant db.CredentialGrant) Resource {
-	if grant.ServerID == nil {
+	if grant.Parent == nil {
 		return Environment(grant.EnvironmentID)
 	}
-	if grant.ZoneID != nil {
-		return Zone(grant.EnvironmentID, ZoneTarget{ServerID: *grant.ServerID, ZoneID: *grant.ZoneID})
+	if grant.ItemID != nil {
+		return Item(grant.EnvironmentID, ResourceTarget{Parent: *grant.Parent, ItemID: *grant.ItemID})
 	}
-	return Server(grant.EnvironmentID, *grant.ServerID)
+	return Parent(grant.EnvironmentID, *grant.Parent)
 }

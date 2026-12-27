@@ -1,64 +1,99 @@
 import { describe, expect, it } from 'vite-plus/test'
-import { grantDraft, grantPayload, validateGrantDraft } from './grant-draft'
+import {
+  grantDraft,
+  grantPayload,
+  grantRoleOptions,
+  validateGrantDraft,
+} from './grant-draft'
+
+describe('environment grants', () => {
+  it('requires an identity and offers ownership only to owners', () => {
+    expect(validateGrantDraft(grantDraft())).toBe('Choose a principal.')
+    expect(
+      validateGrantDraft({ ...grantDraft(), principal_id: 'user' }),
+    ).toBeUndefined()
+    expect(grantRoleOptions(false).map(({ value }) => value)).toEqual([
+      'admin',
+      'operator',
+      'viewer',
+    ])
+    expect(grantRoleOptions(true).some(({ value }) => value === 'owner')).toBe(
+      true,
+    )
+  })
+})
 
 const first = '11111111-1111-4111-8111-111111111111'
 const second = '22222222-2222-4222-8222-222222222222'
 
-describe('server-specific grant drafts', () => {
-  it('starts a new grant without a phantom selected zone', () => {
-    expect(grantDraft().zone_targets).toEqual([])
-  })
-  it('preserves opaque IDs and distinct servers', () => {
+describe('item-specific grant drafts', () => {
+  it('preserves opaque IDs and distinct parents', () => {
     const value = {
       ...grantDraft(),
       principal_id: first,
-      scope: 'selected_zones' as const,
-      zone_targets: [
-        { server_id: first, zone_id: 'opaque/zone?part,one' },
-        { server_id: second, zone_id: 'opaque/zone?part,one' },
+      scope: 'selected_items' as const,
+      targets: [
+        {
+          parent: { kind: 'fixture', id: first },
+          item_id: 'opaque/item?part,one',
+        },
+        {
+          parent: { kind: 'fixture', id: second },
+          item_id: 'opaque/item?part,one',
+        },
       ],
     }
     expect(validateGrantDraft(value)).toBeUndefined()
     expect(grantPayload(value)).toEqual({
       role: 'viewer',
-      scope: 'selected_zones',
-      zone_targets: [
-        { server_id: first, zone_id: 'opaque/zone?part,one' },
-        { server_id: second, zone_id: 'opaque/zone?part,one' },
+      scope: 'selected_items',
+      targets: [
+        {
+          parent: { kind: 'fixture', id: first },
+          item_id: 'opaque/item?part,one',
+        },
+        {
+          parent: { kind: 'fixture', id: second },
+          item_id: 'opaque/item?part,one',
+        },
       ],
     })
   })
-  it('requires a principal and between 1 and 100 selected zones', () => {
-    expect(validateGrantDraft(grantDraft())).toBe('Choose a principal.')
+  it('requires between 1 and 100 selected items', () => {
     const value = {
       ...grantDraft(),
       principal_id: first,
-      scope: 'selected_zones' as const,
-      zone_targets: Array.from({ length: 100 }, (_, index) => ({
-        server_id: first,
-        zone_id: `zone-${index}.`,
+      scope: 'selected_items' as const,
+      targets: Array.from({ length: 100 }, (_, index) => ({
+        parent: { kind: 'fixture', id: first },
+        item_id: `item-${index}`,
       })),
     }
     expect(validateGrantDraft(value)).toBeUndefined()
-    expect(validateGrantDraft({ ...value, zone_targets: [] })).toMatch(
-      /1 and 100/,
-    )
+    expect(validateGrantDraft({ ...value, targets: [] })).toMatch(/1 and 100/)
     expect(
       validateGrantDraft({
         ...value,
-        zone_targets: [
-          ...value.zone_targets,
-          { server_id: first, zone_id: 'extra.' },
+        targets: [
+          ...value.targets,
+          { parent: { kind: 'fixture', id: first }, item_id: 'extra.' },
         ],
       }),
     ).toMatch(/1 and 100/)
   })
-  it('omits hidden selected targets for all-zones grants and requires owner scope', () => {
+  it('omits hidden selected targets for environment-wide grants and requires owner scope', () => {
     const value = { ...grantDraft(), principal_id: first }
-    expect(validateGrantDraft(value)).toBeUndefined()
-    expect(grantPayload(value)).not.toHaveProperty('zone_targets')
+    expect(value.targets).toEqual([])
     expect(
-      validateGrantDraft({ ...value, role: 'owner', scope: 'selected_zones' }),
+      grantPayload({
+        ...value,
+        targets: [
+          { parent: { kind: 'fixture', id: first }, item_id: 'hidden' },
+        ],
+      }),
+    ).not.toHaveProperty('targets')
+    expect(
+      validateGrantDraft({ ...value, role: 'owner', scope: 'selected_items' }),
     ).toMatch(/Owners/)
   })
 })

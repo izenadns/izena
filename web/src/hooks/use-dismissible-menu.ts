@@ -1,4 +1,10 @@
-import { useEffect, useRef, type Dispatch, type SetStateAction } from 'react'
+import {
+  useEffect,
+  useRef,
+  type Dispatch,
+  type FocusEvent,
+  type SetStateAction,
+} from 'react'
 
 export function useDismissibleMenu(
   open: boolean,
@@ -37,5 +43,9 @@ export function useDismissibleMenu(
     }
   }, [open, setOpen])
 
-  return { containerRef, triggerRef }
+  function onBlur(event: FocusEvent<HTMLDivElement>) {
+    if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false)
+  }
+
+  return { containerRef, triggerRef, onBlur }
 }

@@ -7,13 +7,11 @@ const event: AuditEvent = {
   environment_id: '11111111-1111-4111-8111-111111111111',
   actor_kind: 'user',
   actor_id: '33333333-3333-4333-8333-333333333333',
-  action: 'zone.update',
-  resource_type: 'zone',
-  resource_id: 'example.test.',
-  server_id: '22222222-2222-4222-8222-222222222222',
-  zone_id: 'example.test.',
-  rrset_name: null,
-  rrset_type: null,
+  action: 'item.update',
+  resource_type: 'item',
+  resource_id: 'opaque',
+  parent: { kind: 'fixture', id: '22222222-2222-4222-8222-222222222222' },
+  item_id: 'opaque',
   status: 'succeeded',
   request_id: 'request-1',
   details: {},
@@ -23,44 +21,41 @@ const event: AuditEvent = {
 }
 
 describe('audit spreadsheet export', () => {
-  it('retains public credential IDs and the PowerDNS rejection reason', () => {
+  it('retains public credential IDs and the operation failure details', () => {
     const csv = createAuditCsv([
       {
         ...event,
         actor_name: 'Token operator',
-        resource_name: 'Secret DNS',
-        error_code: 'dns_provider_validation',
+        resource_name: 'Secret manager',
+        error_code: 'operation_failed',
         details: {
           token_id: '55555555-5555-4555-8555-555555555555',
           credential_id: '66666666-6666-4666-8666-666666666666',
-          error_detail: 'RRset token.example. has invalid content',
+          error_detail: 'Group membership could not be updated',
         },
       },
     ])
     expect(csv).toContain('"Token operator"')
-    expect(csv).toContain('"Secret DNS"')
+    expect(csv).toContain('"Secret manager"')
     expect(csv).toContain('token_id=55555555-5555-4555-8555-555555555555')
     expect(csv).toContain('credential_id=66666666-6666-4666-8666-666666666666')
-    expect(csv).toContain(
-      'error_detail=RRset token.example. has invalid content',
-    )
-    expect(csv).not.toContain('The DNS provider rejected the request')
+    expect(csv).toContain('error_detail=Group membership could not be updated')
+    expect(csv).not.toContain('operation failed')
   })
 
-  it('uses immutable historical server snapshots and retains IDs without a choice catalog', () => {
+  it('uses immutable historical parent snapshots and retains IDs without a choice catalog', () => {
     expect(
-      createAuditCsv([{ ...event, server_name: 'Historical primary' }]),
+      createAuditCsv([{ ...event, parent_name: 'Historical primary' }]),
     ).toContain('"Historical primary"')
     expect(
       createAuditCsv([
         {
           ...event,
-          server_name: 'Detached primary',
-          details: { server_name: 'Detached primary' },
+          details: { parent_name: 'Detached primary' },
         },
       ]),
     ).toContain('"Detached primary"')
-    expect(createAuditCsv([event])).toContain(`"${event.server_id}"`)
+    expect(createAuditCsv([event])).toContain(`"${event.parent?.id}"`)
   })
 
   it.each([
@@ -82,13 +77,13 @@ describe('audit spreadsheet export', () => {
     expect(csv).toContain(`"\t${actor_name}"`)
   })
 
-  it('protects resource and server labels and keeps delimiters inside their cells', () => {
+  it('protects resource and parent labels and keeps delimiters inside their cells', () => {
     const csv = createAuditCsv([
       {
         ...event,
         actor_name: 'Avery, "Reviewer"',
         resource_name: '=1+1',
-        server_name: '@SUM(1,2)',
+        parent_name: '@SUM(1,2)',
       },
     ])
     expect(csv).toContain('"Avery, ""Reviewer"""')

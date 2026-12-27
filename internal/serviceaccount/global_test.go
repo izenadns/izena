@@ -136,53 +136,44 @@ func TestGlobalServiceDeletionRetainsCredentialReferencesUntilRevocationSucceeds
 	}
 }
 
-type globalOwnerRelationships struct {
-	globalTestRelationships
-}
-
-func (globalOwnerRelationships) EnsureAdministrationRetainedAfterRemoval(context.Context, authz.Principal, *bool) error {
-	return authz.ErrLastOwner
-}
-
-func TestGlobalServiceCannotDisableLastEnvironmentOwner(t *testing.T) {
+func TestGlobalServiceCannotDisableLastAdministrator(t *testing.T) {
 	id := uuid.New()
 	tokens := &globalTokenTestRepository{}
 	accounts := globalDeletionAccounts{globalTokenTestAccounts: globalTokenTestAccounts{account: db.ServiceAccountRecord{ID: id, Name: "automation", Status: "active"}}, tokens: tokens}
-	service, err := NewGlobalService(&accounts, tokens, globalTokenTestAuthorizer{}, globalTokenTestLocker{}, globalOwnerRelationships{}, &fakeCredentialAuthority{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := service.SetStatus(t.Context(), authz.User(uuid.New()), id, false); !errors.Is(err, authz.ErrLastOwner) {
-		t.Fatalf("disable sole environment owner = %v, want last owner error", err)
-	}
-	if accounts.account.Status != "active" {
-		t.Fatal("rejected disable changed the owner's status")
+	for _, want := range []error{authz.ErrLastGlobalAdmin, authz.ErrLastOwner} {
+		retention := testCredentialAccessRetention{err: want, check: func(principal authz.Principal, _ bool) {
+			if principal != authz.ServiceAccount(id) {
+				t.Fatal("retention checked the wrong account")
+			}
+		}}
+		service, err := NewGlobalService(&accounts, tokens, globalTokenTestAuthorizer{}, globalTokenTestLocker{}, retention, &fakeCredentialAuthority{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := service.SetStatus(t.Context(), authz.User(uuid.New()), id, false); !errors.Is(err, want) {
+			t.Fatalf("disable sole administrator = %v, want %v", err, want)
+		}
+		if accounts.account.Status != "active" {
+			t.Fatal("rejected disable changed the owner's status")
+		}
 	}
 }
 
-func TestGlobalAccountChangesRejectActorsDisabledBeforeMutationLock(t *testing.T) {
-	for _, actor := range []authz.Principal{authz.User(uuid.New()), authz.ServiceAccount(uuid.New())} {
-		t.Run(string(actor.Kind), func(t *testing.T) {
-			id := uuid.New()
-			tokens := &globalTokenTestRepository{}
-			accounts := &globalDeletionAccounts{globalTokenTestAccounts: globalTokenTestAccounts{account: db.ServiceAccountRecord{ID: id, Status: "disabled"}}, tokens: tokens}
-			activity := &globalTokenTestStatus{enabled: true}
-			locker := globalTokenTestLocker{before: func() { activity.enabled = false }}
-			authorizer, err := authz.NewRequestAuthorizer(globalTokenTestAuthorizer{}.ResourceRole, activity.AllowsBrowserPrincipal, unavailableTestCredential, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			service, err := NewGlobalService(accounts, tokens, authorizer, locker, globalTestRelationships{}, &fakeCredentialAuthority{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := service.SetStatus(t.Context(), actor, id, true); !errors.Is(err, authz.ErrForbidden) {
-				t.Fatalf("account enable after actor disable = %v, want forbidden", err)
-			}
-			if accounts.account.Status != "disabled" {
-				t.Fatal("disabled actor enabled a service account")
-			}
-		})
+func TestAccountEnableRechecksAdministrationInsideLock(t *testing.T) {
+	id := uuid.New()
+	tokens := &globalTokenTestRepository{}
+	accounts := &globalDeletionAccounts{globalTokenTestAccounts: globalTokenTestAccounts{account: db.ServiceAccountRecord{ID: id, Status: "disabled"}}, tokens: tokens}
+	authorizer := &globalTokenTestAuthorizer{}
+	locker := globalTokenTestLocker{before: func() { authorizer.err = authz.ErrForbidden }}
+	service, err := NewGlobalService(accounts, tokens, authorizer, locker, globalTestRelationships{}, &fakeCredentialAuthority{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.SetStatus(t.Context(), authz.User(uuid.New()), id, true); !errors.Is(err, authz.ErrForbidden) {
+		t.Fatalf("account enable after access was revoked = %v, want forbidden", err)
+	}
+	if accounts.account.Status != "disabled" {
+		t.Fatal("disabled actor enabled a service account")
 	}
 }
 
@@ -263,12 +254,12 @@ func (r *accountTextRepository) ListGlobalServiceAccounts(context.Context, strin
 
 func TestServiceAccountTextRejectsInvalidInput(t *testing.T) {
 	for _, input := range []struct{ operation, text string }{
-		{"create name", "Automation\x00DNS"},
-		{"create description", "Automation\x00DNS"},
-		{"update name", "Automation\x00DNS"},
-		{"update description", "Automation\x00DNS"},
-		{"search NUL", "Automation\x00DNS"},
-		{"search invalid UTF-8", "Automation\xffDNS"},
+		{"create name", "Automation\x00API"},
+		{"create description", "Automation\x00API"},
+		{"update name", "Automation\x00API"},
+		{"update description", "Automation\x00API"},
+		{"search NUL", "Automation\x00API"},
+		{"search invalid UTF-8", "Automation\xffAPI"},
 	} {
 		t.Run(input.operation, func(t *testing.T) {
 			id := uuid.New()

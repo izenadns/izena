@@ -26,14 +26,12 @@ const recordFixtureZoneID = "opaque/record-zone"
 
 func TestIndividualRecordHTTP(t *testing.T) {
 	provider := &individualRecordFixture{records: make(map[string]connector.IndividualRecord)}
-	fixture := newEnvironmentHTTPFixture(t, provider)
+	fixture := newDNSHTTPFixture(t, provider)
 	viewer := authz.User(fixture.member.ID)
 	request := func(method, path, body string, expected int, version ...string) *httptest.ResponseRecorder {
 		t.Helper()
 		response := fixture.do(method, path, body, version...)
-		if response.Code != expected {
-			t.Fatalf("%s %s returned %d, want %d: %s", method, path, response.Code, expected, response.Body.String())
-		}
+		apiResponse(t, response, expected)
 		return response
 	}
 	environment := decodeResponse[api.Environment](t, request(http.MethodPost, "/api/v1/environments", `{"name":"Individual record fixture"}`, http.StatusCreated).Body.Bytes())
@@ -72,7 +70,7 @@ func TestIndividualRecordHTTP(t *testing.T) {
 	if first.Id == second.Id {
 		t.Fatal("duplicate owners did not keep independent record IDs")
 	}
-	request(http.MethodPost, environmentPath+"/grants", fmt.Sprintf(`{"principal_kind":"user","principal_id":%q,"role":"viewer","scope":"all_zones"}`, viewer.ID), http.StatusCreated)
+	request(http.MethodPost, environmentPath+"/grants", fmt.Sprintf(`{"principal_kind":"user","principal_id":%q,"role":"viewer","scope":"environment"}`, viewer.ID), http.StatusCreated)
 	if response := fixture.doAs(viewer, http.MethodGet, zonePath, ""); response.Code != http.StatusOK {
 		t.Fatalf("viewer could not read the fixture zone: %d", response.Code)
 	}

@@ -1,3 +1,4 @@
+import { productOverview } from '../product-overview'
 import { CategoryBarChart } from '@/components/data-display/bar-chart'
 import {
   ChartLegend,
@@ -10,13 +11,14 @@ import type { EnvironmentCensusCount } from '../api'
 
 // Equal counts keep this order, including the zero-count categories.
 const resources = [
-  { key: 'records', label: 'Records', color: 'var(--primary)' },
-  { key: 'zones', label: 'Zones', color: 'var(--record-authority)' },
-  { key: 'dnssec', label: 'DNSSEC', color: 'var(--record-security)' },
-  { key: 'servers', label: 'Servers', color: 'var(--record-service)' },
+  ...(productOverview.resources ?? []),
   { key: 'access', label: 'Access', color: 'var(--categorical-violet)' },
-  { key: 'environment', label: 'Environment', color: 'var(--record-metadata)' },
-  { key: 'other', label: 'Other', color: 'var(--record-unknown)' },
+  {
+    key: 'environment',
+    label: 'Environment',
+    color: productOverview.environmentColor,
+  },
+  { key: 'other', label: 'Other', color: productOverview.otherColor },
 ]
 
 export function AuditByResourcePanel({

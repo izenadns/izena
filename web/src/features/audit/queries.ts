@@ -1,3 +1,4 @@
+import { parentKey } from '@/lib/resources'
 import { isReadDenied } from '@/lib/api/errors'
 import * as generated from '@/lib/api/openapi.gen'
 import { queryKeys } from '@/lib/query/query-keys'
@@ -15,19 +16,40 @@ import {
 } from './api'
 import { auditChoiceContext, collectAuditChoices } from './filter-choices'
 
+export function useParentAudit(
+  environmentId: string,
+  parent: generated.ResourceParent,
+  filters: Omit<AuditFilters, 'parent'> = {},
+) {
+  const params = auditQueryParams(filters)
+  return generated.useListParentAuditEvents(
+    environmentId,
+    parentKey(parent),
+    params,
+    {
+      query: {
+        queryKey: queryKeys.audit.parent(environmentId, parent, params),
+        meta: { discardOnDenied: true },
+        enabled: Boolean(environmentId && parent.id),
+        staleTime: 5_000,
+      },
+    },
+  )
+}
+
 export function useEnvironmentAudit(
   environmentId: string,
   filters: AuditFilters = {},
   options?: { refetchInterval?: number | false },
 ) {
-  const params = auditQueryParams(filters, undefined, true)
+  const params = auditQueryParams(filters)
   return generated.useListAuditEvents(environmentId, params, {
     query: {
       queryKey: queryKeys.audit.environment(environmentId, params),
       meta: {
         discardOnDenied: true,
         overviewEnvironment:
-          filters.serverId || filters.zoneId ? undefined : environmentId,
+          filters.parent || filters.itemId ? undefined : environmentId,
       },
       enabled: Boolean(environmentId),
       staleTime: 5_000,
@@ -49,12 +71,12 @@ export const environmentAuditTrailQueryOptions = (
 ) =>
   generated.getListAuditEventsInfiniteQueryOptions(
     environmentId,
-    auditQueryParams(filters, undefined, true),
+    auditQueryParams(filters),
     {
       query: {
         queryKey: queryKeys.audit.environmentTrail(
           environmentId,
-          auditQueryParams(filters, undefined, true),
+          auditQueryParams(filters),
         ),
         initialPageParam: undefined,
         getNextPageParam: (page) => page.next_cursor ?? undefined,
@@ -73,22 +95,6 @@ export function useEnvironmentAuditTrail(
   )
 }
 
-export function useServerAudit(
-  environmentId: string,
-  serverId: string,
-  filters: AuditFilters = {},
-) {
-  const params = auditQueryParams(filters)
-  return generated.useListServerAuditEvents(environmentId, serverId, params, {
-    query: {
-      queryKey: queryKeys.audit.server(environmentId, serverId, params),
-      meta: { discardOnDenied: true },
-      enabled: Boolean(environmentId && serverId),
-      staleTime: 5_000,
-    },
-  })
-}
-
 /** Invalidate event lists and choice catalogs without evicting other resources. */
 export function invalidateAuditQueries(client: QueryClient): Promise<void> {
   return client
@@ -97,7 +103,7 @@ export function invalidateAuditQueries(client: QueryClient): Promise<void> {
         if (queryKey[0] !== 'environments') return false
         return (
           queryKey[2] === 'audit-events' ||
-          (queryKey[2] === 'servers' && queryKey[4] === 'audit-events')
+          (queryKey[2] === 'parents' && queryKey[4] === 'audit-events')
         )
       },
     })

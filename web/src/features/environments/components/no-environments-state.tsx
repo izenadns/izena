@@ -37,7 +37,7 @@ export function NoEnvironmentsState({
           ? [
               {
                 label: 'Create an environment',
-                detail: 'Name an environment and add its first DNS connection.',
+                detail: 'Name the environment your team will work in.',
               },
               {
                 label: 'Grant access',

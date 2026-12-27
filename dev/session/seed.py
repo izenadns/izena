@@ -9,10 +9,8 @@ import sys
 import tempfile
 import urllib.parse
 
-from providers import parse_provider_selection, seed_configuration_errors
-from seed_client import APIError, Client, catalog
-from seed_dns import DNSFixtures, STAGING_ZONES, cloudflare_settings
-
+from product import FIXTURES
+from seed_client import APIError, Client, catalog, ensure_environment
 
 ROOT = Path(__file__).resolve().parents[2]
 USERS = [
@@ -30,13 +28,13 @@ USERS = [
     ("Morgan Hale", "morgan.hale@demo.example.test", "local"),
 ]
 GROUPS = [
-    ("Platform Operations", "DNS platform owners and on-call operations.",
+    ("Platform Operations", "Platform owners and on-call operations.",
      ["avery.blythe", "maren.ashcroft", "casey.rivera"]),
-    ("Application Developers", "Application teams managing development DNS.",
+    ("Application Developers", "Teams managing development infrastructure.",
      ["bruno.keene", "nolan.quill", "dana.sato"]),
-    ("Security Review", "Read-only DNS and audit reviewers.",
+    ("Security Review", "Infrastructure and audit reviewers.",
      ["elowen.pike", "opal.rourke"]),
-    ("Customer Support", "Support access limited to customer-facing zones.",
+    ("Customer Support", "Support for customer-facing services.",
      ["calla.rowan", "rhea.calder"]),
     ("New Starters", "Onboarding group ready for membership and grants.", []),
 ]
@@ -47,9 +45,9 @@ DIRECTORY_GROUPS = [
     ("LDAP Finance", "ldap", "finance"),
 ]
 ACCOUNTS = [
-    ("deployment-pipeline", "Publishes DNS during staging deployments."),
-    ("external-dns", "Updates selected Production application zones."),
-    ("dns-monitoring", "Read-only inventory and availability monitoring."),
+    ("deployment-pipeline", "Staging deployments."),
+    ("application-sync", "Production application synchronization."),
+    ("monitoring", "Read-only inventory and availability monitoring."),
     ("legacy-importer", "Retired migration integration; intentionally disabled."),
 ]
 
@@ -90,9 +88,7 @@ def register_session(pid, directory):
         previous = json.loads(path.read_text())
         if previous["pid"] != pid and process_exists(previous["pid"]):
             raise RuntimeError("A dev session is already registered on this web port")
-    providers = parse_provider_selection(os.environ.get("DNS_PROVIDERS", ""))
     config = {
-        "dns_providers": providers,
         "pid": pid,
         "directory": str(Path(directory).resolve()),
         "public_url": os.environ["IZENA_PUBLIC_URL"],
@@ -102,10 +98,8 @@ def register_session(pid, directory):
         "password_min_length": int(os.environ.get("IZENA_PASSWORD_MIN_LENGTH", "12")),
         "password_max_length": int(os.environ.get("IZENA_PASSWORD_MAX_LENGTH", "72")),
     }
-    if "powerdns" in providers:
-        names = ["PDNS_URL", "PDNS_PEER_URL", "PDNS_PRIMARY_URL", "PDNS_SECONDARY_URL",
-                 "PDNS_EDGE_URL", "PDNS_PRIMARY_IP", "PDNS_SECONDARY_IP", "PDNS_API_KEY"]
-        config.update({name.lower(): os.environ["IZENA_" + name] for name in names})
+    if FIXTURES:
+        config.update(FIXTURES.registration())
     write_private(path, json.dumps(config) + "\n")
 
 
@@ -131,9 +125,8 @@ def load_session():
     if not directory.is_dir() or credential_file.parent != directory or not credential_file.is_file():
         raise RuntimeError("The dev session's temporary credentials are unavailable")
     endpoints = ["public_url"]
-    if "powerdns" in config["dns_providers"]:
-        endpoints += ["pdns_url", "pdns_peer_url", "pdns_primary_url", "pdns_secondary_url",
-                      "pdns_edge_url"]
+    if FIXTURES:
+        endpoints.extend(FIXTURES.local_endpoints(config))
     for name in endpoints:
         url = urllib.parse.urlsplit(config.get(name, ""))
         if (url.scheme != "http" or url.hostname not in {"localhost", "127.0.0.1"}
@@ -157,8 +150,7 @@ class Demo:
         api = self.client.api
         self.environments = catalog(self.client, "/environments", "name")
         for name in ["Production", "Staging", "Sandbox"]:
-            if name not in self.environments:
-                self.environments[name] = api("/environments", "POST", {"name": name})
+            ensure_environment(self.client, self.environments, name)
         # Only the disposable connectors use these demo identities and group claims.
         directory_providers = set()
         if self.config["identity_fixtures"]:
@@ -221,45 +213,36 @@ class Demo:
         self.groups = groups
         print("Environments, users, groups and service accounts ready.")
 
-    def access(self, servers):
+    def access(self, selected=()):
         api = self.client.api
-        production_targets = [("prod-auth-01", "platform.example."),
-                              ("prod-auth-01", "customer.example.")]
         grants = {
             "Production": [
-                ("group", "Platform Operations", "owner", []),
-                ("group", "Application Developers", "operator", production_targets),
-                ("group", "Security Review", "viewer", []),
-                ("group", "Customer Support", "viewer", [
-                    ("prod-auth-01", "northstar.example."),
-                    ("prod-auth-01", "customer.example.")]),
-                ("user", "avery.blythe", "owner", []),
-                ("user", "bruno.keene", "viewer", []),
-                ("user", "elowen.pike", "admin", []),
-                ("user", "morgan.hale", "viewer", [("prod-auth-01", "edge.example.")]),
-                ("service_account", "external-dns", "operator", [
-                    ("prod-auth-01", "northstar.example."),
-                    ("prod-auth-01", "platform.example.")]),
-                ("service_account", "dns-monitoring", "viewer", []),
+                ("group", "Platform Operations", "owner", ()),
+                ("group", "Security Review", "viewer", ()),
+                ("user", "avery.blythe", "owner", ()),
+                ("user", "bruno.keene", "viewer", ()),
+                ("user", "elowen.pike", "admin", ()),
+                ("service_account", "monitoring", "viewer", ()),
             ],
             "Staging": [
-                ("group", "Platform Operations", "admin", []),
-                ("group", "Application Developers", "operator", []),
-                ("group", "Security Review", "viewer", []),
-                ("group", "Customer Support", "viewer", [("staging-auth-01", STAGING_ZONES[0])]),
-                ("user", "avery.blythe", "owner", []),
-                ("user", "casey.rivera", "admin", []),
-                ("service_account", "deployment-pipeline", "admin", []),
-                ("service_account", "dns-monitoring", "viewer", []),
-                ("service_account", "legacy-importer", "operator", [("staging-auth-01", "legacy.dev.example.")]),
-                ("service_account", "external-dns", "operator", [("staging-auth-01", "preview.northstar.example.")]),
+                ("group", "Platform Operations", "admin", ()),
+                ("group", "Application Developers", "operator", ()),
+                ("group", "Security Review", "viewer", ()),
+                ("user", "avery.blythe", "owner", ()),
+                ("user", "casey.rivera", "admin", ()),
+                ("service_account", "deployment-pipeline", "admin", ()),
+                ("service_account", "monitoring", "viewer", ()),
             ],
             "Sandbox": [
-                ("group", "Platform Operations", "owner", []),
-                ("group", "Application Developers", "operator", []),
-                ("group", "Security Review", "viewer", []),
+                ("group", "Platform Operations", "owner", ()),
+                ("group", "Application Developers", "operator", ()),
+                ("group", "Security Review", "viewer", ()),
             ],
         }
+        for environment, kind, name, role, targets in selected:
+            if not targets:
+                raise RuntimeError("Missing selected demo grant targets")
+            grants[environment].append((kind, name, role, targets))
         directories = {"user": self.users, "group": self.groups,
                        "service_account": self.accounts}
         for environment, entries in grants.items():
@@ -267,31 +250,31 @@ class Demo:
             existing = {(g["principal_kind"], g["principal_id"], g["role"])
                         for g in api(path)}
             for kind, name, role, targets in entries:
-                if any(server not in servers for server, _ in targets):
-                    continue
                 if kind == "user" and name not in self.users:
                     continue
                 principal = directories[kind][name]["id"]
                 if (kind, principal, role) not in existing:
                     body = {"principal_kind": kind, "principal_id": principal,
-                            "role": role, "scope": "selected_zones" if targets else "all_zones"}
+                            "role": role, "scope": "selected_items" if targets else "environment"}
                     if targets:
-                        body["zone_targets"] = [{"server_id": servers[s]["id"], "zone_id": z}
-                                                for s, z in targets]
+                        body["targets"] = targets
                     api(path, "POST", body)
         print("Demo access grants ready.")
 
-    def credentials(self, dns):
+    def credentials(self, automation=()):
         api = self.client.api
         token_specs = {
             "deployment-pipeline": [("GitHub Actions staging", False),
-                                    ("Previous runner", True), ("Demo staging deployment", False)],
-            "external-dns": [("Production application sync", False),
-                             ("Demo production publisher", False)],
-            "dns-monitoring": [("Inventory collector", False),
-                               ("Paused availability check", True), ("Demo inventory collector", False)],
+                                    ("Previous runner", True)],
+            "application-sync": [("Production application sync", False)],
+            "monitoring": [("Inventory collector", False),
+                           ("Paused availability check", True), ("Demo inventory collector", False)],
             "legacy-importer": [("Legacy migration job", True)],
         }
+        on_issue = {}
+        for name, label, action in automation:
+            token_specs[name].append((label, False))
+            on_issue[name, label] = action
         for name, specifications in token_specs.items():
             account = self.accounts[name]
             if account["status"] == "disabled":
@@ -305,17 +288,9 @@ class Demo:
                     if any(token["status"] != expected for token in matches):
                         raise RuntimeError(f"Expected {name} token '{label}' to be {expected}. Check it before reseeding.")
                     continue
-                if "powerdns" not in self.config["dns_providers"] and label in {
-                    "Demo production publisher", "Demo staging deployment",
-                }:
-                    continue
                 issued = api(path, "POST", {"name": label})
-                if label == "Demo production publisher":
-                    dns.automation(issued["token"], "prod-auth-01", "northstar.example.",
-                                    "deployment", ['"release=2026.11.0"', '"release=2026.11.1"'])
-                elif label == "Demo staging deployment":
-                    dns.automation(issued["token"], "staging-auth-01", STAGING_ZONES[0],
-                                    "rollout", ['"rollout=ready"', '"rollout=complete"'])
+                if (name, label) in on_issue:
+                    on_issue[name, label](issued["token"])
                 if disabled:
                     api(path + "/" + issued["id"] + "/disable", "POST")
             if name == "deployment-pipeline" and name in self.new_accounts:
@@ -326,24 +301,16 @@ class Demo:
             api(f"/service-accounts/{legacy['id']}/disable", "POST")
         print("Active and disabled credentials ready; secrets are not printed or retained.")
 
-    def run(self, cloudflare=None):
+    def run(self, settings):
         self.directory()
-        dns = DNSFixtures(self.client, self.config, self.environments)
-        powerdns = "powerdns" in self.config["dns_providers"]
-        if powerdns:
-            dns.connections()
-            dns.dns()
-        self.access(dns.servers)
-        self.credentials(dns)
-        if powerdns:
-            dns.replicas()
-        if cloudflare:
-            dns.seed_cloudflare(cloudflare)
+        resources = FIXTURES.seed_resources(self) if FIXTURES else None
+        self.access(resources.grants() if resources else ())
+        self.credentials(resources.workflows() if resources else ())
+        if resources:
+            resources.finish(settings)
         environment = self.environments["Production"]["id"]
-        print(f"Demo ready: {self.client.origin}/environments/{environment}/zones")
-        if powerdns:
-            print(f"Added {dns.added_rrsets} missing RRsets; existing record values were preserved.")
-            print("To test Staging failover, stop pdns or pdns-peer in the dev console.")
+        page = FIXTURES.LANDING_PAGE if FIXTURES else ""
+        print(f"Demo ready: {self.client.origin}/environments/{environment}/{page}")
 
 
 def main():
@@ -359,14 +326,10 @@ def main():
         unregister_session(args.unregister)
     else:
         config = load_session()
-        providers = config["dns_providers"]
-        errors = seed_configuration_errors(providers)
-        if errors:
-            raise RuntimeError(". ".join(errors.values()))
-        cloudflare = cloudflare_settings() if "cloudflare" in providers else None
+        settings = FIXTURES.seed_settings(config) if FIXTURES else None
         client = Client(config)
         client.authenticate(config)
-        Demo(client, config).run(cloudflare)
+        Demo(client, config).run(settings)
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ import {
   DashboardGrid,
   DashboardSection,
 } from '@/components/layout/dashboard-section'
-import type { EnvironmentCensus, EnvironmentCensusCount } from '../api'
+import type { EnvironmentInventory, EnvironmentCensusCount } from '../api'
 import { formatZoneKindLabel } from '../census-summary'
 
 const providerPalette = [
@@ -39,7 +39,7 @@ const extraKindPalette = [
 
 function providerSlices(
   rows: EnvironmentCensusCount[],
-  servers: EnvironmentCensus['servers'],
+  servers: EnvironmentInventory['servers'],
 ) {
   const names = new Map(
     servers.map((server) => [server.provider, server.provider_name]),
@@ -141,7 +141,7 @@ function SegmentedRingSection({
 export function ZonePosturePanel({
   zones,
   servers,
-}: Pick<EnvironmentCensus, 'zones' | 'servers'>) {
+}: Pick<EnvironmentInventory, 'zones' | 'servers'>) {
   const {
     complete,
     dnssec: { signed, unsigned, unknown },

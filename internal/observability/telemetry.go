@@ -10,8 +10,6 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
-	"github.com/izenadns/izena/internal/buildinfo"
-	"github.com/izenadns/izena/internal/config"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.opentelemetry.io/contrib/bridges/otelslog"
 	otelruntime "go.opentelemetry.io/contrib/instrumentation/runtime"
@@ -21,6 +19,9 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
+
+	"github.com/izenadns/izena/internal/buildinfo"
+	"github.com/izenadns/izena/internal/config"
 )
 
 const instrumentationName = "github.com/izenadns/izena"

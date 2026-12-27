@@ -14,36 +14,30 @@ export type AuditStatus = NonNullable<api.ListAuditEventsParams['status']>
 export interface AuditFilters {
   actor?: string
   actorKind?: AuditActorKind
-  serverId?: string
+  parent?: string
   action?: string
-  zoneId?: string
+  itemId?: string
   status?: AuditStatus
   limit?: number
   query?: string
 }
 
-export function auditQueryParams(
-  filters: AuditFilters,
-  cursor?: string,
-  includeServerId = false,
-) {
+export function auditQueryParams(filters: AuditFilters, cursor?: string) {
   return {
     limit: filters.limit ?? 20,
     ...(cursor ? { cursor } : {}),
     ...(filters.actor ? { actor: filters.actor } : {}),
     ...(filters.actorKind ? { actor_kind: filters.actorKind } : {}),
-    ...(includeServerId && filters.serverId
-      ? { server_id: filters.serverId }
-      : {}),
+    ...(filters.parent ? { parent: filters.parent } : {}),
     ...(filters.action ? { action: filters.action } : {}),
-    ...(filters.zoneId ? { zone_id: filters.zoneId } : {}),
+    ...(filters.itemId ? { item_id: filters.itemId } : {}),
     ...(filters.status ? { status: filters.status } : {}),
     ...(filters.query ? { q: filters.query } : {}),
   }
 }
 
 export function auditChoiceQueryParams(filters: AuditFilters, cursor?: string) {
-  return { ...auditQueryParams(filters, cursor, true), limit: 100 }
+  return { ...auditQueryParams(filters, cursor), limit: 100 }
 }
 
 export async function listAuditFilterChoices(

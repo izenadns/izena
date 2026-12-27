@@ -24,7 +24,7 @@ type AuditFilterChoiceRecord struct {
 }
 
 func (p *Pool) ListAuditFilterChoices(ctx context.Context, filter AuditFilterChoiceFilter) ([]AuditFilterChoiceRecord, error) {
-	if filter.Limit < 1 || filter.Limit > 101 || filter.Dimension != "actor" && filter.Dimension != "action" && filter.Dimension != "server" && filter.Dimension != "status" {
+	if filter.Limit < 1 || filter.Limit > 101 || filter.Dimension != "actor" && filter.Dimension != "action" && filter.Dimension != "parent" && filter.Dimension != "status" {
 		return nil, ErrAuditEventInvalid
 	}
 	filter.Filter.BeforeID, filter.Filter.BeforeTime = nil, nil
@@ -34,10 +34,8 @@ func (p *Pool) ListAuditFilterChoices(ctx context.Context, filter AuditFilterCho
 		return nil, err
 	}
 	switch filter.Dimension {
-	case "actor":
-		choices, err = p.auditActorChoices(ctx, dbConn, filter)
-	case "server":
-		choices, err = p.auditServerChoices(ctx, dbConn, filter)
+	case "actor", "parent":
+		choices, err = p.auditIdentityChoices(ctx, dbConn, filter)
 	default:
 		choices, err = p.auditLiteralChoices(ctx, dbConn, filter)
 	}
@@ -47,43 +45,51 @@ func (p *Pool) ListAuditFilterChoices(ctx context.Context, filter AuditFilterCho
 	return choices, nil
 }
 
-func (p *Pool) auditActorChoices(ctx context.Context, dbConn bun.IDB, arg AuditFilterChoiceFilter) ([]AuditFilterChoiceRecord, error) {
-	scope := arg.Filter
-	scope.ActorKind, scope.ActorID = "", nil
-	query := p.auditQuery(dbConn, scope).Distinct().Column("actor_kind", "actor_id").
-		Order("actor_kind", "actor_id").Limit(int64(arg.Limit))
+func (p *Pool) auditIdentityChoices(ctx context.Context, queries bun.IDB, arg AuditFilterChoiceFilter) ([]AuditFilterChoiceRecord, error) {
+	filter := arg.Filter
+	var names []string
+	if arg.Dimension == "actor" {
+		filter.ActorKind, filter.ActorID = "", nil
+		names = []string{"actor_name", "actor_email"}
+	} else {
+		filter.Parent = nil
+		names = []string{"parent_name"}
+	}
+	kind, id := bun.Ident(arg.Dimension+"_kind"), bun.Ident(arg.Dimension+"_id")
+	choices := p.auditQuery(queries, filter).Distinct().ColumnExpr("? AS kind, ? AS id", kind, id).
+		Where("? IS NOT NULL", kind).Order("kind", "id").Limit(int64(arg.Limit))
 	if arg.AfterValue != "" {
-		kind, value, hasID := strings.Cut(arg.AfterValue, ":")
+		after, value, hasID := strings.Cut(arg.AfterValue, ":")
 		if key, err := uuid.Parse(value); hasID && err == nil {
-			query.Where("actor_kind > ? OR (actor_kind = ? AND actor_id > ?)", kind, kind, key)
+			choices.Where("? > ? OR (? = ? AND ? > ?)", kind, after, kind, after, id, key)
 		} else {
-			query.Where("actor_kind > ?", kind)
+			choices.Where("? > ?", kind, after)
 		}
 	}
-	snapshot := p.auditChoiceSnapshot(dbConn, scope.EnvironmentID, scope.Scope, "actor_name", "actor_email").
-		Where("actor_kind = choices.actor_kind AND actor_id = choices.actor_id")
-	var identities []struct {
-		ActorKind string
-		ActorID   *uuid.UUID
-		Details   json.RawMessage
+	snapshot := p.auditChoiceSnapshot(queries, filter.EnvironmentID, filter.Scope, names...).
+		Where("? = choices.kind AND ? = choices.id", kind, id)
+	var rows []struct {
+		Kind    string
+		ID      *uuid.UUID
+		Details json.RawMessage
 	}
-	err := dbConn.NewSelect().With("choices", query).Table("choices").
-		Column("actor_kind", "actor_id").
-		ColumnExpr("(?) AS details", snapshot).
-		Order("actor_kind", "actor_id").Scan(ctx, &identities)
+	err := queries.NewSelect().With("choices", choices).Table("choices").
+		Column("kind", "id").ColumnExpr("(?) AS details", snapshot).Order("kind", "id").Scan(ctx, &rows)
 	if err != nil {
 		return nil, err
 	}
-	result := make([]AuditFilterChoiceRecord, 0, len(identities))
-	for _, identity := range identities {
-		row := AuditFilterChoiceRecord{Value: identity.ActorKind}
-		if identity.ActorID != nil {
-			row.Value += ":" + identity.ActorID.String()
+	result := make([]AuditFilterChoiceRecord, 0, len(rows))
+	for _, identity := range rows {
+		row := AuditFilterChoiceRecord{Value: identity.Kind}
+		if identity.ID != nil {
+			row.Value += ":" + identity.ID.String()
 		}
 		var details map[string]json.RawMessage
 		_ = json.Unmarshal(identity.Details, &details)
-		row.Name = auditChoiceLabel(details["actor_name"])
-		row.Email = auditChoiceLabel(details["actor_email"])
+		row.Name = auditChoiceLabel(details[names[0]])
+		if arg.Dimension == "actor" {
+			row.Email = auditChoiceLabel(details["actor_email"])
+		}
 		result = append(result, row)
 	}
 	return result, nil
@@ -110,34 +116,6 @@ func (p *Pool) auditLiteralChoices(ctx context.Context, dbConn bun.IDB, arg Audi
 	return result, nil
 }
 
-func (p *Pool) auditServerChoices(ctx context.Context, dbConn bun.IDB, arg AuditFilterChoiceFilter) ([]AuditFilterChoiceRecord, error) {
-	scope := arg.Filter
-	scope.ServerID = nil
-	query := p.auditQuery(dbConn, scope).Where("server_id IS NOT NULL")
-	if key, err := uuid.Parse(arg.AfterValue); err == nil {
-		query.Where("server_id > ?", key)
-	}
-	query.Distinct().Column("server_id").Order("server_id").Limit(int64(arg.Limit))
-	snapshot := p.auditChoiceSnapshot(dbConn, scope.EnvironmentID, scope.Scope, "server_name").
-		Where("server_id = choices.server_id")
-	var servers []struct {
-		ServerID uuid.UUID
-		Details  json.RawMessage
-	}
-	err := dbConn.NewSelect().With("choices", query).Table("choices").
-		Column("server_id").ColumnExpr("(?) AS details", snapshot).Order("server_id").Scan(ctx, &servers)
-	if err != nil {
-		return nil, err
-	}
-	result := make([]AuditFilterChoiceRecord, 0, len(servers))
-	for _, server := range servers {
-		var details map[string]json.RawMessage
-		_ = json.Unmarshal(server.Details, &details)
-		result = append(result, AuditFilterChoiceRecord{Value: server.ServerID.String(), Name: auditChoiceLabel(details["server_name"])})
-	}
-	return result, nil
-}
-
 // Select the newest usable snapshot within the authorized scope for each choice.
 func (p *Pool) auditChoiceSnapshot(dbConn bun.IDB, environmentID *uuid.UUID, scope EnvironmentTargets, keys ...string) *bun.SelectQuery {
 	// The Unicode White_Space set used by strings.TrimSpace.
@@ -147,12 +125,8 @@ func (p *Pool) auditChoiceSnapshot(dbConn bun.IDB, environmentID *uuid.UUID, sco
 		WhereGroup(" AND ", func(group *bun.SelectQuery) *bun.SelectQuery {
 			for _, key := range keys {
 				value := bun.SafeQuery("(details ->> ?)", key)
-				isString := bun.SafeQuery("jsonb_typeof(details -> ?) = 'string'", key)
-				if p.engine == engineSQLite {
-					isString = bun.SafeQuery("json_type(details, ?) = 'text'", "$."+key)
-				}
 				group.WhereOr("? AND trim(?, ?) <> '' AND length(?) <= 512 AND ? NOT LIKE ? AND ? NOT LIKE ?",
-					isString, value, whitespace, value, value, "%\n%", value, "%\r%")
+					p.jsonTextCheck(key), value, whitespace, value, value, "%\n%", value, "%\r%")
 			}
 			return group
 		})

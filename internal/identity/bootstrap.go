@@ -17,15 +17,18 @@ import (
 )
 
 const (
-	bootstrapCompletedStateKey      = "bootstrap_completed"
 	bootstrapUserStateKey           = "bootstrap_user_id"
-	bootstrapEnvironmentStateKey    = "bootstrap_environment_id"
+	bootstrapEmailStateKey          = "bootstrap_user_email"
 	bootstrapServiceAccountStateKey = "bootstrap_service_account_id"
+	bootstrapServiceAccountNameKey  = "bootstrap_service_account_name"
+	bootstrapEnvironmentStateKey    = "bootstrap_environment_id"
+	bootstrapEnvironmentNameKey     = "bootstrap_environment_name"
+	bootstrapCompletedStateKey      = "bootstrap_completed"
 )
 
 var (
-	ErrBootstrapRequired   = errors.New("initial administrator bootstrap is required")
-	ErrBootstrapConflict   = errors.New("initial administrator bootstrap conflicts with existing state")
+	ErrBootstrapRequired   = errors.New("initial setup requires matching bootstrap credentials")
+	ErrBootstrapConflict   = errors.New("initial setup conflicts with existing state")
 	ErrBootstrapCompletion = errors.New("initial administrator completion state is inconsistent")
 	ErrBootstrapFailed     = errors.New("initial administrator bootstrap failed")
 )
@@ -33,11 +36,11 @@ var (
 type bootstrapStore interface {
 	Users
 	locking.Locker
-	EnvironmentByID(context.Context, uuid.UUID) (db.EnvironmentRecord, error)
-	CreateEnvironment(context.Context, db.EnvironmentRecord) (db.EnvironmentRecord, error)
+	InTransaction(context.Context, func(context.Context) error) error
 	LoadStates(context.Context, ...string) (map[string][]byte, error)
 	SaveState(context.Context, string, []byte) error
-	BootstrapConflicts(context.Context, uuid.UUID, uuid.UUID, uuid.UUID) (bool, bool, error)
+	HasBootstrapData(context.Context) (bool, error)
+	CreateEnvironment(context.Context, db.EnvironmentRecord) (db.EnvironmentRecord, error)
 	CreateGlobalServiceAccount(context.Context, db.ServiceAccountRecord) (db.ServiceAccountRecord, error)
 	GlobalServiceAccountByID(context.Context, uuid.UUID) (db.ServiceAccountRecord, error)
 	CreateAPIToken(context.Context, db.APITokenRecord) error
@@ -55,9 +58,8 @@ type RelationshipProvisioner interface {
 	GrantInitialAccess(context.Context, uuid.UUID, []authz.Principal) error
 }
 
-// Bootstrapper creates the first system administrator, default environment and
-// OpenFGA ownership relationships. All state changes are idempotent under the
-// shared startup lock so a failed attempt can be retried on the next start.
+// Bootstrapper publishes the initial identities only after the native writes
+// succeed. Retries reuse the reserved IDs and never regrant a completed setup.
 type Bootstrapper struct {
 	store          bootstrapStore
 	authority      bootstrapAuthority
@@ -65,14 +67,13 @@ type Bootstrapper struct {
 	config         config.BootstrapConfig
 	password       []byte
 	machineSecret  []byte
-	providers      []string
 	startupTimeout time.Duration
+	providers      []string
 	mu             sync.Mutex
 }
 
-// NewBootstrapper bounds provisioning and the shared lock by startupTimeout.
 func NewBootstrapper(store bootstrapStore, authority bootstrapAuthority, relationships RelationshipProvisioner, bootstrapConfig config.BootstrapConfig, password, machineSecret []byte, startupTimeout time.Duration, providers []string) (*Bootstrapper, error) {
-	if store == nil || authority == nil || relationships == nil {
+	if store == nil || authority == nil || relationships == nil || startupTimeout <= 0 {
 		return nil, ErrBootstrapFailed
 	}
 	if bootstrapConfig.AdminEmail == "" && len(password) != 0 || bootstrapConfig.ServiceAccountName == "" && len(machineSecret) != 0 {
@@ -130,193 +131,221 @@ func (b *Bootstrapper) clearSecrets() {
 	b.password, b.machineSecret = nil, nil
 }
 
+type bootstrapState struct {
+	user            db.UserRecord
+	accountID       uuid.UUID
+	accountName     string
+	environmentID   uuid.UUID
+	environmentName string
+}
+
 func (b *Bootstrapper) runLocked(ctx context.Context) error {
-	markers, err := b.store.LoadStates(ctx, bootstrapCompletedStateKey, bootstrapUserStateKey, bootstrapServiceAccountStateKey, bootstrapEnvironmentStateKey)
+	markers, err := b.store.LoadStates(ctx, bootstrapUserStateKey, bootstrapEmailStateKey, bootstrapServiceAccountStateKey, bootstrapServiceAccountNameKey,
+		bootstrapEnvironmentStateKey, bootstrapEnvironmentNameKey, bootstrapCompletedStateKey)
 	if err != nil {
 		return bootstrapFailure(ctx, "read bootstrap state", err)
 	}
-	state, completed := markers[bootstrapCompletedStateKey]
-	if completed && string(state) != "true" {
-		return ErrBootstrapCompletion
-	}
-	if !completed {
-		if b.config.AdminEmail != "" && b.config.ServiceAccountName == "" && !slices.Contains(b.providers, "local") {
-			return fmt.Errorf("%w: enable local sign-in or configure a bootstrap service account", ErrBootstrapRequired)
-		}
-		if b.config.AdminEmail != "" {
-			if _, err := validateUserFields(b.config.AdminEmail, b.config.AdminDisplayName); err != nil {
-				return bootstrapFailure(ctx, "validate administrator metadata", err)
-			}
-		}
-		if b.config.ServiceAccountName != "" {
-			name, err := serviceaccount.NormalizeName(b.config.ServiceAccountName)
-			if err != nil {
-				return bootstrapFailure(ctx, "validate service-account name", err)
-			}
-			b.config.ServiceAccountName = name
-		}
-	}
-	var userID, accountID, environmentID uuid.UUID
-	for key, id := range map[string]*uuid.UUID{
-		bootstrapUserStateKey: &userID, bootstrapServiceAccountStateKey: &accountID, bootstrapEnvironmentStateKey: &environmentID,
-	} {
-		marker, exists := markers[key]
-		if !exists {
-			continue
-		}
-		value := string(marker)
-		parsed, err := uuid.Parse(value)
-		if err != nil || parsed == uuid.Nil || parsed.String() != value {
-			if completed {
-				return ErrBootstrapCompletion
-			}
-			return ErrBootstrapConflict
-		}
-		*id = parsed
-	}
-	if completed {
-		return b.validateCompletedState(ctx, userID, accountID, environmentID)
-	}
-	if err := b.validateInitialState(ctx, userID, accountID, environmentID); err != nil {
-		return err
-	}
-	principals := make([]authz.Principal, 0, 2)
-	if b.config.AdminEmail != "" {
-		if len(b.password) == 0 {
-			return ErrBootstrapRequired
-		}
-		user, err := b.ensureBootstrapUser(ctx, userID)
+	var state bootstrapState
+	if len(markers) > 0 {
+		var complete bool
+		state, complete, err = readBootstrapState(markers)
 		if err != nil {
 			return err
 		}
-		principals = append(principals, authz.User(user.ID))
-	}
-	if b.config.ServiceAccountName != "" {
-		if len(b.machineSecret) == 0 {
-			return ErrBootstrapRequired
+		if complete {
+			return b.validateCompletedState(ctx, state)
 		}
-		account, err := b.ensureBootstrapServiceAccount(ctx, accountID)
-		if err != nil {
-			return err
-		}
-		principals = append(principals, authz.ServiceAccount(account.ID))
 	}
-	createdEnvironment, err := b.ensureBootstrapEnvironment(ctx, environmentID)
-	if err != nil {
-		return bootstrapFailure(ctx, "create default environment", err)
-	}
-	if err := b.relationships.GrantInitialAccess(ctx, createdEnvironment.ID, principals); err != nil {
-		return bootstrapFailure(ctx, "grant initial access", err)
-	}
-	if err := b.store.SaveState(ctx, bootstrapCompletedStateKey, []byte("true")); err != nil {
-		return bootstrapFailure(ctx, "save completion state", err)
-	}
-	return nil
-}
-
-func (b *Bootstrapper) validateInitialState(ctx context.Context, userID, accountID, environmentID uuid.UUID) error {
-	otherIdentities, otherEnvironments, err := b.store.BootstrapConflicts(ctx, userID, accountID, environmentID)
+	exists, err := b.store.HasBootstrapData(ctx)
 	if err != nil {
 		return bootstrapFailure(ctx, "check existing bootstrap data", err)
 	}
-	if otherIdentities {
+	if exists {
 		return ErrBootstrapConflict
 	}
-	if b.config.AdminEmail == "" && b.config.ServiceAccountName == "" {
-		if userID == uuid.Nil && accountID == uuid.Nil && environmentID == uuid.Nil {
-			return ErrBootstrapRequired
-		}
-		return ErrBootstrapConflict
-	}
-	if otherEnvironments || userID != uuid.Nil && b.config.AdminEmail == "" || accountID != uuid.Nil && b.config.ServiceAccountName == "" {
-		return ErrBootstrapConflict
-	}
-	return nil
-}
-
-func (b *Bootstrapper) ensureBootstrapID(ctx context.Context, key string, id uuid.UUID) (uuid.UUID, error) {
-	if id != uuid.Nil {
-		return id, nil
-	}
-	id = uuid.New()
-	if err := b.store.SaveState(ctx, key, []byte(id.String())); err != nil {
-		return uuid.Nil, bootstrapFailure(ctx, "save bootstrap marker", err)
-	}
-	return id, nil
-}
-
-func (b *Bootstrapper) ensureBootstrapUser(ctx context.Context, id uuid.UUID) (db.UserRecord, error) {
-	id, err := b.ensureBootstrapID(ctx, bootstrapUserStateKey, id)
+	email, name, err := b.initialOwners(ctx)
 	if err != nil {
-		return db.UserRecord{}, err
-	}
-	normalizedEmail := normalizeEmail(b.config.AdminEmail)
-	user, err := b.store.UserByID(ctx, id)
-	if errors.Is(err, db.ErrUserNotFound) {
-		user, err = b.store.CreateUser(ctx, db.UserRecord{ID: id, Email: b.config.AdminEmail, NormalizedEmail: normalizedEmail, DisplayName: b.config.AdminDisplayName, Status: "disabled", MustChangePassword: true, IdentityProvider: "local"})
-	}
-	if err != nil {
-		return db.UserRecord{}, bootstrapFailure(ctx, "create administrator", err)
-	}
-	// The temporary password can be changed only after bootstrap completes.
-	if !user.MustChangePassword || (user.Status != "disabled" && user.Status != "active") || user.NormalizedEmail != normalizedEmail || user.IdentityProvider != "local" {
-		return db.UserRecord{}, ErrBootstrapConflict
-	}
-	if err := b.authority.Create(ctx, LocalIdentity{UserID: user.ID, Email: user.Email}, b.password); err != nil {
-		return db.UserRecord{}, bootstrapFailure(ctx, "create administrator identity", err)
-	}
-	// Bootstrap finishes before the account can be disabled through the API.
-	active, err := b.store.SetUserStatus(ctx, user.ID, "active", nil)
-	if err != nil {
-		return db.UserRecord{}, bootstrapFailure(ctx, "activate administrator", err)
-	}
-	return active, nil
-}
-
-// validateCompletedState checks initialization history and surviving bootstrap
-// credentials without re-provisioning identities or restoring authorization.
-func (b *Bootstrapper) validateCompletedState(ctx context.Context, userID, accountID, environmentID uuid.UUID) error {
-	if err := b.validateCompletedServiceAccount(ctx, accountID); err != nil {
 		return err
 	}
-	if userID != uuid.Nil {
-		user, err := b.store.UserByID(ctx, userID)
-		if err != nil && !errors.Is(err, db.ErrUserNotFound) {
-			return bootstrapFailure(ctx, "validate administrator marker", err)
-		}
-		// The original administrator may have been disabled or deleted after a transfer.
-		if err == nil && user.Status == "active" {
-			exists, err := b.authority.Exists(ctx, LocalIdentity{UserID: user.ID, Email: user.Email})
-			if err != nil {
-				return bootstrapFailure(ctx, "validate administrator identity", err)
-			}
-			if !exists {
-				return ErrBootstrapCompletion
-			}
-		}
-	} else if b.config.AdminEmail != "" {
-		return ErrBootstrapCompletion
+	if b.config.EnvironmentName == "" {
+		return ErrBootstrapRequired
 	}
-	if environmentID == uuid.Nil {
-		return ErrBootstrapCompletion
+	if len(markers) == 0 {
+		state, err = b.reserve(ctx, email, name)
+		if err != nil {
+			return bootstrapFailure(ctx, "reserve initial identities", err)
+		}
+	} else if state.user.NormalizedEmail != email || state.accountName != name || state.environmentName != b.config.EnvironmentName {
+		return ErrBootstrapRequired
+	}
+	principals := make([]authz.Principal, 0, 2)
+	if state.user.ID != uuid.Nil {
+		state.user.Email = b.config.AdminEmail
+		state.user.DisplayName = b.config.AdminDisplayName
+		state.user.Status = "active"
+		state.user.IdentityProvider = "local"
+		state.user.MustChangePassword = true
+		if err := b.authority.Create(ctx, LocalIdentity{UserID: state.user.ID, Email: state.user.Email}, b.password); err != nil {
+			return bootstrapFailure(ctx, "create administrator identity", err)
+		}
+		principals = append(principals, authz.User(state.user.ID))
+	}
+	if state.accountID != uuid.Nil {
+		if err := b.authority.EnsureMachineCredential(ctx, bootstrapMachineTokenID(), b.machineSecret); err != nil {
+			return bootstrapFailure(ctx, "create service-account credential", err)
+		}
+		principals = append(principals, authz.ServiceAccount(state.accountID))
+	}
+	if err := b.relationships.GrantInitialAccess(ctx, state.environmentID, principals); err != nil {
+		return bootstrapFailure(ctx, "grant initial access", err)
+	}
+	err = b.store.InTransaction(ctx, func(ctx context.Context) error {
+		if state.user.ID != uuid.Nil {
+			if _, err := b.store.CreateUser(ctx, state.user); err != nil {
+				return err
+			}
+		}
+		if state.accountID != uuid.Nil {
+			if err := b.publishServiceAccount(ctx, state); err != nil {
+				return err
+			}
+		}
+		now := time.Now().UTC()
+		if _, err := b.store.CreateEnvironment(ctx, db.EnvironmentRecord{
+			ID: state.environmentID, Name: state.environmentName, CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			return err
+		}
+		return b.store.SaveState(ctx, bootstrapCompletedStateKey, []byte("true"))
+	})
+	if err != nil {
+		return bootstrapFailure(ctx, "publish initial identities", err)
 	}
 	return nil
 }
 
-func (b *Bootstrapper) ensureBootstrapEnvironment(ctx context.Context, id uuid.UUID) (db.EnvironmentRecord, error) {
-	id, err := b.ensureBootstrapID(ctx, bootstrapEnvironmentStateKey, id)
+// Validate the full set before reserving any IDs or contacting native stores.
+func (b *Bootstrapper) initialOwners(ctx context.Context) (string, string, error) {
+	email, name := b.config.AdminEmail, b.config.ServiceAccountName
+	if name == "" && (email == "" || !slices.Contains(b.providers, "local")) {
+		return "", "", ErrBootstrapRequired
+	}
+	if email != "" && len(b.password) == 0 || name != "" && len(b.machineSecret) == 0 {
+		return "", "", ErrBootstrapRequired
+	}
+	var err error
+	if email != "" {
+		email, err = validateUserFields(email, b.config.AdminDisplayName)
+		if err != nil {
+			return "", "", bootstrapFailure(ctx, "validate administrator metadata", err)
+		}
+	}
+	if name != "" {
+		name, err = serviceaccount.NormalizeName(name)
+		if err != nil {
+			return "", "", bootstrapFailure(ctx, "validate service-account name", err)
+		}
+	}
+	return email, name, nil
+}
+
+// Reserve all IDs and names together before contacting native stores.
+func (b *Bootstrapper) reserve(ctx context.Context, email, name string) (bootstrapState, error) {
+	var state bootstrapState
+	state.user.NormalizedEmail, state.accountName = email, name
+	state.environmentName = b.config.EnvironmentName
+	err := b.store.InTransaction(ctx, func(ctx context.Context) error {
+		for _, owner := range []struct {
+			id                 *uuid.UUID
+			key, nameKey, name string
+		}{
+			{&state.user.ID, bootstrapUserStateKey, bootstrapEmailStateKey, email},
+			{&state.accountID, bootstrapServiceAccountStateKey, bootstrapServiceAccountNameKey, name},
+			{&state.environmentID, bootstrapEnvironmentStateKey, bootstrapEnvironmentNameKey, state.environmentName},
+		} {
+			if owner.name == "" {
+				continue
+			}
+			*owner.id = uuid.New()
+			if err := b.store.SaveState(ctx, owner.key, []byte(owner.id.String())); err != nil {
+				return err
+			}
+			if err := b.store.SaveState(ctx, owner.nameKey, []byte(owner.name)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return state, err
+}
+
+func readBootstrapState(markers map[string][]byte) (bootstrapState, bool, error) {
+	value, complete := markers[bootstrapCompletedStateKey]
+	inconsistent := ErrBootstrapConflict
+	if complete {
+		inconsistent = ErrBootstrapCompletion
+	}
+	readOwner := func(idKey, nameKey string) (uuid.UUID, string, error) {
+		raw, hasID := markers[idKey]
+		name, hasName := markers[nameKey]
+		if !hasID && !hasName {
+			return uuid.Nil, "", nil
+		}
+		id, err := uuid.ParseBytes(raw)
+		if err != nil || id == uuid.Nil || id.String() != string(raw) || len(name) == 0 {
+			return uuid.Nil, "", inconsistent
+		}
+		return id, string(name), nil
+	}
+	userID, email, err := readOwner(bootstrapUserStateKey, bootstrapEmailStateKey)
 	if err != nil {
-		return db.EnvironmentRecord{}, err
+		return bootstrapState{}, false, err
 	}
-	record, err := b.store.EnvironmentByID(ctx, id)
-	if err == nil {
-		return record, nil
+	accountID, name, err := readOwner(bootstrapServiceAccountStateKey, bootstrapServiceAccountNameKey)
+	if err != nil {
+		return bootstrapState{}, false, err
 	}
-	if !errors.Is(err, db.ErrEnvironmentNotFound) {
-		return db.EnvironmentRecord{}, bootstrapFailure(ctx, "load default environment", err)
+	environmentID, environmentName, err := readOwner(bootstrapEnvironmentStateKey, bootstrapEnvironmentNameKey)
+	if err != nil || environmentID == uuid.Nil || userID == uuid.Nil && accountID == uuid.Nil || complete && string(value) != "true" {
+		return bootstrapState{}, false, inconsistent
 	}
-	now := time.Now().UTC()
-	return b.store.CreateEnvironment(ctx, db.EnvironmentRecord{ID: id, Name: b.config.EnvironmentName, CreatedAt: now, UpdatedAt: now})
+	return bootstrapState{user: db.UserRecord{ID: userID, NormalizedEmail: email}, accountID: accountID, accountName: name,
+		environmentID: environmentID, environmentName: environmentName}, complete, nil
+}
+
+// Never replay credentials or restore a revoked grant on restart.
+func (b *Bootstrapper) validateCompletedState(ctx context.Context, state bootstrapState) error {
+	if err := b.validateCompletedServiceAccount(ctx, state.accountID); err != nil {
+		return err
+	}
+	if state.user.ID == uuid.Nil {
+		if b.config.AdminEmail != "" {
+			return ErrBootstrapCompletion
+		}
+		return nil
+	}
+	saved, err := b.store.UserByID(ctx, state.user.ID)
+	// Administration can be transferred before disabling or deleting the initial user.
+	if errors.Is(err, db.ErrUserNotFound) {
+		return nil
+	}
+	if err != nil {
+		return bootstrapFailure(ctx, "load administrator identity", err)
+	}
+	if saved.IdentityProvider != "local" || saved.NormalizedEmail != state.user.NormalizedEmail {
+		return ErrBootstrapCompletion
+	}
+	if saved.Status != "active" {
+		return nil
+	}
+	exists, err := b.authority.Exists(ctx, LocalIdentity{UserID: saved.ID, Email: saved.Email})
+	if err != nil {
+		return bootstrapFailure(ctx, "validate administrator identity", err)
+	}
+	if !exists {
+		return ErrBootstrapCompletion
+	}
+	return nil
 }
 
 func bootstrapFailure(ctx context.Context, detail string, cause error) error {
@@ -330,7 +359,7 @@ func safeBootstrapCause(cause error) error {
 	for _, kind := range []error{
 		context.Canceled, context.DeadlineExceeded, ErrPasswordUnavailable,
 		db.ErrInvalidURL, db.ErrInvalidConfig, db.ErrStartup, db.ErrClosed, db.ErrQuery, db.ErrInvalidLock,
-		ErrInvalidIdentity, ErrInvalidPassword, ErrIdentityExists, ErrIdentityConflict,
+		ErrInvalidIdentity, ErrInvalidPassword, ErrIdentityExists, ErrIdentityConflict, authz.ErrUnavailable, authz.ErrAuthorizationStore,
 	} {
 		if errors.Is(cause, kind) {
 			return kind

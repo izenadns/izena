@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/riverqueue/river"
+
 	"github.com/izenadns/izena/internal/buildinfo"
 	"github.com/izenadns/izena/internal/census"
 	"github.com/izenadns/izena/internal/config"
@@ -20,23 +22,33 @@ import (
 )
 
 func TestMetricPublisherHandover(t *testing.T) {
+	checkPublisherHandover(t, func(_ *db.Pool, env db.EnvironmentRecord) publisherFixture {
+		return publisherFixture{
+			publisher: func(pool *db.Pool) *census.Publisher { return census.NewPublisher(pool) },
+			queue:     func(pool *db.Pool, metrics *observability.Metrics) *db.JobQueue { return New(pool, metrics) },
+			sample:    env.Name,
+		}
+	})
+}
+
+type publisherFixture struct {
+	publisher func(*db.Pool) *census.Publisher
+	queue     func(*db.Pool, *observability.Metrics) *db.JobQueue
+	sample    string
+}
+
+func checkPublisherHandover(t *testing.T, setup func(*db.Pool, db.EnvironmentRecord) publisherFixture) {
+	t.Helper()
 	url := db.PostgreSQLTestURL(t)
 	ctx := t.Context()
 	a, b := dbtest.Open(t, url, 2), dbtest.Open(t, url, 2)
-	key := jobKey(t)
 	now := time.Now().UTC()
 	env, err := a.CreateEnvironment(ctx, db.EnvironmentRecord{ID: uuid.New(), Name: uuid.NewString(), CreatedAt: now, UpdatedAt: now})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = a.DeleteEnvironment(ctx, env.ID) }()
-	provider := "test-" + uuid.NewString()
-	record, err := a.CreateServer(ctx, db.ServerRecord{ID: uuid.New(), Name: "primary", EnvironmentID: env.ID,
-		ProviderID: provider, TargetKey: "host", CreatedAt: now, UpdatedAt: now, ConfigurationUpdatedAt: now})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = a.DeleteServer(ctx, env.ID, record.ID) }()
+	t.Cleanup(func() { _ = a.DeleteEnvironment(context.WithoutCancel(ctx), env.ID) })
+	fixture := setup(a, env)
 	start := func(pool *db.Pool) (*census.Publisher, *observability.Telemetry) {
 		t.Helper()
 		telemetry, err := observability.NewTelemetry(ctx, config.TelemetryConfig{Prometheus: config.PrometheusConfig{Enabled: true}}, buildinfo.Info{}, nil)
@@ -44,7 +56,7 @@ func TestMetricPublisherHandover(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = telemetry.Shutdown(context.WithoutCancel(ctx)) })
-		publisher := census.NewPublisher(census.NewReports(pool, key))
+		publisher := fixture.publisher(pool)
 		if err := telemetry.RegisterCensus(publisher); err != nil {
 			t.Fatal(err)
 		}
@@ -72,7 +84,7 @@ func TestMetricPublisherHandover(t *testing.T) {
 	}
 	const epoch = "\nizena_census_publisher_epoch "
 	unknown := uuid.New()
-	action := provider + ".update"
+	action := "test-" + uuid.NewString() + ".update"
 	for range 2 {
 		if _, err := a.CreateAuditEvent(ctx, db.AuditEventRecord{
 			ID: uuid.New(), EnvironmentID: &unknown, ActorID: new(uuid.New()), ActorKind: "user", Action: action, ResourceType: "environment",
@@ -87,28 +99,33 @@ func TestMetricPublisherHandover(t *testing.T) {
 	if strings.Contains(scrape(firstMetrics), unknown.String()) {
 		t.Fatal("the shared bucket exposed a deleted environment ID")
 	}
+	wait(firstMetrics, env.Name)
 	old, _ := first.Snapshot()
 	second, secondMetrics := start(b)
-	service := &testProvider{t: t}
-	// Even a worker without local label collection must satisfy the active
-	// installation publisher. Its own job histograms remain process-local.
-	queue := New(b, service, census.NewReports(b, key), Config{Providers: []string{provider}, HealthTimeout: time.Second, Metrics: secondMetrics.Metrics()})
+	// Worker histograms stay local even when a peer publishes stored counts.
+	queue := fixture.queue(b, secondMetrics.Metrics())
 	if err := queue.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = queue.Close(ctx) }()
+	if err := b.InTransaction(ctx, func(ctx context.Context) error {
+		_, err := queue.Insert(ctx, authenticationArgs{}, river.InsertOpts{Queue: controlQueue, MaxAttempts: 1})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 	wait(secondMetrics, "izena_job_duration_seconds_count")
-	wait(firstMetrics, "izena_zone_info{")
+	wait(firstMetrics, fixture.sample)
 	if strings.Contains(scrape(secondMetrics), epoch) || strings.Contains(scrape(firstMetrics), "izena_job_duration_seconds_count") {
 		t.Fatal("duplicate publisher or cross-process worker histogram")
 	}
 	if err := first.Close(ctx); err != nil {
 		t.Fatal(err)
 	}
-	wait(secondMetrics, "izena_zone_info{")
 	wait(secondMetrics, sample)
+	wait(secondMetrics, fixture.sample)
 	current, ok := second.Snapshot()
-	if !ok || current.PublisherEpoch <= old.PublisherEpoch || strings.Contains(scrape(firstMetrics), epoch) || service.reads.Load() != 1 {
-		t.Fatal("handover repeated inventory or retained obsolete gauges")
+	if !ok || current.PublisherEpoch <= old.PublisherEpoch || strings.Contains(scrape(firstMetrics), epoch) {
+		t.Fatal("handover did not advance the epoch or retained obsolete gauges")
 	}
 }

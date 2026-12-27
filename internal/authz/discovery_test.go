@@ -11,6 +11,20 @@ import (
 	"github.com/izenadns/izena/internal/db"
 )
 
+func TestRoleDiscoveryRespectsParentCredentialCeilings(t *testing.T) {
+	user := User(uuid.New())
+	token := user
+	token.CredentialID = uuid.New()
+	if RelationOwner.NeedsResourcePaths(token, ResourceEnvironment) ||
+		RelationAdmin.NeedsResourcePaths(user, ResourceEnvironment) || RelationAdmin.NeedsResourcePaths(token, ResourceParent) {
+		t.Fatal("management role already covers the requested scope")
+	}
+	if !RelationAdmin.NeedsResourcePaths(token, ResourceEnvironment) ||
+		!RelationViewer.NeedsResourcePaths(user, ResourceParent) || !Relation("").NeedsResourcePaths(user, ResourceEnvironment) {
+		t.Fatal("list would omit narrower roles or credential limits")
+	}
+}
+
 func TestDiscoveryUsesOneCredentialScopeWithoutCachingActionChecks(t *testing.T) {
 	a := newTestAdapter(t, activeTestPrincipals{})
 	ctx := t.Context()
@@ -57,7 +71,7 @@ func TestDiscoveryUsesOneCredentialScopeWithoutCachingActionChecks(t *testing.T)
 	}
 	environment := Environment(production)
 	paths, err := a.ListEnvironmentPaths(discovery, credential, uuid.Nil)
-	if err != nil || !maps.Equal(paths, map[Resource]Relation{environment: RelationViewer, Server(staging, primary): RelationViewer}) {
+	if err != nil || !maps.Equal(paths, map[Resource]Relation{environment: RelationViewer, Parent(staging, testParent(primary)): RelationViewer}) {
 		t.Fatalf("catalog discovery = %+v, %v", paths, err)
 	}
 	role, err := a.ResourceRole(discovery, credential, environment)
@@ -67,9 +81,9 @@ func TestDiscoveryUsesOneCredentialScopeWithoutCachingActionChecks(t *testing.T)
 	if err := authorizer.Authorize(discovery, credential, RelationViewer, Environment(production)); err != nil || reads != 2 {
 		t.Fatalf("environment authorization = %v, credential reads = %d", err, reads)
 	}
-	target := ZoneTarget{ServerID: primary, ZoneID: "example."}
-	if err := authorizer.Authorize(discovery, credential, RelationOperator, Zone(staging, target)); err != nil || reads != 3 {
-		t.Fatalf("zone authorization = %v, credential reads = %d", err, reads)
+	target := ResourceTarget{Parent: testParent(primary), ItemID: "example."}
+	if err := authorizer.Authorize(discovery, credential, RelationOperator, Item(staging, target)); err != nil || reads != 3 {
+		t.Fatalf("item authorization = %v, credential reads = %d", err, reads)
 	}
 	revoked = true
 	err = authorizer.Authorize(discovery, credential, RelationViewer, Environment(production))
@@ -86,15 +100,15 @@ func TestScopedDiscoveryMergesDirectAndGroupGrantsAtCredentialCeiling(t *testing
 	if err := a.ReplaceGroupMembers(ctx, group.ID, activeGroupMembers(user)); err != nil {
 		t.Fatal(err)
 	}
-	target := ZoneTarget{ServerID: primary, ZoneID: "selected.example."}
-	if err := a.ChangeEnvironmentGrant(ctx, group, "", RelationAdmin, production, nil, []ZoneTarget{target}); err != nil {
+	target := ResourceTarget{Parent: testParent(primary), ItemID: "selected/item"}
+	if err := a.ChangeEnvironmentGrant(ctx, group, "", RelationAdmin, production, nil, []ResourceTarget{target}); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.ChangeEnvironmentGrant(ctx, user, "", RelationOperator, production, nil, []ZoneTarget{target}); err != nil {
+	if err := a.ChangeEnvironmentGrant(ctx, user, "", RelationOperator, production, nil, []ResourceTarget{target}); err != nil {
 		t.Fatal(err)
 	}
-	zone := Zone(production, target)
-	want := map[Resource]Relation{zone: RelationAdmin}
+	item := Item(production, target)
+	want := map[Resource]Relation{item: RelationAdmin}
 	roles, err := a.ListEnvironmentPaths(ctx, user, production)
 	if err != nil || !maps.Equal(roles, want) {
 		t.Fatalf("discovery = %+v, %v; want %+v", roles, err, want)
@@ -102,9 +116,9 @@ func TestScopedDiscoveryMergesDirectAndGroupGrantsAtCredentialCeiling(t *testing
 
 	user.CredentialID = uuid.New()
 	ceiling := []db.CredentialGrant{
-		testCredentialGrant(production, target.ServerID, target.ZoneID, RelationViewer),
+		testCredentialGrant(production, target.Parent.ID, target.ItemID, RelationViewer),
 	}
-	want[zone] = RelationViewer
+	want[item] = RelationViewer
 	roles, err = a.ListEnvironmentPaths(admitTestCredential(t, ctx, user, ceiling), user, production)
 	if err != nil || !maps.Equal(roles, want) {
 		t.Fatalf("credential discovery = %+v, %v; want %+v", roles, err, want)
@@ -112,40 +126,44 @@ func TestScopedDiscoveryMergesDirectAndGroupGrantsAtCredentialCeiling(t *testing
 	if err := a.ChangeEnvironmentGrant(ctx, user.Identity(), "", RelationOwner, production, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	ceiling = append(ceiling, testCredentialGrant(production, target.ServerID, "", RelationOwner))
-	want[zone] = RelationOwner
-	want[Server(production, target.ServerID)] = RelationOwner
+	ceiling = append(ceiling, testCredentialGrant(production, target.Parent.ID, "", RelationOwner))
+	want[item] = RelationOwner
+	want[Parent(production, target.Parent)] = RelationOwner
 	roles, err = a.ListEnvironmentPaths(admitTestCredential(t, ctx, user, ceiling), user, production)
 	if err != nil || !maps.Equal(roles, want) {
-		t.Fatalf("overlapping scopes = %+v, %v; want inherited server owner on the exact zone", roles, err)
+		t.Fatalf("overlapping scopes = %+v, %v; want inherited parent owner on the exact item", roles, err)
 	}
 }
 
-func TestBoundZoneRoleCombinesInheritedAndExactZoneGrants(t *testing.T) {
+func TestBoundItemRoleCombinesInheritedAndExactItemGrants(t *testing.T) {
 	a := newTestAdapter(t, activeTestPrincipals{})
 	ctx := t.Context()
 	user := User(testID("holder"))
 	environment := Environment(uuid.New())
-	target := ZoneTarget{ServerID: testID("primary"), ZoneID: "one.example."}
-	sibling := ZoneTarget{ServerID: target.ServerID, ZoneID: "other.example."}
+	target := ResourceTarget{Parent: testParent(testID("primary")), ItemID: "item/one"}
+	sibling := ResourceTarget{Parent: target.Parent, ItemID: "other/item"}
 	if err := a.ChangeEnvironmentGrant(ctx, user, "", RelationViewer, environment.EnvironmentID, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.ChangeEnvironmentGrant(ctx, user, "", RelationAdmin, environment.EnvironmentID, nil, []ZoneTarget{target}); err != nil {
+	if err := a.ChangeEnvironmentGrant(ctx, user, "", RelationAdmin, environment.EnvironmentID, nil, []ResourceTarget{target}); err != nil {
 		t.Fatal(err)
 	}
-	viewerZone, adminZone := Zone(environment.EnvironmentID, sibling), Zone(environment.EnvironmentID, target)
+	viewerItem, adminItem := Item(environment.EnvironmentID, sibling), Item(environment.EnvironmentID, target)
+	operators, err := a.ResourceRoles(ctx, user, []Resource{adminItem, viewerItem}, RelationOperator)
+	if err != nil || operators[adminItem] != RelationOperator || operators[viewerItem] != "" {
+		t.Fatalf("operator permission from exact admin grant = %v, %v", operators, err)
+	}
 	// This catalog needs more than 50 role checks.
-	resources := append(slices.Repeat([]Resource{viewerZone}, 12), adminZone)
+	resources := append(slices.Repeat([]Resource{viewerItem}, 12), adminItem)
 	roles, err := a.ResourceRoles(ctx, user, resources)
-	if err != nil || roles[viewerZone] != RelationViewer || roles[adminZone] != RelationAdmin || len(roles) != 2 {
-		t.Fatalf("zone roles in the large batch = %+v, %v; want viewer and admin", roles, err)
+	if err != nil || roles[viewerItem] != RelationViewer || roles[adminItem] != RelationAdmin || len(roles) != 2 {
+		t.Fatalf("item roles in the large batch = %+v, %v; want viewer and admin", roles, err)
 	}
 	if err := a.ChangeEnvironmentGrant(ctx, user, "", RelationOwner, environment.EnvironmentID, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if role, err := a.ResourceRole(ctx, user, Zone(environment.EnvironmentID, target)); err != nil || role != RelationOwner {
-		t.Fatalf("environment owner zone role = %q, %v; want owner", role, err)
+	if role, err := a.ResourceRole(ctx, user, Item(environment.EnvironmentID, target)); err != nil || role != RelationOwner {
+		t.Fatalf("environment owner item role = %q, %v; want owner", role, err)
 	}
 }
 
@@ -167,22 +185,22 @@ func TestScopedDiscoveryMatchesTheCurrentGroupRoleAndCredentialCeiling(t *testin
 		testCredentialGrant(production, secondary, "", RelationViewer),
 	})
 	want := map[Resource]Relation{
-		Server(production, primary):   RelationOperator,
-		Server(production, secondary): RelationViewer,
+		Parent(production, testParent(primary)):   RelationOperator,
+		Parent(production, testParent(secondary)): RelationViewer,
 	}
 	roles, err := a.ListEnvironmentPaths(admitted, credential, production)
 	if err != nil || !maps.Equal(roles, want) {
-		t.Fatalf("server discovery = %+v, %v; want %+v", roles, err, want)
+		t.Fatalf("parent discovery = %+v, %v; want %+v", roles, err, want)
 	}
 	if err := a.ReplaceGroupMembers(ctx, group.ID, nil); err != nil {
 		t.Fatal(err)
 	}
 	if roles, err := a.ListEnvironmentPaths(admitted, credential, uuid.Nil); err != nil || len(roles) != 0 {
-		t.Fatalf("server discovery survived revoked group access: %+v, %v", roles, err)
+		t.Fatalf("parent discovery survived revoked group access: %+v, %v", roles, err)
 	}
 }
 
-func TestScopedDiscoveryRetainsExactPrincipalAndInheritedCredentialZoneScopes(t *testing.T) {
+func TestScopedDiscoveryRetainsExactPrincipalAndInheritedCredentialItemScopes(t *testing.T) {
 	environmentID := uuid.New()
 	for _, test := range []struct {
 		name      string
@@ -203,7 +221,7 @@ func TestScopedDiscoveryRetainsExactPrincipalAndInheritedCredentialZoneScopes(t 
 				}
 			}
 			primary, secondary := uuid.New(), uuid.New()
-			targets := []ZoneTarget{{ServerID: primary, ZoneID: "one.example."}, {ServerID: secondary, ZoneID: "two.example."}}
+			targets := []ResourceTarget{{Parent: testParent(primary), ItemID: "item/one"}, {Parent: testParent(secondary), ItemID: "item/two"}}
 			if err := a.ChangeEnvironmentGrant(ctx, test.grantee, "", RelationOperator, environmentID, nil, targets); err != nil {
 				t.Fatal(err)
 			}
@@ -214,25 +232,25 @@ func TestScopedDiscoveryRetainsExactPrincipalAndInheritedCredentialZoneScopes(t 
 			}
 			grants, err := a.ListEnvironmentPaths(ctx, principal, environmentID)
 			if err != nil || len(grants) != len(targets) {
-				t.Fatalf("zone discovery = %+v, %v; want both independent exact scopes", grants, err)
+				t.Fatalf("item discovery = %+v, %v; want both independent exact scopes", grants, err)
 			}
 			for _, target := range targets {
-				if role := grants[Zone(environmentID, target)]; role != RelationOperator {
+				if role := grants[Item(environmentID, target)]; role != RelationOperator {
 					t.Fatalf("discovered role = %q; want exact %+v at operator", role, target)
 				}
 			}
 			roles, err := a.ResourceRoles(ctx, principal, []Resource{Environment(environmentID)})
 			if err != nil || len(roles) != 0 {
-				t.Fatalf("zone scopes manufactured environment roles: %+v, %v", roles, err)
+				t.Fatalf("item scopes manufactured environment roles: %+v, %v", roles, err)
 			}
-			for _, resource := range []Resource{Environment(environmentID), Server(environmentID, primary), Server(environmentID, secondary)} {
+			for _, resource := range []Resource{Environment(environmentID), Parent(environmentID, testParent(primary)), Parent(environmentID, testParent(secondary))} {
 				if role, err := a.ResourceRole(ctx, principal, resource, RelationViewer); err != nil || role != "" {
-					t.Fatalf("zone scope manufactured authority on %+v: %q, %v", resource, role, err)
+					t.Fatalf("item scope manufactured authority on %+v: %q, %v", resource, role, err)
 				}
 			}
-			for _, target := range []ZoneTarget{{ServerID: primary, ZoneID: "two.example."}, {ServerID: secondary, ZoneID: "one.example."}} {
-				if role, err := a.ResourceRole(ctx, principal, Zone(environmentID, target), RelationViewer); err != nil || role != "" {
-					t.Fatalf("zone scope reached sibling %+v: %q, %v", target, role, err)
+			for _, target := range []ResourceTarget{{Parent: testParent(primary), ItemID: "item/two"}, {Parent: testParent(secondary), ItemID: "item/one"}} {
+				if role, err := a.ResourceRole(ctx, principal, Item(environmentID, target), RelationViewer); err != nil || role != "" {
+					t.Fatalf("item scope reached sibling %+v: %q, %v", target, role, err)
 				}
 			}
 			if test.grantee.Kind == PrincipalGroup {
@@ -250,36 +268,36 @@ func TestScopedDiscoveryRetainsExactPrincipalAndInheritedCredentialZoneScopes(t 
 	}
 }
 
-func TestScopedDiscoveryServerCeilingKeepsOnlyOwnersExactZones(t *testing.T) {
+func TestScopedDiscoveryParentCeilingKeepsOnlyOwnersExactItems(t *testing.T) {
 	a := newTestAdapter(t, activeTestPrincipals{})
 	ctx := t.Context()
 	production, primary := uuid.New(), uuid.New()
 
 	owner := User(testID("holder"))
-	target := ZoneTarget{ServerID: primary, ZoneID: "one.example."}
-	if err := a.ChangeEnvironmentGrant(ctx, owner, "", RelationAdmin, production, nil, []ZoneTarget{target}); err != nil {
+	target := ResourceTarget{Parent: testParent(primary), ItemID: "item/one"}
+	if err := a.ChangeEnvironmentGrant(ctx, owner, "", RelationAdmin, production, nil, []ResourceTarget{target}); err != nil {
 		t.Fatal(err)
 	}
 	credential := owner
 	credential.CredentialID = uuid.New()
 	scopes := []db.CredentialGrant{testCredentialGrant(production, primary, "", RelationOperator)}
 	grants, err := a.ListEnvironmentPaths(admitTestCredential(t, ctx, credential, scopes), credential, production)
-	if err != nil || len(grants) != 1 || grants[Zone(production, target)] != RelationOperator {
-		t.Fatalf("server ceiling and zone-only owner discovery = %+v, %v; want only owner's exact zone at operator", grants, err)
+	if err != nil || len(grants) != 1 || grants[Item(production, target)] != RelationOperator {
+		t.Fatalf("parent ceiling and item-only owner discovery = %+v, %v; want only owner's exact item at operator", grants, err)
 	}
-	if role, err := a.ResourceRole(admitTestCredential(t, ctx, credential, scopes), credential, Zone(production, ZoneTarget{ServerID: primary, ZoneID: "other.example."}), RelationViewer); err != nil || role != "" {
-		t.Fatalf("server ceiling expanded owner access to sibling zone: %q, %v", role, err)
+	if role, err := a.ResourceRole(admitTestCredential(t, ctx, credential, scopes), credential, Item(production, ResourceTarget{Parent: testParent(primary), ItemID: "other/item"}), RelationViewer); err != nil || role != "" {
+		t.Fatalf("parent ceiling expanded owner access to sibling item: %q, %v", role, err)
 	}
-	if err := a.ChangeEnvironmentGrant(ctx, owner, RelationAdmin, "", production, []ZoneTarget{target}, nil); err != nil {
+	if err := a.ChangeEnvironmentGrant(ctx, owner, RelationAdmin, "", production, []ResourceTarget{target}, nil); err != nil {
 		t.Fatal(err)
 	}
 	grants, err = a.ListEnvironmentPaths(admitTestCredential(t, ctx, credential, scopes), credential, production)
 	if err != nil || len(grants) != 0 {
-		t.Fatalf("server ceiling retained revoked owner zone: %+v, %v", grants, err)
+		t.Fatalf("parent ceiling retained revoked owner item: %+v, %v", grants, err)
 	}
 }
 
-func TestScopedDiscoveryUnionsCredentialServerAndZoneScopes(t *testing.T) {
+func TestScopedDiscoveryUnionsCredentialParentAndItemScopes(t *testing.T) {
 	a := newTestAdapter(t, activeTestPrincipals{})
 	ctx := t.Context()
 	production, staging := uuid.New(), uuid.New()
@@ -291,41 +309,41 @@ func TestScopedDiscoveryUnionsCredentialServerAndZoneScopes(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := a.ChangeEnvironmentGrant(ctx, owner, "", RelationAdmin, production, nil, []ZoneTarget{{ServerID: unselected, ZoneID: "one.example."}}); err != nil {
+	if err := a.ChangeEnvironmentGrant(ctx, owner, "", RelationAdmin, production, nil, []ResourceTarget{{Parent: testParent(unselected), ItemID: "item/one"}}); err != nil {
 		t.Fatal(err)
 	}
 	credential := owner
 	credential.CredentialID = uuid.New()
 	scopes := []db.CredentialGrant{
 		testCredentialGrant(production, primary, "", RelationOperator),
-		testCredentialGrant(production, secondary, "one.example.", RelationViewer),
+		testCredentialGrant(production, secondary, "item/one", RelationViewer),
 		testCredentialGrant(staging, staged, "", RelationOwner),
 	}
 	grants, err := a.ListEnvironmentPaths(admitTestCredential(t, ctx, credential, scopes), credential, uuid.Nil)
 	if err != nil || !maps.Equal(grants, map[Resource]Relation{
-		Server(production, primary): RelationViewer,
-		Zone(production, ZoneTarget{ServerID: secondary, ZoneID: "one.example."}): RelationViewer,
-		Server(staging, staged): RelationViewer,
+		Parent(production, testParent(primary)):                                             RelationViewer,
+		Item(production, ResourceTarget{Parent: testParent(secondary), ItemID: "item/one"}): RelationViewer,
+		Parent(staging, testParent(staged)):                                                 RelationViewer,
 	}) {
 		t.Fatalf("combined scope discovery = %+v, %v", grants, err)
 	}
 	grants, err = a.ListEnvironmentPaths(admitTestCredential(t, ctx, credential, scopes), credential, production)
 	if err != nil || !maps.Equal(grants, map[Resource]Relation{
-		Server(production, primary): RelationOperator,
-		Zone(production, ZoneTarget{ServerID: secondary, ZoneID: "one.example."}): RelationViewer,
+		Parent(production, testParent(primary)):                                             RelationOperator,
+		Item(production, ResourceTarget{Parent: testParent(secondary), ItemID: "item/one"}): RelationViewer,
 	}) {
 		t.Fatalf("filtered combined scope discovery = %+v, %v", grants, err)
 	}
-	for _, target := range []ZoneTarget{{ServerID: secondary, ZoneID: "other.example."}, {ServerID: unselected, ZoneID: "one.example."}} {
-		if role, err := a.ResourceRole(admitTestCredential(t, ctx, credential, scopes), credential, Zone(production, target), RelationViewer); err != nil || role != "" {
-			t.Fatalf("combined scopes reached unselected zone %+v: %q, %v", target, role, err)
+	for _, target := range []ResourceTarget{{Parent: testParent(secondary), ItemID: "other/item"}, {Parent: testParent(unselected), ItemID: "item/one"}} {
+		if role, err := a.ResourceRole(admitTestCredential(t, ctx, credential, scopes), credential, Item(production, target), RelationViewer); err != nil || role != "" {
+			t.Fatalf("combined scopes reached unselected item %+v: %q, %v", target, role, err)
 		}
 	}
 	if err := a.ChangeEnvironmentGrant(ctx, owner, RelationOwner, "", production, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	grants, err = a.ListEnvironmentPaths(admitTestCredential(t, ctx, credential, scopes), credential, uuid.Nil)
-	if err != nil || len(grants) != 1 || grants[Server(staging, staged)] != RelationViewer {
+	if err != nil || len(grants) != 1 || grants[Parent(staging, testParent(staged))] != RelationViewer {
 		t.Fatalf("combined scopes retained revoked environment: %+v, %v", grants, err)
 	}
 }

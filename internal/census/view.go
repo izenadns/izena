@@ -99,7 +99,7 @@ func (r *Reports) readEnvironment(ctx context.Context, id uuid.UUID, scope db.En
 }
 
 func (r *Reports) current(ctx context.Context, id uuid.UUID, scope db.EnvironmentTargets, days int, known publications) (Snapshot, error) {
-	rows, err := r.pool.ReadCensus(ctx, id, scope, days, known.nonces()...)
+	rows, err := r.pool.ReadInventory(ctx, id, scope, days, known.nonces()...)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -119,8 +119,8 @@ const (
 	metricView
 )
 
-func (r *Reports) project(ctx context.Context, rows db.CensusRows, scope db.EnvironmentTargets, cache *publications, use projection) (Snapshot, map[uuid.UUID]string) {
-	view, names := environmentView(rows)
+func (r *Reports) project(ctx context.Context, rows db.InventoryRows, scope db.EnvironmentTargets, cache *publications, use projection) (Snapshot, map[uuid.UUID]string) {
+	view, names := environmentView(rows.CensusRows)
 	view.listeners = rows.Listeners
 	now := rows.Now
 	if use == metricView {
@@ -131,10 +131,10 @@ func (r *Reports) project(ctx context.Context, rows db.CensusRows, scope db.Envi
 	view.Servers = make([]Server, len(rows.Servers))
 	zoneCount := 0
 	for id, entry := range *cache {
-		if scope.WholeServer(id) {
+		if scope.WholeParent(db.ServerParent(id)) {
 			zoneCount += len(entry.data.Zones)
 		} else {
-			zoneCount += len(scope[id])
+			zoneCount += len(scope[db.ServerParent(id)])
 		}
 	}
 	view.Zones = make([]Zone, 0, zoneCount)
@@ -145,7 +145,7 @@ func (r *Reports) project(ctx context.Context, rows db.CensusRows, scope db.Envi
 		item.storage = row.TargetKey
 		item.Degraded = row.Degraded
 		item.Incomplete = true
-		full := scope.WholeServer(item.ID)
+		full := scope.WholeParent(db.ServerParent(item.ID))
 		offline := item.TestStatus == "failed" || item.storage == ""
 		item.Pending = full && !offline && row.Failures == 0
 		item.RefreshPending = full && !offline && (row.RefreshPending || row.JobID == 0)
@@ -186,7 +186,7 @@ func (s *Snapshot) addInventory(item *Server, data reportData, scope db.Environm
 	item.ZonesRead = true
 	// An addition need not share an apex with any published row. Only
 	// whole-registration readers can infer that something is missing.
-	if scope.WholeServer(item.ID) {
+	if scope.WholeParent(db.ServerParent(item.ID)) {
 		for _, mark := range marks {
 			if mark.Adding || mark.Withdrawn {
 				item.catalogGap = true
@@ -197,7 +197,7 @@ func (s *Snapshot) addInventory(item *Server, data reportData, scope db.Environm
 	item.Incomplete = item.catalogGap
 	for _, zone := range data.Zones {
 		id := zone.ID
-		if !scope.Allows(item.ID, id) {
+		if !scope.Allows(db.ServerParent(item.ID), id) {
 			continue
 		}
 		mark := marks[zone.Identity.Object]
@@ -236,15 +236,18 @@ func (s *Snapshot) includeExpiry(deadline time.Time) {
 	}
 }
 
-// InvalidateUntrackedZones is a best-effort hint after a grant. A normal
+// InvalidateUntrackedItems is a best-effort hint after a grant. A normal
 // periodic renewal covers a missed hint without calling the provider here.
-func (r *Reports) InvalidateUntrackedZones(ctx context.Context, env uuid.UUID, targets []authz.ZoneTarget) {
+func (r *Reports) InvalidateUntrackedItems(ctx context.Context, env uuid.UUID, targets []authz.ResourceTarget) {
 	expected := make(db.EnvironmentTargets)
 	for _, target := range targets {
-		if expected[target.ServerID] == nil {
-			expected[target.ServerID] = map[string]bool{}
+		if target.Parent.Kind != db.ServerKind {
+			continue
 		}
-		expected[target.ServerID][target.ZoneID] = true
+		if expected[target.Parent] == nil {
+			expected[target.Parent] = map[string]bool{}
+		}
+		expected[target.Parent][target.ItemID] = true
 	}
 	rows, err := r.pool.ReadPublications(ctx, env, expected.ServerIDs())
 	if err != nil {
@@ -257,10 +260,10 @@ func (r *Reports) InvalidateUntrackedZones(ctx context.Context, env uuid.UUID, t
 			continue
 		}
 		for _, z := range report.Zones {
-			delete(expected[row.ID], z.ID)
+			delete(expected[db.ServerParent(row.ID)], z.ID)
 		}
-		if len(expected[row.ID]) == 0 {
-			delete(expected, row.ID)
+		if len(expected[db.ServerParent(row.ID)]) == 0 {
+			delete(expected, db.ServerParent(row.ID))
 		}
 	}
 	if err := r.pool.RequestZoneRefresh(ctx, env, expected.ServerIDs()); err != nil {

@@ -31,7 +31,7 @@ func (s *Service) PatchMembers(ctx context.Context, actor authz.Principal, envir
 }
 
 func (s *Service) saveSet(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID, expected string, input RRsetReplaceInput, patch *MemberPatch) (SavedRRset, error) {
-	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidZoneID(zoneID) {
+	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidItemID(zoneID) {
 		return SavedRRset{}, ErrZoneInput
 	}
 	validated, err := validateRRsetReplaceInput(input)
@@ -72,7 +72,7 @@ func (s *execution) replaceRRset(ctx context.Context, validated RRsetReplaceInpu
 		mapped := errors.Join(ErrZoneMutationUncertain, mapReaderError(err))
 		return SavedRRset{}, mapped
 	}
-	s.completion = audit.Completion{Details: map[string]string{"rrset_name": value.Name, "rrset_type": value.Type, "zone_id": zoneID}}
+	s.completion = audit.Completion{Details: map[string]string{"rrset_name": value.Name, "rrset_type": value.Type, "item_id": zoneID}}
 	if !sameSet(value, validated.Name, validated.Type) {
 		return SavedRRset{}, ErrZoneMutationUncertain
 	}
@@ -84,7 +84,7 @@ func (s *execution) replaceRRset(ctx context.Context, validated RRsetReplaceInpu
 }
 
 func (s *Service) DeleteRRset(ctx context.Context, actor authz.Principal, environmentID, serverID uuid.UUID, zoneID, name, rrType, expected string) error {
-	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidZoneID(zoneID) {
+	if environmentID == uuid.Nil || serverID == uuid.Nil || !authz.ValidItemID(zoneID) {
 		return ErrZoneInput
 	}
 	name, rrType, err := canonicalRRsetIdentity(name, rrType)
@@ -108,24 +108,23 @@ func (s *execution) deleteRRset(ctx context.Context, name, rrType string) error 
 	if err := mutator.DeleteRRset(ctx, zoneID, name, rrType); err != nil {
 		return mapMutationError(err)
 	}
-	s.completion = audit.Completion{Details: map[string]string{"rrset_name": name, "rrset_type": rrType, "zone_id": zoneID}}
+	s.completion = audit.Completion{Details: map[string]string{"rrset_name": name, "rrset_type": rrType, "item_id": zoneID}}
 	return nil
 }
 
 func rrsetAudit(action audit.Action, zoneID, name, kind string) audit.Input {
 	return audit.Input{
 		Action: action, ResourceType: "rrset", ResourceID: rrsetAuditResourceID(name, kind),
-		RRsetName: name, RRsetType: kind,
-		Details: map[string]string{"rrset_name": name, "rrset_type": kind, "zone_id": zoneID},
+		Details: map[string]string{"rrset_name": name, "rrset_type": kind, "item_id": zoneID},
 	}
 }
 
 // rrsetAuditResourceID keeps the convenient name/type identity for ordinary
-// RRsets while leaving the dedicated rrset fields authoritative when the
+// RRsets while leaving the recorded RRset details authoritative when the
 // composite would exceed the audit resource-id bound.
 func rrsetAuditResourceID(name, rrType string) string {
 	resourceID := name + "/" + rrType
-	if utf8.RuneCountInString(resourceID) > 255 {
+	if utf8.RuneCountInString(resourceID) > audit.MaxResourceIDRunes {
 		return ""
 	}
 	return resourceID

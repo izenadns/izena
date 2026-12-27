@@ -40,7 +40,7 @@ func TestRequestLoggerIncludesCorrelation(t *testing.T) {
 			}
 			for key, want := range map[string]string{
 				"request_id": "request-123", "principal_kind": "user", "principal_id": "user-123",
-				"environment_id": "11111111-1111-4111-8111-111111111111", "server_id": "22222222-2222-4222-8222-222222222222",
+				"environment_id": "11111111-1111-4111-8111-111111111111", "parent_id": "22222222-2222-4222-8222-222222222222",
 				"error_code": "stable_code", "http_method": "GET",
 			} {
 				if got := record[key]; got != want {

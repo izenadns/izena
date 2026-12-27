@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { serverParent } from '@/features/servers/server-parent'
 import { queryKeys } from '@/lib/query/query-keys'
 import { createAppQueryClient } from '@/lib/query/query-client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -135,7 +136,7 @@ it('requires a new continuation after an inventory refresh or scope change', asy
   generation = 1
   await act(async () => {
     await client.invalidateQueries({
-      queryKey: queryKeys.zones.all('first', 'server'),
+      queryKey: queryKeys.items.all('first', serverParent('server')),
       exact: true,
     })
   })
@@ -164,7 +165,7 @@ it('requires a new continuation after an inventory refresh or scope change', asy
 
 it('keeps a denied first page hidden through a failed retry before the catalog updates', async () => {
   const client = createAppQueryClient()
-  const queryKey = queryKeys.zones.all('environment', 'server')
+  const queryKey = queryKeys.items.all('environment', serverParent('server'))
   client.setQueryDefaults(queryKey, { retryDelay: 0 })
   let status = 200
   vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>

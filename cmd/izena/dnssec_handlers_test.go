@@ -106,7 +106,7 @@ func TestUpdateDNSSECMapsMutationUncertaintyBeforeBackendClassification(t *testi
 }
 
 func TestUpdateDNSSECRejectsMalformedZoneBeforeDependencyCalls(t *testing.T) {
-	handler := apiHandler{zones: &dns.Service{}}
+	handler := apiHandler{resourceHandlers: resourceHandlers{Zones: &dns.Service{}}}
 	ctx := withRequestPrincipal(t.Context(), authz.User(uuid.New()))
 	for _, zoneID := range []string{"   ", "invalid\nzone"} {
 		t.Run(zoneID, func(t *testing.T) {

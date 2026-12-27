@@ -19,8 +19,9 @@ var environmentTestUserID = uuid.NewSHA1(uuid.Nil, []byte("user-1"))
 
 type environmentTestStore struct {
 	values               map[uuid.UUID]db.EnvironmentRecord
-	registrations        map[uuid.UUID]uuid.UUID
+	registrations        map[db.ParentRef]uuid.UUID
 	beforeCreate         func(db.EnvironmentRecord) error
+	beforeList           func()
 	listCalls            int
 	deleteFailAfterWrite bool
 	deleteErr            error
@@ -35,13 +36,16 @@ func (s *environmentTestStore) CreateEnvironment(_ context.Context, value db.Env
 	s.values[value.ID] = value
 	return value, nil
 }
-func (s *environmentTestStore) ListEnvironments(_ context.Context, search string, allowedIDs []uuid.UUID, scoped []db.ServerRegistration, limit, offset int) ([]db.EnvironmentRecord, int64, error) {
+func (s *environmentTestStore) ListEnvironments(_ context.Context, search string, allowedIDs []uuid.UUID, scoped []db.ResourceRegistration, limit, offset int) ([]db.EnvironmentRecord, int64, error) {
 	s.listCalls++
+	if s.beforeList != nil {
+		s.beforeList()
+	}
 	values := make([]db.EnvironmentRecord, 0, len(s.values))
 	for _, value := range s.values {
 		visible := allowedIDs == nil && len(scoped) == 0 || slices.Contains(allowedIDs, value.ID) ||
-			slices.ContainsFunc(scoped, func(path db.ServerRegistration) bool {
-				return path.EnvironmentID == value.ID && s.registrations[path.ID] == value.ID
+			slices.ContainsFunc(scoped, func(path db.ResourceRegistration) bool {
+				return path.EnvironmentID == value.ID && s.registrations[path.Parent] == value.ID
 			})
 		if visible && strings.Contains(strings.ToLower(value.Name), strings.ToLower(search)) {
 			values = append(values, value)
@@ -70,6 +74,9 @@ func (s *environmentTestStore) DeleteEnvironment(_ context.Context, id uuid.UUID
 	if s.deleteErr != nil {
 		return s.deleteErr
 	}
+	if _, ok := s.values[id]; !ok {
+		return db.ErrEnvironmentNotFound
+	}
 	delete(s.values, id)
 	if s.deleteFailAfterWrite {
 		s.deleteFailAfterWrite = false
@@ -83,6 +90,7 @@ type environmentTestRelationships struct {
 	roles                map[authz.Resource]authz.Relation
 	scoped               map[authz.Resource]authz.Relation
 	global               bool
+	beforeRoles          func()
 	fail                 bool
 	deleteFailAfterWrite bool
 }
@@ -109,6 +117,9 @@ func (r *environmentTestRelationships) ResourceRoles(ctx context.Context, princi
 	if r.fail {
 		return nil, authz.ErrAuthorizationStore
 	}
+	if r.beforeRoles != nil {
+		r.beforeRoles()
+	}
 	roles := make(map[authz.Resource]authz.Relation)
 	for _, resource := range resources {
 		if role, _ := r.ResourceRole(ctx, principal, resource); role != "" {
@@ -128,7 +139,7 @@ func (r *environmentTestRelationships) ResourceRole(_ context.Context, _ authz.P
 	return r.roles[resource], nil
 }
 
-func (r *environmentTestRelationships) ChangeEnvironmentGrant(_ context.Context, principal authz.Principal, _, relation authz.Relation, environmentID uuid.UUID, _, _ []authz.ZoneTarget) error {
+func (r *environmentTestRelationships) ChangeEnvironmentGrant(_ context.Context, principal authz.Principal, _, relation authz.Relation, environmentID uuid.UUID, _, _ []authz.ResourceTarget) error {
 	if r.fail {
 		return errors.New("authorization write failed")
 	}
@@ -145,15 +156,15 @@ func (deniedEnvironmentTestChecker) ResourceRole(context.Context, authz.Principa
 }
 
 func TestEnvironmentGetIncludesScopedAncestorsWithoutBroadRole(t *testing.T) {
-	for _, zoneID := range []string{"", "selected.example."} {
-		t.Run("zone="+zoneID, func(t *testing.T) {
-			id, hiddenID, serverID := uuid.New(), uuid.New(), uuid.New()
+	for _, itemID := range []string{"", "selected/item"} {
+		t.Run("item="+itemID, func(t *testing.T) {
+			id, hiddenID, parent := uuid.New(), uuid.New(), db.ParentRef{Kind: "catalog", ID: uuid.New()}
 			store := &environmentTestStore{values: map[uuid.UUID]db.EnvironmentRecord{
 				id: {ID: id, Name: "Visible ancestor"}, hiddenID: {ID: hiddenID, Name: "Hidden"},
-			}, registrations: map[uuid.UUID]uuid.UUID{serverID: id}}
-			path := authz.Server(id, serverID)
-			if zoneID != "" {
-				path = authz.Zone(id, authz.ZoneTarget{ServerID: serverID, ZoneID: zoneID})
+			}, registrations: map[db.ParentRef]uuid.UUID{parent: id}}
+			path := authz.Parent(id, parent)
+			if itemID != "" {
+				path = authz.Item(id, authz.ResourceTarget{Parent: parent, ItemID: itemID})
 			}
 			relationships := &environmentTestRelationships{scoped: map[authz.Resource]authz.Relation{path: authz.RelationOperator}}
 			authorizer, err := authz.NewRequestAuthorizer((&deniedEnvironmentTestChecker{}).ResourceRole, (&environmentPrincipalStatus{enabled: true}).AllowsBrowserPrincipal, unavailableTestCredential, nil)
@@ -172,7 +183,7 @@ func TestEnvironmentGetIncludesScopedAncestorsWithoutBroadRole(t *testing.T) {
 			if _, err := service.Get(t.Context(), actor, hiddenID); !errors.Is(err, authz.ErrNotFound) {
 				t.Fatalf("Get(unrelated environment) = %v; want hidden", err)
 			}
-			delete(store.registrations, serverID)
+			delete(store.registrations, parent)
 			if _, err := service.Get(t.Context(), actor, id); !errors.Is(err, authz.ErrNotFound) {
 				t.Fatalf("Get(detached ancestor) = %v; want hidden", err)
 			}
@@ -337,11 +348,11 @@ func TestEnvironmentServiceListUsesEngineRoleWithoutTraversingGroups(t *testing.
 }
 
 func TestEnvironmentServiceListIncludesScopedAccessWithoutEnvironmentRole(t *testing.T) {
-	id, serverID := uuid.New(), uuid.New()
+	id, parent := uuid.New(), db.ParentRef{Kind: "catalog", ID: uuid.New()}
 	store := &environmentTestStore{
-		values: map[uuid.UUID]db.EnvironmentRecord{id: {ID: id, Name: "Scoped"}}, registrations: map[uuid.UUID]uuid.UUID{serverID: id},
+		values: map[uuid.UUID]db.EnvironmentRecord{id: {ID: id, Name: "Scoped"}}, registrations: map[db.ParentRef]uuid.UUID{parent: id},
 	}
-	path := authz.Zone(id, authz.ZoneTarget{ServerID: serverID, ZoneID: "example.test."})
+	path := authz.Item(id, authz.ResourceTarget{Parent: parent, ItemID: "opaque-item"})
 	relationships := &environmentTestRelationships{scoped: map[authz.Resource]authz.Relation{path: authz.RelationAdmin}}
 	service := newEnvironmentTestService(t, store, relationships)
 	page, err := service.List(t.Context(), authz.User(uuid.New()), "", 100, 0)
@@ -358,20 +369,20 @@ func TestEnvironmentHierarchyFiltersBeforeSearchPaginationAndRetainsBroadRole(t 
 		ids[index] = id
 		store.values[id] = db.EnvironmentRecord{ID: id, Name: fmt.Sprintf("Match %d", index)}
 	}
-	primary := uuid.New()
+	primary := db.ParentRef{Kind: "catalog", ID: uuid.New()}
 	relationships := &environmentTestRelationships{
 		roles: map[authz.Resource]authz.Relation{authz.Environment(ids[3]): authz.RelationViewer},
 		scoped: map[authz.Resource]authz.Relation{
-			authz.Zone(ids[3], authz.ZoneTarget{ServerID: primary, ZoneID: "selected.example."}):      authz.RelationAdmin,
-			authz.Server(ids[150], uuid.New()):                                                        authz.RelationOperator,
-			authz.Zone(ids[199], authz.ZoneTarget{ServerID: uuid.New(), ZoneID: "selected.example."}): authz.RelationAdmin,
+			authz.Item(ids[3], authz.ResourceTarget{Parent: primary, ItemID: "selected/item"}):                                         authz.RelationAdmin,
+			authz.Parent(ids[150], db.ParentRef{Kind: "catalog", ID: uuid.New()}):                                                      authz.RelationOperator,
+			authz.Item(ids[199], authz.ResourceTarget{Parent: db.ParentRef{Kind: "catalog", ID: uuid.New()}, ItemID: "selected/item"}): authz.RelationAdmin,
 		},
 	}
-	store.registrations = make(map[uuid.UUID]uuid.UUID)
+	store.registrations = make(map[db.ParentRef]uuid.UUID)
 	for grant := range relationships.scoped {
-		store.registrations[grant.ServerID] = grant.EnvironmentID
+		store.registrations[grant.Parent] = grant.EnvironmentID
 	}
-	relationships.scoped[authz.Server(ids[0], primary)] = authz.RelationViewer
+	relationships.scoped[authz.Parent(ids[0], primary)] = authz.RelationViewer
 	service := newEnvironmentTestService(t, store, relationships)
 	page, err := service.List(t.Context(), authz.User(uuid.New()), "match", 1, 1)
 	if err != nil || page.Total != 3 || len(page.Items) != 1 || page.Items[0].ID != ids[150] || page.Items[0].Role != "" {
@@ -379,7 +390,7 @@ func TestEnvironmentHierarchyFiltersBeforeSearchPaginationAndRetainsBroadRole(t 
 	}
 	value, err := service.Get(t.Context(), authz.User(uuid.New()), ids[3])
 	if err != nil || value.Role != authz.RelationViewer {
-		t.Fatalf("Get(environment viewer and zone admin) = %+v, %v; want environment viewer role", value, err)
+		t.Fatalf("Get(environment viewer and item admin) = %+v, %v; want environment viewer role", value, err)
 	}
 	page, err = service.List(t.Context(), authz.User(uuid.New()), "match 19", 100, 0)
 	if err != nil || page.Total != 1 || len(page.Items) != 1 || page.Items[0].ID != ids[199] {
@@ -402,6 +413,41 @@ func TestEnvironmentServiceListDoesNotOverrideEngineRoleWithRawGrants(t *testing
 	page, err := service.List(context.Background(), actor, "", 100, 0)
 	if err != nil || page.Total != 1 || len(page.Items) != 1 || page.Items[0].Role != authz.RelationViewer {
 		t.Fatalf("List() = %+v, %v; want engine's viewer role despite raw owner tuple", page, err)
+	}
+}
+
+func TestEnvironmentReadsDiscardDataAfterRevocation(t *testing.T) {
+	id := uuid.New()
+	actor := authz.User(environmentTestUserID)
+	access := &environmentTestRelationships{global: true}
+	store := &environmentTestStore{
+		values:     map[uuid.UUID]db.EnvironmentRecord{id: {ID: id, Name: "Production"}},
+		beforeList: func() { access.global = false },
+	}
+	service := newEnvironmentTestService(t, store, access)
+	for _, offset := range []int{0, 1} {
+		access.global = true
+		page, err := service.List(t.Context(), actor, "", 1, offset)
+		if !errors.Is(err, errVisibilityChanged) || page.Total != 0 || len(page.Items) != 0 {
+			t.Fatalf("revoked page at offset %d = %+v, %v", offset, page, err)
+		}
+	}
+	access.global = true
+	if _, err := service.Get(t.Context(), actor, id); !errors.Is(err, authz.ErrNotFound) {
+		t.Fatalf("revoked detail = %v, want hidden", err)
+	}
+
+	// An off-page revocation changes the total even if this page has no rows.
+	access.roles = map[authz.Resource]authz.Relation{authz.Environment(id): authz.RelationViewer}
+	store.beforeList = func() { clear(access.roles) }
+	if page, err := service.List(t.Context(), actor, "", 1, 1); !errors.Is(err, errVisibilityChanged) || page.Total != 0 {
+		t.Fatalf("changed catalog returned total %d, %v", page.Total, err)
+	}
+	store.beforeList = nil
+	access.roles[authz.Environment(id)] = authz.RelationViewer
+	access.beforeRoles = func() { clear(access.roles) }
+	if page, err := service.List(t.Context(), actor, "", 1, 0); !errors.Is(err, errVisibilityChanged) || page.Total != 0 || len(page.Items) != 0 {
+		t.Fatalf("lost role returned page %+v, %v", page, err)
 	}
 }
 
@@ -450,21 +496,32 @@ func TestEnvironmentServiceCreateRejectsDisabledActorInsideMutationLock(t *testi
 }
 
 func TestEnvironmentServiceCreateWritesOwnerBeforePublishing(t *testing.T) {
-	relationships := &environmentTestRelationships{}
-	insertFailure := errors.New("environment insert refused")
-	store := &environmentTestStore{values: map[uuid.UUID]db.EnvironmentRecord{}, beforeCreate: func(record db.EnvironmentRecord) error {
-		if len(relationships.values) != 1 || relationships.values[0].Resource != authz.Environment(record.ID) ||
-			relationships.values[0].Relation != authz.RelationOwner {
-			t.Fatal("environment insert ran before creating its owner")
+	actor := authz.User(environmentTestUserID)
+	insertFailure := errors.New("environment insert unconfirmed")
+	for _, committed := range []bool{false, true} {
+		store := &environmentTestStore{values: map[uuid.UUID]db.EnvironmentRecord{}}
+		relationships := &environmentTestRelationships{}
+		var owner authz.Relationship
+		store.beforeCreate = func(record db.EnvironmentRecord) error {
+			owner = authz.Relationship{Principal: actor, Resource: authz.Environment(record.ID), Relation: authz.RelationOwner}
+			if !slices.Equal(relationships.values, []authz.Relationship{owner}) {
+				t.Fatal("environment insert ran before creating its owner")
+			}
+			if committed {
+				store.values[record.ID] = record
+			}
+			return insertFailure
 		}
-		return insertFailure
-	}}
-	service := newEnvironmentTestService(t, store, relationships)
-	if _, err := service.Create(t.Context(), authz.User(environmentTestUserID), "Acme"); !errors.Is(err, insertFailure) {
-		t.Fatalf("environment insert failure = %v", err)
-	}
-	if len(store.values) != 0 {
-		t.Fatal("environment was published after a failed insert")
+		service := newEnvironmentTestService(t, store, relationships)
+		if _, err := service.Create(t.Context(), actor, "Acme"); !errors.Is(err, insertFailure) {
+			t.Fatalf("environment insert failure = %v", err)
+		}
+		if _, found := store.values[owner.Resource.EnvironmentID]; found != committed {
+			t.Fatal("unexpected publication after insert error")
+		}
+		if committed && !slices.Equal(relationships.values, []authz.Relationship{owner}) {
+			t.Fatal("a lost insert reply left the published environment without its owner")
+		}
 	}
 }
 
@@ -599,10 +656,10 @@ func unavailableTestCredential(context.Context, uuid.UUID, bool) (db.APITokenRec
 
 func TestEnvironmentTextRejectsInvalidInput(t *testing.T) {
 	for _, input := range []struct{ operation, text string }{
-		{"create", "Production\x00DNS"},
-		{"rename", "Production\x00DNS"},
-		{"search NUL", "Production\x00DNS"},
-		{"search invalid UTF-8", "Production\xffDNS"},
+		{"create", "Production\x00Team"},
+		{"rename", "Production\x00Team"},
+		{"search NUL", "Production\x00Team"},
+		{"search invalid UTF-8", "Production\xffTeam"},
 	} {
 		t.Run(input.operation, func(t *testing.T) {
 			id := uuid.New()

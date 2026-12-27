@@ -9,10 +9,10 @@ import (
 )
 
 func (h apiHandler) ListServerProviders(_ context.Context, _ api.ListServerProvidersRequestObject) (api.ListServerProvidersResponseObject, error) {
-	if h.servers == nil {
+	if h.Servers == nil {
 		return nil, problemError(503, "server_service_unavailable", "Server service is temporarily unavailable")
 	}
-	providers := h.servers.ProviderDescriptions()
+	providers := h.Servers.ProviderDescriptions()
 	result := make(api.ListServerProviders200JSONResponse, 0, len(providers))
 	for _, provider := range providers {
 		fields := make([]api.ServerProviderField, 0, len(provider.ConnectionFields))

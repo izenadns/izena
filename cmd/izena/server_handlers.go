@@ -21,7 +21,7 @@ func (h apiHandler) ListServers(ctx context.Context, request api.ListServersRequ
 	if request.Params.Offset != nil {
 		offset = int(*request.Params.Offset)
 	}
-	page, err := h.servers.List(ctx, principal, uuid.UUID(request.EnvironmentId), limit, offset)
+	page, err := h.Servers.List(ctx, principal, uuid.UUID(request.EnvironmentId), limit, offset)
 	if err != nil {
 		return nil, listServersError(err)
 	}
@@ -37,7 +37,7 @@ func (h apiHandler) CreateServer(ctx context.Context, request api.CreateServerRe
 	if request.Body == nil {
 		return nil, createServerError(server.ErrServerInput)
 	}
-	value, err := h.servers.Create(ctx, principal, uuid.UUID(request.EnvironmentId), server.CreateInput{
+	value, err := h.Servers.Create(ctx, principal, uuid.UUID(request.EnvironmentId), server.CreateInput{
 		Name: request.Body.Name, Connection: providerConfiguration(request.Body.Connection),
 	})
 	if err != nil {
@@ -48,7 +48,7 @@ func (h apiHandler) CreateServer(ctx context.Context, request api.CreateServerRe
 
 func (h apiHandler) GetServer(ctx context.Context, request api.GetServerRequestObject) (api.GetServerResponseObject, error) {
 	principal, _ := requestPrincipal(ctx)
-	value, err := h.servers.Get(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId))
+	value, err := h.Servers.Get(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId))
 	if err != nil {
 		return nil, getServerError(err)
 	}
@@ -65,7 +65,7 @@ func (h apiHandler) UpdateServer(ctx context.Context, request api.UpdateServerRe
 		configuration := providerConfiguration(*request.Body.Connection)
 		input.Connection = &configuration
 	}
-	value, err := h.servers.Update(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), input)
+	value, err := h.Servers.Update(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId), input)
 	if err != nil {
 		return nil, updateServerError(err)
 	}
@@ -74,7 +74,7 @@ func (h apiHandler) UpdateServer(ctx context.Context, request api.UpdateServerRe
 
 func (h apiHandler) TestServer(ctx context.Context, request api.TestServerRequestObject) (api.TestServerResponseObject, error) {
 	principal, _ := requestPrincipal(ctx)
-	value, err := h.servers.Test(ctx, principal, request.EnvironmentId, request.ServerId, request.Params.EndpointId)
+	value, err := h.Servers.Test(ctx, principal, request.EnvironmentId, request.ServerId, request.Params.EndpointId)
 	if err != nil {
 		return nil, testServerError(err)
 	}
@@ -86,7 +86,7 @@ func (h apiHandler) TestServer(ctx context.Context, request api.TestServerReques
 
 func (h apiHandler) DeleteServer(ctx context.Context, request api.DeleteServerRequestObject) (api.DeleteServerResponseObject, error) {
 	principal, _ := requestPrincipal(ctx)
-	if err := h.servers.Delete(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId)); err != nil {
+	if err := h.Servers.Delete(ctx, principal, uuid.UUID(request.EnvironmentId), uuid.UUID(request.ServerId)); err != nil {
 		return nil, deleteServerError(err)
 	}
 	return api.DeleteServer204Response{}, nil

@@ -28,7 +28,7 @@ export function dnsMutationError(
   if (error instanceof MissingCsrfTokenError) return error.message
   const problem = isApiError(error) ? error : undefined
   const grants =
-    hideDetails && problem?.zoneGrantsRemoved
+    hideDetails && problem?.grantsRemoved
       ? ' Selected zone grants were removed.'
       : ''
   if (problem && dnsNotDispatched(problem)) {

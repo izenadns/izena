@@ -7,7 +7,6 @@ import {
   FormSheetForm,
   FormSheetBody,
 } from '@/components/forms/form-sheet'
-import { CheckboxDropdown } from '@/components/forms/checkbox-dropdown'
 import { FieldShell } from '@/components/forms/field-shell'
 import { useAppForm } from '@/components/forms/use-app-form'
 import { MutationErrorAlert } from '@/components/feedback/mutation-error-alert'
@@ -15,13 +14,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { SheetFooter } from '@/components/ui/sheet'
 import { useDebouncedValue } from '@/hooks/use-debounced-value'
-import { useAuthorizedZoneCatalog } from '@/features/zones/hooks/use-authorized-zone-catalog'
-import { ZoneChoiceStatus } from '@/features/zones/components/zone-choice-status'
-import {
-  zoneChoiceOptions,
-  zoneChoiceTarget,
-  zoneChoiceValue,
-} from '@/features/zones/zone-choice-options'
+import { grantCatalog } from '../product-grants'
 import type { EnvironmentGrant, GrantableIdentity, PrincipalKind } from '../api'
 import {
   grantDraft,
@@ -64,7 +57,7 @@ export function GrantFormSheet({
   const searchError = directorySearchError(term)
   const debouncedSearch = useDebouncedValue(term)
   const mutation = grant ? update : create
-  // Once submitted, keep the result visible even if the new zone set
+  // Once submitted, keep the result visible even if the new target set
   // replaced the grant the editor was opened for.
   useEffect(() => {
     if (targetMissing && update.isIdle) onClose()
@@ -87,7 +80,7 @@ export function GrantFormSheet({
         if (grant) {
           await update.mutateAsync(
             {
-              environmentId: environmentId,
+              environmentId,
               principalKind: grant.principal_kind,
               principalId: grant.principal_id,
               role: grant.role,
@@ -98,7 +91,7 @@ export function GrantFormSheet({
         } else {
           await create.mutateAsync(
             {
-              environmentId: environmentId,
+              environmentId,
               data: {
                 principal_kind: value.principal_kind,
                 principal_id: value.principal_id,
@@ -123,10 +116,6 @@ export function GrantFormSheet({
   )
   const isSearching =
     term !== debouncedSearch || (identities.isPending && !searchError)
-  const zones = useAuthorizedZoneCatalog(
-    environmentId,
-    values.scope === 'selected_zones',
-  )
   const choices = isSearching
     ? []
     : (identities.data?.pages.flatMap((page) => page.items) ?? [])
@@ -138,12 +127,7 @@ export function GrantFormSheet({
   )
     choices.unshift(selectedPrincipal)
   const principalOptions = identityOptions(choices)
-  const selectedZoneTargets = values.zone_targets.map(zoneChoiceValue)
-  const zoneOptions = zoneChoiceOptions(
-    zones.items,
-    selectedZoneTargets,
-    zones.servers,
-  )
+  const { selection } = grantCatalog
   const close = () => {
     if (!pending) onClose()
   }
@@ -153,7 +137,9 @@ export function GrantFormSheet({
       onOpenChange={(open) => {
         if (!open) close()
       }}
-      title={grant ? 'Edit selected zones' : 'Grant access'}
+      title={
+        grant ? `Edit selected ${selection?.item ?? 'item'}s` : 'Grant access'
+      }
       closeDisabled={pending}
       error={
         (mutation.isError || refreshError) && (
@@ -200,7 +186,7 @@ export function GrantFormSheet({
                       listeners={{
                         onChange: ({ value }) => {
                           if (value === 'owner')
-                            form.setFieldValue('scope', 'all_zones')
+                            form.setFieldValue('scope', 'environment')
                         },
                       }}
                     >
@@ -272,21 +258,26 @@ export function GrantFormSheet({
                           : 'Load more principals'}
                       </Button>
                     ) : null}
-                    <form.AppField name="scope">
-                      {(field) => (
-                        <field.SelectField
-                          label="Zone scope"
-                          disabled={values.role === 'owner'}
-                          options={[
-                            { value: 'all_zones', label: 'All zones' },
-                            {
-                              value: 'selected_zones',
-                              label: 'Selected zones',
-                            },
-                          ]}
-                        />
-                      )}
-                    </form.AppField>
+                    {selection ? (
+                      <form.AppField name="scope">
+                        {(field) => (
+                          <field.SelectField
+                            label={`${selection.item[0]?.toUpperCase()}${selection.item.slice(1)} scope`}
+                            disabled={values.role === 'owner'}
+                            options={[
+                              {
+                                value: 'environment',
+                                label: `All ${selection.item}s`,
+                              },
+                              {
+                                value: 'selected_items',
+                                label: `Selected ${selection.item}s`,
+                              },
+                            ]}
+                          />
+                        )}
+                      </form.AppField>
+                    ) : null}
                   </>
                 ) : (
                   <p className="secondary-note">
@@ -296,24 +287,17 @@ export function GrantFormSheet({
                     · {grant.role}
                   </p>
                 )}
-                {values.scope === 'selected_zones' ? (
+                {selection && values.scope === 'selected_items' ? (
                   <>
-                    <p className="secondary-note-compact">
-                      Choose each zone by its name. The server name is shown
-                      when a zone exists on more than one connection.
-                    </p>
-                    <CheckboxDropdown
-                      label="Choose zones"
-                      options={zoneOptions}
-                      selected={selectedZoneTargets}
-                      disabled={pending || zones.isPending}
-                      emptyLabel="No accessible zones"
-                      onChange={(selected) => {
-                        const targets = selected.map(zoneChoiceTarget)
-                        form.setFieldValue('zone_targets', targets)
-                      }}
+                    <p className="secondary-note-compact">{selection.help}</p>
+                    <selection.ItemPicker
+                      environmentId={environmentId}
+                      selected={values.targets}
+                      disabled={pending}
+                      onChange={(targets) =>
+                        form.setFieldValue('targets', targets)
+                      }
                     />
-                    <ZoneChoiceStatus zones={zones} disabled={pending} />
                   </>
                 ) : null}
               </div>
@@ -343,7 +327,11 @@ export function GrantFormSheet({
                 aria-busy={pending || undefined}
                 disabled={pending || readOnly}
               >
-                {pending ? 'Saving…' : grant ? 'Save zones' : 'Grant access'}
+                {pending
+                  ? 'Saving…'
+                  : grant
+                    ? `Save ${selection?.item ?? 'item'}s`
+                    : 'Grant access'}
               </Button>
             </SheetFooter>
           </form.FormFields>

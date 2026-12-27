@@ -1,3 +1,4 @@
+import { product } from '@/lib/product'
 import type { AuditEvent } from './api'
 
 type AuditStatusTone = 'error' | 'warning' | 'success'
@@ -29,14 +30,15 @@ export function auditActorLabel(event: AuditEvent): string {
 export function auditResourceLabel(event: AuditEvent): string {
   return (
     event.resource_name ??
-    event.rrset_name ??
-    auditDetail(event, 'rrset_name') ??
-    auditDetail(event, 'record_name') ??
-    auditDetail(event, 'record_id') ??
-    auditDetail(event, 'zone_name') ??
-    event.zone_id ??
-    auditDetail(event, 'zone_id') ??
-    (event.resource_type === 'server' ? event.server_name : undefined) ??
+    product.audit?.resourceDetails
+      .map((key) => auditDetail(event, key))
+      .find(Boolean) ??
+    auditDetail(event, 'item_name') ??
+    event.item_id ??
+    auditDetail(event, 'item_id') ??
+    (event.resource_type === product.audit?.parentType
+      ? (event.parent_name ?? auditDetail(event, 'parent_name'))
+      : undefined) ??
     event.resource_id ??
     event.resource_type
   )
@@ -46,8 +48,12 @@ export function auditErrorLabel(event: AuditEvent): string {
   const errorCode = event.error_code
   return (
     auditDetail(event, 'error_detail') ??
-    (errorCode === 'dns_provider_validation'
-      ? 'The DNS provider rejected the request'
-      : (errorCode?.replaceAll('_', ' ') ?? ''))
+    (errorCode &&
+    product.audit &&
+    Object.hasOwn(product.audit.errors, errorCode)
+      ? product.audit.errors[errorCode]
+      : undefined) ??
+    errorCode?.replaceAll('_', ' ') ??
+    ''
   )
 }

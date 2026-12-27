@@ -119,7 +119,7 @@ func (s *Service) PrepareAttach(ctx context.Context, actor authz.Principal, env,
 		return uuid.Nil, nil, ErrServerInput
 	}
 	var keep db.ServerRecord
-	err := s.locker.WithDNSAccess(ctx, actor, func(ctx context.Context) error {
+	err := s.locker.WithResourceAccess(ctx, actor, func(ctx context.Context) error {
 		var err error
 		keep, _, err = s.relationshipsFor(ctx, actor, env, id, in.Revision)
 		if err != nil {
@@ -386,7 +386,7 @@ func (s *Service) validateMembers(ctx context.Context, actor authz.Principal, r 
 
 func (s *Service) memberInput(ctx context.Context, actor authz.Principal, env, id uuid.UUID, expected string) (db.ServerRecord, error) {
 	var r db.ServerRecord
-	err := s.locker.WithDNSAccess(ctx, actor, func(ctx context.Context) error {
+	err := s.locker.WithResourceAccess(ctx, actor, func(ctx context.Context) error {
 		var err error
 		r, _, err = s.relationshipsFor(ctx, actor, env, id, expected)
 		return err

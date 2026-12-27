@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { applicationName } from '@/lib/product-fixture'
 import { cleanup, render, screen } from '@testing-library/react'
 import '@testing-library/jest-dom/vitest'
 import { afterEach, describe, expect, it } from 'vite-plus/test'
@@ -17,7 +18,7 @@ describe('ErrorState', () => {
       />,
     )
 
-    expect(document.title).toBe('Error – Izena')
+    expect(document.title).toBe(`Error – ${applicationName}`)
     expect(
       screen.getByRole('heading', { name: 'Unable to continue' }),
     ).toBeVisible()

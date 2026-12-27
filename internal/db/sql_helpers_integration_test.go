@@ -75,3 +75,7 @@ func (p *Pool) QueryRow(ctx context.Context, statement string, args ...any) scan
 func (tx *Transaction) QueryRow(ctx context.Context, statement string, args ...any) scanRow {
 	return tx.pool.QueryRow(WithTransaction(ctx, tx), statement, args...)
 }
+
+func (p *Pool) UseFixedTestParents(table, kind string) {
+	p.resources = resourceSource{table: table, kind: kind}
+}

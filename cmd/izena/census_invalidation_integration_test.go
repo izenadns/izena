@@ -24,7 +24,7 @@ import (
 
 func TestGrantOutsidePendingInventory(t *testing.T) {
 	provider := &stubDNS{}
-	f := newEnvironmentHTTPFixture(t, provider)
+	f := newDNSHTTPFixture(t, provider)
 	row, _ := dispatchTarget(t, f, provider)
 	attempt := dbtest.ClaimInventory(t, f.pool, row, 17)
 	inventory := server.ServerInventory{RecordModel: "rrsets", Zones: []server.InventoryZone{{ID: "example.test.", Name: "example.test.", Counts: &server.ZoneCounts{RecordsByType: map[string]int64{}, RRsetsByType: map[string]int64{}}}}}
@@ -41,27 +41,29 @@ func TestGrantOutsidePendingInventory(t *testing.T) {
 	}
 	base := "/api/v1/environments/" + row.EnvironmentID.String()
 	viewer := authz.User(f.member.ID)
-	body := fmt.Sprintf(`{"principal_kind":"user","principal_id":%q,"role":"viewer","scope":"selected_zones","zone_targets":[{"server_id":%q,"zone_id":"new.test."}]}`, f.member.ID, row.ID)
+	body := fmt.Sprintf(`{"principal_kind":"user","principal_id":%q,"role":"viewer","scope":"selected_items","targets":[{"parent":{"kind":"dns.server","id":%q},"item_id":"new.test."}]}`, f.member.ID, row.ID)
 	apiResponse(t, f.do(http.MethodPost, base+"/grants", body), http.StatusCreated)
-	if rows, err := f.pool.ReadCensus(f.ctx, row.EnvironmentID, nil, 0); err != nil || len(rows.Servers) != 1 || rows.Servers[0].JobID != 17 || !rows.Servers[0].RefreshPending {
+	if rows, err := f.pool.ReadInventory(f.ctx, row.EnvironmentID, nil, 0); err != nil || len(rows.Servers) != 1 || rows.Servers[0].JobID != 17 || !rows.Servers[0].RefreshPending {
 		t.Fatal("grant did not schedule a new listing while preserving unrelated observations")
 	}
 	for _, zone := range []string{"new.test.", "example.test."} {
 		if _, err := f.dependencies.Audits.Writer().Record(f.ctx, audit.Input{
 			Actor: f.adminPrincipal, RequestID: uuid.NewString(), Action: audit.ActionRRsetReplace, ResourceType: "rrset",
-			EnvironmentID: &row.EnvironmentID, ServerID: &row.ID, ZoneID: zone,
+			EnvironmentID: &row.EnvironmentID, Parent: new(db.ServerParent(row.ID)), ItemID: zone,
 		}, audit.StatusSucceeded, ""); err != nil {
 			t.Fatal(err)
 		}
 	}
 	history := decodeResponse[api.AuditPage](t, apiResponse(t, f.doAs(viewer, http.MethodGet, base+"/audit-events", ""), http.StatusOK))
-	if len(history.Items) != 1 || history.Items[0].ZoneId == nil || *history.Items[0].ZoneId != "new.test." {
+	if len(history.Items) != 1 || history.Items[0].ItemId == nil || *history.Items[0].ItemId != "new.test." {
 		t.Fatal("expected only the granted zone's write in audit history")
 	}
 	res := f.doAs(viewer, http.MethodGet, base+"/census", "")
 	response := apiResponse(t, res, http.StatusOK)
 	view := decodeResponse[api.EnvironmentCensus](t, response)
-	if raw := decodeResponse[map[string]json.RawMessage](t, response); string(raw["collected_at"]) != "null" {
+	if raw := decodeResponse[struct {
+		Inventory map[string]json.RawMessage `json:"inventory"`
+	}](t, response); string(raw.Inventory["collected_at"]) != "null" {
 		t.Fatal("selected-zone access must return a null collection time")
 	}
 	var writes int64
@@ -71,7 +73,7 @@ func TestGrantOutsidePendingInventory(t *testing.T) {
 	if writes != 1 || !slices.Equal(view.AuditByResource, []api.EnvironmentCensusCount{{Key: "records", Count: 1}}) {
 		t.Fatalf("charts disagree with granted history: %d writes, buckets %v", writes, view.AuditByResource)
 	}
-	if view.RefreshPending || len(view.Servers) != 1 || view.Servers[0].ZoneCount != nil || view.Servers[0].RecordCount != nil || view.Zones.Complete || view.Records.Complete {
+	if view.Inventory.RefreshPending || len(view.Inventory.Servers) != 1 || view.Inventory.Servers[0].ZoneCount != nil || view.Inventory.Servers[0].RecordCount != nil || view.Inventory.Zones.Complete || view.Inventory.Records.Complete {
 		t.Fatal("a newly granted zone absent from the pending inventory was reported as measured")
 	}
 	page := decodeResponse[api.ListEnvironmentZones200JSONResponse](t, apiResponse(t, f.doAs(viewer, http.MethodGet, base+"/zones", ""), http.StatusOK))
@@ -87,14 +89,13 @@ func TestGrantOutsidePendingInventory(t *testing.T) {
 
 func TestHTTPMutationsInvalidateCensusAfterAuditAndCommit(t *testing.T) {
 	provider := &stubDNS{}
-	fixture := newEnvironmentHTTPFixture(t, provider)
+	fixture := newDNSHTTPFixture(t, provider)
 	startBackground(t, fixture, provider)
 
 	const environments = "/api/v1/environments"
 	createEnv := fixture.do(http.MethodPost, environments, `{"name":"Census Prod"}`)
 	envID := decodeResponse[api.Environment](t, apiResponse(t, createEnv, http.StatusCreated)).Id
 	t.Cleanup(func() { _ = fixture.pool.DeleteEnvironment(fixture.ctx, envID) })
-	fixture.assertAuditEvent(createEnv, audit.ActionEnvironmentCreate)
 	base := environments + "/" + envID.String()
 	created := fixture.do(http.MethodPost, base+"/servers", `{
 		"name":"primary",
@@ -156,22 +157,22 @@ func TestHTTPMutationsInvalidateCensusAfterAuditAndCommit(t *testing.T) {
 		t.Helper()
 		res := fixture.do(http.MethodGet, base+"/census", "")
 		current := decodeResponse[api.EnvironmentCensus](t, apiResponse(t, res, http.StatusOK))
-		if len(current.Servers) != 1 {
-			t.Fatalf("got %d servers in census, want one", len(current.Servers))
+		if len(current.Inventory.Servers) != 1 {
+			t.Fatalf("got %d servers in census, want one", len(current.Inventory.Servers))
 		}
 		return current
 	}
 	censusBody := readCensus()
-	sample := censusBody.Servers[0]
-	if censusBody.CollectedAt == nil || !sample.ZonesRead || sample.RecordCount == nil || *sample.RecordCount != 4 {
+	sample := censusBody.Inventory.Servers[0]
+	if censusBody.Inventory.CollectedAt == nil || !sample.ZonesRead || sample.RecordCount == nil || *sample.RecordCount != 4 {
 		t.Fatalf("expected dated sample with SOA, two A records and published DNSKEY: %+v", sample)
 	}
 	if model := sample.RecordModel; sample.ProviderName != provider.Describe().Name || model == nil || *model != "rrsets" ||
-		!slices.Equal(censusBody.Zones.ByProvider, []api.EnvironmentCensusCount{{Key: "fixture.dns", Count: 1}}) {
-		t.Fatalf("wrong provider or record model: %v, %v", censusBody.Zones.ByProvider, model)
+		!slices.Equal(censusBody.Inventory.Zones.ByProvider, []api.EnvironmentCensusCount{{Key: "fixture.dns", Count: 1}}) {
+		t.Fatalf("wrong provider or record model: %v, %v", censusBody.Inventory.Zones.ByProvider, model)
 	}
-	if !slices.Equal(censusBody.Records.ByType, []api.EnvironmentCensusRecordType{{Type: "A", Count: 2}, {Type: "DNSKEY", Count: 1}, {Type: "SOA", Count: 1}}) {
-		t.Fatalf("unexpected DNS type breakdown: %v", censusBody.Records.ByType)
+	if !slices.Equal(censusBody.Inventory.Records.ByType, []api.EnvironmentCensusRecordType{{Type: "A", Count: 2}, {Type: "DNSKEY", Count: 1}, {Type: "SOA", Count: 1}}) {
+		t.Fatalf("unexpected DNS type breakdown: %v", censusBody.Inventory.Records.ByType)
 	}
 	zonesPath := path + "/zones"
 	page := decodeResponse[api.ZonePage](t, apiResponse(t, fixture.do(http.MethodGet, zonesPath, ""), http.StatusOK))
@@ -199,7 +200,7 @@ func TestHTTPMutationsInvalidateCensusAfterAuditAndCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForWork(db.HealthWork)
-	failed := readCensus().Servers[0]
+	failed := readCensus().Inventory.Servers[0]
 	if failed.TestStatus != api.EnvironmentCensusServerTestStatusFailed || failed.ZonesRead || failed.RecordCount != nil || failed.InventoryState == nil || *failed.InventoryState != api.Unavailable {
 		t.Fatal("a failed probe retained the previous inventory")
 	}
@@ -220,7 +221,7 @@ func TestSigningMutationDuringInventory(t *testing.T) {
 		}
 		return nil
 	}}
-	f := newEnvironmentHTTPFixture(t, provider)
+	f := newDNSHTTPFixture(t, provider)
 	record, path := dispatchTarget(t, f, provider)
 	startBackground(t, f, provider)
 	resume := sync.OnceFunc(func() { close(release) })
@@ -251,7 +252,7 @@ func TestSigningMutationDuringInventory(t *testing.T) {
 	resume()
 	deadline := time.Now().Add(20 * time.Second)
 	for {
-		view, err := f.pool.ReadCensus(f.ctx, record.EnvironmentID, nil, 0)
+		view, err := f.pool.ReadInventory(f.ctx, record.EnvironmentID, nil, 0)
 		if err != nil || len(view.Servers) != 1 {
 			t.Fatalf("read inventory: %v", err)
 		}

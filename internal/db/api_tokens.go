@@ -1,8 +1,10 @@
 package db
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -40,9 +42,49 @@ type APITokenRecord struct {
 
 type CredentialGrant struct {
 	EnvironmentID uuid.UUID  `json:"environment_id"`
-	ServerID      *uuid.UUID `json:"server_id,omitempty"`
-	ZoneID        *string    `json:"zone_id,omitempty"`
+	Parent        *ParentRef `json:"parent,omitempty"`
+	ItemID        *string    `json:"item_id,omitempty"`
 	Role          string     `json:"role"`
+}
+
+// UnmarshalJSON rejects unrecognized scope fields and explicit nulls. Only
+// an omitted field denotes a broader grant. Authorization checks role and
+// item semantics before admitting a credential.
+func (g *CredentialGrant) UnmarshalJSON(data []byte) error {
+	var fields map[string]json.RawMessage
+	invalid := errors.New("invalid stored credential grant")
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return invalid
+	}
+	var grant CredentialGrant
+	for name, raw := range fields {
+		var field any
+		switch name {
+		case "environment_id":
+			field = &grant.EnvironmentID
+		case "role":
+			field = &grant.Role
+		case "parent":
+			grant.Parent = new(ParentRef)
+			field = grant.Parent
+		case "item_id":
+			grant.ItemID = new(string)
+			field = grant.ItemID
+		default:
+			return invalid
+		}
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(field); err != nil {
+			return invalid
+		}
+	}
+	if grant.EnvironmentID == uuid.Nil || grant.Role == "" || grant.Parent != nil && !grant.Parent.Valid() ||
+		grant.ItemID != nil && (grant.Parent == nil || *grant.ItemID == "") {
+		return invalid
+	}
+	*g = grant
+	return nil
 }
 
 type apiToken struct {

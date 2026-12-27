@@ -48,33 +48,13 @@ var mutationPolicies = map[string]auditMutationPolicy{
 	"deletePersonalToken":              {Action: audit.ActionPersonalTokenDelete, ResourceType: "personal_token", ResourceIDParameter: "token_id"},
 	"disablePersonalToken":             {Action: audit.ActionPersonalTokenDisable, ResourceType: "personal_token", ResourceIDParameter: "token_id"},
 	"enablePersonalToken":              {Action: audit.ActionPersonalTokenEnable, ResourceType: "personal_token", ResourceIDParameter: "token_id"},
-	"attachServerMember":               {Action: audit.ActionServerUpdate, ResourceType: "server", ResourceIDParameter: "server_id", DomainOwned: true},
-	"updateServerMember":               {Action: audit.ActionServerUpdate, ResourceType: "server", ResourceIDParameter: "server_id", DomainOwned: true},
-	"removeServerMember":               {Action: audit.ActionServerUpdate, ResourceType: "server", ResourceIDParameter: "server_id", Transactional: true},
-	"replaceTransferListeners":         {Action: audit.ActionServerUpdate, ResourceType: "server", ResourceIDParameter: "server_id", Transactional: true},
-	"setStorageConfirmation":           {Action: audit.ActionServerUpdate, ResourceType: "server", ResourceIDParameter: "server_id", DomainOwned: true},
-	"createServer":                     {Action: audit.ActionServerCreate, ResourceType: "server"},
-	"updateServer":                     {Action: audit.ActionServerUpdate, ResourceType: "server", ResourceIDParameter: "server_id", Transactional: true},
-	"testServer":                       {Action: audit.ActionServerTest, ResourceType: "server", ResourceIDParameter: "server_id"},
-	"deleteServer":                     {Action: audit.ActionServerDetach, ResourceType: "server", ResourceIDParameter: "server_id"},
-	"createZone":                       {Action: audit.ActionZoneCreate, ResourceType: "zone", DomainOwned: true},
-	"updateZone":                       {Action: audit.ActionZoneUpdate, ResourceType: "zone", ResourceIDParameter: "zone_id", DomainOwned: true},
-	"patchZoneSettings":                {Action: audit.ActionZoneUpdate, ResourceType: "zone", ResourceIDParameter: "zone_id", DomainOwned: true},
-	"deleteZone":                       {Action: audit.ActionZoneDelete, ResourceType: "zone", ResourceIDParameter: "zone_id", DomainOwned: true},
-	"createRecord":                     {Action: audit.ActionRecordCreate, ResourceType: "record", DomainOwned: true},
-	"updateRecord":                     {Action: audit.ActionRecordUpdate, ResourceType: "record", ResourceIDParameter: "record_id", DomainOwned: true},
-	"deleteRecord":                     {Action: audit.ActionRecordDelete, ResourceType: "record", ResourceIDParameter: "record_id", DomainOwned: true},
-	"patchRRsetMembers":                {Action: audit.ActionRRsetReplace, ResourceType: "rrset", DomainOwned: true},
-	"replaceRRset":                     {Action: audit.ActionRRsetReplace, ResourceType: "rrset", DomainOwned: true},
-	"deleteRRset":                      {Action: audit.ActionRRsetDelete, ResourceType: "rrset", DomainOwned: true},
-	"updateDNSSEC":                     {Action: audit.ActionDNSSECUpdate, ResourceType: "dnssec", ResourceIDParameter: "zone_id", DomainOwned: true},
-	"rectifyZone":                      {Action: audit.ActionZoneRectify, ResourceType: "zone", ResourceIDParameter: "zone_id", DomainOwned: true},
-	"notifyZone":                       {Action: audit.ActionZoneNotify, ResourceType: "zone", ResourceIDParameter: "zone_id", DomainOwned: true},
-	"axfrZone":                         {Action: audit.ActionZoneAXFR, ResourceType: "zone", ResourceIDParameter: "zone_id", DomainOwned: true},
 }
 
 // auditPolicyForOperation returns the policy for one public API operation.
 func auditPolicyForOperation(operation string) (auditMutationPolicy, bool) {
 	policy, ok := mutationPolicies[operation]
+	if !ok {
+		policy, ok = resources.mutations[operation]
+	}
 	return policy, ok
 }

@@ -17,7 +17,7 @@ import (
 func TestReadCannotSpanExclusionAndReadmission(t *testing.T) {
 	store := &serverTestStore{}
 	service, r := testZoneReader(t, store, &zoneReadClient{}, serverTestAuthorizer{})
-	record := store.records[r.ServerID]
+	record := store.records[r.Parent.ID]
 	record.StorageConfirmed, record.LastTestStatus = true, new("passed")
 	record.Members = []db.ServerEndpoint{record.Endpoint()}
 	_, err := readMember(t.Context(), service, record, uuid.Nil, func(uuid.UUID, connector.Client) (string, error) {
