@@ -27,14 +27,6 @@ builds:
 metadata:
   mod_timestamp: '{{ .CommitTimestamp }}'
 
-archives:
-  - id: binaries
-    ids:
-      - izena
-    formats:
-      - binary
-    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
-
 checksum:
   disable: true
 

@@ -85,7 +85,9 @@ jobs:
 
   publish:
     name: publish versioned artifacts
-    if: github.event_name == 'push'
+    if: >-
+      github.event_name == 'push'
+      && github.event.created && !github.event.deleted && !github.event.forced
     runs-on: ubuntu-26.04
     timeout-minutes: 90
     permissions:
@@ -100,7 +102,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
             echo "tag is not a SemVer release: $GITHUB_REF_NAME" >&2
             exit 1
           fi
@@ -142,7 +144,8 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          go run github.com/goreleaser/goreleaser/v2@v2.20.1 release --clean --skip=publish
+          # The binaries have their final names. Archiving would register each path twice.
+          go run github.com/goreleaser/goreleaser/v2@v2.20.1 release --clean --skip=archive,publish
       - name: checksum release files
         shell: bash
         run: make release-checksums VERSION="${GITHUB_REF_NAME#v}"
@@ -157,6 +160,18 @@ jobs:
             "$version commit=${GITHUB_SHA}"*) ;;
             *) echo "binary metadata does not identify ${GITHUB_SHA}" >&2; exit 1 ;;
           esac
+      - &verify-tag
+        name: confirm the live tag and release still match the build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$(git rev-parse --verify "refs/tags/$GITHUB_REF_NAME")"
+          test "$(git rev-parse --verify "$tag^{commit}")" = "$GITHUB_SHA"
+          current="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq .object.sha)"
+          test "$current" = "$tag"
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null
       - name: log in to github container registry
         env:
           GH_TOKEN: ${{ github.token }}
@@ -192,6 +207,7 @@ jobs:
           subject-path: |
             dist/izena_*_linux_amd64
             dist/izena_*_linux_arm64
+      - *verify-tag
       - name: promote validated image tags
         env:
           IMAGE: ghcr.io/${{ github.repository }}
@@ -202,6 +218,7 @@ jobs:
             --tag "$image:${GITHUB_REF_NAME#v}" \
             --tag "$image:$GITHUB_REF_NAME" \
             "$STAGING_IMAGE_DIGEST"
+      - *verify-tag
       - name: attach artifacts to release please release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -219,5 +236,4 @@ jobs:
             test -s "$artifact.sha256"
             assets+=("$artifact" "$artifact.sha256")
           done
-          gh release view "$tag" >/dev/null
           gh release upload "$tag" "${assets[@]}" --clobber
