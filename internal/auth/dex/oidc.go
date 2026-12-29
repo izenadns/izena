@@ -15,36 +15,39 @@ import (
 	"golang.org/x/oauth2"
 )
 
-func (r *Runtime) AuthorizationURL(ctx context.Context, state, nonce, verifier string) (string, error) {
-	current := r.currentIssuer()
-	if ctx.Err() != nil || current == nil {
+func (i *Runtime) AuthorizationURL(ctx context.Context, state, nonce, verifier string) (string, error) {
+	r := i.currentIssuer()
+	if r == nil || ctx.Err() != nil {
 		return "", session.ErrOIDCProvider
 	}
 	options := []oauth2.AuthCodeOption{oidc.Nonce(nonce), oauth2.S256ChallengeOption(verifier)}
-	if len(r.DirectoryGroupProviders()) > 0 {
+	if len(i.DirectoryGroupProviders()) > 0 {
 		// Dex checks max_age before reusing a session and preserves it when
 		// the user switches from the password form to OIDC.
 		options = append(options, oauth2.SetAuthURLParam("max_age", "0"))
 	}
-	return current.oidcConfig.AuthCodeURL(state, options...), nil
+	return r.client.AuthCodeURL(state, options...), nil
 }
 
-func (r *Runtime) Exchange(ctx context.Context, code, verifier, nonce string) (session.OIDCLogin, error) {
-	current := r.currentIssuer()
-	if current == nil || len(code) > dexTokenInputLimit {
-		return session.OIDCLogin{}, session.ErrLoginFailed
-	}
-	var token tokens.Response
-	if !postDex(ctx, current.server, dexTokenPath, url.Values{
-		"grant_type": {dexoauth.GrantTypeAuthorizationCode}, "code": {code}, "code_verifier": {verifier},
-		"client_id": {current.oidcConfig.ClientID}, "client_secret": {current.oidcConfig.ClientSecret},
-		"redirect_uri": {current.oidcConfig.RedirectURL},
-	}, &token) {
+// Exchange keeps both the client secret and returned tokens inside the
+// process. The caller must bind the result to the same live Dex session.
+func (i *Runtime) Exchange(ctx context.Context, code, verifier, nonce string) (session.OIDCLogin, error) {
+	r := i.currentIssuer()
+	if r == nil || code == "" || len(code) > dexTokenInputLimit || verifier == "" || nonce == "" || ctx.Err() != nil {
 		return session.OIDCLogin{}, session.ErrLoginFailed
 	}
 	ctx, cancel := context.WithTimeout(ctx, backchannelTimeout)
 	defer cancel()
-	verified, err := current.idTokenVerifier.Verify(ctx, token.IDToken)
+	var token tokens.Response
+	if !postDex(ctx, r.server, dexTokenPath, url.Values{
+		"grant_type": {dexoauth.GrantTypeAuthorizationCode},
+		"code":       {code}, "code_verifier": {verifier},
+		"client_id": {r.client.ClientID}, "client_secret": {r.client.ClientSecret},
+		"redirect_uri": {r.client.RedirectURL},
+	}, &token) {
+		return session.OIDCLogin{}, session.ErrLoginFailed
+	}
+	verified, err := r.verifier.Verify(ctx, token.IDToken)
 	if err != nil || ctx.Err() != nil || verified.Nonce != nonce {
 		return session.OIDCLogin{}, session.ErrLoginFailed
 	}
@@ -53,11 +56,14 @@ func (r *Runtime) Exchange(ctx context.Context, code, verifier, nonce string) (s
 		return session.OIDCLogin{}, session.ErrLoginFailed
 	}
 	account := identityClaims.FederatedIDClaims
+	if !slices.Contains(r.providers, account.ConnectorID) || identityClaims.Email == "" || identityClaims.EmailVerified == nil || !*identityClaims.EmailVerified {
+		return session.OIDCLogin{}, session.ErrLoginFailed
+	}
 	var groups []string
-	if slices.Contains(r.DirectoryGroupProviders(), account.ConnectorID) {
+	if slices.Contains(i.DirectoryGroupProviders(), account.ConnectorID) {
 		// A later Dex sign-in can finish before this callback. Only apply the
 		// signed groups if they still match Dex's latest provider assertion.
-		latest, err := current.store.GetUserIdentity(ctx, account.UserID, account.ConnectorID)
+		latest, err := r.store.GetUserIdentity(ctx, account.UserID, account.ConnectorID)
 		if err != nil || !slices.Equal(groupSet(latest.Claims.Groups), groupSet(identityClaims.Groups)) {
 			return session.OIDCLogin{}, session.ErrLoginFailed
 		}
@@ -66,9 +72,12 @@ func (r *Runtime) Exchange(ctx context.Context, code, verifier, nonce string) (s
 	identity := claims.Identity{
 		Issuer: verified.Issuer, Provider: account.ConnectorID,
 		AccountID: account.UserID,
-		Email:     identityClaims.Email, EmailVerified: identityClaims.EmailVerified != nil && *identityClaims.EmailVerified,
+		Email:     identityClaims.Email, EmailVerified: *identityClaims.EmailVerified,
 		DisplayName: cmp.Or(identityClaims.Name, identityClaims.PreferredUsername),
 		Groups:      groups,
+	}
+	if !identity.Valid() || ctx.Err() != nil {
+		return session.OIDCLogin{}, session.ErrLoginFailed
 	}
 	return session.OIDCLogin{Identity: identity, SessionID: identityClaims.SessionID}, nil
 }

@@ -2,41 +2,31 @@ package dex
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
-	"html"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/dexidp/dex/connector"
-	dexconnectors "github.com/dexidp/dex/server/connectors"
-	dextemplates "github.com/dexidp/dex/server/templates"
-	dexstorage "github.com/dexidp/dex/storage"
+	"github.com/dexidp/dex/server/connectors"
+	"github.com/dexidp/dex/server/discovery"
+	"github.com/dexidp/dex/storage"
 	"github.com/google/uuid"
+	"golang.org/x/net/html"
+	"golang.org/x/oauth2"
+
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
-	directory "github.com/izenadns/izena/internal/identity"
+	"github.com/izenadns/izena/internal/identity"
+	"github.com/izenadns/izena/internal/secrets"
 )
-
-func newPasswordLoginRequest(t *testing.T, handler http.Handler, connectorID, email, password string) *http.Request {
-	t.Helper()
-	query := url.Values{
-		"client_id": {clientID}, "redirect_uri": {"https://izena.example.test/auth/callback"},
-		"response_type": {"code"}, "scope": {"openid email profile"}, "state": {uuid.NewString()},
-	}
-	response := httptest.NewRecorder()
-	handler.ServeHTTP(response, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/auth/"+connectorID+"?"+query.Encode(), nil))
-	if response.Code != http.StatusFound {
-		t.Fatalf("password sign-in initialization returned %d", response.Code)
-	}
-	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, response.Header().Get("Location"), strings.NewReader(url.Values{"login": {email}, "password": {password}}.Encode()))
-	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	return request
-}
 
 func TestDisabledLocalLoginRejectsPendingRequest(t *testing.T) {
 	issuer := newMemoryIssuer(t)
@@ -48,13 +38,10 @@ func TestDisabledLocalLoginRejectsPendingRequest(t *testing.T) {
 	store := issuer.currentIssuer().store
 	// Dex may retain a pending authorization request after local sign-in is disabled.
 	state := uuid.NewString()
-	if err := store.CreateAuthRequest(t.Context(), dexstorage.AuthRequest{ID: state, ClientID: clientID, ConnectorID: "local", Expiry: time.Now().Add(time.Minute), Scopes: []string{"openid"}}); err != nil {
+	if err := store.CreateAuthRequest(t.Context(), storage.AuthRequest{ID: state, ClientID: clientID, ConnectorID: "local", Expiry: time.Now().Add(time.Minute), Scopes: []string{"openid"}}); err != nil {
 		t.Fatal(err)
 	}
-	handler, err := issuer.Handler()
-	if err != nil {
-		t.Fatal(err)
-	}
+	handler := issuer.Handler()
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/auth/local/login?state="+state, nil))
 	if response.Code != http.StatusForbidden {
@@ -62,17 +49,49 @@ func TestDisabledLocalLoginRejectsPendingRequest(t *testing.T) {
 	}
 }
 
-func TestBrowserSignInRejectsOfflineAccess(t *testing.T) {
-	issuer := newMemoryIssuer(t)
-	handler := issuer.passwordLogin(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-		t.Fatal("offline access reached Dex")
-	}), []string{"local"}, false)
-	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/auth/local?scope=openid+offline_access", nil)
-	response := httptest.NewRecorder()
-	handler.ServeHTTP(response, request)
-	if response.Code != http.StatusBadRequest {
-		t.Fatalf("offline access returned %d, want bad request", response.Code)
+func TestIssuerDiscoveryAndBrowserAuthorizationPolicy(t *testing.T) {
+	issuer := newTestIssuer(t)
+	page := getIssuerPage(t, issuer, "/.well-known/openid-configuration", http.StatusOK)
+	var document discovery.Document
+	if err := json.Unmarshal(page.Body.Bytes(), &document); err != nil {
+		t.Fatal(err)
 	}
+	grants := document.GrantTypes
+	if len(grants) != 2 || !slices.Contains(grants, "authorization_code") || !slices.Contains(grants, "client_credentials") ||
+		!slices.Equal(document.CodeChallengeAlgs, []string{"S256"}) || slices.Contains(document.Scopes, "offline_access") ||
+		strings.Contains(page.Body.String(), "device_authorization_endpoint") {
+		t.Fatal("discovery advertised unsupported grants, scopes, endpoints or challenge methods")
+	}
+	if document.UserInfo != issuer.issuerURL+"/userinfo" || document.EndSession != issuer.issuerURL+"/logout" {
+		t.Fatal("missing OIDC endpoints")
+	}
+	getIssuerPage(t, issuer, document.UserInfo, http.StatusUnauthorized)
+	getIssuerPage(t, issuer, document.EndSession, http.StatusOK)
+
+	location, err := issuer.AuthorizationURL(t.Context(), rand.Text(), rand.Text(), oauth2.GenerateVerifier())
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := url.Parse(location)
+	if err != nil {
+		t.Fatal(err)
+	}
+	getIssuerPage(t, issuer, document.Auth+"?"+target.RawQuery, http.StatusFound)
+	before := time.Now()
+	redirect := getIssuerPage(t, issuer, target.String(), http.StatusFound)
+	login, err := url.Parse(redirect.Header().Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth, err := issuer.currentIssuer().store.GetAuthRequest(t.Context(), login.Query().Get("state"))
+	timeout := issuer.sessionConfig.LoginStateTimeout
+	if err != nil || auth.Expiry.Before(before.Add(timeout)) || auth.Expiry.After(time.Now().Add(timeout)) {
+		t.Fatal("native login request did not use the configured lifetime", err)
+	}
+	query := target.Query()
+	query.Set("scope", query.Get("scope")+" offline_access")
+	target.RawQuery = query.Encode()
+	getIssuerPage(t, issuer, target.String(), http.StatusBadRequest)
 }
 
 type localLoginLocker struct {
@@ -88,17 +107,17 @@ func (l *localLoginLocker) UserByID(ctx context.Context, id uuid.UUID) (db.UserR
 }
 
 type countingPasswordStorage struct {
-	dexstorage.Storage
+	storage.Storage
 	reads       int
 	authUpdates int
 }
 
-func (s *countingPasswordStorage) GetPassword(ctx context.Context, email string) (dexstorage.Password, error) {
+func (s *countingPasswordStorage) GetPassword(ctx context.Context, email string) (storage.Password, error) {
 	s.reads++
 	return s.Storage.GetPassword(ctx, email)
 }
 
-func (s *countingPasswordStorage) UpdateAuthRequest(ctx context.Context, id string, update func(dexstorage.AuthRequest) (dexstorage.AuthRequest, error)) error {
+func (s *countingPasswordStorage) UpdateAuthRequest(ctx context.Context, id string, update func(storage.AuthRequest) (storage.AuthRequest, error)) error {
 	s.authUpdates++
 	return s.Storage.UpdateAuthRequest(ctx, id, update)
 }
@@ -142,19 +161,16 @@ func TestLocalPasswordVerificationAndSessionPublicationRemainInsideResetLock(t *
 			t.Cleanup(func() { _ = issuer.Close(context.Background()) })
 			current := issuer.currentIssuer()
 			if !reset {
-				current.server.Connectors().Set("ldap", dexconnectors.Connector{Type: "ldap", Connector: &directoryPassword{}})
+				current.server.Connectors().Set("ldap", connectors.Connector{Type: "ldap", Connector: &directoryPassword{}})
 			}
-			identity := directory.LocalIdentity{UserID: uuid.New(), Email: "local@example.test"}
+			identity := identity.LocalIdentity{UserID: uuid.New(), Email: "local@example.test"}
 			password := []byte(uuid.NewString())
 			if err := issuer.Create(t.Context(), identity, password); err != nil {
 				t.Fatal(err)
 			}
 			store = current.store
-			handler, err := issuer.Handler()
-			if err != nil {
-				t.Fatal(err)
-			}
-			request := newPasswordLoginRequest(t, handler, current.passwordConnectors[0], identity.Email, string(password))
+			handler := issuer.Handler()
+			request := newPasswordLoginRequest(t, startPasswordLogin(t, issuer), identity.Email, string(password))
 			locker.after = func() {
 				sessions, err := store.ListAuthSessions(t.Context())
 				if err != nil {
@@ -169,7 +185,7 @@ func TestLocalPasswordVerificationAndSessionPublicationRemainInsideResetLock(t *
 					t.Fatal("local sign-in acquired the reset lock before reading its form")
 				}
 				if reset {
-					if err := issuer.ReplacePassword(t.Context(), identity, []byte(uuid.NewString())); err != nil {
+					if err := issuer.ReplacePassword(t.Context(), identity, []byte(uuid.NewString()), false); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -227,33 +243,33 @@ func TestSharedPasswordFormRetriesThroughLDAPOnTheSameAuthorizationRequest(t *te
 	}
 	t.Cleanup(func() { _ = issuer.Close(context.Background()) })
 	directory := &directoryPassword{}
-	issuer.currentIssuer().server.Connectors().Set("ldap", dexconnectors.Connector{Type: "ldap", Connector: directory})
-	handler, err := issuer.Handler()
-	if err != nil {
-		t.Fatal(err)
-	}
+	issuer.currentIssuer().server.Connectors().Set("ldap", connectors.Connector{Type: "ldap", Connector: directory})
+	handler := issuer.Handler()
 	const email = "ldap@example.test"
 	password := uuid.NewString()
-	request := newPasswordLoginRequest(t, handler, "local", email, password)
+	target := startPasswordLogin(t, issuer)
+	request := newPasswordLoginRequest(t, target, email, password)
 	rejected := httptest.NewRecorder()
 	handler.ServeHTTP(rejected, request)
-	form := rejected.Body.String()
-	if rejected.Code != http.StatusUnauthorized || directory.calls != 1 || counted.authUpdates != 0 || !strings.Contains(form, `action="`+html.EscapeString(request.URL.RequestURI())+`"`) {
+	if rejected.Code != http.StatusUnauthorized || directory.calls != 1 || counted.authUpdates != 0 {
 		t.Fatalf("rejected shared form returned %d after %d LDAP attempts and %d auth request updates", rejected.Code, directory.calls, counted.authUpdates)
 	}
-	_, inlineScript, opened := strings.Cut(form, `<script type="text/javascript">`)
-	inlineScript, _, closed := strings.Cut(inlineScript, "</script>")
-	scriptHash := sha256.Sum256([]byte(inlineScript))
-	policy := rejected.Header().Get("Content-Security-Policy")
-	if !opened || !closed || !strings.Contains(policy, "'sha256-"+base64.StdEncoding.EncodeToString(scriptHash[:])+"'") || strings.Contains(policy, "'unsafe-inline'") {
-		t.Fatal("password form CSP must allow only the fixed inline submit script")
+	checkPasswordForm(t, rejected, request.URL.RequestURI())
+	checkPasswordScript(t, rejected)
+	// A long password bypasses local bcrypt. The LDAP failure must
+	// preserve the same form action and state for another attempt.
+	reads := counted.reads
+	rejected = httptest.NewRecorder()
+	handler.ServeHTTP(rejected, newPasswordLoginRequest(t, target, email, strings.Repeat("x", 73)))
+	if rejected.Code != http.StatusUnauthorized || directory.calls != 2 || counted.authUpdates != 0 || counted.reads != reads {
+		t.Fatal("long LDAP password was verified locally or changed the retry target")
 	}
+	checkPasswordForm(t, rejected, request.URL.RequestURI())
 	directory.valid = true
-	retry := httptest.NewRequestWithContext(t.Context(), http.MethodPost, request.URL.RequestURI(), strings.NewReader(url.Values{"login": {email}, "password": {password}}.Encode()))
-	retry.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	retry := newPasswordLoginRequest(t, target, email, password)
 	accepted := httptest.NewRecorder()
 	handler.ServeHTTP(accepted, retry)
-	if accepted.Code != http.StatusSeeOther || directory.calls != 2 || counted.authUpdates != 1 || retry.URL.Path != "/auth/local/login" {
+	if accepted.Code != http.StatusSeeOther || directory.calls != 3 || counted.authUpdates != 1 || retry.URL.Path != "/auth/local/login" {
 		t.Fatalf("shared form retry returned %d after %d LDAP attempts and %d auth request updates", accepted.Code, directory.calls, counted.authUpdates)
 	}
 	sessions, err := issuer.currentIssuer().store.ListAuthSessions(t.Context())
@@ -262,25 +278,139 @@ func TestSharedPasswordFormRetriesThroughLDAPOnTheSameAuthorizationRequest(t *te
 	}
 }
 
-func TestSharedPasswordFormShowsOnlyCredentialsAndOptionalOIDC(t *testing.T) {
-	_, _, _, pages, err := dextemplates.LoadWebConfig(dextemplates.Config{
-		WebFS: issuerWebAssets{}, Theme: "izena", Extra: map[string]string{"primary_oidc_connector_id": "oidc"},
-	})
+func TestOIDCLinkStartsASecondVerifiedConnectorRequest(t *testing.T) {
+	discovery := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != "/dex/.well-known/openid-configuration" {
+			http.NotFound(w, req)
+			return
+		}
+		base := "http://" + req.Host + "/dex"
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"issuer": base, "authorization_endpoint": base + "/authorize",
+			"token_endpoint": base + "/token", "jwks_uri": base + "/keys",
+		})
+	}))
+	defer discovery.Close()
+	issuer := newMemoryIssuer(t)
+	issuer.providers.OIDC = &config.OIDCProvider{
+		Issuer: discovery.URL + "/dex", ClientID: "example-fixture",
+		ClientSecret: secrets.NewSecret([]byte(rand.Text())), GroupsClaim: "groups",
+	}
+	if err := issuer.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = issuer.Close(context.Background()) })
+	location, err := issuer.AuthorizationURL(t.Context(), rand.Text(), rand.Text(), oauth2.GenerateVerifier())
 	if err != nil {
 		t.Fatal(err)
 	}
-	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/auth/local/login", nil)
-	response := httptest.NewRecorder()
-	backlink := "/auth?nonce=some-nonce&redirect_uri=https%3A%2F%2Fizena.example.test%2Fauth%2Fcallback&state=login-state"
-	if err := pages.Password(request, response, request.URL.Path, "", "Email", false, backlink, nil); err != nil {
+	start := getIssuerPage(t, issuer, location, http.StatusFound)
+	form := getIssuerPage(t, issuer, start.Header().Get("Location"), http.StatusOK)
+	switchURL := checkPasswordForm(t, form, start.Header().Get("Location"))
+	parsed, err := url.Parse(switchURL)
+	if err != nil || parsed.Query().Get("max_age") != "0" {
+		t.Fatal("lost the fresh group assertion requirement")
+	}
+	original, err := url.Parse(location)
+	if err != nil {
 		t.Fatal(err)
 	}
-	body := response.Body.String()
-	want := `href="/auth/oidc?nonce=some-nonce&amp;redirect_uri=https%3A%2F%2Fizena.example.test%2Fauth%2Fcallback&amp;state=login-state"`
-	if !strings.Contains(body, want) {
-		t.Fatal("OIDC sign-in link is missing or lost the authorization query")
+	for _, field := range []string{"state", "nonce", "redirect_uri", "code_challenge"} {
+		if want := original.Query().Get(field); want == "" || parsed.Query().Get(field) != want {
+			t.Fatalf("switching to OIDC lost %s", field)
+		}
 	}
-	if strings.Count(body, "<form ") != 1 || strings.Count(body, "<input ") != 2 || strings.Contains(body, "Account provider") || strings.Contains(body, "LDAP") {
-		t.Fatal("expected one two-field password form without a provider selector")
+	request := getIssuerPage(t, issuer, switchURL, http.StatusFound)
+	upstream, err := url.Parse(request.Header().Get("Location"))
+	if err != nil || upstream.Path != "/dex/authorize" || upstream.Query().Get("redirect_uri") != issuer.issuerURL+"/callback" || upstream.Query().Get("code_challenge_method") != "S256" {
+		t.Fatal("OIDC switch did not reach the configured provider with PKCE")
 	}
+	stale := parsed.Query()
+	stale.Del("max_age")
+	getIssuerPage(t, issuer, "/auth/oidc?"+stale.Encode(), http.StatusBadRequest)
+}
+
+func getIssuerPage(t *testing.T, issuer *Runtime, target string, want int) *httptest.ResponseRecorder {
+	t.Helper()
+	w := httptest.NewRecorder()
+	issuer.Handler().ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, target, nil))
+	if w.Code != want {
+		t.Fatalf("issuer returned HTTP %d, want %d", w.Code, want)
+	}
+	return w
+}
+
+func startPasswordLogin(t *testing.T, issuer *Runtime) string {
+	t.Helper()
+	location, err := issuer.AuthorizationURL(t.Context(), rand.Text(), rand.Text(), oauth2.GenerateVerifier())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return getIssuerPage(t, issuer, location, http.StatusFound).Header().Get("Location")
+}
+
+func newPasswordLoginRequest(t *testing.T, target, email, password string) *http.Request {
+	t.Helper()
+	form := url.Values{"login": {email}, "password": {password}}
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, target, strings.NewReader(form.Encode()))
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	return request
+}
+
+func checkPasswordScript(t *testing.T, page *httptest.ResponseRecorder) {
+	t.Helper()
+	html := page.Body.String()
+	if !strings.Contains(html, `data-submit-lock="izena-password-submit"`) {
+		t.Fatal("password page missing its cross-tab submit lock")
+	}
+	_, tail, open := strings.Cut(html, "<script>")
+	script, _, closed := strings.Cut(tail, "</script>")
+	digest := sha256.Sum256([]byte(script))
+	_, sources, _ := strings.Cut(page.Header().Get("Content-Security-Policy"), "script-src ")
+	if !open || !closed || strings.Count(html, "<script") != 1 || sources != "'self' 'sha256-"+base64.StdEncoding.EncodeToString(digest[:])+"'" {
+		t.Fatal("password page must restrict inline scripts to its exact submit guard")
+	}
+}
+
+// checkPasswordForm verifies what the browser will submit and returns the optional OIDC link.
+func checkPasswordForm(t *testing.T, page *httptest.ResponseRecorder, target string) string {
+	t.Helper()
+	doc, err := html.Parse(strings.NewReader(page.Body.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields []string
+	var oidc string
+	forms := 0
+	for node := range doc.Descendants() {
+		if node.Type != html.ElementNode {
+			continue
+		}
+		attr := func(key string) string {
+			for _, a := range node.Attr {
+				if a.Key == key {
+					return a.Val
+				}
+			}
+			return ""
+		}
+		switch node.Data {
+		case "form":
+			forms++
+			if action := attr("action"); !strings.EqualFold(attr("method"), "post") || action != "" && action != target {
+				t.Fatal("password form must post back to the same authorization request")
+			}
+		case "input", "select":
+			fields = append(fields, attr("name"))
+		case "a":
+			if href := attr("href"); strings.HasPrefix(href, "/auth/oidc?") {
+				oidc = href
+			}
+		}
+	}
+	if forms != 1 || !slices.Equal(fields, []string{"login", "password"}) {
+		t.Fatal("expected one shared login and password form")
+	}
+	return oidc
 }

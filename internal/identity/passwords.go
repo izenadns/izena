@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strings"
@@ -32,7 +33,7 @@ func (i LocalIdentity) Valid() bool {
 // ValidateLocalPassword applies the configured length policy and the local
 // password store's bcrypt byte limit.
 func ValidateLocalPassword(password []byte, minLength, maxLength int) error {
-	if minLength < 1 || !utf8.Valid(password) || len(password) > 72 {
+	if minLength < 1 || !utf8.Valid(password) || len(password) > 72 || bytes.ContainsAny(password, "\r\n") {
 		return ErrInvalidPassword
 	}
 	if length := utf8.RuneCount(password); length < minLength || length > maxLength {
@@ -45,7 +46,7 @@ func ValidateLocalPassword(password []byte, minLength, maxLength int) error {
 // user operations. Implementations keep password hashes outside Izena.
 type PasswordManager interface {
 	Exists(context.Context, LocalIdentity) (bool, error)
-	ReplacePassword(context.Context, LocalIdentity, []byte) error
+	ReplacePassword(ctx context.Context, identity LocalIdentity, password []byte, mustDiffer bool) error
 	ValidatePassword([]byte) error
 	Create(context.Context, LocalIdentity, []byte) error
 	Delete(context.Context, LocalIdentity) error

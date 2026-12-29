@@ -142,6 +142,7 @@ func TestLoad(t *testing.T) {
 			{EnvDatabaseURL, valid[EnvDatabaseURL] + "&pool_max_conns=12", ErrInvalid},
 			{EnvDatabaseURL, valid[EnvDatabaseURL] + "&host=other", ErrInvalid},
 			{EnvEncryptionKeyFile, write("invalid", rand.Text()), ErrInvalid},
+			{EnvBootstrapEnvironmentName, strings.Repeat("ø", 201), ErrInvalid},
 			{EnvBootstrapAdminPasswordFile, write("short", "abc"), ErrInvalid},
 			{EnvBootstrapAdminPasswordFile, write("long", strings.Repeat("x", 73)), ErrInvalid},
 			{EnvBootstrapAdminEmail, "Name <user@example.test>", ErrInvalid},
@@ -232,6 +233,7 @@ func TestLoad(t *testing.T) {
 
 	t.Run("administrator bootstrap and development origin", func(t *testing.T) {
 		valid := maps.Clone(valid)
+		valid[EnvBootstrapEnvironmentName] = strings.Repeat("ø", 200)
 		valid[EnvBootstrapAdminPasswordFile] = write("boundary", strings.Repeat("ø", 36))
 		if _, err := loadFrom(valid, readSecretFile); err != nil {
 			t.Fatal("72-byte bootstrap password rejected", err)

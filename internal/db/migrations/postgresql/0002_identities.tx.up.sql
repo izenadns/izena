@@ -1,7 +1,7 @@
 create table users (
     id uuid primary key,
     email text not null,
-    normalized_email text not null,
+    normalized_email text not null check (normalized_email <> ''),
     display_name text not null,
     status text not null,
     must_change_password boolean not null default false,

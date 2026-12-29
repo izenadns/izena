@@ -2,10 +2,17 @@
 
 <section class="theme-panel" aria-labelledby="dex-error-title">
   <div class="theme-panel__header">
-    <h1 id="dex-error-title" class="theme-heading">{{ .ErrType }}</h1>
+    <h1 id="dex-error-title" class="theme-heading">Sign-in unavailable</h1>
   </div>
   <div class="theme-panel__body">
-    <div class="dex-error-box" role="alert">{{ .ErrMsg }}</div>
+    {{ if eq .ErrType "Bad Request" }}
+    <p class="dex-error-box" role="alert">Your sign-in request could not be completed. Check that cookies are enabled and try again.</p>
+    {{ else if eq .ErrType "Too Many Requests" }}
+    <p class="dex-error-box" role="alert">Too many sign-in attempts. Wait a moment before trying again.</p>
+    {{ else }}
+    <p class="dex-error-box" role="alert">Your sign-in request could not be completed. Please try again.</p>
+    {{ end }}
+    <a href="/">Return to {{ issuer }}</a>
   </div>
 </section>
 

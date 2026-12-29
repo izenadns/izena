@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { applicationName } from '@/lib/product-fixture'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import '@testing-library/jest-dom/vitest'
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test'
@@ -21,7 +22,7 @@ describe('AuthErrorPage', () => {
       />,
     )
 
-    expect(document.title).toBe('Error – Izena')
+    expect(document.title).toBe(`Error – ${applicationName}`)
     expect(
       screen.getByRole('heading', { name: 'Custom failure title' }),
     ).toBeVisible()

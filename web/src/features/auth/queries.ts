@@ -14,6 +14,7 @@ export const sessionQueryOptions = () =>
     queryKey: queryKeys.auth.session,
     queryFn: ({ signal }) => getSession(signal),
     networkMode: 'always',
+    refetchOnReconnect: true,
     staleTime: 30_000,
     retry: (failureCount, error) =>
       isTransientSessionError(error) && failureCount < 1,
@@ -61,6 +62,7 @@ export function useSystemAccess({
       meta: { discardOnDenied: true },
       enabled: available,
       networkMode: 'always',
+      refetchOnReconnect: true,
       staleTime: 30_000,
       refetchInterval: available && poll ? 30_000 : false,
     },

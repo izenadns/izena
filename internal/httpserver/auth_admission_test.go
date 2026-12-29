@@ -19,15 +19,13 @@ type admissionStoreFake struct {
 	mu      sync.Mutex
 	counts  map[string]int
 	failure error
-	calls   int
 }
 
 func (s *admissionStoreFake) TakeAuthenticationAdmission(_ context.Context, bucket []byte, maximum int) (bool, time.Duration, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.calls++
 	s.counts[string(bucket)]++
-	return s.counts[string(bucket)] <= maximum, 9 * time.Second, s.failure
+	return s.counts[string(bucket)] <= maximum, 8500 * time.Millisecond, s.failure
 }
 
 func newHTTPAdmission(t *testing.T, store *admissionStoreFake) *admission.Limiter {
@@ -46,7 +44,13 @@ func newHTTPAdmission(t *testing.T, store *admissionStoreFake) *admission.Limite
 func TestAuthenticationAdmissionProtectsDexAndIgnoresSpoofedAddresses(t *testing.T) {
 	store := &admissionStoreFake{counts: map[string]int{}}
 	calls := 0
-	handler := AuthenticationAdmission(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { calls++; w.WriteHeader(http.StatusNoContent) }), newHTTPAdmission(t, store), nil)
+	handler := AuthenticationAdmission(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusNoContent)
+	}), newHTTPAdmission(t, store), nil, func(w http.ResponseWriter, status int) {
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte("login recovery"))
+	})
 	for index := range 11 {
 		request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/auth/local/login", nil)
 		request.Header.Set("X-Forwarded-For", time.Unix(int64(index), 0).String())
@@ -59,6 +63,13 @@ func TestAuthenticationAdmissionProtectsDexAndIgnoresSpoofedAddresses(t *testing
 			t.Fatal("authentication limit did not return a safe retryable response")
 		}
 	}
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/auth/local/login", nil)
+	request.Header.Set("Sec-Fetch-Dest", "document")
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusTooManyRequests || recorder.Header().Get("Retry-After") != "9" || recorder.Header().Get(RequestIDHeader) == "" || recorder.Body.String() != "login recovery" {
+		t.Fatal("document throttling lost retry metadata or returned a JSON problem")
+	}
 	if calls != 10 {
 		t.Fatal("blocked credentials reached Dex")
 	}
@@ -69,12 +80,15 @@ func TestAuthenticationAdmissionClassifiesAllIssuerMethodsWithoutBlockingRecover
 		method, path string
 		kind         admission.Kind
 	}{
-		{"GET", "/auth/login", admission.Login}, {"GET", "/auth/local", admission.Login}, {"HEAD", "/auth/local/login", admission.Login},
-		{"POST", "/auth/local/login", admission.Credentials}, {"PUT", "/auth/ldap/login", admission.Credentials},
-		{"POST", "/token", admission.Credentials}, {"GET", "/token", admission.Credentials}, {"OPTIONS", "/token", admission.Credentials},
-		{"POST", "/callback/saml", admission.Credentials}, {"GET", "/auth/callback", admission.Login},
-		{"POST", "/approval", admission.Credentials},
-		{"GET", "/session/password-change", 0}, {"GET", "/session/ended", 0}, {"HEAD", "/session/ended", 0}, {"POST", "/auth/logout", 0},
+		{"GET", "/auth/login", admission.Login}, {"GET", "/auth", admission.Login}, {"GET", "/auth/local", admission.Login},
+		{"GET", "/auth/local/login", admission.Login}, {"GET", "/auth/callback", admission.Login},
+		{"POST", "/auth/login", admission.Credentials}, {"POST", "/auth/local/login", admission.Credentials},
+		{"GET", "/approval", admission.Login}, {"POST", "/approval", admission.Credentials},
+		{"GET", "/userinfo", admission.Credentials}, {"POST", "/userinfo", admission.Credentials},
+		{"GET", "/session/ended", 0}, {"POST", "/auth/logout", 0}, {"GET", "/logout", 0}, {"POST", "/logout", 0},
+		{"GET", "/callback", admission.Login}, {"POST", "/callback/saml", 0}, {"GET", "/auth/oidc", admission.Login},
+		{"GET", "/auth/ldap/login", admission.Login}, {"POST", "/auth/ldap/login", admission.Credentials},
+		{"POST", "/token", admission.Credentials}, {"POST", "/token/introspect", admission.Credentials}, {"GET", "/token", 0}, {"GET", "/auth/missing", 0}, {"PUT", "/auth/local/login", 0},
 		{"GET", "/keys", 0}, {"GET", "/.well-known/openid-configuration", 0}, {"GET", "/api/v1/session", 0},
 	} {
 		if kind := authenticationAdmissionKind(test.method, test.path); kind != test.kind {
@@ -85,7 +99,7 @@ func TestAuthenticationAdmissionClassifiesAllIssuerMethodsWithoutBlockingRecover
 
 func TestAuthenticationAdmissionFailsClosedWithoutLeakingDependencyDetails(t *testing.T) {
 	store := &admissionStoreFake{counts: map[string]int{}, failure: errors.New("private dependency detail")}
-	handler := AuthenticationAdmission(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("failed admission reached authentication") }), newHTTPAdmission(t, store), nil)
+	handler := AuthenticationAdmission(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("failed admission reached authentication") }), newHTTPAdmission(t, store), nil, http.ResponseWriter.WriteHeader)
 	recorder := httptest.NewRecorder()
 	handler.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/auth/login", nil))
 	if recorder.Code != http.StatusServiceUnavailable || strings.Contains(recorder.Body.String(), "private dependency") || recorder.Header().Get(RequestIDHeader) == "" {
@@ -102,7 +116,7 @@ func TestAuthenticationAdmissionHoldsCapacityThroughDownstreamWork(t *testing.T)
 		entered <- struct{}{}
 		<-release
 		w.WriteHeader(http.StatusNoContent)
-	}), newHTTPAdmission(t, store), nil)
+	}), newHTTPAdmission(t, store), nil, http.ResponseWriter.WriteHeader)
 	var group sync.WaitGroup
 	for range 8 {
 		group.Go(func() {

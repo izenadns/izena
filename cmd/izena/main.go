@@ -83,7 +83,7 @@ func startupCode(err error) observability.StartupCode {
 		return observability.StartupConfig
 	case errors.Is(err, db.ErrInvalidURL), errors.Is(err, db.ErrInvalidConfig), errors.Is(err, db.ErrStartup), errors.Is(err, db.ErrClosed), errors.Is(err, db.ErrQuery), errors.Is(err, db.ErrInvalidLock), errors.Is(err, db.ErrMigration), errors.Is(err, db.ErrFutureSchema):
 		return observability.StartupDatabase
-	case errors.Is(err, identity.ErrPasswordUnavailable), errors.Is(err, dex.ErrProviderConfiguration), errors.Is(err, dex.ErrInvalidDatabaseURL), errors.Is(err, dex.ErrStorageStartup), errors.Is(err, dex.ErrStorageClosed), errors.Is(err, dex.ErrIssuerUnavailable), errors.Is(err, dex.ErrIssuerStartup):
+	case errors.Is(err, identity.ErrPasswordUnavailable), errors.Is(err, dex.ErrProviderConfiguration), errors.Is(err, dex.ErrDefaultSchema), errors.Is(err, dex.ErrInvalidDatabaseURL), errors.Is(err, dex.ErrStorageStartup), errors.Is(err, dex.ErrStorageClosed), errors.Is(err, dex.ErrIssuerUnavailable), errors.Is(err, dex.ErrIssuerStartup):
 		return observability.StartupDex
 	case errors.Is(err, authz.ErrUnavailable), errors.Is(err, authz.ErrAuthorizationStore), errors.Is(err, authz.ErrBootstrap), errors.Is(err, authz.ErrInvalidDatabaseURL), errors.Is(err, authz.ErrMigration):
 		return observability.StartupOpenFGA

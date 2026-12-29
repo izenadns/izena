@@ -13,7 +13,6 @@ import (
 	"github.com/izenadns/izena/internal/auth/session"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/httpserver"
-	"github.com/izenadns/izena/internal/identity"
 	"github.com/izenadns/izena/internal/locking"
 	"github.com/izenadns/izena/internal/observability"
 	"github.com/izenadns/izena/internal/serviceaccount"
@@ -82,7 +81,7 @@ func authenticateAPIRequest(ctx context.Context, request *http.Request, route *r
 		switch route.Operation.OperationID {
 		case "getSession", "recordSessionActivity", "changeMyPassword":
 		default:
-			return nil, identity.ErrPasswordChangeRequired
+			return nil, session.ErrPasswordChangeRequired
 		}
 	}
 	// Browser cookie mutations require both the per-session CSRF secret
@@ -189,7 +188,7 @@ func (l browserMutationLocker) WithVerifiedSession(ctx context.Context, mutate f
 	}
 	route, _ := scope.Value(validatedRouteKey{}).(*routers.Route)
 	if browser.User.MustChangePassword && (route == nil || route.Operation == nil || route.Operation.OperationID != "changeMyPassword") {
-		return mutationSessionError{identity.ErrPasswordChangeRequired}
+		return mutationSessionError{session.ErrPasswordChangeRequired}
 	}
 	return mutate(session.WithBrowserSession(scope, browser))
 }

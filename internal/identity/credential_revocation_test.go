@@ -36,7 +36,7 @@ type personalRevocationAuthority struct {
 	revoked uuid.UUID
 }
 
-const revocationIssuer = "https://izena.example.test/auth"
+const revocationIssuer = "https://app.example.test/auth"
 
 func (a *personalRevocationAuthority) RevokeIdentitySessions(_ context.Context, user db.UserRecord) error {
 	if a.err != nil {

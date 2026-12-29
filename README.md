@@ -162,19 +162,30 @@ Use an email address of at most 254 bytes and a service account name of at most
 without control characters.
 
 Each initial identity becomes a global administrator and owns the first
-environment (`IZENA_BOOTSTRAP_ENVIRONMENT_NAME`, default `Default`). Retry
-interrupted setup with the same identities, environment, secrets and key.
+environment (`IZENA_BOOTSTRAP_ENVIRONMENT_NAME`, default `Default`, up to 200 characters).
+Retry interrupted setup with the same identities, environment, secrets and key.
 Remove the bootstrap variables after the first successful start. Restarting
 preserves revocations, deletions and grant changes.
 
 ### Identity providers
 
+The embedded issuer publishes its supported grants at
+`/.well-known/openid-configuration`. Browser sign-in uses an authorization
+code with S256 PKCE. `IZENA_LOGIN_STATE_TIMEOUT` sets the lifetime of both
+the Dex authorization request and the application login state. It defaults
+to `10m`. Use `POST /auth/logout` to sign out of the application and cancel
+pending sign-ins. The OIDC `/logout` endpoint ends only the issuer session.
+
 Local passwords are enabled by default. Point
 `IZENA_IDENTITY_PROVIDERS_FILE` at a JSON file with optional top-level `oidc`
 and `ldap` objects (at most one of each). Keep secrets in separate absolute
-paths referenced from that JSON. `IZENA_AUTH_METHOD_ORDER` lists password
-sources as `local` and/or `ldap` (default `local,ldap`). OIDC stays available
-when configured.
+paths referenced from that JSON.
+
+Leave `IZENA_AUTH_METHOD_ORDER` unset to try local passwords first and LDAP
+only when configured. To choose the order explicitly, list `local` and/or
+`ldap` separated by a comma. Listing `ldap` requires an LDAP configuration.
+OIDC remains available when configured. To use only OIDC, configure it and
+set `IZENA_AUTH_METHOD_ORDER` to an empty string.
 
 ```json
 {
@@ -205,7 +216,7 @@ when configured.
 }
 ```
 
-OIDC needs HTTPS, verified email, and PKCE. The redirect URI is
+OIDC needs HTTPS, a verified email, a `name` claim, and PKCE. The redirect URI is
 `IZENA_PUBLIC_URL` + `/callback`. LDAP uses LDAPS by default, or StartTLS when
 `start_tls` is true.
 
@@ -236,6 +247,20 @@ available through the [HTTP API](api/openapi.yaml).
   Grant creation and updates require `scope`. Use `environment` for the
   whole environment or `selected_items` with explicit `targets`.
   In Izena, each target pairs a `dns.server` parent with a zone ID.
+
+### Sessions
+
+Sign-in uses cookies, JavaScript and Web Locks. Tabs share a browser session.
+If two tabs submit credentials at once, finish the first sign-in and choose
+**Open Izena** in the other tab.
+
+Interaction in a visible tab renews the idle deadline
+(`IZENA_SESSION_IDLE_TIMEOUT`, default 1h). Background polling leaves it
+unchanged. The absolute deadline (`IZENA_SESSION_ABSOLUTE_TIMEOUT`, default
+12h) still requires a new sign-in.
+
+`GET /api/v1/system/version` is public. `GET /api/v1/session` and
+`GET /api/v1/system/capabilities` require a valid session.
 
 ### API credentials
 

@@ -5,8 +5,8 @@ import { BrandMark, BrandWordmark } from '@/components/ui/brand-mark'
 
 export function AuthFrame({ children }: { children: ReactNode }) {
   return (
-    <div className="bg-chrome text-chrome-text flex min-h-dvh flex-col">
-      <header className="border-chrome-border flex h-11 shrink-0 items-stretch border-b">
+    <div className="auth-frame flex min-h-dvh flex-col">
+      <header className="bg-chrome text-chrome-text border-chrome-border flex h-11 shrink-0 items-stretch border-b">
         <BrandMark />
         <div className="border-chrome-border flex items-center gap-3 border-r px-4">
           <BrandWordmark />
@@ -29,7 +29,7 @@ export function AuthPanel({
   children: ReactNode
 }) {
   return (
-    <div className="border-chrome-border bg-canvas text-foreground border">
+    <div className="auth-panel text-foreground rounded-control border">
       <div className="border-border border-b px-6 py-4">
         <h1 className="font-display text-text text-[24px] leading-none font-semibold tracking-tight">
           {title}

@@ -356,7 +356,7 @@ paths:
         - identity
       security:
         - browserSession: []
-      description: Cookie-authenticated requests must include the X-CSRF-Token header returned by GET /session.
+      description: Send the csrf_token field from GET /session in the X-CSRF-Token header. A required password change must use a different password.
       requestBody:
         required: true
         content:
@@ -3334,6 +3334,7 @@ components:
           minLength: 1
           writeOnly: true
           format: password
+          pattern: '^[^\r\n]*$'
           maxLength: 72
     User:
       type: object
@@ -3423,6 +3424,7 @@ components:
           maxLength: 72
           writeOnly: true
           format: password
+          pattern: '^[^\r\n]*$'
           description: Required for local users. Must be omitted for OIDC and LDAP users.
     IdentityProviderKind:
       type: string
@@ -3449,6 +3451,7 @@ components:
           maxLength: 72
           writeOnly: true
           format: password
+          pattern: '^[^\r\n]*$'
     Group:
       type: object
       additionalProperties: false

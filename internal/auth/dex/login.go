@@ -10,54 +10,99 @@ import (
 	"time"
 
 	dexconnectors "github.com/dexidp/dex/server/connectors"
-	"github.com/dexidp/dex/server/tokens"
 	dexstorage "github.com/dexidp/dex/storage"
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/db"
 	"github.com/izenadns/izena/internal/identity"
 )
 
-// passwordLogin lets the native Dex form try the enabled password connectors.
-func (i *Runtime) passwordLogin(dex http.Handler, passwords []string, requireFresh bool) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		path, prefix := strings.CutPrefix(r.URL.Path, "/auth/")
-		authorize := r.URL.Path == "/auth"
-		if authorize || prefix && !strings.Contains(path, "/") {
-			if err := r.ParseForm(); err != nil || slices.Contains(strings.Fields(r.Form.Get("scope")), tokens.ScopeOfflineAccess) {
-				http.Error(w, "Invalid sign-in request.", http.StatusBadRequest)
+// Handler exposes interactive sign-in, discovery and the OAuth token endpoints.
+// Dex administration stays inside the process.
+func (i *Runtime) Handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		r := i.currentIssuer()
+		if r == nil {
+			LoginError(w, http.StatusServiceUnavailable)
+			return
+		}
+		switch req.Method + " " + req.URL.Path {
+		case "GET /auth", "GET /auth/local", "GET /auth/ldap", "GET /auth/oidc":
+			q := req.URL.Query()
+			if req.URL.Path == "/auth" {
+				// Dex validates a continuation against the stored request.
+				if q.Get("req") != "" {
+					break
+				}
+			} else if !slices.Contains(r.providers, strings.TrimPrefix(req.URL.Path, "/auth/")) {
+				http.NotFound(w, req)
 				return
 			}
-			// The browser carries the OAuth request. Require Dex's reauthentication
-			// option on entry and let Dex validate its own continuation.
-			if requireFresh && (r.Method != http.MethodGet || (!authorize || r.Form.Get("req") == "") && r.Form.Get("max_age") != "0") {
-				http.Error(w, "Sign-in requires a fresh authentication.", http.StatusBadRequest)
+			// Dex sets select_account in the password form's link to OIDC.
+			prompt := q.Get("prompt")
+			validPrompt := prompt == "" || req.URL.Path == "/auth/oidc" && prompt == "select_account"
+			if q.Get("client_id") != clientID ||
+				q.Get("scope") != strings.Join(r.client.Scopes, " ") || !validPrompt ||
+				q.Get("approval_prompt") != "" ||
+				len(i.DirectoryGroupProviders()) != 0 && q.Get("max_age") != "0" {
+				LoginError(w, http.StatusBadRequest)
 				return
 			}
-		}
-		connector, suffix := strings.CutSuffix(path, "/login")
-		if r.Method != http.MethodPost || !prefix || !suffix || connector == "" || strings.Contains(connector, "/") {
-			dex.ServeHTTP(w, r)
+		case "GET /callback":
+			if !slices.Contains(r.providers, "oidc") {
+				http.NotFound(w, req)
+				return
+			}
+		case "GET /auth/local/login", "POST /auth/local/login", "GET /auth/ldap/login", "POST /auth/ldap/login":
+			connector := strings.TrimSuffix(strings.TrimPrefix(req.URL.Path, "/auth/"), "/login")
+			if !slices.Contains(r.passwordConnectors, connector) {
+				LoginError(w, http.StatusForbidden)
+				return
+			}
+			query := req.URL.Query()
+			if query.Has("login") || query.Has("password") || query.Has("remember_me") {
+				LoginError(w, http.StatusBadRequest)
+				return
+			}
+			if req.Method == http.MethodPost {
+				req.Body = http.MaxBytesReader(w, req.Body, 64<<10)
+				// Passwords must fit bcrypt's 72-byte input limit. Keep the
+				// session cookie scoped to the current browser session.
+				err := req.ParseForm()
+				passwordLength := len(req.PostForm.Get("password"))
+				if err != nil || req.PostForm.Get("login") == "" || passwordLength == 0 || passwordLength > 72 && !slices.Contains(r.passwordConnectors, "ldap") || req.PostForm.Has("remember_me") {
+					LoginError(w, http.StatusBadRequest)
+					return
+				}
+				i.tryPasswordProviders(w, req, r.server, connector, r.passwordConnectors)
+				return
+			}
+		case "POST " + dexTokenPath, "POST " + dexIntrospectionPath, "POST /userinfo", "POST /approval", "POST /logout":
+			w.Header().Set("Cache-Control", "no-store")
+			req.Body = http.MaxBytesReader(w, req.Body, 64<<10)
+		case "GET /.well-known/openid-configuration":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(r.discovery)
+			return
+		case "GET /keys", "GET /userinfo", "GET /approval", "GET /logout", "GET /logout/callback", "GET /robots.txt":
+		case "GET /", "GET /static/browser-flow.js", "HEAD /static/browser-flow.js",
+			"GET /static/main.css", "HEAD /static/main.css", "GET /theme/styles.css", "HEAD /theme/styles.css":
+		default:
+			http.NotFound(w, req)
 			return
 		}
-
-		if !slices.Contains(passwords, connector) {
-			http.Error(w, "Sign-in method is unavailable.", http.StatusForbidden)
-			return
-		}
-		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
-		if err := r.ParseForm(); err != nil {
-			http.Error(w, "Invalid sign-in form.", http.StatusBadRequest)
-			return
-		}
-
-		i.tryPasswordProviders(w, r, dex, connector, passwords)
-	}
+		r.server.ServeHTTP(w, req)
+	})
 }
 
 func (i *Runtime) tryPasswordProviders(w http.ResponseWriter, r *http.Request, dex http.Handler, original string, passwords []string) {
 	state := r.URL.Query().Get("state")
 	var result *httptest.ResponseRecorder
 	for _, id := range passwords {
+		// LDAP has its own credential policy. Never verify an oversized
+		// password against the local bcrypt store.
+		if id == dexconnectors.LocalConnector && len(r.PostForm.Get("password")) > 72 {
+			continue
+		}
 		selected := context.WithValue(r.Context(), passwordSelectionKey{}, &passwordSelection{requestID: state, original: original, selected: id})
 		attempt := r.WithContext(selected)
 		if id != original {
@@ -71,7 +116,7 @@ func (i *Runtime) tryPasswordProviders(w http.ResponseWriter, r *http.Request, d
 				dex.ServeHTTP(response, attempt.WithContext(localContext))
 				return nil
 			}); err != nil {
-				http.Error(w, "Sign-in is temporarily unavailable.", http.StatusServiceUnavailable)
+				LoginError(w, http.StatusServiceUnavailable)
 				return
 			}
 		} else {
@@ -82,7 +127,7 @@ func (i *Runtime) tryPasswordProviders(w http.ResponseWriter, r *http.Request, d
 			result = response
 			break
 		}
-		if id == original {
+		if id == original || result == nil {
 			result = response
 		}
 	}

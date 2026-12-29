@@ -58,13 +58,13 @@ func (b *securityTestBrowser) Lock(ctx context.Context, apply func(context.Conte
 	return apply(ctx)
 }
 
-func (b *securityTestBrowser) CurrentSession(_ context.Context, proof string, bind func(string) (bool, error)) (session.AuthoritySession, error) {
+func (b *securityTestBrowser) CurrentSession(_ context.Context, proof string, bind func(session.AuthoritySession) (bool, error)) (session.AuthoritySession, error) {
 	native, ok := b.native[proof]
 	if !ok {
 		return session.AuthoritySession{}, session.ErrSessionExpired
 	}
 	if bind != nil {
-		activity, err := bind(native.ID)
+		activity, err := bind(native)
 		if err != nil {
 			return session.AuthoritySession{}, err
 		}

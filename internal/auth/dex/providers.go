@@ -42,8 +42,8 @@ func (i *Runtime) oidcConnector(c *config.OIDCProvider) dexstorage.Connector {
 	secret := c.ClientSecret.Bytes()
 	defer clear(secret)
 	settings := dexoidc.Config{Issuer: c.Issuer, ClientID: c.ClientID, ClientSecret: string(secret), RedirectURI: i.issuerURL + "/callback", Scopes: c.Scopes, PKCEChallenge: "S256"}
-	// Dex names this setting for the stale-claims risk on refresh. Izena
-	// consumes fresh sign-in assertions and does not request refresh tokens.
+	// Dex warns about stale group claims on refresh. Sign-in uses fresh
+	// assertions and never requests refresh tokens.
 	settings.InsecureEnableGroups = c.GroupsClaim != ""
 	settings.ClaimMapping.GroupsKey = c.GroupsClaim
 	settings.OverrideClaimMapping = c.GroupsClaim != ""

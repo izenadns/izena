@@ -1,3 +1,4 @@
+import { product } from '@/lib/product'
 import { LogoutContext } from '@/contexts/logout'
 import { Button } from '@/components/ui/button'
 import {
@@ -55,7 +56,7 @@ export function PasswordChangePage({ returnTo = '/' }: { returnTo?: string }) {
       <AuthFrame>
         <AuthPanel
           title="Service unavailable"
-          intro="Izena could not verify your session"
+          intro={`${product.name} could not verify your session`}
         >
           <div className="p-6">
             <Button
@@ -79,7 +80,7 @@ export function PasswordChangePage({ returnTo = '/' }: { returnTo?: string }) {
         <AuthPanel title="Password managed externally">
           <div className="p-6">
             <Button asChild width="full">
-              <a href={safeReturnTo}>Return to Izena</a>
+              <a href={safeReturnTo}>Return to {product.name}</a>
             </Button>
           </div>
         </AuthPanel>

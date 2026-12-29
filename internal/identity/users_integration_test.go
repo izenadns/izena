@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -23,63 +22,42 @@ import (
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
-
+	"github.com/izenadns/izena/internal/dbtest"
 	"github.com/izenadns/izena/internal/identity"
 	"github.com/izenadns/izena/internal/secrets"
 	"golang.org/x/oauth2"
 )
 
-type integrationSystemAuthorizer struct{}
+// Password changes and activation may authenticate an administrator, but
+// they must never remove grants or invoke administrator retention checks.
+type passwordTestAccess struct{ admin authz.Principal }
 
-func (integrationSystemAuthorizer) RequireGlobalAdministrator(context.Context, authz.Principal) error {
+func (a passwordTestAccess) RequireGlobalAdministrator(_ context.Context, actor authz.Principal) error {
+	if actor != a.admin {
+		return authz.ErrForbidden
+	}
 	return nil
+}
+
+func (passwordTestAccess) EnsureAdministrationRetainedAfterRemoval(context.Context, authz.Principal, *bool) error {
+	return errors.New("unexpected administrator retention check")
+}
+
+func (passwordTestAccess) DeletePrincipalGrants(context.Context, authz.Principal) error {
+	return errors.New("unexpected grant deletion")
 }
 
 func TestUserServiceUsesDatabaseAndDexStorage(t *testing.T) {
 	ctx := context.Background()
-	databaseURL := os.Getenv("IZENA_TEST_DATABASE_URL")
-	p, err := db.NewPool(databaseURL, config.DatabaseConfig{
-		MaxConns: 4, MinConns: 1, ConnMaxLifetime: time.Minute, ConnMaxIdleTime: time.Minute,
-		StartupTimeout: 20 * time.Second, QueryTimeout: 5 * time.Second,
-	})
-	if err != nil {
-		t.Fatalf("db.NewPool() error = %v", err)
-	}
-	if err := p.Start(ctx); err != nil {
-		t.Fatalf("db.Pool.Start() error = %v", err)
-	}
-	t.Cleanup(func() { _ = p.Close(ctx) })
-	if err := p.Migrate(ctx); err != nil {
-		t.Fatalf("migrations.Run() error = %v", err)
-	}
-
-	var key [secrets.MasterKeySize]byte
-	rand.Read(key[:])
-	masterKey, err := secrets.NewMasterKey(key[:])
-	clear(key[:])
-	if err != nil {
-		t.Fatal(err)
-	}
-	issuer, err := dex.NewRuntime(databaseURL, 20*time.Second, p, "https://izena.example.test", masterKey, config.IdentityProvidersConfig{}, config.SessionConfig{
-		IdleTimeout: time.Hour, AbsoluteTimeout: 12 * time.Hour, PasswordMinLength: 12, PasswordMaxLength: 72,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := issuer.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = issuer.Close(ctx) })
+	p, issuer, directory := openIdentityIssuer(t)
 	providers := issuer.EnabledProviders()
-	directory, err := identity.NewDirectory(p, providers)
-	if err != nil {
-		t.Fatalf("identity.NewDirectory() error = %v", err)
-	}
 	credentialRevoker, err := identity.NewCredentialRevoker(p, issuer)
 	if err != nil {
 		t.Fatal(err)
 	}
-	service, err := identity.NewUserService(p, issuer, integrationSystemAuthorizer{}, integrationUserRelationships{}, credentialRevoker, providers, p)
+	actor := authz.User(uuid.New())
+	access := passwordTestAccess{admin: actor}
+	service, err := identity.NewUserService(p, issuer, access, access, credentialRevoker, providers, p)
 	if err != nil {
 		t.Fatalf("identity.NewUserService() error = %v", err)
 	}
@@ -104,7 +82,6 @@ func TestUserServiceUsesDatabaseAndDexStorage(t *testing.T) {
 			_ = issuer.Delete(ctx, binding)
 			_ = p.DeleteUser(ctx, userID)
 		})
-		actor := authz.User(uuid.New())
 		if _, err := service.Enable(t.Context(), actor, userID); !errors.Is(err, identity.ErrUserProvisioning) {
 			t.Fatalf("Enable without password binding = %v, want provisioning error", err)
 		}
@@ -121,7 +98,7 @@ func TestUserServiceUsesDatabaseAndDexStorage(t *testing.T) {
 		}
 	})
 
-	created, err := service.CreateWithProvider(ctx, authz.User(uuid.New()), oldEmail, "Integration user", "local", oldPassword)
+	created, err := service.CreateWithProvider(ctx, actor, oldEmail, "Integration user", "local", oldPassword)
 	if err != nil {
 		t.Fatalf("UserService.CreateWithProvider() error = %v", err)
 	}
@@ -129,6 +106,7 @@ func TestUserServiceUsesDatabaseAndDexStorage(t *testing.T) {
 		t.Fatalf("created user = %+v, want an active temporary-password user", created)
 	}
 	t.Cleanup(func() {
+		_ = issuer.Delete(ctx, identity.LocalIdentity{UserID: created.ID, Email: oldEmail})
 		_ = p.DeleteUser(ctx, created.ID)
 	})
 	authenticate := nativePasswordAuthentication(t, issuer, created.ID)
@@ -136,13 +114,18 @@ func TestUserServiceUsesDatabaseAndDexStorage(t *testing.T) {
 		t.Fatal("created password was rejected by native Dex login")
 	}
 
-	updated, err := service.UpdateDisplayName(ctx, authz.User(uuid.New()), created.ID, "Updated profile")
+	updated, err := service.UpdateDisplayName(ctx, actor, created.ID, "Updated profile")
 	if err != nil || updated.DisplayName != "Updated profile" || updated.Email != oldEmail {
 		t.Fatalf("display name update changed the login binding or failed: %v", err)
 	}
-	projected, err := directory.ResolveIdentity(ctx, claims.Identity{
-		AccountID: created.ID.String(), Issuer: "https://izena.example.test/" + uniqueID.String(),
-		Provider: "local",
+	var projected db.UserRecord
+	err = p.Lock(ctx, func(ctx context.Context) error {
+		var err error
+		projected, err = directory.ResolveIdentity(ctx, claims.Identity{
+			AccountID: created.ID.String(), Issuer: "https://app.example.test/" + uniqueID.String(),
+			Provider: "local",
+		})
+		return err
 	})
 	if err != nil || projected.DisplayName != updated.DisplayName || projected.Email != oldEmail {
 		t.Fatalf("delayed callback undid a local profile change: %v", err)
@@ -157,7 +140,7 @@ func TestUserServiceUsesDatabaseAndDexStorage(t *testing.T) {
 	if err := p.CreateSession(ctx, db.SessionRecord{DexSessionID: staleID, UserID: created.ID, CSRFSecret: make([]byte, 32), ExpiresAt: now.Add(2 * time.Hour), BrowserFlowHash: flowHash[:]}); err != nil {
 		t.Fatal(err)
 	}
-	if err := service.ResetPassword(ctx, authz.User(uuid.New()), created.ID, newPassword); err != nil {
+	if err := service.ResetPassword(ctx, actor, created.ID, newPassword); err != nil {
 		t.Fatalf("UserService.ResetPassword() error = %v", err)
 	}
 	if _, _, err := p.SessionBinding(ctx, staleID, nil); !errors.Is(err, db.ErrSessionNotFound) {
@@ -166,7 +149,7 @@ func TestUserServiceUsesDatabaseAndDexStorage(t *testing.T) {
 	if _, err := issuer.CurrentSession(ctx, staleProof, nil); !errors.Is(err, session.ErrSessionExpired) {
 		t.Fatalf("native session after reset = %v, want expired", err)
 	}
-	reset, err := p.UserByID(ctx, created.ID)
+	reset, err := service.Get(ctx, actor, created.ID)
 	if err != nil || !reset.MustChangePassword {
 		t.Fatal("reset did not require the temporary password to be changed")
 	}
@@ -178,10 +161,9 @@ func TestUserServiceUsesDatabaseAndDexStorage(t *testing.T) {
 		t.Fatal("replacement password was rejected by native Dex login")
 	}
 
-	nativeID := uuid.NewString()
 	sessionTime := time.Now().UTC()
 	if err := p.CreateSession(ctx, db.SessionRecord{
-		DexSessionID: nativeID, UserID: created.ID, CSRFSecret: []byte("integration-csrf-secret"),
+		DexSessionID: replacementID, UserID: created.ID, CSRFSecret: make([]byte, 32),
 		ExpiresAt:       sessionTime.Add(2 * time.Hour),
 		BrowserFlowHash: flowHash[:],
 	}); err != nil {
@@ -197,36 +179,67 @@ func TestUserServiceUsesDatabaseAndDexStorage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler, err := issuer.Handler()
-	if err != nil {
-		t.Fatal(err)
-	}
+	handler := issuer.Handler()
 	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, location, nil)
-	request.AddCookie(&http.Cookie{Name: session.BrowserCookieName(location), Value: replacementProof})
+	request.AddCookie(&http.Cookie{
+		Name: session.BrowserCookieName(location), Value: replacementProof, Secure: true,
+		HttpOnly: true, SameSite: http.SameSiteLaxMode,
+	})
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
 	if response.Code != http.StatusFound || !strings.HasPrefix(response.Header().Get("Location"), "/auth/local/login?") {
 		t.Fatal("native SSO accepted a session for a disabled directory account")
 	}
-	if _, err := service.Enable(ctx, authz.User(uuid.New()), created.ID); err != nil {
+	if _, err := service.Enable(ctx, actor, created.ID); err != nil {
 		t.Fatalf("UserService.Enable() error = %v", err)
 	}
-	if _, _, err := p.SessionBinding(ctx, nativeID, nil); !errors.Is(err, db.ErrSessionNotFound) {
+	if _, _, err := p.SessionBinding(ctx, replacementID, nil); !errors.Is(err, db.ErrSessionNotFound) {
 		t.Fatalf("stale session lookup after re-enable = %v, want db.ErrSessionNotFound", err)
+	}
+	if _, err := issuer.CurrentSession(ctx, replacementProof, nil); !errors.Is(err, session.ErrSessionExpired) {
+		t.Fatal("re-enable restored the old Dex session", err)
 	}
 	if id, _, _ := authenticate(oldEmail, newPassword); id == "" {
 		t.Fatal("re-enabled directory account could not sign in")
 	}
 }
 
+func openIdentityIssuer(t *testing.T) (*db.Pool, *dex.Runtime, *identity.Directory) {
+	t.Helper()
+	ctx := context.Background()
+	databaseURL := db.TestDatabaseURL(t)
+	p := dbtest.Open(t, databaseURL, 4)
+
+	var key [secrets.MasterKeySize]byte
+	rand.Read(key[:])
+	masterKey, err := secrets.NewMasterKey(key[:])
+	clear(key[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuer, err := dex.NewRuntime(databaseURL, 20*time.Second, p, "https://app.example.test", masterKey, config.IdentityProvidersConfig{}, config.SessionConfig{
+		IdleTimeout: time.Hour, AbsoluteTimeout: 12 * time.Hour, LoginStateTimeout: 10 * time.Minute, PasswordMinLength: 12, PasswordMaxLength: 72,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := issuer.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = issuer.Close(ctx) })
+	providers := issuer.EnabledProviders()
+	directory, err := identity.NewDirectory(p, providers)
+	if err != nil {
+		t.Fatalf("identity.NewDirectory() error = %v", err)
+	}
+	return p, issuer, directory
+}
+
 // Use the normal Dex HTTP flow and verified code exchange so persistence
 // integration does not require an alternate production password verifier.
 func nativePasswordAuthentication(t *testing.T, runtime *dex.Runtime, userID uuid.UUID) func(string, []byte) (string, string, int) {
 	t.Helper()
-	handler, err := runtime.Handler()
-	if err != nil {
-		t.Fatal(err)
-	}
+	handler := runtime.Handler()
 	return func(email string, password []byte) (string, string, int) {
 		t.Helper()
 		verifier, nonce := oauth2.GenerateVerifier(), uuid.NewString()
@@ -286,5 +299,3 @@ func nativePasswordAuthentication(t *testing.T, runtime *dex.Runtime, userID uui
 		return "", "", 0
 	}
 }
-
-type integrationUserRelationships struct{ identity.UserRelationships }

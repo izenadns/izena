@@ -1,7 +1,7 @@
 create table sessions (
     dex_session_id text primary key not null check (dex_session_id <> ''),
     user_id uuid_text not null,
-    csrf_secret blob not null,
+    csrf_secret blob not null check (length(csrf_secret) = 32),
     expires_at timestamp not null,
     browser_flow_hash blob not null unique check (length(browser_flow_hash) = 32),
     constraint sessions_user_id_fkey foreign key (user_id)
@@ -9,7 +9,7 @@ create table sessions (
 );
 
 create table login_states (
-    state_hash blob primary key not null,
+    state_hash blob primary key not null check (length(state_hash) = 32),
     return_path text not null,
     expires_at timestamp not null,
     browser_flow_hash blob not null check (length(browser_flow_hash) = 32)

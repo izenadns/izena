@@ -4,13 +4,12 @@ import (
 	"errors"
 	"net/http"
 	"net/netip"
-	"strconv"
-	"time"
+	"strings"
 
 	"github.com/izenadns/izena/internal/auth/admission"
 )
 
-func AuthenticationAdmission(next http.Handler, limiter *admission.Limiter, trusted []netip.Prefix) http.Handler {
+func AuthenticationAdmission(next http.Handler, limiter *admission.Limiter, trusted []netip.Prefix, loginError func(http.ResponseWriter, int)) http.Handler {
 	if limiter == nil {
 		return next
 	}
@@ -28,11 +27,18 @@ func AuthenticationAdmission(next http.Handler, limiter *admission.Limiter, trus
 		release, retryAfter, err := limiter.Acquire(request.Context(), kind, address.String())
 		if err != nil {
 			writer.Header().Set("Cache-Control", "no-store")
+			problem := ProblemError{Status: http.StatusServiceUnavailable, Code: "authentication_admission_unavailable", Detail: "Authentication is temporarily unavailable"}
 			if errors.Is(err, admission.ErrLimited) {
-				writer.Header().Set("Retry-After", strconv.Itoa(max(1, int((retryAfter+time.Second-1)/time.Second))))
-				WriteError(writer, request, &ProblemError{Status: http.StatusTooManyRequests, Code: "authentication_rate_limited", Detail: "Too many authentication requests"})
+				problem = ProblemError{
+					Status: http.StatusTooManyRequests, Code: "authentication_rate_limited", Detail: "Too many authentication requests",
+					RetryAfter: RetryAfterSeconds(retryAfter),
+				}
+			}
+			if loginDocument(request, kind) {
+				problem.prepare(writer, request)
+				loginError(writer, problem.Status)
 			} else {
-				WriteError(writer, request, &ProblemError{Status: http.StatusServiceUnavailable, Code: "authentication_admission_unavailable", Detail: "Authentication is temporarily unavailable"})
+				problem.write(writer, request)
 			}
 			return
 		}
@@ -41,19 +47,21 @@ func AuthenticationAdmission(next http.Handler, limiter *admission.Limiter, trus
 	})
 }
 
+func loginDocument(request *http.Request, kind admission.Kind) bool {
+	// POST /auth/login initializes the browser flow via fetch.
+	if kind != admission.Login && request.URL.Path != "/auth/local/login" && request.URL.Path != "/auth/ldap/login" && request.URL.Path != "/approval" {
+		return false
+	}
+	destination := request.Header.Get("Sec-Fetch-Dest")
+	return destination == "document" || destination == "" && strings.Contains(request.Header.Get("Accept"), "text/html")
+}
+
 func authenticationAdmissionKind(method, path string) admission.Kind {
-	// Authenticated logout must remain usable when admission is exhausted.
-	// It does not create login transactions or verify credentials.
-	if path == "/auth/logout" {
-		return 0
-	}
-	if hasPathPrefix(path, "/token") {
-		return admission.Credentials
-	}
-	if hasPathPrefix(path, "/auth") || hasPathPrefix(path, "/callback") || hasPathPrefix(path, "/approval") {
-		if method == http.MethodGet || method == http.MethodHead {
-			return admission.Login
-		}
+	// Keep logout available even when credential admission is exhausted.
+	switch method + " " + path {
+	case "GET /auth", "GET /auth/login", "GET /auth/local", "GET /auth/local/login", "GET /auth/callback", "GET /auth/oidc", "GET /auth/ldap", "GET /auth/ldap/login", "GET /callback", "GET /approval":
+		return admission.Login
+	case "POST /auth/login", "POST /auth/local/login", "POST /auth/ldap/login", "POST /token", "POST /token/introspect", "POST /approval", "GET /userinfo", "POST /userinfo":
 		return admission.Credentials
 	}
 	return 0

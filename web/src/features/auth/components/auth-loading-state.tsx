@@ -1,3 +1,4 @@
+import { product } from '@/lib/product'
 import { useDocumentTitle } from '@/hooks/use-document-title'
 import { AuthFrame, AuthPanel, AuthProgress } from './auth-frame'
 
@@ -10,8 +11,8 @@ export function AuthLoadingState() {
   return (
     <div aria-busy="true">
       <AuthFrame>
-        <AuthPanel title="Starting Izena">
-          <AuthProgress label="Starting Izena…" />
+        <AuthPanel title={`Starting ${product.name}`}>
+          <AuthProgress label={`Starting ${product.name}…`} />
         </AuthPanel>
       </AuthFrame>
     </div>

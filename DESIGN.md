@@ -427,6 +427,7 @@ Quick and mechanical. Hover ≈ 100ms; control border/background ≈ 120ms. Live
 - **Navigation.** On a recoverable page failure, show “Unable to continue”, a contextual alert and a temporary “Error” title. Restore the route title on recovery and preserve the destination title on navigation. Offer “Try again” for failed or denied directory reads. Link to the overview on unmatched routes. Keep dependency details, credentials and authentication identifiers out of error copy.
 - **Pending forms.** Disable editable controls together and preserve the draft on failure. Keep the submit button in place, mark it busy and show “Saving…” with a wait cursor. Preserve search focus and typed text while list filters settle.
 - **Confirmations.** Block dismissal and repeat submission while working. Keep errors in the dialog. Use “Access change unconfirmed” when the outcome of an authorization write is unknown.
+- **Sign-in across tabs.** When another tab owns sign-in, ask the user to finish sign-in or reload that tab. Never resubmit the password automatically.
 - **Empty / unavailable:** operational empty state or restrained hatch; unknown values as em dash, never zero.
 - **Telemetry errors.** Keep the last telemetry or activity snapshot during transient failures. If environment access is denied, withdraw both overview panels until fresh reads succeed. `Try again` rechecks access.
 - **Toasts.** Keep completion notices within the viewport and wrap long names. Clear notices when switching between authenticated and standalone layouts.
@@ -438,7 +439,7 @@ Quick and mechanical. Hover ≈ 100ms; control border/background ≈ 120ms. Live
 
 ## Accessibility & Responsiveness
 
-- Preserve visible focus. Use a 2px `primary-deep` outline on buttons, inset reinforcement on fields and `chrome-accent` on Dex links. Pair every color status with readable text or a labeled mark.
+- Preserve visible focus. Use a 2px `primary-deep` outline on buttons and Dex panel links, inset reinforcement on fields and `chrome-accent` on links in dark chrome. Pair every color status with readable text or a labeled mark.
 - **Keyboard and dismissal.** Support keyboard navigation in menus, dialogs, sheets and multi-selects. When dismissal is allowed, Escape or an outside click closes the active layer and returns focus to its trigger.
 - **Member picker.** Wrap long options. Enter in the search field keeps the sheet open. Escape closes the list and returns focus to the trigger.
 - Icon-only controls need accessible names; status squares that convey meaning need labels.

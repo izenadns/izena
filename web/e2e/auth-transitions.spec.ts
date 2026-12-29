@@ -1,48 +1,121 @@
-import { zoneCapabilities } from './helpers/dns-capabilities'
-import { expect, test } from '@playwright/test'
+import { expectDraftRecovery } from './helpers/editor-recovery'
+import { expect, test, type Page } from '@playwright/test'
 import {
   environmentId,
+  applicationName,
   mockApplicationReads,
-  mockSystemCapabilities,
+  mockPopulatedOverview,
+  mockEmptyDirectory,
   problem,
   session,
 } from './helpers/application'
-import { directoryPage, zoneDirectory, mockDNSReads } from './helpers/dns'
 import { mockEnvironmentCatalog } from './helpers/environment-catalog'
 
-for (const { workflow, failure } of [
-  { workflow: 'server connection', failure: 'HTTP error' },
-  { workflow: 'user profile', failure: 'HTTP error' },
-  { workflow: 'user profile', failure: 'invalid response body' },
-] as const) {
-  test(`a session ${failure} pauses the ${workflow} draft until retry succeeds`, async ({
+test('offline verification pauses the session until reconnect', async ({
+  page,
+}) => {
+  await page.clock.install()
+  await mockApplicationReads(page, true)
+  let offline = false
+  let failedChecks = 0
+  await page.route('**/api/v1/session', (route) => {
+    if (!offline) return route.fulfill({ json: session })
+    failedChecks++
+    return route.abort('internetdisconnected')
+  })
+  await page.goto('/')
+  const email = page.getByText(session.email, { exact: true }).first()
+  await expect(email).toBeVisible()
+  offline = true
+  await page.context().setOffline(true)
+  await page.clock.fastForward(31_000)
+  await expect.poll(() => failedChecks).toBeGreaterThan(0)
+  await page.clock.fastForward(2_000)
+  const verification = page.getByRole('dialog', {
+    name: 'Session could not be verified',
+  })
+  await expect(verification).toBeVisible()
+  await expect(email).toBeHidden()
+  offline = false
+  await page.context().setOffline(false)
+  await expect(verification).toHaveCount(0)
+  await expect(email).toBeVisible()
+})
+
+test('only visible interaction renews a session and a failed report triggers a passive check', async ({
+  page,
+}) => {
+  await page.clock.install()
+  let reports = 0
+  let reads = 0
+  let expired = false
+  await mockApplicationReads(page, true)
+  await page.route('**/api/v1/session', (route) => {
+    reads++
+    if (expired) return route.fulfill({ status: 401 })
+    return route.fulfill({ json: session })
+  })
+  let permitted = true
+  await page.route('**/api/v1/system/capabilities', (route) =>
+    route.fulfill({ json: { is_system_admin: permitted } }),
+  )
+  await page.route('**/api/v1/session/activity', (route) => {
+    reports++
+    return expired ? route.fulfill({ status: 401 }) : route.fallback()
+  })
+  await page.route('**/api/v1/users/me/tokens', (route) =>
+    route.fulfill({ json: [] }),
+  )
+  await page.goto('/tokens')
+  await expect(
+    page.getByRole('button', { name: 'Open session menu' }),
+  ).toBeVisible()
+  const identities = page.getByRole('link', { name: 'Identities', exact: true })
+  await expect(identities).toBeVisible()
+  permitted = false
+  await page.evaluate(() => {
+    window.dispatchEvent(new KeyboardEvent('keydown'))
+    Object.defineProperty(document, 'visibilityState', {
+      value: 'hidden',
+      configurable: true,
+    })
+  })
+  await page.keyboard.press('ArrowDown')
+  await page.evaluate(() => {
+    Reflect.deleteProperty(document, 'visibilityState')
+  })
+  await page.clock.fastForward(31_000)
+  await expect.poll(() => reads).toBeGreaterThan(1)
+  await expect(identities).toHaveCount(0)
+  expect(reports).toBe(0)
+  permitted = true
+
+  await page.mouse.move(25, 30)
+  await expect.poll(() => reports).toBe(1)
+  await page.keyboard.press('ArrowLeft')
+  await page.clock.fastForward(31_000)
+  await expect.poll(() => reads).toBeGreaterThan(2)
+  await expect(identities).toBeVisible()
+  expect(reports).toBe(1)
+  expired = true
+  await page.keyboard.press('ArrowUp')
+  await expect(
+    page.getByRole('link', { name: 'Sign in again' }),
+  ).toHaveAttribute('href', '/auth/login?return_to=%2Ftokens')
+  await expect(page).toHaveURL(
+    '/session/ended?reason=expired&redirect=%2Ftokens',
+  )
+  expect(reports).toBe(2)
+})
+
+for (const trigger of ['poll', 'browser Back'] as const) {
+  test(`a failed session check on ${trigger} pauses the user profile draft`, async ({
     page,
   }) => {
     await page.clock.install()
     await mockApplicationReads(page, true)
-    await mockDNSReads(page)
-    await mockEnvironmentCatalog(page, [
-      { id: environmentId, name: 'Alpha', role: 'owner' },
-    ])
-    let sessionStatus = 200
-    let failedChecks = 0
-    let mutations = 0
-    await page.route('**/api/v1/session', (route) => {
-      if (sessionStatus !== 200) {
-        failedChecks++
-        if (sessionStatus === 503 && failure === 'invalid response body')
-          return route.fulfill({
-            status: 200,
-            contentType: 'application/json',
-            body: '{"user_id":',
-          })
-        return route.fulfill({
-          status: sessionStatus,
-          json: problem(sessionStatus),
-        })
-      }
-      return route.fulfill({ json: session })
-    })
+    await mockEmptyDirectory(page)
+    const mutations: { path: string; body: unknown }[] = []
     const user = {
       id: '33333333-3333-4333-8333-333333333333',
       email: 'review@example.test',
@@ -52,221 +125,62 @@ for (const { workflow, failure } of [
       created_at: '2026-01-01T00:00:00Z',
       updated_at: '2026-01-01T00:00:00Z',
     }
-    await page.route('**/api/v1/users?*', (route) =>
-      route.fulfill({ json: { items: [user], total: 1 } }),
-    )
-    await page.route('**/api/v1/system/administrators', (route) =>
-      route.fulfill({ json: [] }),
-    )
-    await page.route(
-      workflow === 'server connection'
-        ? `**/api/v1/environments/${environmentId}/servers/77777777-7777-4777-8777-777777777777`
-        : `**/api/v1/users/${user.id}`,
-      (route) => {
-        mutations++
-        return route.fulfill({ json: user })
-      },
-    )
-    await page.goto(
-      workflow === 'server connection'
-        ? `/environments/${environmentId}/servers`
-        : '/identities',
-    )
-    await page
-      .getByRole('button', {
-        name: workflow === 'server connection' ? 'Configure' : 'Edit',
-        exact: true,
-      })
-      .click()
-    const editor = page.getByRole('dialog', {
-      name:
-        workflow === 'server connection' ? 'Configure connection' : 'Edit user',
-      includeHidden: true,
+    const other = {
+      ...user,
+      id: '44444444-4444-4444-8444-444444444444',
+      email: 'other@example.test',
+      display_name: 'Other',
+    }
+    await page.route('**/api/v1/users?*', (route) => {
+      const search = new URL(route.request().url()).searchParams.get('search')
+      const items = search === 'Other' ? [other] : [user, other]
+      return route.fulfill({ json: { items, total: items.length } })
     })
-    const field = editor.getByRole('textbox', {
-      name: workflow === 'server connection' ? 'Friendly name' : 'Display name',
-      includeHidden: true,
+    await page.route('**/api/v1/users/*', (route) => {
+      const request = route.request()
+      expect(request.method()).toBe('PATCH')
+      const body = request.postDataJSON()
+      mutations.push({ path: new URL(request.url()).pathname, body })
+      return route.fulfill({ json: { ...user, ...body } })
     })
-    await field.fill('Unsaved draft')
-
-    sessionStatus = 503
-    await page.clock.fastForward(31_000)
-    await expect.poll(() => failedChecks).toBeGreaterThan(0)
-    await page.clock.fastForward(2_000)
-    await expect.poll(() => failedChecks).toBeGreaterThan(1)
-    const verification = page.getByRole('dialog', {
-      name: 'Session could not be verified',
+    const filtered = '/identities?q=Other'
+    await page.goto(trigger === 'browser Back' ? filtered : '/identities')
+    if (trigger === 'browser Back') {
+      await page.getByRole('link', { name: 'Identities', exact: true }).click()
+      await expect(page).toHaveURL('/identities')
+    }
+    const rows = page.getByRole('row', { includeHidden: true })
+    const editedRow = rows.filter({ hasText: user.email })
+    await editedRow.getByRole('button', { name: 'Edit', exact: true }).click()
+    const { editor, save } = await expectDraftRecovery(page, trigger, {
+      dialog: 'Edit user',
+      field: 'Display name',
+      save: 'Save changes',
+      url: trigger === 'browser Back' ? filtered : '/identities',
+      mutations,
     })
-    await expect(verification).toBeVisible()
-    await expect(field).toHaveValue('Unsaved draft')
-    await page.keyboard.press('Escape')
-    await expect(verification).toBeVisible()
-    const retry = verification.getByRole('button', {
-      name: 'Retry session check',
-    })
-    await expect(retry).toBeFocused()
-    await page.keyboard.press('Tab')
-    await expect(
-      verification.getByRole('button', { name: 'Sign out' }),
-    ).toBeFocused()
-    await page.keyboard.press('Tab')
-    await expect(retry).toBeFocused()
-    await expect(
-      editor
-        .getByRole('button', {
-          name:
-            workflow === 'server connection'
-              ? 'Save connection'
-              : 'Save changes',
-          exact: true,
-          includeHidden: true,
-        })
-        .click({ timeout: 300 }),
-    ).rejects.toThrow(/Timeout/)
-    expect(mutations).toBe(0)
-
-    sessionStatus = 200
-    await verification
-      .getByRole('button', { name: 'Retry session check' })
-      .click()
-    await expect(verification).toHaveCount(0)
-    await expect(editor).toBeVisible()
-    await expect(field).toHaveValue('Unsaved draft')
-    expect(mutations).toBe(0)
-    expect(new URL(page.url()).pathname).toBe(
-      workflow === 'server connection'
-        ? `/environments/${environmentId}/servers`
-        : '/identities',
-    )
-
-    sessionStatus = 401
-    await page.clock.fastForward(31_000)
-    await expect(page).toHaveURL(/\/session\/ended\?reason=expired&redirect=/)
-    await expect(editor).toHaveCount(0)
+    if (trigger === 'browser Back') {
+      await expect(page).toHaveURL(filtered)
+      await expect(editedRow).toHaveCount(0)
+      await expect(rows.filter({ hasText: other.email })).toHaveCount(1)
+      await save.click()
+      await expect(editor).toHaveCount(0)
+      expect(mutations).toEqual([
+        {
+          path: `/api/v1/users/${user.id}`,
+          body: { display_name: 'Unsaved draft' },
+        },
+      ])
+    }
   })
 }
-
-test('browser Back pauses an RRset draft when session revalidation fails and preserves it through recovery', async ({
-  page,
-}) => {
-  await page.clock.install()
-  await mockApplicationReads(page)
-  await mockDNSReads(page)
-  await mockEnvironmentCatalog(page, [
-    { id: environmentId, name: 'Alpha', role: 'owner' },
-  ])
-  await page.route(
-    (url) => url.pathname.startsWith('/auth/'),
-    (route) => route.abort('blockedbyclient'),
-  )
-  let sessionStatus = 200
-  let failedChecks = 0
-  await page.route('**/api/v1/session', (route) => {
-    if (sessionStatus !== 200) {
-      failedChecks++
-      return route.fulfill({
-        status: sessionStatus,
-        json: problem(sessionStatus),
-      })
-    }
-    return route.fulfill({ json: session })
-  })
-  const serverId = '77777777-7777-4777-8777-777777777777'
-  const zonePath = `/api/v1/environments/${environmentId}/servers/${serverId}/zones`
-  const zones = ['first.test.', 'second.test.'].map((name) => ({
-    zone_context: (name === 'first.test.' ? 'A' : 'B').repeat(43),
-    id: name,
-    name,
-    role: 'owner',
-    kind: 'native',
-    capabilities: zoneCapabilities('native'),
-    dnssec: false,
-    rrsets: [],
-  }))
-  await page.route(zoneDirectory, (route) =>
-    route.fulfill({ json: directoryPage(serverId, zones) }),
-  )
-  for (const zone of zones)
-    await page.route(`**${zonePath}/${zone.id}`, (route) =>
-      route.fulfill({ json: zone }),
-    )
-  let savedPath: string | undefined
-  let savedBody: unknown
-  await page.route(`**${zonePath}/*/rrsets`, (route) => {
-    expect(route.request().headers()['izena-expected-version']).toBe(
-      'create.' + 'B'.repeat(43),
-    )
-    savedPath = new URL(route.request().url()).pathname
-    savedBody = route.request().postDataJSON()
-    return route.fulfill({ json: savedBody })
-  })
-  await page.goto(
-    `/environments/${environmentId}/zones?server=${serverId}&zone=first.test.`,
-  )
-  await page.getByRole('button', { name: /second.test.*Primary DNS/ }).click()
-  await expect(
-    page.getByRole('heading', { name: 'second.test.', exact: true }),
-  ).toBeVisible()
-  await page.getByRole('button', { name: '+ RRset', exact: true }).click()
-  const editor = page.getByRole('dialog', {
-    name: 'New RRset — second.test. (Primary DNS)',
-    includeHidden: true,
-  })
-  const owner = editor.getByRole('textbox', {
-    name: 'Owner name',
-    exact: true,
-    includeHidden: true,
-  })
-  await owner.fill('www')
-  await editor.getByRole('textbox', { name: 'IPv4 address' }).fill('192.0.2.52')
-
-  sessionStatus = 503
-  await page.goBack()
-  await expect.poll(() => failedChecks).toBeGreaterThan(0)
-  await page.clock.fastForward(2_000)
-  await expect.poll(() => failedChecks).toBeGreaterThan(1)
-  await expect(page).toHaveURL(/zone=first.test\./)
-  const verification = page.getByRole('dialog', {
-    name: 'Session could not be verified',
-  })
-  await expect(verification).toBeVisible()
-  await expect(owner).toHaveValue('www')
-  await expect(
-    editor
-      .getByRole('button', {
-        name: 'Create RRset',
-        exact: true,
-        includeHidden: true,
-      })
-      .click({ timeout: 300 }),
-  ).rejects.toThrow(/Timeout/)
-  expect(savedPath).toBeUndefined()
-
-  sessionStatus = 200
-  await verification
-    .getByRole('button', { name: 'Retry session check' })
-    .click()
-  await expect(verification).toHaveCount(0)
-  await expect(editor).toBeVisible()
-  await expect(owner).toHaveValue('www')
-  await editor
-    .getByRole('button', { name: 'Create RRset', exact: true })
-    .click()
-  await expect(editor).toHaveCount(0)
-  expect(savedPath).toBe(`${zonePath}/second.test./rrsets`)
-  expect(savedBody).toMatchObject({
-    name: 'www.second.test.',
-    type: 'A',
-    records: [{ content: '192.0.2.52' }],
-  })
-})
 
 test('passive session recovery preserves the overview without reporting activity', async ({
   page,
 }) => {
   await page.clock.install()
   await mockApplicationReads(page, true)
-  await mockDNSReads(page)
+  await mockPopulatedOverview(page)
   await mockEnvironmentCatalog(page, [
     { id: environmentId, name: 'Alpha', role: 'owner' },
   ])
@@ -274,31 +188,17 @@ test('passive session recovery preserves the overview without reporting activity
   let failedReads = 0
   let recoveredReads = 0
   let activityReports = 0
-  const deadline = '2099-01-01T00:00:00Z'
   await page.route('**/api/v1/session', (route) => {
     if (unavailable) {
       failedReads++
       return route.fulfill({ status: 503, json: { title: 'Unavailable' } })
     }
     if (failedReads) recoveredReads++
-    return route.fulfill({
-      json: {
-        user_id: '11111111-1111-4111-8111-111111111111',
-        email: 'review@example.test',
-        display_name: 'Review',
-        identity_provider: 'local',
-        password_change_required: false,
-        csrf_token: 'csrf',
-        idle_expires_at: deadline,
-        absolute_expires_at: deadline,
-      },
-    })
+    return route.fulfill({ json: session })
   })
   await page.route('**/api/v1/session/activity', (route) => {
     activityReports++
-    return route.fulfill({
-      json: { idle_expires_at: deadline, absolute_expires_at: deadline },
-    })
+    return route.fallback()
   })
   await page.goto('/')
   await expect(
@@ -332,75 +232,76 @@ test('passive session recovery preserves the overview without reporting activity
   expect(activityReports).toBe(initialReports)
 })
 
-test('a different signed-in user cannot inherit the previous user’s page data', async ({
+async function switchAccount(page: Page) {
+  const next = {
+    ...session,
+    user_id: crypto.randomUUID(),
+    email: 'other@example.test',
+    display_name: 'Other',
+    csrf_token: crypto.randomUUID(),
+  }
+  await page.route('**/api/v1/session', (route) =>
+    route.fulfill({ json: next }),
+  )
+  const reloaded = page.waitForEvent('load')
+  await page.clock.fastForward(31_000)
+  await reloaded
+  await expect(page.getByText(next.email, { exact: true })).toBeVisible()
+}
+
+test('switching accounts clears the previous user’s personal tokens', async ({
   page,
 }) => {
   await page.clock.install()
-  let currentUser = 'A'
-  let sessionBReads = 0
-  const deadline = '2099-01-01T00:00:00Z'
-  await page.route('**/api/v1/**', (route) => route.abort('blockedbyclient'))
-  await mockSystemCapabilities(page, true)
-  await page.route('**/api/v1/session', (route) => {
-    if (currentUser === 'B') sessionBReads++
-    return route.fulfill({
-      json: {
-        user_id:
-          currentUser === 'A'
-            ? '11111111-1111-4111-8111-111111111111'
-            : '22222222-2222-4222-8222-222222222222',
-        email: `${currentUser.toLowerCase()}@example.test`,
-        display_name: `User ${currentUser}`,
-        identity_provider: 'local',
-        password_change_required: false,
-        csrf_token: `csrf-${currentUser}`,
-        idle_expires_at: deadline,
-        absolute_expires_at: deadline,
-      },
-    })
-  })
-  await page.route('**/api/v1/session/activity', (route) =>
-    route.fulfill({
-      json: { idle_expires_at: deadline, absolute_expires_at: deadline },
-    }),
+  await mockApplicationReads(page, true)
+  const privateToken = {
+    id: '33333333-3333-4333-8333-333333333333',
+    user_id: session.user_id,
+    name: 'Private report',
+    status: 'active',
+    grants: [],
+    created_at: '2026-01-01T00:00:00Z',
+  }
+  const visibleTokens = [privateToken]
+  await page.route('**/api/v1/users/me/tokens', (route) =>
+    route.fulfill({ json: visibleTokens }),
   )
-  await page.route('**/api/v1/environments?*', (route) =>
-    route.fulfill({
-      json: {
-        items:
-          currentUser === 'A'
-            ? [
-                {
-                  id: '33333333-3333-4333-8333-333333333333',
-                  name: 'User A private environment',
-                  created_at: '2026-01-01T00:00:00Z',
-                  updated_at: '2026-01-01T00:00:00Z',
-                },
-              ]
-            : [],
-        total: currentUser === 'A' ? 1 : 0,
-        limit: 50,
-        offset: 0,
-      },
-    }),
-  )
+  await page.goto('/tokens')
+  await expect(page.getByText(privateToken.name)).toBeVisible()
+
+  visibleTokens.length = 0
+  await switchAccount(page)
+  await expect(page.getByText('No personal tokens issued.')).toBeVisible()
+  await expect(page.getByText(privateToken.name)).toHaveCount(0)
+})
+
+test('switching accounts clears the previous user’s environments', async ({
+  page,
+}) => {
+  await page.clock.install()
+  await mockApplicationReads(page, true)
+  const privateEnvironment = {
+    id: '33333333-3333-4333-8333-333333333333',
+    name: 'User A private environment',
+  }
+  const visibleEnvironments = [privateEnvironment]
+  await mockEnvironmentCatalog(page, visibleEnvironments)
   await page.goto('/environments')
   await expect(
     page
       .getByRole('table', { name: 'Environments' })
-      .getByText('User A private environment'),
+      .getByText(privateEnvironment.name),
   ).toBeVisible()
 
-  // Another tab signs A out and B in before this tab's next session poll.
-  currentUser = 'B'
-  const reloaded = page.waitForEvent('load')
-  await page.clock.fastForward(31_000)
-  await expect.poll(() => sessionBReads).toBeGreaterThan(0)
-  await reloaded
+  visibleEnvironments.length = 0
+  await switchAccount(page)
   await expect(
-    page.getByRole('heading', { name: 'Environments' }),
+    page.getByRole('heading', {
+      name: 'No environments configured',
+      exact: true,
+    }),
   ).toBeVisible()
-  await expect(page.getByText('User A private environment')).toHaveCount(0)
+  await expect(page.getByText(privateEnvironment.name)).toHaveCount(0)
 })
 
 for (const reason of ['signed_out', 'logout_incomplete'] as const) {
@@ -409,35 +310,16 @@ for (const reason of ['signed_out', 'logout_incomplete'] as const) {
   }) => {
     await page.clock.install()
     let signedOut = false
-    let releaseLogout = () => {}
-    const logoutGate = new Promise<void>((resolve) => {
-      releaseLogout = resolve
-    })
-    await page.route('**/api/v1/**', (route) => route.abort('blockedbyclient'))
-    await mockSystemCapabilities(page, true)
+    const logoutGate = Promise.withResolvers<void>()
+    await mockApplicationReads(page, true)
     await page.route('**/api/v1/session', (route) =>
       signedOut
-        ? route.fulfill({
-            status: 401,
-            json: { status: 401, title: 'Unauthorized' },
-          })
-        : route.fulfill({
-            json: {
-              user_id: '11111111-1111-4111-8111-111111111111',
-              email: 'review@example.test',
-              display_name: 'Review',
-              identity_provider: 'local',
-              password_change_required: false,
-              csrf_token: 'csrf',
-            },
-          }),
-    )
-    await page.route('**/api/v1/environments?*', (route) =>
-      route.fulfill({ json: { items: [], total: 0, limit: 100, offset: 0 } }),
+        ? route.fulfill({ status: 401, json: problem(401) })
+        : route.fulfill({ json: session }),
     )
     await page.route('**/auth/logout', async (route) => {
       signedOut = true
-      await logoutGate
+      await logoutGate.promise
       if (reason === 'logout_incomplete') {
         await route.fulfill({
           status: 503,
@@ -447,33 +329,69 @@ for (const reason of ['signed_out', 'logout_incomplete'] as const) {
         await route.fulfill({ status: 200, body: '' })
       }
     })
-    await page.goto('/environments')
+    await page.route('**/api/v1/users/me/tokens', (route) =>
+      route.fulfill({ json: [] }),
+    )
+    await page.goto('/tokens')
     await page.getByRole('button', { name: 'Open session menu' }).click()
     await page.getByRole('button', { name: 'Sign out', exact: true }).click()
     await expect.poll(() => signedOut).toBe(true)
     await page.clock.fastForward(31_000)
-    await expect(page).toHaveURL(/\/environments$/)
-    releaseLogout()
+    await expect(page).toHaveURL(/\/tokens$/)
+    logoutGate.resolve()
     await expect(page).toHaveURL(
       new RegExp(`/session/ended\\?reason=${reason}&redirect=%2F$`),
     )
     await expect(
       page.getByRole('heading', {
         name:
-          reason === 'logout_incomplete' ? 'Signed out of Izena' : 'Signed out',
+          reason === 'logout_incomplete'
+            ? `Signed out of ${applicationName}`
+            : 'Signed out',
         exact: true,
       }),
     ).toBeVisible()
     if (reason === 'logout_incomplete') {
-      await expect(
-        page.getByText('Dex could not end its session.'),
-      ).toBeVisible()
+      await expect(page.getByRole('alert')).toHaveText(
+        'Dex could not end its session.',
+      )
     }
-    await expect(
-      page.getByRole('link', { name: 'Sign in again' }),
-    ).toHaveAttribute('href', '/auth/login?return_to=%2F')
+    const signIn = page.getByRole('link', { name: 'Sign in again' })
+    await expect(signIn).toHaveAttribute('href', '/auth/login?return_to=%2F')
+    await page.keyboard.press('Tab')
+    await expect(signIn).toBeFocused()
   })
 }
+
+test('a lost administrator-dialog sign-out response gets one session check, never a repeated sign-out', async ({
+  page,
+}) => {
+  await mockApplicationReads(page, true)
+  let attempts = 0
+  let checks = 0
+  await page.route('**/api/v1/session', (route) => {
+    if (!attempts) return route.fulfill({ json: session })
+    checks++
+    return route.fulfill({ status: 401, json: problem(401) })
+  })
+  await page.route('**/api/v1/system/capabilities', (route) =>
+    route.fulfill({ status: 503, json: problem(503) }),
+  )
+  await page.route('**/auth/logout', (route) => {
+    attempts++
+    return route.abort('failed')
+  })
+  await page.goto('/identities')
+  const dialog = page.getByRole('dialog', {
+    name: 'Administrator access could not be verified',
+  })
+  await dialog.getByRole('button', { name: 'Sign out' }).click()
+  await expect(
+    page.getByRole('heading', { name: 'Sign-out unconfirmed' }),
+  ).toBeVisible()
+  expect(attempts).toBe(1)
+  expect(checks).toBe(1)
+})
 
 test('terminal auth destinations do not become a sign-in return loop', async ({
   page,
@@ -486,13 +404,15 @@ test('terminal auth destinations do not become a sign-in return loop', async ({
   ).toHaveAttribute('href', '/auth/login?return_to=%2F')
 })
 
-for (const path of ['/environments', '/session/password-change'] as const) {
+for (const path of ['/tokens', '/session/password-change'] as const) {
   test(`can sign out during a verification outage from ${path}`, async ({
     page,
   }) => {
     await page.clock.install()
     await mockApplicationReads(page, true)
-    await mockEnvironmentCatalog(page, [])
+    await page.route('**/api/v1/users/me/tokens', (route) =>
+      route.fulfill({ json: [] }),
+    )
     let unavailable = false
     let failedChecks = 0
     await page.route('**/api/v1/session', (route) => {
@@ -507,12 +427,15 @@ for (const path of ['/environments', '/session/password-change'] as const) {
       failedChecks++
       return route.fulfill({ status: 503, json: problem(503) })
     })
-    let releaseLogout = () => {}
-    const logoutGate = new Promise<void>((resolve) => {
-      releaseLogout = resolve
-    })
+    const logoutGate = Promise.withResolvers<void>()
+    let attempts = 0
     await page.route('**/auth/logout', async (route) => {
-      await logoutGate
+      attempts++
+      await logoutGate.promise
+      if (path === '/session/password-change' && attempts === 1) {
+        unavailable = false
+        return route.abort('failed')
+      }
       await route.fulfill({
         status: 503,
         json: { code: 'dex_revocation_failed' },
@@ -522,10 +445,7 @@ for (const path of ['/environments', '/session/password-change'] as const) {
     await page.goto(path)
     await expect(
       page.getByRole('heading', {
-        name:
-          path === '/environments'
-            ? 'No environments configured'
-            : 'Set a new password',
+        name: path === '/tokens' ? 'Personal tokens' : 'Set a new password',
         exact: true,
       }),
     ).toBeVisible()
@@ -544,9 +464,19 @@ for (const path of ['/environments', '/session/password-change'] as const) {
     await expect(
       verification.getByRole('button', { name: 'Retry session check' }),
     ).toBeDisabled()
-    releaseLogout()
+    logoutGate.resolve()
+    if (path === '/session/password-change') {
+      await expect(
+        page.getByLabel('New password', { exact: true }),
+      ).toBeVisible()
+      await expect(page.getByRole('alert')).toContainText(
+        'Sign out could not be completed',
+      )
+      expect(attempts).toBe(1)
+      await page.getByRole('button', { name: 'Try signing out again' }).click()
+    }
     await expect(
-      page.getByRole('heading', { name: 'Signed out of Izena' }),
+      page.getByRole('heading', { name: `Signed out of ${applicationName}` }),
     ).toBeVisible()
     await expect(page.getByText('Dex could not end its session.')).toBeVisible()
   })

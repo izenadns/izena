@@ -32,7 +32,7 @@ func TestStartupCodes(t *testing.T) {
 		{errors.Join(identity.ErrBootstrapFailed, db.ErrQuery), observability.StartupDatabase},
 		{errors.Join(identity.ErrBootstrapFailed, authz.ErrUnavailable), observability.StartupOpenFGA},
 		{errors.Join(identity.ErrBootstrapFailed, authz.ErrAuthorizationStore), observability.StartupOpenFGA},
-		{db.ErrDirectoryInUse, observability.StartupDatabase},
+		{dex.ErrDefaultSchema, observability.StartupDex},
 		{&net.OpError{Op: "listen", Net: "tcp", Err: syscall.EADDRINUSE}, observability.StartupFailure},
 	} {
 		if got := startupCode(test.err); got != test.want {

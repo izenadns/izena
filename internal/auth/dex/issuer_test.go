@@ -26,13 +26,13 @@ func (memoryLocker) LockSessionActivity(_ context.Context, _ string, renew func(
 	return renew()
 }
 
-func (memoryLocker) UserByID(context.Context, uuid.UUID) (db.UserRecord, error) {
-	return db.UserRecord{Status: "active", IdentityProvider: "local"}, nil
+func (memoryLocker) UserByID(_ context.Context, id uuid.UUID) (db.UserRecord, error) {
+	return db.UserRecord{ID: id, Status: "active", IdentityProvider: "local"}, nil
 }
 
 func newMemoryIssuer(t *testing.T) *Runtime {
 	t.Helper()
-	issuer, err := NewRuntime("file:///dex-test", time.Minute, memoryLocker{}, "https://izena.example.test", testIssuerMasterKey(t), config.IdentityProvidersConfig{}, config.SessionConfig{IdleTimeout: time.Hour, AbsoluteTimeout: 12 * time.Hour})
+	issuer, err := NewRuntime("postgres://example.test/app", time.Minute, memoryLocker{}, "https://app.example.test", testIssuerMasterKey(t), config.IdentityProvidersConfig{}, config.SessionConfig{IdleTimeout: 45 * time.Minute, AbsoluteTimeout: 8 * time.Hour, LoginStateTimeout: 3 * time.Minute, PasswordMinLength: 12, PasswordMaxLength: 72})
 	if err != nil {
 		t.Fatalf("NewRuntime() error = %v", err)
 	}
@@ -74,7 +74,7 @@ func TestIssuerReplicasShareBrowserCredentialsWithoutStoringAClient(t *testing.T
 		t.Fatal(err)
 	}
 	writer := httptest.NewRecorder()
-	first.currentIssuer().sessionManager.SetCookie(writer, native.ID, native.Secret, false)
+	first.currentIssuer().sessions.SetCookie(writer, native.ID, native.Secret, false)
 	proof := writer.Result().Cookies()[0].Value
 
 	// Both replicas use the same Dex backend, with independent runtime state.
@@ -84,13 +84,28 @@ func TestIssuerReplicasShareBrowserCredentialsWithoutStoringAClient(t *testing.T
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = second.Close(context.Background()) })
-	if second.currentIssuer().oidcConfig.ClientSecret != first.currentIssuer().oidcConfig.ClientSecret {
+	if second.currentIssuer().client.ClientSecret != first.currentIssuer().client.ClientSecret {
 		t.Fatal("replicas derived different browser client credentials")
 	}
 	current, err := second.CurrentSession(ctx, proof, nil)
 	if err != nil || current.ID != native.ID {
 		t.Fatal("second replica did not accept the existing Dex session", err)
 	}
+}
+
+func newTestIssuer(t *testing.T) *Runtime {
+	t.Helper()
+	issuer := newMemoryIssuer(t)
+	err := issuer.Start(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := issuer.Close(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	return issuer
 }
 
 type failingKeysStorage struct {
@@ -113,7 +128,7 @@ func TestIssuerFailsBeforeReadyWhenSigningKeysCannotBeLoaded(t *testing.T) {
 	if err := issuer.Start(context.Background()); !errors.Is(err, ErrIssuerStartup) {
 		t.Fatalf("Start() error = %v, want ErrIssuerStartup", err)
 	}
-	if _, err := issuer.Handler(); !errors.Is(err, ErrIssuerUnavailable) {
-		t.Fatalf("Handler() after signer failure = %v, want ErrIssuerUnavailable", err)
+	if issuer.currentIssuer() != nil || issuer.Ready(t.Context()) {
+		t.Fatal("published issuer with unavailable signing keys")
 	}
 }

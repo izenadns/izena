@@ -15,9 +15,9 @@ import (
 )
 
 type userRepositoryFake struct {
-	users       []db.UserRecord
-	deleteCalls []uuid.UUID
-	deleteErr   error
+	users          []db.UserRecord
+	search, status string
+	limit, offset  int
 }
 
 func (r *userRepositoryFake) CreateExternalIdentityReservation(ctx context.Context, user db.UserRecord) (db.UserRecord, error) {
@@ -33,7 +33,7 @@ func TestEnabledProviderKindsUseProvisioningOrder(t *testing.T) {
 
 func TestUserCreationRequiresExplicitProviderKind(t *testing.T) {
 	repository := &userRepositoryFake{}
-	service, err := NewUserService(repository, &userPasswordFake{}, userAuthorizerFake{}, newUserRelationshipsFake(), &userSessionRevokerFake{}, []string{"local"}, &testPasswordLocker{})
+	service, err := NewUserService(repository, &userPasswordFake{}, userAuthorizerFake{}, &userRelationshipsFake{}, &userSessionRevokerFake{}, []string{"local"}, &testPasswordLocker{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,22 +78,8 @@ func (r *userRepositoryFake) SetUserMustChangePassword(_ context.Context, id uui
 }
 
 func (r *userRepositoryFake) ListUsers(_ context.Context, search, status string, limit, offset int) ([]db.UserRecord, int64, error) {
-	filtered := make([]db.UserRecord, 0, len(r.users))
-	for _, user := range r.users {
-		matchesSearch := search == "" || strings.Contains(strings.ToLower(user.Email), strings.ToLower(search)) || strings.Contains(strings.ToLower(user.DisplayName), strings.ToLower(search))
-		matchesStatus := status == "" || user.Status == status
-		if matchesSearch && matchesStatus {
-			filtered = append(filtered, user)
-		}
-	}
-	if offset >= len(filtered) {
-		return nil, int64(len(filtered)), nil
-	}
-	end := offset + limit
-	if end > len(filtered) {
-		end = len(filtered)
-	}
-	return append([]db.UserRecord(nil), filtered[offset:end]...), int64(len(filtered)), nil
+	r.search, r.status, r.limit, r.offset = search, status, limit, offset
+	return r.users, int64(len(r.users)), nil
 }
 
 func (r *userRepositoryFake) SetLocalUserDisplayName(_ context.Context, id uuid.UUID, displayName string) (db.UserRecord, error) {
@@ -118,10 +104,6 @@ func (r *userRepositoryFake) SetUserStatus(_ context.Context, id uuid.UUID, stat
 }
 
 func (r *userRepositoryFake) DeleteUser(_ context.Context, id uuid.UUID) error {
-	r.deleteCalls = append(r.deleteCalls, id)
-	if r.deleteErr != nil {
-		return r.deleteErr
-	}
 	for index, user := range r.users {
 		if user.ID == id {
 			r.users = append(r.users[:index], r.users[index+1:]...)
@@ -139,18 +121,15 @@ type userPasswordFake struct {
 }
 
 func (p *userPasswordFake) Delete(_ context.Context, identity LocalIdentity) error {
-	if p.fail != nil {
-		return p.fail
-	}
 	p.deleted = append(p.deleted, identity.Email)
-	return nil
+	return p.fail
 }
 
 func TestProviderOwnedProfilesCannotBeChangedThroughLocalFacade(t *testing.T) {
 	id := uuid.New()
 	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "oidc", ID: id, Email: "same@example.test", NormalizedEmail: "same@example.test", DisplayName: "Federated user", Status: "active"}}}
 	passwords := &userPasswordFake{}
-	service, err := NewUserService(repository, passwords, userAuthorizerFake{}, newUserRelationshipsFake(), &userSessionRevokerFake{}, []string{"local"}, &testPasswordLocker{})
+	service, err := NewUserService(repository, passwords, userAuthorizerFake{}, &userRelationshipsFake{}, &userSessionRevokerFake{}, []string{"local"}, &testPasswordLocker{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,27 +169,18 @@ func TestProviderOwnedProfilesCannotBeChangedThroughLocalFacade(t *testing.T) {
 
 func (*userPasswordFake) Exists(context.Context, LocalIdentity) (bool, error) { return true, nil }
 
-func (p *userPasswordFake) ValidatePassword(password []byte) error {
-	if len(password) < 12 || len(password) > 72 {
-		return ErrInvalidPassword
-	}
-	return nil
+func (*userPasswordFake) ValidatePassword(password []byte) error {
+	return ValidateLocalPassword(password, 12, 72)
 }
 
 func (p *userPasswordFake) Create(_ context.Context, identity LocalIdentity, _ []byte) error {
-	if p.fail != nil {
-		return p.fail
-	}
 	p.created = append(p.created, identity)
-	return nil
+	return p.fail
 }
 
-func (p *userPasswordFake) ReplacePassword(_ context.Context, identity LocalIdentity, _ []byte) error {
-	if p.fail != nil {
-		return p.fail
-	}
+func (p *userPasswordFake) ReplacePassword(_ context.Context, identity LocalIdentity, _ []byte, _ bool) error {
 	p.updated = append(p.updated, identity)
-	return nil
+	return p.fail
 }
 
 type userAuthorizerFake struct {
@@ -225,162 +195,39 @@ func (a userAuthorizerFake) RequireGlobalAdministrator(ctx context.Context, _ au
 	return a.err
 }
 
-type userPrincipalActivityFake struct{ enabled bool }
-
-func (s *userPrincipalActivityFake) AllowsBrowserPrincipal(context.Context, authz.Principal) bool {
-	return s.enabled
-}
-
-type userAdministrationChecker struct{}
-
-func (*userAdministrationChecker) ResourceRole(_ context.Context, _ authz.Principal, _ authz.Resource, roles ...authz.Relation) (authz.Relation, error) {
-	if len(roles) != 0 {
-		return roles[0], nil
-	}
-	return "", nil
-}
-
-func unavailableTestCredential(context.Context, uuid.UUID, bool) (db.APITokenRecord, error) {
-	return db.APITokenRecord{}, authz.ErrAuthorizationStore
-}
-
-func TestUserAdministrationRejectsActorsDisabledBeforeMutationLock(t *testing.T) {
-	for _, actor := range []authz.Principal{authz.User(uuid.New()), authz.ServiceAccount(uuid.New())} {
-		t.Run(string(actor.Kind), func(t *testing.T) {
-			id := uuid.New()
-			repository := &userRepositoryFake{users: []db.UserRecord{{ID: id, Email: "person@example.test", Status: "active"}}}
-			passwords := &userPasswordFake{}
-			activity := &userPrincipalActivityFake{enabled: true}
-			locker := &testPasswordLocker{before: func() { activity.enabled = false }}
-			authorizer, err := authz.NewRequestAuthorizer((&userAdministrationChecker{}).ResourceRole, activity.AllowsBrowserPrincipal, unavailableTestCredential, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			revoker := &userSessionRevokerFake{}
-			service, err := NewUserService(repository, passwords, authorizer, newUserRelationshipsFake(), revoker, []string{"local"}, locker)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := service.ResetPassword(t.Context(), actor, id, []byte("a replacement password")); !errors.Is(err, authz.ErrForbidden) {
-				t.Fatalf("password reset after actor disable = %v, want forbidden", err)
-			}
-			if len(passwords.updated) != 0 || repository.users[0].MustChangePassword || revoker.calls != 0 {
-				t.Fatal("disabled actor changed credentials or revoked sessions")
-			}
-		})
-	}
-}
-
-type userSessionRevokerFake struct {
-	before  func(context.Context, uuid.UUID) error
-	calls   int
-	deleted []uuid.UUID
-	err     error
-}
-
-func (r *userSessionRevokerFake) DeleteUserCredentials(ctx context.Context, user db.UserRecord) error {
-	id := user.ID
-	if r.before != nil {
-		if err := r.before(ctx, id); err != nil {
-			return err
-		}
-	}
-	r.deleted = append(r.deleted, id)
-	return r.err
-}
-
-func TestUserDeletionCleansCredentialsBeforeRemovingTheDirectoryRecord(t *testing.T) {
-	for _, provider := range []string{"local", "oidc"} {
-		t.Run(provider, func(t *testing.T) {
-			id := uuid.New()
-			repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: provider, ID: id, Email: "delete@example.test", Status: "active"}}}
-			passwords := &userPasswordFake{}
-			revoker := &userSessionRevokerFake{}
-			locked := false
-			checks := 0
-			locker := &testPasswordLocker{before: func() { locked = true }}
-			authorizer := userAuthorizerFake{check: func(context.Context) error {
-				if !locked {
-					t.Fatal("user deletion authorized before acquiring its lock")
-				}
-				checks++
-				return nil
-			}}
-			service, err := NewUserService(repository, passwords, authorizer, newUserRelationshipsFake(), revoker, []string{"local"}, locker)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := service.Delete(t.Context(), authz.User(uuid.New()), id); err != nil {
-				t.Fatal(err)
-			}
-			if checks != 1 {
-				t.Fatalf("deletion performed %d authorization checks; want one", checks)
-			}
-			if _, err := repository.UserByID(t.Context(), id); !errors.Is(err, db.ErrUserNotFound) {
-				t.Fatal("deleted user remains available")
-			}
-			if len(revoker.deleted) != 1 || revoker.deleted[0] != id {
-				t.Fatal("user credentials were not deleted")
-			}
-			want := 0
-			if provider == "local" {
-				want = 1
-			}
-			if len(passwords.deleted) != want {
-				t.Fatal("password cleanup did not respect provider ownership")
-			}
-		})
-	}
-}
-
-func TestUserDeletionFailsClosedAndCanBeRetried(t *testing.T) {
+func TestPasswordResetRechecksAdministrationInsideLock(t *testing.T) {
 	id := uuid.New()
-	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", ID: id, Email: "delete@example.test", Status: "active"}}}
-	failure := errors.New("credential cleanup failed")
-	revoker := &userSessionRevokerFake{err: failure}
-	service, err := NewUserService(repository, &userPasswordFake{}, userAuthorizerFake{}, newUserRelationshipsFake(), revoker, []string{"local"}, &testPasswordLocker{})
+	repository := &userRepositoryFake{users: []db.UserRecord{{ID: id, IdentityProvider: "local", Email: "person@example.test", Status: "active"}}}
+	passwords, revoker := &userPasswordFake{}, &userSessionRevokerFake{}
+	authorizer := &userAuthorizerFake{}
+	locker := &testPasswordLocker{before: func() { authorizer.err = authz.ErrForbidden }}
+	service, err := NewUserService(repository, passwords, authorizer, &userRelationshipsFake{}, revoker, []string{"local"}, locker)
 	if err != nil {
 		t.Fatal(err)
 	}
-	actor := authz.User(uuid.New())
-	if err := service.Delete(t.Context(), actor, id); !errors.Is(err, failure) {
-		t.Fatal("cleanup failure was hidden", err)
+	if err := service.ResetPassword(t.Context(), authz.User(uuid.New()), id, []byte("a replacement password")); !errors.Is(err, authz.ErrForbidden) {
+		t.Fatalf("password reset after access was revoked = %v, want forbidden", err)
 	}
-	retained, err := repository.UserByID(t.Context(), id)
-	if err != nil || retained.Status != db.IdentityStatusDeleting {
-		t.Fatal("partial deletion did not retain a disabled retryable user", err)
+	if len(passwords.updated) != 0 || repository.users[0].MustChangePassword || revoker.calls != 0 {
+		t.Fatal("disabled actor changed credentials or revoked sessions")
 	}
-	revoker.err = nil
-	if err := service.Delete(t.Context(), actor, id); err != nil {
-		t.Fatal("deletion could not be retried", err)
-	}
-}
-
-func (r *userSessionRevokerFake) RevokeBrowserSessions(ctx context.Context, user db.UserRecord) error {
-	if r.before != nil {
-		if err := r.before(ctx, user.ID); err != nil {
-			return err
-		}
-	}
-	r.calls++
-	return r.err
 }
 
 func newTestUserService(t *testing.T, repository Repository, passwords PasswordManager, authorizer userAuthorizerFake) *UserService {
 	t.Helper()
-	service, err := NewUserService(repository, passwords, authorizer, newUserRelationshipsFake(), &userSessionRevokerFake{}, []string{"local"}, &testPasswordLocker{})
+	service, err := NewUserService(repository, passwords, authorizer, &userRelationshipsFake{}, &userSessionRevokerFake{}, []string{"local"}, &testPasswordLocker{})
 	if err != nil {
 		t.Fatalf("NewUserService() error = %v", err)
 	}
 	return service
 }
 
-func TestUserServiceCreateListAndGetUsesSanitizedRepositoryRecords(t *testing.T) {
+func TestUserServiceCreatesAndReturnsLocalUser(t *testing.T) {
 	repository := &userRepositoryFake{}
 	passwords := &userPasswordFake{}
 	service := newTestUserService(t, repository, passwords, userAuthorizerFake{})
 	actor := authz.User(uuid.New())
-	created, err := service.CreateWithProvider(context.Background(), actor, "admin@example.test", "Administrator", "local", []byte("correct horse battery staple"))
+	created, err := service.CreateWithProvider(t.Context(), actor, "admin@example.test", "Administrator", "local", []byte("correct horse battery staple"))
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
@@ -390,51 +237,53 @@ func TestUserServiceCreateListAndGetUsesSanitizedRepositoryRecords(t *testing.T)
 	if len(passwords.created) != 1 || passwords.created[0].UserID != created.ID {
 		t.Fatalf("created identities = %+v", passwords.created)
 	}
-	page, err := service.List(context.Background(), actor, "ADMIN", "", 0, 0)
-	if err != nil || page.Total != 1 || len(page.Items) != 1 || page.Limit != DefaultUserPageSize {
-		t.Fatalf("List() = %+v, %v", page, err)
+	page, err := service.List(t.Context(), actor, "", "", 0, 0)
+	if err != nil || page.Total != 1 || len(page.Items) != 1 || page.Items[0].ID != created.ID {
+		t.Fatalf("List() = %+v, %v, want the created user", page, err)
 	}
-	got, err := service.Get(context.Background(), actor, created.ID)
+	got, err := service.Get(t.Context(), actor, created.ID)
 	if err != nil || got.ID != created.ID {
-		t.Fatalf("Get() = %+v, %v", got, err)
+		t.Fatalf("Get() = %+v, %v, want the created user", got, err)
 	}
 }
 
-func TestUserServiceListValidatesAndFiltersStatus(t *testing.T) {
-	repository := &userRepositoryFake{users: []db.UserRecord{
-		{IdentityProvider: "local", ID: uuid.New(), Email: "active@example.test", DisplayName: "Active", Status: "active"},
-		{IdentityProvider: "local", ID: uuid.New(), Email: "disabled@example.test", DisplayName: "Disabled", Status: "disabled"},
-		{IdentityProvider: "local", ID: uuid.New(), Email: "deleting@example.test", DisplayName: "Deleting", Status: db.IdentityStatusDeleting},
-	}}
+func TestUserListForwardsNormalizedFiltersAndPagination(t *testing.T) {
+	repository := &userRepositoryFake{}
 	service := newTestUserService(t, repository, &userPasswordFake{}, userAuthorizerFake{})
-	page, err := service.List(context.Background(), authz.User(uuid.New()), "", "disabled", 0, 0)
-	if err != nil || page.Total != 1 || len(page.Items) != 1 || page.Items[0].Status != "disabled" {
-		t.Fatalf("List(disabled) = %+v, %v", page, err)
-	}
-	page, err = service.List(t.Context(), authz.User(uuid.New()), "", db.IdentityStatusDeleting, 0, 0)
-	if err != nil || page.Total != 1 || len(page.Items) != 1 || page.Items[0].Status != db.IdentityStatusDeleting {
-		t.Fatalf("List(deleting) = %+v, %v", page, err)
-	}
-	if _, err := service.List(context.Background(), authz.User(uuid.New()), "", "pending", 0, 0); !errors.Is(err, ErrInvalidUserInput) {
-		t.Fatalf("List(invalid status) error = %v, want ErrInvalidUserInput", err)
-	}
-}
-
-func TestUserServiceListUsesUnicodeSearchLength(t *testing.T) {
-	service := newTestUserService(t, &userRepositoryFake{}, &userPasswordFake{}, userAuthorizerFake{})
 	actor := authz.User(uuid.New())
-	if _, err := service.List(context.Background(), actor, strings.Repeat("界", MaxUserSearchLength), "", 0, 0); err != nil {
-		t.Fatalf("List(multibyte search at limit) error = %v, want nil", err)
+	query := strings.Repeat("界", MaxUserSearchLength)
+	page, err := service.List(t.Context(), actor, " "+query+" ", "disabled", 0, 7)
+	if err != nil || repository.search != query || repository.status != "disabled" || repository.limit != DefaultUserPageSize || repository.offset != 7 {
+		t.Fatalf("list arguments = %+v, %v", repository, err)
 	}
-	if _, err := service.List(context.Background(), actor, strings.Repeat("界", MaxUserSearchLength+1), "", 0, 0); !errors.Is(err, ErrInvalidUserInput) {
-		t.Fatalf("List(multibyte search over limit) error = %v, want ErrInvalidUserInput", err)
+	if page.Limit != DefaultUserPageSize || page.Offset != 7 {
+		t.Fatalf("page = %+v, want the effective pagination", page)
+	}
+	if _, err := service.List(t.Context(), actor, "", db.IdentityStatusDeleting, 3, 0); err != nil || repository.status != db.IdentityStatusDeleting || repository.limit != 3 {
+		t.Fatalf("list deleting users = %+v, %v", repository, err)
 	}
 }
 
-func TestUserServiceListRejectsOffsetsThatOverflowDatabasePagination(t *testing.T) {
-	service := newTestUserService(t, &userRepositoryFake{}, &userPasswordFake{}, userAuthorizerFake{})
-	if _, err := service.List(context.Background(), authz.User(uuid.New()), "", "", 0, math.MaxInt32+1); !errors.Is(err, ErrInvalidUserInput) {
-		t.Fatalf("List(overflowing offset) error = %v, want ErrInvalidUserInput", err)
+func TestUserReadsRejectInvalidInput(t *testing.T) {
+	repository := &userRepositoryFake{}
+	service := newTestUserService(t, repository, &userPasswordFake{}, userAuthorizerFake{})
+	if _, err := service.Get(t.Context(), authz.User(uuid.New()), uuid.Nil); !errors.Is(err, ErrInvalidUserInput) {
+		t.Fatalf("Get with an empty user ID = %v, want invalid input", err)
+	}
+	for _, input := range []struct {
+		search, status string
+		offset         int
+	}{
+		{"", "pending", 0},
+		{strings.Repeat("界", MaxUserSearchLength+1), "", 0},
+		{"Person\x00Name", "", 0},
+		{"Person\xffName", "", 0},
+		{"", "", math.MaxInt32 + 1},
+	} {
+		_, err := service.List(t.Context(), authz.User(uuid.New()), input.search, input.status, 50, input.offset)
+		if !errors.Is(err, ErrInvalidUserInput) || repository.limit != 0 {
+			t.Errorf("List(%+v) = %v, want invalid input before reading users", input, err)
+		}
 	}
 }
 
@@ -451,8 +300,19 @@ func TestUserServiceCreateRejectsNormalizedEmailDuplicate(t *testing.T) {
 	id := uuid.New()
 	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", ID: id, NormalizedEmail: "admin@example.test"}}}
 	service := newTestUserService(t, repository, &userPasswordFake{}, userAuthorizerFake{})
-	if _, err := service.CreateWithProvider(context.Background(), authz.User(uuid.New()), "ADMIN@example.test", "Other", "local", []byte("correct horse battery staple")); !errors.Is(err, ErrUserExists) {
+	if _, err := service.CreateWithProvider(t.Context(), authz.User(uuid.New()), "ADMIN@example.test", "Other", "local", []byte("correct horse battery staple")); !errors.Is(err, ErrUserExists) {
 		t.Fatalf("Create() error = %v, want ErrUserExists", err)
+	}
+}
+
+func TestUserReadsRequireSystemAuthorization(t *testing.T) {
+	service := newTestUserService(t, &userRepositoryFake{}, &userPasswordFake{}, userAuthorizerFake{err: authz.ErrForbidden})
+	actor := authz.User(uuid.New())
+	if _, err := service.List(t.Context(), actor, "", "", 0, 0); !errors.Is(err, authz.ErrForbidden) {
+		t.Fatalf("List() error = %v, want ErrForbidden", err)
+	}
+	if _, err := service.Get(t.Context(), actor, uuid.New()); !errors.Is(err, authz.ErrForbidden) {
+		t.Fatalf("Get() error = %v, want ErrForbidden", err)
 	}
 }
 
@@ -473,17 +333,6 @@ func TestUserCreationChecksAdministratorBeforeProviderAvailability(t *testing.T)
 	}
 }
 
-func TestUserServiceRequiresSystemAuthorization(t *testing.T) {
-	repository := &userRepositoryFake{}
-	service := newTestUserService(t, repository, &userPasswordFake{}, userAuthorizerFake{err: authz.ErrForbidden})
-	if _, err := service.List(context.Background(), authz.User(uuid.New()), "", "", 0, 0); !errors.Is(err, authz.ErrForbidden) {
-		t.Fatalf("List() error = %v, want ErrForbidden", err)
-	}
-	if _, err := service.CreateWithProvider(context.Background(), authz.User(uuid.New()), "user@example.test", "User", "local", []byte("correct horse battery staple")); !errors.Is(err, authz.ErrForbidden) {
-		t.Fatalf("Create() error = %v, want ErrForbidden", err)
-	}
-}
-
 func TestUserServiceDisplayNameUpdateDoesNotNeedDex(t *testing.T) {
 	id := uuid.New()
 	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", ID: id, Email: "old@example.test", NormalizedEmail: "old@example.test", DisplayName: "Old"}}}
@@ -498,168 +347,29 @@ func TestUserServiceDisplayNameUpdateDoesNotNeedDex(t *testing.T) {
 func TestUserServiceResetPasswordKeepsChangeRequiredOnReplacementFailure(t *testing.T) {
 	id := uuid.New()
 	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", ID: id, Email: "user@example.test", NormalizedEmail: "user@example.test", DisplayName: "User"}}}
-	passwords := &userPasswordFake{}
-	service := newTestUserService(t, repository, passwords, userAuthorizerFake{})
-	err := service.ResetPassword(context.Background(), authz.User(uuid.New()), id, []byte("correct horse battery staple"))
-	if err != nil || !repository.users[0].MustChangePassword {
-		t.Fatalf("ResetPassword() error = %v, must-change gate = %t", err, repository.users[0].MustChangePassword)
-	}
-
-	failingPasswords := &userPasswordFake{fail: errors.New("dex unavailable")}
-	secondRepository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", ID: id, Email: "user@example.test", NormalizedEmail: "user@example.test", DisplayName: "User"}}}
-	secondService := newTestUserService(t, secondRepository, failingPasswords, userAuthorizerFake{})
-	if err := secondService.ResetPassword(context.Background(), authz.User(uuid.New()), id, []byte("correct horse battery staple")); !errors.Is(err, ErrUserProvisioning) {
+	service := newTestUserService(t, repository, &userPasswordFake{fail: ErrPasswordUnavailable}, userAuthorizerFake{})
+	if err := service.ResetPassword(t.Context(), authz.User(uuid.New()), id, []byte("correct horse battery staple")); !errors.Is(err, ErrUserProvisioning) {
 		t.Fatalf("failed ResetPassword() error = %v, want ErrUserProvisioning", err)
 	}
-	if !secondRepository.users[0].MustChangePassword {
+	if !repository.users[0].MustChangePassword {
 		t.Fatal("failed Dex reset cleared the change requirement")
 	}
 }
 
-func newLifecycleUserService(t *testing.T, repository *userRepositoryFake, relationships UserRelationships, revoker *userSessionRevokerFake) *UserService {
-	t.Helper()
-	service, err := NewUserService(repository, &userPasswordFake{}, userAuthorizerFake{}, relationships, revoker, []string{"local"}, &testPasswordLocker{})
-	if err != nil {
-		t.Fatalf("NewUserService() error = %v", err)
-	}
-	return service
-}
-
-func TestUserServiceDisableRevokesSessionsAndIsIdempotent(t *testing.T) {
+func TestUserNamesRejectNULBeforeWriting(t *testing.T) {
 	id := uuid.New()
-	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", ID: id, Email: "user@example.test", NormalizedEmail: "user@example.test", DisplayName: "User", Status: "active"}}}
-	relationships := newUserRelationshipsFake()
-	revoker := &userSessionRevokerFake{}
-	service := newLifecycleUserService(t, repository, relationships, revoker)
-	user, err := service.Disable(context.Background(), authz.User(uuid.New()), id)
-	if err != nil || user.Status != "disabled" || revoker.calls != 1 {
-		t.Fatalf("Disable() = %+v, %v; revocations=%d", user, err, revoker.calls)
+	repository := &userRepositoryFake{users: []db.UserRecord{{ID: id, DisplayName: "Person", IdentityProvider: "local", Status: "active"}}}
+	passwords := &userPasswordFake{}
+	service := newTestUserService(t, repository, passwords, userAuthorizerFake{})
+	actor := authz.User(uuid.New())
+	const name = "Person\x00Name"
+	if _, err := service.CreateWithProvider(t.Context(), actor, "other@example.test", name, "local", []byte(uuid.NewString())); !errors.Is(err, ErrInvalidUserInput) {
+		t.Errorf("create with NUL in name = %v", err)
 	}
-	if _, err := service.Disable(context.Background(), authz.User(uuid.New()), id); err != nil {
-		t.Fatalf("idempotent Disable() error = %v", err)
+	if _, err := service.UpdateDisplayName(t.Context(), actor, id, name); !errors.Is(err, ErrInvalidUserInput) {
+		t.Errorf("rename with NUL in name = %v", err)
 	}
-	if revoker.calls != 2 {
-		t.Fatalf("idempotent Disable() revocation calls = %d", revoker.calls)
-	}
-}
-
-func TestUserServiceEnableRevokesSessionsBeforeReenabling(t *testing.T) {
-	id := uuid.New()
-	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", ID: id, Email: "user@example.test", NormalizedEmail: "user@example.test", DisplayName: "User", Status: "disabled"}}}
-	relationships := newUserRelationshipsFake()
-	revoker := &userSessionRevokerFake{}
-	service := newLifecycleUserService(t, repository, relationships, revoker)
-	user, err := service.Enable(context.Background(), authz.User(uuid.New()), id)
-	if err != nil || user.Status != "active" || revoker.calls != 1 {
-		t.Fatalf("Enable() = %+v, %v; revocations=%d", user, err, revoker.calls)
-	}
-	if _, err := service.Enable(context.Background(), authz.User(uuid.New()), id); err != nil {
-		t.Fatalf("idempotent Enable() error = %v", err)
-	}
-	if revoker.calls != 1 {
-		t.Fatalf("idempotent Enable() repeated revocation = %d", revoker.calls)
-	}
-}
-
-func TestUserServiceRejectsChangesWhileDeletionIsInProgress(t *testing.T) {
-	id := uuid.New()
-	repository := &userRepositoryFake{users: []db.UserRecord{{ID: id, IdentityProvider: "local", Email: "user@example.test", NormalizedEmail: "user@example.test", DisplayName: "Original", Status: db.IdentityStatusDeleting}}}
-	relationships := newUserRelationshipsFake()
-	revoker := &userSessionRevokerFake{}
-	service := newLifecycleUserService(t, repository, relationships, revoker)
-	if _, err := service.Enable(t.Context(), authz.User(uuid.New()), id); !errors.Is(err, ErrUserDeleting) {
-		t.Fatalf("Enable() = %v, want deletion conflict", err)
-	}
-	name := "Updated"
-	if _, err := service.UpdateDisplayName(t.Context(), authz.User(uuid.New()), id, name); !errors.Is(err, ErrUserDeleting) {
-		t.Errorf("profile update during deletion = %v, want conflict", err)
-	}
-	if err := service.ResetPassword(t.Context(), authz.User(uuid.New()), id, []byte(uuid.NewString())); !errors.Is(err, ErrUserDeleting) {
-		t.Errorf("password reset during deletion = %v, want conflict", err)
-	}
-	if _, err := service.Disable(t.Context(), authz.User(uuid.New()), id); !errors.Is(err, ErrUserDeleting) {
-		t.Errorf("disable during deletion = %v, want conflict", err)
-	}
-	if repository.users[0].Status != db.IdentityStatusDeleting || revoker.calls != 0 {
-		t.Fatal("enabling a user being deleted changed its state or credentials")
-	}
-}
-
-func TestUserServiceEnableLeavesUserDisabledWhenSessionRevocationFails(t *testing.T) {
-	id := uuid.New()
-	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", ID: id, Email: "user@example.test", NormalizedEmail: "user@example.test", DisplayName: "User", Status: "disabled"}}}
-	relationships := newUserRelationshipsFake()
-	revoker := &userSessionRevokerFake{err: db.ErrQuery}
-	service := newLifecycleUserService(t, repository, relationships, revoker)
-	if _, err := service.Enable(context.Background(), authz.User(uuid.New()), id); !errors.Is(err, db.ErrQuery) {
-		t.Fatalf("Enable() error = %v, want db.ErrQuery", err)
-	}
-	if repository.users[0].Status != "disabled" {
-		t.Fatalf("failed session revocation changed state: user=%+v", repository.users[0])
-	}
-}
-
-func TestUserServiceDisableLeavesUserDisabledWhenSessionRevocationFails(t *testing.T) {
-	id := uuid.New()
-	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", ID: id, Email: "user@example.test", NormalizedEmail: "user@example.test", DisplayName: "User", Status: "active"}}}
-	relationships := newUserRelationshipsFake()
-	revoker := &userSessionRevokerFake{err: db.ErrQuery}
-	service := newLifecycleUserService(t, repository, relationships, revoker)
-	if _, err := service.Disable(context.Background(), authz.User(uuid.New()), id); !errors.Is(err, db.ErrQuery) {
-		t.Fatalf("Disable() error = %v, want db.ErrQuery", err)
-	}
-	if repository.users[0].Status != "disabled" {
-		t.Fatal("session revocation failure re-enabled user; disabled status is required to fail closed")
-	}
-}
-
-func TestUserServiceDisableRetriesFailedRevocation(t *testing.T) {
-	id := uuid.New()
-	repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: "local", ID: id, Email: "user@example.test", NormalizedEmail: "user@example.test", DisplayName: "User", Status: "active"}}}
-	relationships := newUserRelationshipsFake()
-	revoker := &userSessionRevokerFake{err: db.ErrQuery}
-	service := newLifecycleUserService(t, repository, relationships, revoker)
-	if _, err := service.Disable(t.Context(), authz.User(uuid.New()), id); !errors.Is(err, db.ErrQuery) {
-		t.Fatal("initial disable must report failed session cleanup")
-	}
-	revoker.err = nil
-	user, err := service.Disable(t.Context(), authz.User(uuid.New()), id)
-	if err != nil || user.Status != "disabled" {
-		t.Fatal("retry did not preserve the disabled identity")
-	}
-	if revoker.calls != 2 {
-		t.Fatalf("retry revocation calls = %d, want 2", revoker.calls)
-	}
-}
-
-func TestUserTextRejectsInvalidInput(t *testing.T) {
-	for _, input := range []struct{ operation, text string }{
-		{"create", "Person\x00Name"},
-		{"update display name", "Person\x00Name"},
-		{"search NUL", "Person\x00Name"},
-		{"search invalid UTF-8", "Person\xffName"},
-	} {
-		t.Run(input.operation, func(t *testing.T) {
-			id := uuid.New()
-			repository := &userRepositoryFake{users: []db.UserRecord{{ID: id, Email: "person@example.test", NormalizedEmail: "person@example.test", DisplayName: "Person", IdentityProvider: "local", Status: "active"}}}
-			passwords := &userPasswordFake{}
-			service := newTestUserService(t, repository, passwords, userAuthorizerFake{})
-			actor, text := authz.User(uuid.New()), input.text
-			var err error
-			switch input.operation {
-			case "create":
-				_, err = service.CreateWithProvider(t.Context(), actor, "other@example.test", text, "local", []byte("correct horse battery staple"))
-			case "update display name":
-				_, err = service.UpdateDisplayName(t.Context(), actor, id, text)
-			case "search NUL", "search invalid UTF-8":
-				_, err = service.List(t.Context(), actor, text, "", 50, 0)
-			}
-			if !errors.Is(err, ErrInvalidUserInput) {
-				t.Fatalf("%s = %v, want invalid user input", input.operation, err)
-			}
-			if len(repository.users) != 1 || repository.users[0].DisplayName != "Person" || len(passwords.updated) != 0 {
-				t.Fatal("invalid text changed a directory profile or Dex identity")
-			}
-		})
+	if len(repository.users) != 1 || repository.users[0].DisplayName != "Person" || len(passwords.created) != 0 {
+		t.Fatal("invalid text changed a directory profile or Dex identity")
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/izenadns/izena/internal/api"
 	"github.com/izenadns/izena/internal/audit"
 	"github.com/izenadns/izena/internal/auth/admission"
+	"github.com/izenadns/izena/internal/auth/dex"
 	"github.com/izenadns/izena/internal/auth/session"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/census"
@@ -117,7 +118,7 @@ func newHTTPServer(cfg *config.Config, ctx context.Context, dependencies httpDep
 			downstream.ServeHTTP(writer, request)
 		})
 	}
-	handler = httpserver.AuthenticationAdmission(handler, dependencies.AdmissionLimiter, cfg.TrustedProxies)
+	handler = httpserver.AuthenticationAdmission(handler, dependencies.AdmissionLimiter, cfg.TrustedProxies, dex.LoginError)
 	handler = httpserver.RequestID(handler)
 	handler = observability.RequestLogger(slog.Default(), dependencies.Telemetry.Metrics())(handler)
 	if telemetry := dependencies.Telemetry; telemetry != nil {

@@ -16,6 +16,7 @@ export function validatePassword(
   value: string,
   policy: PasswordPolicy,
 ): string | undefined {
+  if (/[\r\n]/.test(value)) return 'Use a password without line breaks.'
   const length = Array.from(value).length
   if (length < policy.min_length)
     return `Use at least ${policy.min_length} characters.`

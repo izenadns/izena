@@ -7,39 +7,37 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	dexstorage "github.com/dexidp/dex/storage"
 	"github.com/dexidp/dex/storage/memory"
 	"github.com/google/uuid"
+
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db/connection"
 )
 
-func TestPostgresConfigMapsURLWithoutExposingCredentials(t *testing.T) {
-	location, err := connection.ParseURL("postgres://alice@example.test:5433/izena?sslmode=verify-full&sslrootcert=/etc/ssl/ca.pem&sslcert=/client+1.crt&sslkey=/client.key")
+func TestPostgresConfigMapsTLS(t *testing.T) {
+	location, err := connection.ParseURL("postgres://alice@example.test:5433/app?sslmode=verify-full&sslrootcert=/certs/root%20CA&sslcert=/certs/c+1&sslkey=/certs/key%2B1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	config, err := postgresConfig(location.PostgresURL, 1500*time.Millisecond)
+	cfg, err := postgresConfig(location.PostgresURL)
 	if err != nil {
-		t.Fatalf("postgresConfig() error = %v", err)
+		t.Fatal(err)
 	}
-	if config.Database != "izena" || config.User != "alice" || config.Password != "" || config.Host != "example.test" || config.Port != 5433 {
-		t.Fatal("unexpected database mapping")
+	if cfg.Database != "app" || cfg.User != "alice" || cfg.Password != "" || cfg.Host != "example.test" || cfg.Port != 5433 {
+		t.Fatal("unexpected native database settings")
 	}
-	if config.SSL.Mode != "verify-full" || config.SSL.CAFile != "/etc/ssl/ca.pem" ||
-		config.SSL.CertFile != "/client+1.crt" || config.SSL.KeyFile != "/client.key" {
-		t.Fatalf("unexpected TLS config: %+v", config.SSL)
-	}
-	if config.ConnectionTimeout != 2 {
-		t.Fatalf("connection timeout = %d, want 2 seconds", config.ConnectionTimeout)
+	if cfg.SSL.Mode != "verify-full" || cfg.SSL.CAFile != "/certs/root CA" || cfg.SSL.CertFile != "/certs/c+1" || cfg.SSL.KeyFile != "/certs/key+1" {
+		t.Fatal("unexpected native TLS settings")
 	}
 }
 
 func TestStorageFormattingDoesNotExposeDatabaseURL(t *testing.T) {
 	secret := uuid.NewString()
-	runtime, err := NewRuntime("postgres://alice:"+secret+"@example.test/izena", time.Minute, memoryLocker{}, "https://izena.example.test", testIssuerMasterKey(t), config.IdentityProvidersConfig{}, config.SessionConfig{IdleTimeout: time.Hour, AbsoluteTimeout: time.Hour})
+	runtime, err := NewRuntime("postgres://alice:"+secret+"@example.test/app", time.Minute, memoryLocker{}, "https://app.example.test", testIssuerMasterKey(t), config.IdentityProvidersConfig{}, config.SessionConfig{IdleTimeout: time.Hour, AbsoluteTimeout: time.Hour, LoginStateTimeout: 10 * time.Minute})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,9 +48,24 @@ func TestStorageFormattingDoesNotExposeDatabaseURL(t *testing.T) {
 	}
 }
 
+func TestPostgresConnectionTimeoutAccountsForLockWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const budget = 10 * time.Second
+		ctx, cancel := context.WithTimeout(t.Context(), budget)
+		defer cancel()
+		time.Sleep(8500 * time.Millisecond)
+		if got := postgresConnectionTimeout(ctx, budget); got != 2 {
+			t.Fatalf("connection timeout after waiting for the lock = %d seconds, want 2", got)
+		}
+	})
+}
+
 func TestStorageForRejectsUnsupportedURL(t *testing.T) {
-	for _, value := range []string{"", "sqlite://file.db", "postgres:///missing-host", "postgres://host/", "postgres://host:65536/izena"} {
-		if _, err := storageFor(value, time.Second, slog.Default()); !errors.Is(err, ErrInvalidDatabaseURL) {
+	for _, value := range []string{
+		"", "sqlite://file.db", "postgres:///missing-host", "postgres://host/", "postgres://host/db/extra",
+		"postgres://host:65536/app", "postgres://host/app?port=5432",
+	} {
+		if _, _, err := storageFor(value, time.Second, slog.Default()); !errors.Is(err, ErrInvalidDatabaseURL) {
 			t.Errorf("storageFor(%q) error = %v, want ErrInvalidDatabaseURL", value, err)
 		}
 	}
@@ -102,7 +115,7 @@ func TestRuntimeStartCancellationWaitsForDexStorage(t *testing.T) {
 	if !backend.closed {
 		t.Fatal("canceled startup did not close the unpublished upstream storage")
 	}
-	if _, err := runtime.Handler(); !errors.Is(err, ErrIssuerUnavailable) {
+	if runtime.currentIssuer() != nil {
 		t.Fatal("canceled storage startup published the issuer")
 	}
 }

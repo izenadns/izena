@@ -1,10 +1,7 @@
-// Package dex contains the embedded Dex boundary. Dex-specific types and
-// storage details must remain inside this package.
 package dex
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"log/slog"
 	"net/url"
@@ -12,18 +9,18 @@ import (
 	"strings"
 	"time"
 
-	"github.com/izenadns/izena/internal/db/connection"
-
-	"entgo.io/ent/dialect"
-	entsql "entgo.io/ent/dialect/sql"
 	dexstorage "github.com/dexidp/dex/storage"
-	dexclient "github.com/dexidp/dex/storage/ent/client"
-	dexdb "github.com/dexidp/dex/storage/ent/db"
 	dexsql "github.com/dexidp/dex/storage/sql"
+	"github.com/jackc/pgx/v5"
+
+	"github.com/izenadns/izena/internal/db/connection"
 )
+
+const maxOpenConns = 5
 
 var (
 	ErrInvalidDatabaseURL = errors.New("invalid dex database URL")
+	ErrDefaultSchema      = errors.New("a separate public schema is required for Dex")
 	ErrStorageStartup     = errors.New("dex storage startup failed")
 	ErrStorageClosed      = errors.New("dex storage is closed")
 )
@@ -34,6 +31,8 @@ func dexLifecycleError(kind, cause error) error {
 	switch {
 	case cause == nil:
 		return nil
+	case errors.Is(cause, ErrDefaultSchema):
+		return errors.Join(kind, ErrDefaultSchema)
 	case errors.Is(cause, context.Canceled):
 		return errors.Join(kind, context.Canceled)
 	case errors.Is(cause, context.DeadlineExceeded):
@@ -46,39 +45,58 @@ func dexLifecycleError(kind, cause error) error {
 type storageOpener func(context.Context) (dexstorage.Storage, error)
 
 // Dex runs its own storage migrations when the runtime opens the backend.
-func storageFor(databaseURL string, startupTimeout time.Duration, logger *slog.Logger) (storageOpener, error) {
+func storageFor(databaseURL string, startupTimeout time.Duration, logger *slog.Logger) (storageOpener, bool, error) {
 	location, err := connection.ParseURL(databaseURL)
 	if err != nil {
-		return nil, ErrInvalidDatabaseURL
+		return nil, false, ErrInvalidDatabaseURL
 	}
-	if location.Engine == connection.SQLite {
-		return func(ctx context.Context) (dexstorage.Storage, error) { return openSQLite(ctx, location.Directory) }, nil
-	}
-	settings, err := postgresConfig(location.PostgresURL, startupTimeout)
+	return storageEngine(location, startupTimeout, logger)
+}
+
+func postgresOpener(location *url.URL, startupTimeout time.Duration, logger *slog.Logger) (storageOpener, error) {
+	settings, err := postgresConfig(location)
 	if err != nil {
 		return nil, err
 	}
-	// Dex runs PostgreSQL migrations synchronously. The startup lock stays
-	// held until its native opener returns, even if the context is canceled.
-	return func(context.Context) (dexstorage.Storage, error) { return settings.Open(logger) }, nil
+	// The native migrations are synchronous. Keep the installation lock
+	// until the opener returns, even if the startup context is canceled.
+	return func(ctx context.Context) (dexstorage.Storage, error) {
+		if err := checkDefaultSchema(ctx, location.String()); err != nil {
+			return nil, err
+		}
+		cfg := *settings
+		cfg.ConnectionTimeout = postgresConnectionTimeout(ctx, startupTimeout)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return cfg.Open(logger)
+	}, nil
 }
 
-func postgresConfig(parsed *url.URL, startupTimeout time.Duration) (*dexsql.Postgres, error) {
+// Dex takes whole seconds and treats zero as no timeout. The installation
+// lock may already have consumed part of the startup budget.
+func postgresConnectionTimeout(ctx context.Context, limit time.Duration) int {
+	if deadline, ok := ctx.Deadline(); ok {
+		limit = min(limit, time.Until(deadline))
+	}
+	return max(1, int((limit+time.Second-1)/time.Second))
+}
+
+func postgresConfig(parsed *url.URL) (*dexsql.Postgres, error) {
 	port, err := strconv.ParseUint(parsed.Port(), 10, 16)
 	if parsed.Port() != "" && (err != nil || port == 0) {
 		return nil, ErrInvalidDatabaseURL
 	}
 	password, _ := parsed.User.Password()
 	settings := parsed.Query()
-	connectionTimeout := max(1, int((startupTimeout+time.Second-1)/time.Second))
 	return &dexsql.Postgres{
 		NetworkDB: dexsql.NetworkDB{
-			Database:          strings.TrimPrefix(parsed.Path, "/"),
-			User:              parsed.User.Username(),
-			Password:          password,
-			Host:              parsed.Hostname(),
-			Port:              uint16(port), //nolint:gosec // ParseUint checked the 16-bit range.
-			ConnectionTimeout: connectionTimeout,
+			Database:     strings.TrimPrefix(parsed.Path, "/"),
+			User:         parsed.User.Username(),
+			Password:     password,
+			Host:         parsed.Hostname(),
+			Port:         uint16(port), //nolint:gosec // ParseUint checked the 16-bit range.
+			MaxOpenConns: maxOpenConns,
 		},
 		SSL: dexsql.SSL{
 			Mode:     settings.Get("sslmode"),
@@ -89,21 +107,24 @@ func postgresConfig(parsed *url.URL, startupTimeout time.Duration) (*dexsql.Post
 	}, nil
 }
 
-// Build Dex's storage client with its own schema and hashing configuration,
-// supplying the SQLite driver through Ent's public database/sql adapter.
-func openSQLite(ctx context.Context, directory string) (dexstorage.Storage, error) {
-	pool, err := connection.Open(ctx, directory, connection.DexFile)
+// PostgreSQL ignores absent schemas in a role's search path. Once both owned
+// schemas exist, check the default on a connection without pool overrides.
+func checkDefaultSchema(ctx context.Context, databaseURL string) error {
+	conn, err := pgx.Connect(ctx, databaseURL)
 	if err != nil {
-		return nil, err
+		return errors.Join(ErrStorageStartup, ctx.Err())
 	}
-	driver := entsql.OpenDB(dialect.SQLite, pool)
-	store := dexclient.NewDatabase(
-		dexclient.WithClient(dexdb.NewClient(dexdb.Driver(driver))),
-		dexclient.WithHasher(sha256.New),
-	)
-	if err := store.Schema().Create(ctx); err != nil {
-		_ = store.Close()
-		return nil, err
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer cancel()
+		_ = conn.Close(closeCtx)
+	}()
+	var allowed bool
+	if err := conn.QueryRow(ctx, "select coalesce(current_schema() = 'public', false)").Scan(&allowed); err != nil {
+		return errors.Join(ErrStorageStartup, ctx.Err())
 	}
-	return store, nil
+	if !allowed {
+		return ErrDefaultSchema
+	}
+	return nil
 }

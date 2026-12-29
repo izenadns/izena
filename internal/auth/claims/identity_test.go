@@ -9,7 +9,7 @@ import (
 
 func TestIdentityKeysStayOpaqueAndNamespaced(t *testing.T) {
 	id := uuid.New()
-	valid := Identity{Issuer: "https://izena.example/auth", Provider: "oidc", AccountID: id.String()}
+	valid := Identity{Issuer: "https://app.example/auth", Provider: "oidc", AccountID: id.String()}
 	if !valid.Valid() {
 		t.Fatal("external UUID-shaped IDs are valid opaque keys")
 	}

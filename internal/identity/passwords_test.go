@@ -7,7 +7,7 @@ import (
 )
 
 func TestLocalPasswordPolicyUsesCharacterAndByteLimits(t *testing.T) {
-	for _, password := range []string{"short", strings.Repeat("\xff", 12), strings.Repeat("界", 25), strings.Repeat("x", 49)} {
+	for _, password := range []string{"short", "line\nbreak here", "line\rbreak here", strings.Repeat("\xff", 12), strings.Repeat("界", 25), strings.Repeat("x", 49)} {
 		if err := ValidateLocalPassword([]byte(password), 12, 48); !errors.Is(err, ErrInvalidPassword) {
 			t.Fatal("invalid password passed the local policy")
 		}

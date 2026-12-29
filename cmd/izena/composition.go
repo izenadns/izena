@@ -201,18 +201,14 @@ func newDependencies(cfg *config.Config, ctx context.Context, telemetry *observa
 			if err != nil {
 				return app.Services{}, err
 			}
-			readiness := observability.NewReadiness(queue.Ready, authorization.Ready)
-			dexHandler, err := authentication.Handler()
-			if err != nil {
-				return app.Services{}, err
-			}
+			readiness := observability.NewReadiness(queue.Ready, authorization.Ready, authentication.Ready)
 			authenticationAdmission, err := admission.NewLimiter(pool, masterKey)
 			if err != nil {
 				return app.Services{}, err
 			}
 			server := newHTTPServer(cfg, ctx, httpDependencies{
 				Telemetry:        telemetry,
-				Authentication:   dexHandler,
+				Authentication:   authentication.Handler(),
 				Readiness:        readiness,
 				Sessions:         sessions,
 				Users:            userService,

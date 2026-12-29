@@ -78,7 +78,7 @@ func (r *Runtime) CreateMachineCredential(ctx context.Context, id uuid.UUID) (se
 	}
 	return serviceaccount.MachineCredential{
 		ClientID: client.Id, ClientSecret: secrets.NewSecret([]byte(client.Secret)),
-		TokenEndpoint: current.oidcConfig.Endpoint.TokenURL, AccessToken: secrets.NewSecret([]byte(issued.AccessToken)),
+		TokenEndpoint: current.client.Endpoint.TokenURL, AccessToken: secrets.NewSecret([]byte(issued.AccessToken)),
 	}, nil
 }
 
@@ -89,6 +89,21 @@ func (r *Runtime) RevokeMachineCredential(ctx context.Context, id uuid.UUID) err
 	}
 	_, err := current.clients.DeleteClient(ctx, &dexapi.DeleteClientReq{Id: machineClientPrefix + id.String()})
 	return dexLifecycleError(ErrIssuerUnavailable, err)
+}
+
+// Dex reports both missing clients and storage failures as HTTP 500 during
+// introspection. Preserve a confirmed missing client for the in-process caller
+// so revocation rejects the bearer without reporting a service outage.
+type machineLookupKey struct{}
+
+func (s issuerStorage) GetClient(ctx context.Context, id string) (dexstorage.Client, error) {
+	client, err := s.Storage.GetClient(ctx, id)
+	if errors.Is(err, dexstorage.ErrNotFound) && strings.HasPrefix(id, machineClientPrefix) {
+		if missing, ok := ctx.Value(machineLookupKey{}).(*bool); ok {
+			*missing = true
+		}
+	}
+	return client, err
 }
 
 func (r *Runtime) MachineTokenID(ctx context.Context, raw string) (uuid.UUID, error) {
@@ -104,7 +119,12 @@ func (r *Runtime) MachineTokenID(ctx context.Context, raw string) (uuid.UUID, er
 		Audience any `json:"aud"`
 	}
 	// Dex checks the token and its client on every request.
+	var missing bool
+	ctx = context.WithValue(ctx, machineLookupKey{}, &missing)
 	if !postDex(ctx, current.server, dexIntrospectionPath, url.Values{"token": {raw}}, &status) {
+		if missing && ctx.Err() == nil {
+			return uuid.Nil, serviceaccount.ErrBearerAuthentication
+		}
 		return uuid.Nil, serviceaccount.ErrBearerUnavailable
 	}
 	idText, machineClient := strings.CutPrefix(status.ClientID, machineClientPrefix)

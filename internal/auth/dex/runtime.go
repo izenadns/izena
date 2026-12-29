@@ -1,3 +1,4 @@
+// Package dex embeds Izena's local OIDC issuer and its OAuth clients.
 package dex
 
 import (
@@ -15,7 +16,8 @@ import (
 	dexapi "github.com/dexidp/dex/api/v2"
 	dexserver "github.com/dexidp/dex/server"
 	dexsession "github.com/dexidp/dex/server/session"
-	dexstorage "github.com/dexidp/dex/storage"
+	"github.com/dexidp/dex/server/signer"
+	"github.com/dexidp/dex/storage"
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
@@ -27,9 +29,10 @@ import (
 // Runtime owns the embedded Dex server and its internal OIDC client. Dex types
 // are kept behind this package boundary.
 type Runtime struct {
-	openStorage    storageOpener
-	startupTimeout time.Duration
-	application    applicationStore
+	openStorage      storageOpener
+	synchronousClose bool
+	startupTimeout   time.Duration
+	application      applicationStore
 
 	issuerURL           string
 	logger              *slog.Logger
@@ -43,14 +46,20 @@ type Runtime struct {
 }
 
 type runningIssuer struct {
-	store              dexstorage.Storage
-	server             *dexserver.Server
-	clients            dexapi.DexServer
-	stop               context.CancelFunc
-	oidcConfig         oauth2.Config
-	idTokenVerifier    *oidc.IDTokenVerifier
+	providers          []string
 	passwordConnectors []string
-	sessionManager     *dexsession.Manager
+	application        applicationStore
+	store              storage.Storage
+	server             *dexserver.Server
+	discovery          []byte
+	stop               context.CancelFunc
+	keys               signer.Signer
+	probe              chan struct{}
+	sessionReads       chan struct{}
+	sessions           dexsession.Manager
+	client             oauth2.Config
+	clients            dexapi.DexServer
+	verifier           *oidc.IDTokenVerifier
 }
 
 type applicationStore interface {
@@ -63,11 +72,11 @@ type applicationStore interface {
 // Start performs durable initialization under the shared startup lock.
 func NewRuntime(databaseURL string, startupTimeout time.Duration, store applicationStore, issuerURL string, masterKey secrets.MasterKey, providers config.IdentityProvidersConfig, sessionConfig config.SessionConfig) (*Runtime, error) {
 	logger := identityLogger(slog.Default())
-	open, err := storageFor(databaseURL, startupTimeout, logger)
+	open, synchronousClose, err := storageFor(databaseURL, startupTimeout, logger)
 	if err != nil {
 		return nil, err
 	}
-	if store == nil || sessionConfig.IdleTimeout <= 0 || sessionConfig.AbsoluteTimeout < sessionConfig.IdleTimeout {
+	if store == nil || startupTimeout <= 0 || sessionConfig.IdleTimeout <= 0 || sessionConfig.AbsoluteTimeout < sessionConfig.IdleTimeout || sessionConfig.LoginStateTimeout <= 0 {
 		return nil, ErrIssuerUnavailable
 	}
 	clientSecret, clientErr := masterKey.KeyedDigest("dex-browser-client", []byte(issuerURL))
@@ -78,6 +87,7 @@ func NewRuntime(databaseURL string, startupTimeout time.Duration, store applicat
 	}
 	return &Runtime{
 		openStorage:         open,
+		synchronousClose:    synchronousClose,
 		startupTimeout:      startupTimeout,
 		application:         store,
 		issuerURL:           issuerURL,
@@ -113,11 +123,15 @@ func (i *Runtime) Start(ctx context.Context) error {
 			return dexLifecycleError(ErrStorageStartup, err)
 		}
 		serverContext, stop := context.WithCancel(ctx)
-		issuer := &runningIssuer{store: store, stop: stop}
+		issuer := &runningIssuer{
+			application: i.application, store: store, stop: stop, probe: make(chan struct{}, 1),
+			// Leave room for signing key probes and issuer requests.
+			sessionReads: make(chan struct{}, maxOpenConns-1),
+		}
 		err = i.startIssuer(lockContext, serverContext, issuer)
 		// Native storage can finish a call after the startup context expires.
 		if err := errors.Join(err, lockContext.Err()); err != nil {
-			_ = i.closeIssuer(issuer)
+			_ = issuer.close()
 			return err
 		}
 		i.active.Store(issuer)
@@ -131,29 +145,76 @@ func (i *Runtime) Start(ctx context.Context) error {
 
 // Close stops issuer background work and each configured connector. The
 // application has already drained requests before invoking this boundary.
-func (i *Runtime) Close(context.Context) error {
+func (i *Runtime) Close(ctx context.Context) error {
 	if i == nil {
 		return nil
 	}
 	i.startMu.Lock()
 	defer i.startMu.Unlock()
-	return i.closeIssuer(i.active.Swap(nil))
-}
-
-func (i *Runtime) closeIssuer(current *runningIssuer) error {
+	current := i.active.Swap(nil)
 	if current == nil {
 		return nil
 	}
-	current.stop()
-	if current.server != nil {
+	if i.synchronousClose {
+		return current.close()
+	}
+	// The native SQL store waits on borrowers without inspecting a context.
+	done := make(chan error, 1)
+	go func() { done <- current.close() }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Dex uses a contextless SQL query to read signing keys. Allow only one
+// in flight and let probes time out without waiting on the native driver.
+func (i *Runtime) Ready(ctx context.Context) bool {
+	r := i.currentIssuer()
+	if r == nil {
+		return false
+	}
+	select {
+	case r.probe <- struct{}{}:
+	case <-ctx.Done():
+		return false
+	}
+	result := make(chan bool, 1)
+	go func() {
+		defer func() { <-r.probe }()
+		result <- r.hasKeys(ctx)
+	}()
+	select {
+	case ok := <-result:
+		return ok && ctx.Err() == nil
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (r *runningIssuer) hasKeys(ctx context.Context) bool {
+	// The probe slot and cancellation can become ready together. Check
+	// again before starting a lookup that cannot be interrupted.
+	if ctx.Err() != nil {
+		return false
+	}
+	keys, err := r.keys.ValidationKeys(ctx)
+	return err == nil && ctx.Err() == nil && len(keys) > 0
+}
+
+func (r *runningIssuer) close() error {
+	r.stop()
+	if r.server != nil {
 		for _, provider := range []string{"oidc", "ldap"} {
-			cached, _ := current.server.Connectors().Cached(provider)
+			cached, _ := r.server.Connectors().Cached(provider)
 			if closer, ok := cached.Connector.(io.Closer); ok {
 				_ = closer.Close()
 			}
 		}
 	}
-	return dexLifecycleError(ErrStorageClosed, current.store.Close())
+	return dexLifecycleError(ErrStorageClosed, r.store.Close())
 }
 
 // Format excludes the native store, client secret, and provider configuration.

@@ -2,8 +2,10 @@ package dex
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"testing"
 
 	dexstorage "github.com/dexidp/dex/storage"
@@ -20,7 +22,7 @@ func newPasswordRuntime() (*Runtime, dexstorage.Storage) {
 	return runtime, store
 }
 
-func TestLocalCredentialStaysBoundToIzenaUser(t *testing.T) {
+func TestLocalCredentialStaysBoundToOwningUser(t *testing.T) {
 	ctx := t.Context()
 	adapter, store := newPasswordRuntime()
 	owner := directory.LocalIdentity{UserID: uuid.New(), Email: "Admin@Example.Test"}
@@ -34,19 +36,26 @@ func TestLocalCredentialStaysBoundToIzenaUser(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
 	for _, operation := range []struct {
 		name string
 		err  error
 		want error
 	}{
-		{"duplicate same user", adapter.Create(ctx, owner, []byte(replacement)), nil},
+		{"duplicate same user", adapter.Create(ctx, directory.LocalIdentity{
+			UserID: owner.UserID, Email: strings.ToUpper(owner.Email),
+		}, []byte(replacement)), nil},
 		{"duplicate other user", adapter.Create(ctx, other, []byte(replacement)), directory.ErrIdentityExists},
+		{"canceled deletion", adapter.Delete(canceled, owner), context.Canceled},
+		{"canceled replacement", adapter.ReplacePassword(canceled, owner, []byte(replacement), false), context.Canceled},
 		{"delete other user", adapter.Delete(ctx, other), directory.ErrIdentityConflict},
-		{"reset other user", adapter.ReplacePassword(ctx, other, []byte(replacement)), directory.ErrIdentityConflict},
-		{"empty replacement", adapter.ReplacePassword(ctx, owner, nil), directory.ErrInvalidPassword},
+		{"reset other user", adapter.ReplacePassword(ctx, other, []byte(replacement), false), directory.ErrIdentityConflict},
+		{"reuse temporary password", adapter.ReplacePassword(ctx, owner, []byte(original), true), directory.ErrInvalidPassword},
+		{"empty replacement", adapter.ReplacePassword(ctx, owner, nil, false), directory.ErrInvalidPassword},
 		{"reset different address", adapter.ReplacePassword(ctx, directory.LocalIdentity{
 			UserID: owner.UserID, Email: "different@example.test",
-		}, []byte(replacement)), directory.ErrIdentityMissing},
+		}, []byte(replacement), false), directory.ErrIdentityMissing},
 	} {
 		if !errors.Is(operation.err, operation.want) {
 			t.Fatalf("%s = %v, want %v", operation.name, operation.err, operation.want)

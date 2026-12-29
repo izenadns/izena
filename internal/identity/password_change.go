@@ -2,13 +2,10 @@ package identity
 
 import (
 	"context"
-	"errors"
 
 	"github.com/izenadns/izena/internal/auth/session"
 	"github.com/izenadns/izena/internal/db"
 )
-
-var ErrPasswordChangeRequired = errors.New("password_change_required")
 
 // ChangePassword uses the browser identity revalidated under the same lock as resets.
 func (s *UserService) ChangePassword(ctx context.Context, newPassword []byte) error {
@@ -25,7 +22,7 @@ func (s *UserService) changeLocalPassword(ctx context.Context, user db.UserRecor
 	if user.IdentityProvider != "local" {
 		return ErrProviderManaged
 	}
-	if err := s.passwords.ReplacePassword(ctx, LocalIdentity{UserID: user.ID, Email: user.Email}, password); err != nil {
+	if err := s.passwords.ReplacePassword(ctx, LocalIdentity{UserID: user.ID, Email: user.Email}, password, user.MustChangePassword); err != nil {
 		return userPasswordError(err)
 	}
 	if user.MustChangePassword {

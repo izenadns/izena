@@ -8,11 +8,10 @@ import (
 )
 
 func TestSessionChecksDistinguishUnavailableDependenciesFromInactiveUsers(t *testing.T) {
-	authority := &fakeOIDC{}
-	service, store := newTestService(t, authority)
-	user := store.user
+	service, store, authority := testService(t)
+	user := store.owner
 	signIn(t, service)
-	principal, err := service.Current(t.Context(), "native-session-proof", "")
+	principal, err := service.Current(t.Context(), "cookie", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -26,20 +25,20 @@ func TestSessionChecksDistinguishUnavailableDependenciesFromInactiveUsers(t *tes
 		{name: "directory unavailable", user: user, directoryErr: errors.New("directory unavailable"), want: ErrOIDCProvider},
 		{name: "authority unavailable", user: user, authorityErr: ErrOIDCProvider, want: ErrOIDCProvider},
 		{name: "user deleted", directoryErr: db.ErrSessionNotFound, want: ErrSessionExpired},
-		{name: "user disabled", user: db.UserRecord{ID: user.ID, Status: "disabled"}, want: ErrSessionExpired},
+		{name: "user disabled", user: db.UserRecord{ID: user.ID, IdentityProvider: user.IdentityProvider, Status: "disabled"}, want: ErrUnauthenticated},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
-			store.user, store.err = scenario.user, scenario.directoryErr
+			store.owner, store.bindingError = scenario.user, scenario.directoryErr
 			authority.validationError = scenario.authorityErr
-			if _, err := service.Current(t.Context(), "native-session-proof", ""); !errors.Is(err, scenario.want) {
+			if _, err := service.Current(t.Context(), "cookie", ""); !errors.Is(err, scenario.want) {
 				t.Errorf("Current() error = %v, want %v", err, scenario.want)
 			}
 			if _, err := service.Revalidate(t.Context(), principal); !errors.Is(err, scenario.want) {
 				t.Errorf("Revalidate() error = %v, want %v", err, scenario.want)
 			}
-			store.user, store.err = user, nil
+			store.owner, store.bindingError = user, nil
 			authority.validationError = nil
-			current, err := service.Current(t.Context(), "native-session-proof", "")
+			current, err := service.Current(t.Context(), "cookie", "")
 			if err != nil || current.User.ID != principal.User.ID || current.CSRFToken != principal.CSRFToken {
 				t.Fatal("a failed check discarded the original session", err)
 			}

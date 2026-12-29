@@ -1,14 +1,15 @@
 package dex
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
 	"time"
 
-	dexsession "github.com/dexidp/dex/server/session"
 	dexstorage "github.com/dexidp/dex/storage"
 	"github.com/dexidp/dex/storage/memory"
 	"github.com/google/uuid"
@@ -17,21 +18,155 @@ import (
 	"github.com/izenadns/izena/internal/db"
 )
 
+type unavailableSessions struct{ dexstorage.Storage }
+
+func (unavailableSessions) GetAuthSession(context.Context, string) (dexstorage.AuthSession, error) {
+	return dexstorage.AuthSession{}, errors.New("private storage failure")
+}
+
+func TestNativeBrowserSessionLimits(t *testing.T) {
+	issuer := newTestIssuer(t)
+	ctx := t.Context()
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	now := start
+	manager := &issuer.currentIssuer().sessions
+	manager.Now = func() time.Time { return now }
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "https://app.example.test/auth", nil)
+	w := httptest.NewRecorder()
+	if err := manager.CreateOrUpdateAuthSession(ctx, req, w, dexstorage.AuthRequest{
+		ClientID: clientID, ConnectorID: "local", Claims: dexstorage.Claims{UserID: "owner"},
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	cookie := w.Result().Cookies()[0]
+	req.AddCookie(cookie)
+	id, secret, ok := manager.ParseCookie(req)
+	if !ok {
+		t.Fatal("missing native session proof")
+	}
+	manager.Storage = unavailableSessions{issuer.currentIssuer().store}
+	if _, err := issuer.CurrentSession(ctx, cookie.Value, nil); !errors.Is(err, session.ErrOIDCProvider) {
+		t.Fatalf("lookup outage reported as %v", err)
+	}
+	manager.Storage = issuer.currentIssuer().store
+	// The deadline can pass between verifying a cookie and applying the update.
+	expiresDuringCheck := func(deadline time.Time) {
+		t.Helper()
+		for _, activity := range []bool{false, true} {
+			now = deadline.Add(-time.Nanosecond)
+			_, err := issuer.CurrentSession(ctx, cookie.Value, func(session.AuthoritySession) (bool, error) {
+				now = deadline
+				return activity, nil
+			})
+			if !errors.Is(err, session.ErrSessionExpired) {
+				t.Fatalf("accepted expiry during binding check (activity=%t): %v", activity, err)
+			}
+		}
+	}
+	expiresDuringCheck(manager.IdleExpiry(start))
+	absolute := start.Add(manager.Config.AbsoluteLifetime)
+	now = start.Add(30 * time.Minute)
+	canceled, cancel := context.WithCancel(ctx)
+	_, err := issuer.CurrentSession(canceled, cookie.Value, func(session.AuthoritySession) (bool, error) {
+		cancel()
+		return true, nil
+	})
+	if !errors.Is(err, session.ErrActivityUnavailable) {
+		t.Fatal("accepted canceled activity")
+	}
+	passive, err := issuer.CurrentSession(ctx, cookie.Value, nil)
+	if err != nil || !passive.IdleExpiresAt.Equal(manager.IdleExpiry(start)) {
+		t.Fatal("rejected activity changed the idle deadline")
+	}
+	var last time.Time
+	for ; now.Before(absolute); now = now.Add(30 * time.Minute) {
+		current, err := issuer.CurrentSession(ctx, cookie.Value, func(verified session.AuthoritySession) (bool, error) {
+			return verified.ID == id && verified.AccountID == "owner", nil
+		})
+		if err != nil || !current.IdleExpiresAt.Equal(manager.IdleExpiry(now)) || !current.AbsoluteExpiresAt.Equal(absolute) {
+			t.Fatalf("unexpected native lifetime after %v: %v", now.Sub(start), err)
+		}
+		last = now
+	}
+	expiresDuringCheck(absolute)
+	stored, err := manager.Storage.GetAuthSession(ctx, id)
+	state := stored.ClientStates[clientID]
+	if err != nil || stored.Secret != secret || !stored.LastActivity.Equal(last) || !stored.IdleExpiry.Equal(manager.IdleExpiry(last)) ||
+		state == nil || !state.LastActivity.Equal(last) || !state.AuthenticatedAt.Equal(start) || !state.LastTokenIssuedAt.IsZero() {
+		t.Fatal("activity changed proof, authentication or token issuance, or accepted expired input", err)
+	}
+
+	now = last.Add(time.Minute)
+	// If another request replaced this proof while the binding was
+	// being checked, the stale activity must not renew its successor.
+	_, err = issuer.CurrentSession(ctx, cookie.Value, func(session.AuthoritySession) (bool, error) {
+		return true, manager.Storage.UpdateAuthSession(ctx, id, func(current dexstorage.AuthSession) (dexstorage.AuthSession, error) {
+			current.Secret = dexstorage.NewID()
+			return current, nil
+		})
+	})
+	if !errors.Is(err, session.ErrSessionExpired) {
+		t.Fatalf("activity accepted a changed proof: %v", err)
+	}
+}
+
+type stalledSessionStore struct {
+	dexstorage.Storage
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s stalledSessionStore) GetAuthSession(context.Context, string) (dexstorage.AuthSession, error) {
+	s.entered <- struct{}{}
+	<-s.release
+	return dexstorage.AuthSession{}, dexstorage.ErrNotFound
+}
+
+func TestCancelledSessionReadRetainsItsSlotUntilStorageReturns(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := stalledSessionStore{entered: make(chan struct{}, 2), release: make(chan struct{})}
+		defer close(store.release)
+		reads := make(chan struct{}, 1)
+		for range 2 {
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan error, 1)
+			go func() {
+				probe := sessionValidationStorage{Storage: store, reads: reads}
+				_, err := probe.GetAuthSession(ctx, "fixture")
+				done <- err
+			}()
+			synctest.Wait()
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatalf("read returned %v", err)
+			}
+		}
+		if len(store.entered) != 1 {
+			t.Fatalf("started %d simultaneous reads with one slot", len(store.entered))
+		}
+		store.release <- struct{}{}
+		synctest.Wait()
+		if len(reads) != 0 {
+			t.Fatal("lookup did not release its slot when storage returned")
+		}
+	})
+}
+
 func TestRevokeIdentitySessionsMatchesTheProviderAccount(t *testing.T) {
 	ctx := t.Context()
 	store := memory.New(slog.Default())
 	t.Cleanup(func() { _ = store.Close() })
-	issuer := &Runtime{issuerURL: "https://izena.example.test"}
+	issuer := &Runtime{issuerURL: "https://app.example.test"}
 	issuer.active.Store(&runningIssuer{store: store})
 	userID := uuid.New()
 	browsers := []struct {
 		id, user, connector string
 		deletedBy           string
 	}{
-		{"first-browser", userID.String(), "corporate", "federated"},
-		{"second-browser", userID.String(), "corporate", "federated"},
-		{"other-connector", userID.String(), "directory", ""},
-		{"other-user", "colleague", "corporate", ""},
+		{"first-browser", userID.String(), "oidc", "federated"},
+		{"second-browser", userID.String(), "oidc", "federated"},
+		{"other-connector", userID.String(), "ldap", ""},
+		{"other-user", "colleague", "oidc", ""},
 		{"local-browser", userID.String(), "local", "local"},
 		{"other-local-user", uuid.NewString(), "local", ""},
 	}
@@ -41,12 +176,12 @@ func TestRevokeIdentitySessionsMatchesTheProviderAccount(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	key := claims.UpstreamKey(issuer.issuerURL, "corporate", userID.String())
+	key := claims.UpstreamKey(issuer.issuerURL, "oidc", userID.String())
 	for _, phase := range []struct {
 		name string
 		user db.UserRecord
 	}{
-		{"federated", db.UserRecord{IdentityProvider: "corporate", UpstreamKey: key[:]}},
+		{"federated", db.UserRecord{IdentityProvider: "oidc", UpstreamKey: key[:]}},
 		{"local", db.UserRecord{IdentityProvider: "local", ID: userID}},
 	} {
 		for range 2 {
@@ -61,78 +196,5 @@ func TestRevokeIdentitySessionsMatchesTheProviderAccount(t *testing.T) {
 				t.Fatalf("%s revocation, browser %q: want deleted=%t, lookup returned %v", phase.name, browser.id, deleted, err)
 			}
 		}
-	}
-}
-
-func TestNativeBrowserSessionLimits(t *testing.T) {
-	for _, scenario := range []struct {
-		name     string
-		activity bool
-		expires  time.Duration
-	}{
-		{name: "passive checks leave the idle deadline", expires: time.Minute},
-		{name: "activity extends idle but not absolute lifetime", activity: true, expires: 2 * time.Minute},
-	} {
-		t.Run(scenario.name, func(t *testing.T) {
-			ctx := t.Context()
-			start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-			now := start
-			manager := &dexsession.Manager{
-				Storage: memory.New(slog.Default()),
-				Config:  &dexsession.Config{CookieName: session.BrowserCookieName("https://izena.example.test"), CookieEncryptionKey: make([]byte, 32), ValidIfNotUsedFor: time.Minute, AbsoluteLifetime: 2 * time.Minute},
-				Now:     func() time.Time { return now }, Logger: slog.Default(),
-			}
-			request := httptest.NewRequestWithContext(ctx, http.MethodGet, "https://izena.example.test/auth", nil)
-			response := httptest.NewRecorder()
-			if err := manager.CreateOrUpdateAuthSession(ctx, request, response, dexstorage.AuthRequest{
-				ClientID: clientID, ConnectorID: "local", Claims: dexstorage.Claims{UserID: "user"},
-			}, false); err != nil {
-				t.Fatal(err)
-			}
-			cookie := response.Result().Cookies()[0]
-			request.AddCookie(cookie)
-			id, _, ok := manager.ParseCookie(request)
-			if !ok {
-				t.Fatal("missing native session proof")
-			}
-			issuer := &Runtime{application: memoryLocker{}}
-			issuer.active.Store(&runningIssuer{sessionManager: manager})
-			expectedIdle := start.Add(time.Minute)
-			now = start.Add(20 * time.Second)
-			if _, err := issuer.CurrentSession(ctx, cookie.Value, func(string) (bool, error) {
-				return false, session.ErrUnauthenticated
-			}); !errors.Is(err, session.ErrUnauthenticated) {
-				t.Fatal("validation ignored the binding rejection", err)
-			}
-			for elapsed := 40 * time.Second; elapsed < scenario.expires; elapsed += 40 * time.Second {
-				now = start.Add(elapsed)
-				if scenario.activity {
-					expectedIdle = now.Add(time.Minute)
-				}
-				current, err := issuer.CurrentSession(ctx, cookie.Value, func(id string) (bool, error) {
-					return scenario.activity, nil
-				})
-				if err != nil || !current.IdleExpiresAt.Equal(expectedIdle) || !current.AbsoluteExpiresAt.Equal(start.Add(2*time.Minute)) {
-					t.Fatalf("unexpected native deadline after %v: %+v (%v)", elapsed, current, err)
-				}
-			}
-			for _, activity := range []bool{true, false} {
-				now = start.Add(scenario.expires - time.Nanosecond)
-				if _, err := issuer.CurrentSession(ctx, cookie.Value, func(string) (bool, error) {
-					now = start.Add(scenario.expires)
-					return activity, nil
-				}); !errors.Is(err, session.ErrSessionExpired) {
-					t.Fatalf("session expired during validation with activity=%t: %v", activity, err)
-				}
-				if _, err := issuer.CurrentSession(ctx, cookie.Value, func(string) (bool, error) { return activity, nil }); !errors.Is(err, session.ErrSessionExpired) {
-					t.Fatalf("expiry was bypassed with activity=%t: %v", activity, err)
-				}
-			}
-			stored, err := manager.Storage.GetAuthSession(ctx, id)
-			state := stored.ClientStates[clientID]
-			if err != nil || !stored.IdleExpiry.Equal(expectedIdle) || state == nil || !state.LastTokenIssuedAt.IsZero() {
-				t.Fatal("the expired request changed the session, or activity recorded a token issuance", err)
-			}
-		})
 	}
 }

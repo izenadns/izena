@@ -3,7 +3,6 @@ package main
 import (
 	"errors"
 	"net/http"
-	"time"
 
 	"github.com/getkin/kin-openapi/openapi3filter"
 
@@ -31,7 +30,7 @@ func providerProblem(err error) *httpserver.ProblemError {
 		if deferred.Upstream {
 			problem = problemError(429, "provider_rate_limited", "The DNS provider rate limit was reached. Try again later.")
 		}
-		problem.RetryAfter = max(1, int((deferred.RetryAfter-1)/time.Second)+1)
+		problem.RetryAfter = httpserver.RetryAfterSeconds(deferred.RetryAfter)
 		return problem
 	}
 

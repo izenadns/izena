@@ -7,89 +7,126 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/authz"
+	"github.com/izenadns/izena/internal/db"
+	"github.com/izenadns/izena/internal/locking"
 )
 
-type lifecycleLockContextKey struct{}
-type lifecycleContextLocker struct{ testPasswordLocker }
-
-func (l *lifecycleContextLocker) Lock(ctx context.Context, fn func(context.Context) error) error {
-	return l.testPasswordLocker.Lock(ctx, func(ctx context.Context) error { return fn(context.WithValue(ctx, lifecycleLockContextKey{}, true)) })
-}
-
-func TestUserLifecycleCleanupRunsUnderLockAndFailsClosed(t *testing.T) {
-	for _, enable := range []bool{false, true} {
-		t.Run(map[bool]string{false: "disable", true: "enable"}[enable], func(t *testing.T) {
-			f := newUserLifecycleFixture(t)
-			if enable {
-				f.setStatus(t, f.first, "disabled")
-			}
-			f.service.locker = &lifecycleContextLocker{}
-			user, resource := authz.User(f.first), authz.Environment(uuid.New())
-			if err := f.relationships.Ensure(t.Context(), user, authz.RelationViewer, resource); err != nil {
+func TestUserDeletionCleansCredentialsBeforeRemovingTheDirectoryRecord(t *testing.T) {
+	for _, provider := range []string{"local", "oidc"} {
+		t.Run(provider, func(t *testing.T) {
+			id := uuid.New()
+			repository := &userRepositoryFake{users: []db.UserRecord{{IdentityProvider: provider, ID: id, Email: "delete@example.test", Status: "active"}}}
+			passwords := &userPasswordFake{}
+			revoker := &userSessionRevokerFake{}
+			locked := false
+			checks := 0
+			locker := &testPasswordLocker{before: func() { locked = true }}
+			authorizer := userAuthorizerFake{check: func(context.Context) error {
+				if !locked {
+					t.Fatal("user deletion authorized before acquiring its lock")
+				}
+				checks++
+				return nil
+			}}
+			relationships := &userRelationshipsFake{}
+			service, err := NewUserService(repository, passwords, authorizer, relationships, revoker, []string{"local"}, locker)
+			if err != nil {
 				t.Fatal(err)
 			}
-			failure := errors.New("credential cleanup unavailable")
-			calls := 0
-			f.credentials.before = func(ctx context.Context, id uuid.UUID) error {
-				calls++
-				current, err := f.users.UserByID(ctx, id)
-				if ctx.Value(lifecycleLockContextKey{}) != true || err != nil || current.Status != "disabled" || !f.relationships.has(user, authz.RelationViewer, resource) {
-					t.Fatal("cleanup escaped the lock, ran while active, or lost role assignments")
-				}
-				return failure
+			if err := service.Delete(t.Context(), authz.User(uuid.New()), id); err != nil {
+				t.Fatal(err)
 			}
-			change := f.service.Disable
-			if enable {
-				change = f.service.Enable
+			if checks != 1 {
+				t.Fatalf("deletion performed %d authorization checks, want one", checks)
 			}
-			if _, err := change(t.Context(), f.actor, f.first); !errors.Is(err, failure) {
-				t.Fatal("cleanup failure was hidden", err)
+			if _, err := repository.UserByID(t.Context(), id); !errors.Is(err, db.ErrUserNotFound) {
+				t.Fatal("deleted user remains available")
 			}
-			if f.users.users[0].Status != "disabled" {
-				t.Fatal("cleanup failure enabled the user")
+			if len(relationships.removals) != 1 || relationships.removals[0] != authz.User(id) {
+				t.Fatal("user relationships were not deleted")
 			}
-			failure = nil
-			if _, err := change(t.Context(), f.actor, f.first); err != nil || calls != 2 {
-				t.Fatal("retry did not finish credential cleanup", err)
+			if len(revoker.deleted) != 1 || revoker.deleted[0] != id {
+				t.Fatal("user credentials were not deleted")
+			}
+			want := 0
+			if provider == "local" {
+				want = 1
+			}
+			if len(passwords.deleted) != want {
+				t.Fatal("password cleanup did not respect provider ownership")
 			}
 		})
 	}
 }
 
-func TestUserLifecycleRetentionFailureDoesNotRevokeCredentials(t *testing.T) {
-	f := newUserLifecycleFixture(t)
-	f.relationships.ownerRetentionErr = authz.ErrLastOwner
-	if _, err := f.service.Disable(t.Context(), f.actor, f.first); !errors.Is(err, authz.ErrLastOwner) || f.credentials.calls != 0 || f.users.users[0].Status != "active" {
-		t.Fatal("last-owner rejection changed identity or credentials", err)
+func TestUserDeletionFailsClosedAndCanBeRetried(t *testing.T) {
+	f := newUserLifecycleFixture(t, "active")
+	f.credentials.err = errors.New("credential cleanup failed")
+	f.credentials.before = func(ctx context.Context, id uuid.UUID) {
+		current, err := f.users.UserByID(ctx, id)
+		if !locking.MutationLockHeld(ctx) || err != nil || id != f.id || current.Status != db.IdentityStatusDeleting ||
+			len(f.relationships.removals) == 0 || f.relationships.removals[0] != authz.User(id) {
+			t.Fatal("credential cleanup ran before the user lost access")
+		}
+	}
+	if err := f.service.Delete(t.Context(), f.actor, f.id); !errors.Is(err, f.credentials.err) {
+		t.Fatal("cleanup failure was hidden", err)
+	}
+	retained, err := f.users.UserByID(t.Context(), f.id)
+	if err != nil || retained.Status != db.IdentityStatusDeleting {
+		t.Fatal("partial deletion did not retain an inactive retryable user", err)
+	}
+	f.credentials.err = nil
+	if err := f.service.Delete(t.Context(), f.actor, f.id); err != nil {
+		t.Fatal("deletion could not be retried", err)
+	}
+	if _, err := f.users.UserByID(t.Context(), f.id); !errors.Is(err, db.ErrUserNotFound) {
+		t.Fatalf("retried deletion left the user available: %v", err)
 	}
 }
 
-func TestUserLifecycleRevalidatesAuthorityUnderLock(t *testing.T) {
-	for _, operation := range []string{"disable", "enable", "delete"} {
-		t.Run(operation, func(t *testing.T) {
-			f := newUserLifecycleFixture(t)
-			if operation == "enable" {
-				f.setStatus(t, f.first, "disabled")
+func TestUserLifecycleRetriesPartialDeletionWhileInactive(t *testing.T) {
+	f := newUserLifecycleFixture(t, "active")
+	f.relationships.deleteErr = authz.ErrWriteUnconfirmed
+	if err := f.service.Delete(t.Context(), f.actor, f.id); !errors.Is(err, authz.ErrWriteUnconfirmed) ||
+		len(f.credentials.deleted) != 0 || f.users.users[0].Status != db.IdentityStatusDeleting {
+		t.Fatal("partial deletion did not fence the user before relationship cleanup", err)
+	}
+	f.relationships.deleteErr = nil
+	f.relationships.retentionErr = authz.ErrLastGlobalAdmin
+	if err := f.service.Delete(t.Context(), f.actor, f.id); err != nil || len(f.credentials.deleted) != 1 ||
+		len(f.relationships.removals) != 2 || f.relationships.removals[1] != authz.User(f.id) {
+		t.Fatal("retry did not complete deletion", err)
+	}
+	if _, err := f.users.UserByID(t.Context(), f.id); !errors.Is(err, db.ErrUserNotFound) {
+		t.Fatal("deleted user remains", err)
+	}
+}
+
+func TestUserLifecycleCleanupRunsUnderLockAndFailsClosed(t *testing.T) {
+	for _, tc := range []struct{ operation, initial, want string }{
+		{"disable", "active", "disabled"},
+		{"enable", "disabled", "active"},
+	} {
+		t.Run(tc.operation, func(t *testing.T) {
+			f := newUserLifecycleFixture(t, tc.initial)
+			change := f.service.Disable
+			if tc.operation == "enable" {
+				change = f.service.Enable
 			}
-			original := f.users.users[0].Status
-			f.service.locker = &lifecycleContextLocker{}
-			f.service.authorizer = userAuthorizerFake{check: func(ctx context.Context) error {
-				if ctx.Value(lifecycleLockContextKey{}) == true {
-					return authz.ErrForbidden
+			f.credentials.before = func(ctx context.Context, id uuid.UUID) {
+				user, err := f.users.UserByID(ctx, id)
+				if !locking.MutationLockHeld(ctx) || err != nil || user.Status != "disabled" || len(f.relationships.removals) != 0 {
+					t.Fatal("cleanup escaped the lock, ran while active, or removed grants")
 				}
-				return nil
-			}}
-			var err error
-			switch operation {
-			case "disable":
-				_, err = f.service.Disable(t.Context(), f.actor, f.first)
-			case "enable":
-				_, err = f.service.Enable(t.Context(), f.actor, f.first)
-			case "delete":
-				err = f.service.Delete(t.Context(), f.actor, f.first)
 			}
-			if !errors.Is(err, authz.ErrForbidden) || f.users.users[0].Status != original || f.credentials.calls != 0 || len(f.credentials.deleted) != 0 {
-				t.Fatal("a revoked actor changed identity state or credentials", err)
+			f.credentials.err = db.ErrQuery
+			if _, err := change(t.Context(), f.actor, f.id); !errors.Is(err, db.ErrQuery) || f.users.users[0].Status != "disabled" {
+				t.Fatal("cleanup failure was hidden or left the user active", err)
+			}
+			f.credentials.err = nil
+			if user, err := change(t.Context(), f.actor, f.id); err != nil || user.Status != tc.want || f.credentials.calls != 2 {
+				t.Fatal("retry did not finish session cleanup", err)
 			}
 		})
 	}

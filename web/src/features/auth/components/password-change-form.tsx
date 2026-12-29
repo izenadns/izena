@@ -59,9 +59,12 @@ export function PasswordChangeForm({
           <AuthNotice
             title="Password not changed"
             body={
-              mutation.error instanceof ApiError
-                ? mutation.error.message
-                : 'The password was rejected. Try again.'
+              mutation.error instanceof ApiError &&
+              mutation.error.code === 'invalid_password'
+                ? 'Choose a different password that meets the password requirements.'
+                : mutation.error instanceof ApiError
+                  ? mutation.error.message
+                  : 'The password was rejected. Try again.'
             }
           />
         ) : null}

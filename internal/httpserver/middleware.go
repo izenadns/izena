@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/api"
@@ -73,6 +74,11 @@ func validRequestID(value string) bool {
 	return true
 }
 
+// RetryAfterSeconds rounds a delay up to at least one whole HTTP second.
+func RetryAfterSeconds(delay time.Duration) int {
+	return int((max(delay, 1)-1)/time.Second) + 1
+}
+
 // ProblemError carries an explicitly classified transport failure. Dependency
 // error text is never used as a public response.
 type ProblemError struct {
@@ -86,7 +92,10 @@ type ProblemError struct {
 
 func (e *ProblemError) Error() string { return e.Detail }
 
-func (p ProblemError) write(writer http.ResponseWriter, requestID string) {
+func (p ProblemError) prepare(writer http.ResponseWriter, request *http.Request) string {
+	observability.SetErrorCode(request.Context(), p.Code)
+	audit.SetRequestErrorDetail(request.Context(), p.Detail)
+	requestID := observability.RequestIDFromContext(request.Context())
 	if requestID == "" {
 		requestID = writer.Header().Get(RequestIDHeader)
 	}
@@ -94,15 +103,20 @@ func (p ProblemError) write(writer http.ResponseWriter, requestID string) {
 		requestID = uuid.NewString()
 		writer.Header().Set(RequestIDHeader, requestID)
 	}
+	if p.RetryAfter > 0 {
+		writer.Header().Set("Retry-After", strconv.Itoa(p.RetryAfter))
+	}
+	return requestID
+}
+
+func (p ProblemError) write(writer http.ResponseWriter, request *http.Request) {
+	requestID := p.prepare(writer, request)
 	body := api.Problem{
 		Type: "about:blank", Title: p.Detail, Status: p.Status, Detail: p.Detail,
 		Code: p.Code, RequestId: requestID, Errors: append([]api.ProblemError{}, p.Errors...),
 	}
 	if p.GrantsRemoved {
 		body.GrantsRemoved = &p.GrantsRemoved
-	}
-	if p.RetryAfter > 0 {
-		writer.Header().Set("Retry-After", strconv.Itoa(p.RetryAfter))
 	}
 	writer.Header().Set("Content-Type", "application/problem+json")
 	writer.WriteHeader(p.Status)
@@ -116,9 +130,7 @@ func WriteError(writer http.ResponseWriter, request *http.Request, err error) {
 		status, code, detail := ClassifyError(err)
 		problem = &ProblemError{Status: status, Code: code, Detail: detail}
 	}
-	observability.SetErrorCode(request.Context(), problem.Code)
-	audit.SetRequestErrorDetail(request.Context(), problem.Detail)
-	problem.write(writer, observability.RequestIDFromContext(request.Context()))
+	problem.write(writer, request)
 }
 
 // ClassifyError maps known domain/dependency errors to stable public classes.
@@ -134,7 +146,7 @@ func ClassifyError(err error) (status int, code, title string) {
 		return http.StatusUnauthorized, "authentication_required", "Authentication required"
 	case errors.Is(err, session.ErrOIDCProvider), errors.Is(err, session.ErrActivityUnavailable):
 		return http.StatusServiceUnavailable, "authentication_unavailable", "Authentication is temporarily unavailable"
-	case errors.Is(err, identity.ErrPasswordChangeRequired):
+	case errors.Is(err, session.ErrPasswordChangeRequired):
 		return http.StatusForbidden, "password_change_required", "Change your password to continue"
 	case errors.Is(err, session.ErrCSRF):
 		return http.StatusForbidden, "csrf_failed", "CSRF validation failed"

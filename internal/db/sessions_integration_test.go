@@ -81,6 +81,20 @@ func TestBrowserStateAndBinding(t *testing.T) {
 	}
 	s := db.SessionRecord{UserID: uuid.New(), DexSessionID: uuid.NewString(), BrowserFlowHash: flow, CSRFSecret: randomHash(), ExpiresAt: live}
 	user := createSessionUser(t, p, s.UserID)
+	t.Run("reject malformed browser identity rows", func(t *testing.T) {
+		bad := s
+		bad.DexSessionID, bad.CSRFSecret = uuid.NewString(), []byte{1}
+		if err := p.CreateSession(ctx, bad); err == nil {
+			t.Fatal("stored a short CSRF secret")
+		}
+		state := db.LoginStateRecord{StateHash: []byte{1}, BrowserFlowHash: s.BrowserFlowHash, ReturnPath: "/", ExpiresAt: s.ExpiresAt}
+		if err := p.CreateLoginState(ctx, state); err == nil {
+			t.Fatal("stored a short state hash")
+		}
+		if _, err := p.SQLDB(t).ExecContext(ctx, "update users set normalized_email = '' where id = $1", s.UserID); err == nil {
+			t.Fatal("stored an empty normalized email")
+		}
+	})
 	if err := p.CreateSession(ctx, s); err != nil {
 		t.Fatal(err)
 	}

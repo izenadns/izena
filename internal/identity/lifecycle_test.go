@@ -8,92 +8,105 @@ import (
 	"github.com/google/uuid"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/db"
+	"github.com/izenadns/izena/internal/locking"
 )
 
-func TestUserLifecycleRetriesCleanupWithoutSubtractingAnInactiveOwner(t *testing.T) {
-	f := newUserLifecycleFixture(t)
-	f.setStatus(t, f.first, "disabled")
-	resource := authz.Environment(uuid.New())
-	first, second := authz.User(f.first), authz.User(f.second)
-	for _, p := range []authz.Principal{first, second} {
-		if err := f.relationships.Ensure(t.Context(), p, authz.RelationOwner, resource); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := f.service.Disable(t.Context(), f.actor, f.first); err != nil {
-		t.Fatal(err)
-	}
-	if !f.relationships.has(first, authz.RelationOwner, resource) || f.credentials.calls != 1 {
-		t.Fatal("retry did not retain the inactive owner's assignment and finish credential cleanup")
-	}
-}
-
-func TestUserLifecycleEnableRestoresStateWithoutRecreatingMemberships(t *testing.T) {
-	f := newUserLifecycleFixture(t)
-	f.setStatus(t, f.first, "disabled")
-	if _, err := f.service.Enable(t.Context(), f.actor, f.first); err != nil {
-		t.Fatal(err)
-	}
-	memberships, err := f.relationships.ListMemberships(t.Context(), authz.User(f.first))
-	if err != nil || len(memberships) != 0 || f.users.users[0].Status != "active" {
-		t.Fatal("enable changed role assignments", memberships, err)
-	}
-	if _, err := f.service.Enable(t.Context(), f.actor, f.first); err != nil || f.credentials.calls != 1 {
-		t.Fatal("idempotent enable repeated credential cleanup", err)
+func TestUserLifecycleRevalidatesAuthorityUnderLock(t *testing.T) {
+	for _, operation := range []string{"disable", "enable", "delete"} {
+		t.Run(operation, func(t *testing.T) {
+			original := "active"
+			if operation == "enable" {
+				original = "disabled"
+			}
+			f := newUserLifecycleFixture(t, original)
+			f.service.authorizer = userAuthorizerFake{check: func(ctx context.Context) error {
+				if locking.MutationLockHeld(ctx) {
+					return authz.ErrForbidden
+				}
+				return nil
+			}}
+			var err error
+			switch operation {
+			case "disable":
+				_, err = f.service.Disable(t.Context(), f.actor, f.id)
+			case "enable":
+				_, err = f.service.Enable(t.Context(), f.actor, f.id)
+			case "delete":
+				err = f.service.Delete(t.Context(), f.actor, f.id)
+			}
+			if !errors.Is(err, authz.ErrForbidden) || len(f.users.users) != 1 || f.users.users[0].Status != original ||
+				len(f.relationships.removals) != 0 || f.credentials.calls != 0 || len(f.credentials.deleted) != 0 {
+				t.Fatal("a revoked actor changed identity state, grants or credentials", err)
+			}
+		})
 	}
 }
 
-func TestUserLifecycleDisableAndEnableRetainAssignments(t *testing.T) {
-	f := newUserLifecycleFixture(t)
-	locked := false
+func TestUserServiceStatusChangesReauthorizeAndRevokeSessions(t *testing.T) {
+	f := newUserLifecycleFixture(t, "active")
 	checks := 0
-	f.service.locker = &testPasswordLocker{before: func() { locked = true }}
-	f.service.authorizer = userAuthorizerFake{check: func(context.Context) error {
-		if !locked {
+	f.service.authorizer = userAuthorizerFake{check: func(ctx context.Context) error {
+		if !locking.MutationLockHeld(ctx) {
 			t.Fatal("user mutation authorized before acquiring its lock")
 		}
 		checks++
 		return nil
 	}}
-	user := authz.User(f.first)
-	resource := authz.Environment(uuid.New())
-	if err := f.relationships.Ensure(t.Context(), user, authz.RelationViewer, resource); err != nil {
-		t.Fatal(err)
+	change := func(apply func(context.Context, authz.Principal, uuid.UUID) (db.UserRecord, error), status string, revocations int) {
+		t.Helper()
+		checks, f.credentials.calls = 0, 0
+		user, err := apply(t.Context(), f.actor, f.id)
+		if err != nil || user.Status != status || f.users.users[0].Status != status {
+			t.Fatalf("change to %s returned %q, stored %q: %v", status, user.Status, f.users.users[0].Status, err)
+		}
+		if checks != 1 || f.credentials.calls != revocations {
+			t.Fatalf("change to %s performed %d checks and %d revocations, want 1 and %d", status, checks, f.credentials.calls, revocations)
+		}
+		if len(f.relationships.removals) != 0 {
+			t.Fatal("changing status removed retained grants")
+		}
 	}
-	target := authz.ResourceTarget{Parent: db.ParentRef{ID: uuid.New(), Kind: "fixture"}, ItemID: "zone-1"}
-	f.relationships.zoneGrants = []authz.Relationship{{Principal: user, Relation: authz.RelationViewer, Resource: authz.Item(resource.EnvironmentID, target)}}
-	if _, err := f.service.Disable(t.Context(), f.actor, f.first); err != nil {
-		t.Fatal(err)
+	change(f.service.Disable, "disabled", 1)
+	// Retrying cleanup must not subtract an already inactive administrator.
+	f.relationships.retentionErr = authz.ErrLastGlobalAdmin
+	change(f.service.Disable, "disabled", 1)
+	change(f.service.Enable, "active", 1)
+	change(f.service.Enable, "active", 0)
+}
+
+func TestUserServiceRejectsChangesWhileDeletionIsInProgress(t *testing.T) {
+	f := newUserLifecycleFixture(t, db.IdentityStatusDeleting)
+	if _, err := f.service.Enable(t.Context(), f.actor, f.id); !errors.Is(err, ErrUserDeleting) {
+		t.Fatalf("Enable() = %v, want deletion conflict", err)
 	}
-	if f.users.users[0].Status != "disabled" || !f.relationships.has(user, authz.RelationViewer, resource) || len(f.relationships.zoneGrants) != 1 {
-		t.Fatal("disable removed retained assignments")
+	name := "Updated"
+	if _, err := f.service.UpdateDisplayName(t.Context(), f.actor, f.id, name); !errors.Is(err, ErrUserDeleting) {
+		t.Errorf("profile update during deletion = %v, want conflict", err)
 	}
-	locked = false
-	if _, err := f.service.Enable(t.Context(), f.actor, f.first); err != nil {
-		t.Fatal(err)
+	if err := f.service.ResetPassword(t.Context(), f.actor, f.id, []byte(uuid.NewString())); !errors.Is(err, ErrUserDeleting) {
+		t.Errorf("password reset during deletion = %v, want conflict", err)
 	}
-	if f.users.users[0].Status != "active" || !f.relationships.has(user, authz.RelationViewer, resource) || len(f.relationships.zoneGrants) != 1 {
-		t.Fatal("enable changed retained assignments")
+	if _, err := f.service.Disable(t.Context(), f.actor, f.id); !errors.Is(err, ErrUserDeleting) {
+		t.Errorf("disable during deletion = %v, want conflict", err)
 	}
-	if checks != 2 {
-		t.Fatalf("disable and enable performed %d authorization checks; want one each", checks)
+	if f.users.users[0].Status != db.IdentityStatusDeleting || f.credentials.calls != 0 {
+		t.Fatal("enabling a user being deleted changed its state or credentials")
 	}
 }
 
-func TestUserLifecycleRetriesPartialDeletionWhileInactive(t *testing.T) {
-	f := newUserLifecycleFixture(t)
-	user, resource := authz.User(f.first), authz.Environment(uuid.New())
-	if err := f.relationships.Ensure(t.Context(), user, authz.RelationViewer, resource); err != nil {
-		t.Fatal(err)
-	}
-	f.relationships.deleteFailAfterWrite = true
-	if err := f.service.Delete(t.Context(), f.actor, f.first); err == nil || len(f.credentials.deleted) != 0 || f.users.users[0].Status != db.IdentityStatusDeleting {
-		t.Fatal("partial deletion did not fence the user before relationship cleanup")
-	}
-	if err := f.service.Delete(t.Context(), f.actor, f.first); err != nil || len(f.credentials.deleted) != 1 || f.relationships.has(user, authz.RelationViewer, resource) {
-		t.Fatal("retry did not complete deletion", err)
-	}
-	if _, err := f.users.UserByID(t.Context(), f.first); !errors.Is(err, db.ErrUserNotFound) {
-		t.Fatal("deleted user remains", err)
+func TestUserLifecycleRetentionFailureDoesNotRevokeCredentials(t *testing.T) {
+	for _, failure := range []error{authz.ErrLastOwner, authz.ErrLastGlobalAdmin} {
+		f := newUserLifecycleFixture(t, "active")
+		f.relationships.retentionErr = failure
+		if _, err := f.service.Disable(t.Context(), f.actor, f.id); !errors.Is(err, failure) {
+			t.Fatal("disable lost the retention error", err)
+		}
+		if err := f.service.Delete(t.Context(), f.actor, f.id); !errors.Is(err, failure) {
+			t.Fatal("delete lost the retention error", err)
+		}
+		if len(f.users.users) != 1 || f.users.users[0].Status != "active" || len(f.relationships.removals) != 0 ||
+			f.credentials.calls != 0 || len(f.credentials.deleted) != 0 {
+			t.Fatal("retention rejection changed identity, grants or credentials")
+		}
 	}
 }

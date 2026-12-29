@@ -1,5 +1,7 @@
+import { product } from './helpers/product'
 import { expect, test } from '@playwright/test'
 import {
+  applicationName,
   environmentId,
   mockApplicationReads,
   problem,
@@ -19,36 +21,34 @@ test('retries a failed standalone route without changing its destination', async
       ? route.fulfill({ status: 503, json: problem(503) })
       : route.fulfill({ json: session }),
   )
-  await page.route('**/api/v1/environments*', (route) =>
-    route.fulfill({ json: { items: [], total: 0, limit: 50, offset: 0 } }),
+  await page.route('**/api/v1/users/me/tokens', (route) =>
+    route.fulfill({ json: [] }),
   )
-  await page.goto('/environments')
+  await page.goto('/tokens')
   await expect(
-    page.getByRole('heading', { name: 'Izena could not start' }),
+    page.getByRole('heading', { name: `${applicationName} could not start` }),
   ).toBeVisible()
-  await expect(
-    page.getByText(
-      'The session service is unavailable (HTTP 503), so Izena cannot complete startup.',
-      { exact: true },
-    ),
-  ).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Try Again' })).toHaveCount(1)
-  await expect(page.getByRole('link')).toHaveCount(0)
   await expect(page.getByRole('main')).toHaveCount(1)
+  await expect(page.getByRole('alert')).toContainText(
+    `The session service is unavailable (HTTP 503), so ${applicationName} cannot complete startup.`,
+  )
+  await expect(page.getByRole('button')).toHaveCount(1)
+  await expect(page.getByRole('link')).toHaveCount(0)
   unavailable = false
-  await page.getByRole('button', { name: 'Try Again' }).click()
-  await expect(page).toHaveURL(/\/environments$/)
+  await page.getByRole('button', { name: 'Try again' }).click()
+  await expect(page).toHaveURL('/tokens')
   await expect(
-    page.getByRole('heading', { name: 'No environment access' }),
+    page.getByRole('heading', { name: 'Personal tokens' }),
   ).toBeVisible()
+  await expect(page).toHaveTitle(`Personal tokens – ${applicationName}`)
+  await expect(page.locator('head title')).toHaveCount(1)
   await expect(page.getByRole('main')).toHaveCount(1)
 })
 
 test('preserves an unauthenticated deep link through the Dex entry', async ({
   page,
 }) => {
-  // This test verifies the handoff to Dex, not the external login flow.
-  // Stop at that boundary instead of reaching a developer's live issuer.
+  // Stop at the Dex handoff so the test cannot reach a developer's live issuer.
   await page.route('**/auth/login?*', (route) =>
     route.fulfill({
       contentType: 'text/html',
@@ -63,128 +63,75 @@ test('preserves an unauthenticated deep link through the Dex entry', async ({
     }),
   )
 
-  await page.goto(`/environments/${environmentId}/access`)
+  const destination = '/identities?tab=groups'
+  await page.goto(destination)
 
-  await expect(page).toHaveURL(/\/auth\/login\?return_to=.*access/)
+  await expect(page).toHaveURL(
+    '/auth/login?return_to=' + encodeURIComponent(destination),
+  )
 })
 
-test('keeps password-change-required sessions inside the gate', async ({
+test('returns to the requested page after a mandatory password change', async ({
   page,
 }) => {
+  let changed = false
   await page.route('**/api/v1/session', (route) =>
-    route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ ...session, password_change_required: true }),
-    }),
-  )
-
-  await page.goto('/environments?tab=access')
-
-  await expect(page).toHaveURL(/\/session\/password-change\?redirect=/)
-  await expect(
-    page.getByRole('heading', { name: 'Set a new password' }),
-  ).toBeVisible()
-  await expect(page.getByLabel('New password', { exact: true })).toBeVisible()
-  await expect(
-    page.getByLabel('Confirm password', { exact: true }),
-  ).toBeVisible()
-  await expect(
-    page.getByText('Izena never stores the password or its hash.', {
-      exact: false,
-    }),
-  ).toHaveCount(0)
-})
-
-test('shows a cross-field password validation error before submitting', async ({
-  page,
-}) => {
-  await page.route('**/api/v1/session', (route) =>
-    route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        ...session,
-        password_change_required: true,
-        password_policy: { min_length: 16, max_length: 64 },
-      }),
-    }),
-  )
-  let passwordRequests = 0
-  await page.route('**/api/v1/users/me/password', (route) => {
-    passwordRequests += 1
-    return route.fulfill({ status: 204 })
-  })
-  await page.goto('/session/password-change')
-  await page.getByRole('textbox', { name: 'New password' }).fill('abcdefghijkl')
-  await page
-    .getByRole('textbox', { name: 'Confirm password' })
-    .fill('abcdefghijkm')
-
-  await expect(page.getByText('Passwords do not match.')).toBeVisible()
-  const submit = page.getByRole('button', { name: 'Save new password' })
-  await expect(submit).toBeDisabled()
-  expect(passwordRequests).toBe(0)
-
-  await page
-    .getByRole('textbox', { name: 'Confirm password' })
-    .fill('abcdefghijkl')
-  await expect(page.getByText('Use at least 16 characters.')).toBeVisible()
-  await expect(submit).toBeDisabled()
-  await page
-    .getByRole('textbox', { name: 'New password' })
-    .fill('abcdefghijklmnop')
-  await page
-    .getByRole('textbox', { name: 'Confirm password' })
-    .fill('abcdefghijklmnop')
-  await expect(submit).toBeEnabled()
-})
-
-test('preserves the requested deep link after a successful password change', async ({
-  page,
-}) => {
-  let passwordChanged = false
-  await mockEnvironmentCatalog(page, [{ id: environmentId, name: 'Alpha' }])
-  await page.route('**/api/v1/session', (route) =>
-    route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        ...session,
-        password_change_required: !passwordChanged,
-      }),
-    }),
-  )
-  await page.route('**/api/v1/users/me/password', (route) => {
-    passwordChanged = true
-    return route.fulfill({ status: 204 })
-  })
-  await page.route(`**/api/v1/environments/${environmentId}`, (route) =>
     route.fulfill({
       json: {
-        id: environmentId,
-        name: 'Alpha',
-        created_at: '2026-01-01T00:00:00Z',
-        updated_at: '2026-01-01T00:00:00Z',
+        ...session,
+        password_change_required: !changed,
+        password_policy: { min_length: 16, max_length: 64 },
       },
     }),
   )
-  const returnTo = `/environments/${environmentId}/access#details`
-  await page.route(`**/api/v1/environments/${environmentId}/grants`, (route) =>
+  const saving = Promise.withResolvers<void>()
+  await page.route('**/api/v1/users/me/password', async (route) => {
+    expect(route.request().method()).toBe('POST')
+    expect(route.request().postDataJSON()).toEqual({
+      new_password: 'abcdefghijklmnop',
+    })
+    await saving.promise
+    changed = true
+    return route.fulfill({ status: 204 })
+  })
+  await page.route('**/api/v1/users/me/tokens', (route) =>
     route.fulfill({ json: [] }),
   )
-  await page.goto(
-    `/session/password-change?redirect=${encodeURIComponent(returnTo)}`,
+  const destination = '/tokens?q=report#details'
+  await page.goto(destination)
+  await expect(page).toHaveURL(
+    '/session/password-change?redirect=' + encodeURIComponent(destination),
   )
-  await page.getByRole('textbox', { name: 'New password' }).fill('abcdefghijkl')
-  await page
-    .getByRole('textbox', { name: 'Confirm password' })
-    .fill('abcdefghijkl')
-  await page.getByRole('button', { name: 'Save new password' }).click()
-
-  await expect(page).toHaveURL(`${returnTo}`)
   await expect(
-    page.getByRole('heading', { name: 'Access', exact: true }),
+    page.getByRole('heading', { name: 'Set a new password' }),
+  ).toBeVisible()
+  const password = page.getByLabel('New password', { exact: true })
+  const confirm = page.getByLabel('Confirm password', { exact: true })
+  await password.fill('abcdefghijkl')
+  const submit = page.getByRole('button', { name: 'Save new password' })
+  await confirm.fill('abcdefghijkm')
+  await expect(page.getByText('Passwords do not match.')).toBeVisible()
+  await expect(submit).toBeDisabled()
+  expect(changed).toBe(false)
+  await confirm.fill('abcdefghijkl')
+  await expect(page.getByText('Use at least 16 characters.')).toBeVisible()
+  await expect(submit).toBeDisabled()
+  await password.fill('abcdefghijklmnop')
+  await confirm.fill('abcdefghijklmnop')
+  await expect(submit).toBeEnabled()
+  try {
+    await submit.click()
+    const busy = page.getByRole('button', { name: 'Saving…' })
+    await expect(busy).toBeDisabled()
+    await expect(busy).toHaveAttribute('aria-busy', 'true')
+    await expect(busy).toHaveCSS('cursor', 'wait')
+    await expect(busy).toHaveCSS('pointer-events', 'auto')
+  } finally {
+    saving.resolve()
+  }
+  await expect(page).toHaveURL(destination)
+  await expect(
+    page.getByRole('heading', { name: 'Personal tokens', exact: true }),
   ).toBeVisible()
 })
 
@@ -192,47 +139,24 @@ test('redirects a mounted shell when polling discovers the password gate', async
   page,
 }) => {
   let passwordChangeRequired = false
-  let sessionRequests = 0
-  await mockEnvironmentCatalog(page, [{ id: environmentId, name: 'Alpha' }])
-  await page.route('**/api/v1/session', (route) => {
-    sessionRequests += 1
-    return route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        ...session,
-        password_change_required: passwordChangeRequired,
-      }),
-    })
-  })
-  await page.route('**/api/v1/system/version', (route) =>
+  await page.route('**/api/v1/session', (route) =>
     route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        version: 'test',
-        commit: 'test',
-        build_date: '',
-      }),
+      json: { ...session, password_change_required: passwordChangeRequired },
     }),
   )
   await page.clock.install()
-  await page.goto('/')
+  await page.route('**/api/v1/users/me/tokens', (route) =>
+    route.fulfill({ json: [] }),
+  )
+  await page.goto('/tokens')
   await expect(
-    page.getByRole('heading', {
-      name: 'No DNS connections configured',
-      exact: true,
-    }),
-  ).toBeVisible()
-  await expect(
-    page.getByRole('button', { name: /Environment.*Alpha/ }),
+    page.getByRole('heading', { name: 'Personal tokens' }),
   ).toBeVisible()
 
   passwordChangeRequired = true
   await page.clock.fastForward(30_001)
 
-  await expect.poll(() => sessionRequests).toBeGreaterThan(1)
-  await expect(page).toHaveURL(/\/session\/password-change\?redirect=/)
+  await expect(page).toHaveURL('/session/password-change?redirect=%2Ftokens')
   await expect(
     page.getByRole('heading', { name: 'Set a new password' }),
   ).toBeVisible()
@@ -244,11 +168,7 @@ test('keeps the password-change draft through a transient session failure', asyn
   let unavailable = false
   await page.route('**/api/v1/session', (route) =>
     unavailable
-      ? route.fulfill({
-          status: 503,
-          contentType: 'application/problem+json',
-          body: JSON.stringify(problem(503)),
-        })
+      ? route.fulfill({ status: 503, json: problem(503) })
       : route.fulfill({
           json: { ...session, password_change_required: true },
         }),
@@ -284,60 +204,28 @@ test('keeps the password-change draft through a transient session failure', asyn
 test('shows revoked environment access when opening environment administration', async ({
   page,
 }) => {
-  let visibleEnvironments = [
+  const visibleEnvironments = [
     { id: environmentId, name: 'Alpha', role: 'viewer' },
   ]
-  await page.route('**/api/v1/session', (route) =>
-    route.fulfill({ json: session }),
-  )
-  await page.route(`**/api/v1/environments/${environmentId}`, (route) =>
-    route.fulfill({
-      json: {
-        id: environmentId,
-        name: 'Alpha',
-        created_at: '2026-01-01T00:00:00Z',
-        updated_at: '2026-01-01T00:00:00Z',
-      },
-    }),
-  )
-  await page.route(
-    (url) => new URL(url).pathname === '/api/v1/environments',
-    (route) =>
-      route.fulfill({
-        json: {
-          items: visibleEnvironments.map((environment) => ({
-            ...environment,
-            created_at: '2026-01-01T00:00:00Z',
-            updated_at: '2026-01-01T00:00:00Z',
-          })),
-          total: visibleEnvironments.length,
-          limit: 50,
-          offset: 0,
-        },
-      }),
-  )
-  await page.route(
-    (url) =>
-      new URL(url).pathname === `/api/v1/environments/${environmentId}/servers`,
-    (route) =>
-      route.fulfill({ json: { items: [], total: 0, limit: 100, offset: 0 } }),
-  )
+  await mockEnvironmentCatalog(page, visibleEnvironments)
 
   await page.goto(`/environments/${environmentId}`)
   await expect(
     page.getByRole('heading', {
-      name: 'No DNS connections configured',
+      name: product.emptyHeading ?? 'Alpha',
       exact: true,
     }),
   ).toBeVisible()
   await expect(
     page.getByRole('button', { name: /Environment.*Alpha/ }),
   ).toBeVisible()
-  visibleEnvironments = []
+  visibleEnvironments.length = 0
   await page.getByRole('button', { name: /Environment.*Alpha/ }).click()
-  await page.getByRole('link', { name: 'Manage environments' }).click()
+  const menu = page.getByLabel('Environment menu', { exact: true })
+  await menu.getByRole('link', { name: 'Manage environments' }).click()
 
   await expect(page).toHaveURL('/environments')
+  await expect(menu).not.toBeVisible()
   await expect(
     page.getByRole('heading', { name: 'No environment access' }),
   ).toBeVisible()
@@ -347,28 +235,10 @@ test('routes to session-ended when logout finds an expired session', async ({
   page,
 }) => {
   let logoutRequests = 0
-  await page.route('**/api/v1/session', (route) =>
-    route.fulfill({ json: session }),
-  )
   await page.route('**/auth/logout', (route) => {
     logoutRequests += 1
-    return route.fulfill({
-      status: 401,
-      contentType: 'application/problem+json',
-      body: JSON.stringify(problem(401)),
-    })
+    return route.fulfill({ status: 401, json: problem(401) })
   })
-  await page.route('**/api/v1/system/version', (route) =>
-    route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        version: 'test',
-        commit: 'test',
-        build_date: '',
-      }),
-    }),
-  )
 
   await page.goto('/')
   await page.getByRole('button', { name: 'Open session menu' }).click()
@@ -379,4 +249,20 @@ test('routes to session-ended when logout finds an expired session', async ({
     page.getByRole('heading', { name: 'Sign in again' }),
   ).toBeVisible()
   expect(logoutRequests).toBe(1)
+})
+
+test('an unmatched route offers a way back to the authenticated application', async ({
+  page,
+}) => {
+  await page.goto('/missing-page')
+  const home = page.getByRole('link', { name: `Return to ${applicationName}` })
+  await expect(page).toHaveTitle(`Page not found – ${applicationName}`)
+  await expect(home).toHaveAttribute('href', '/')
+  await home.click()
+  await expect(
+    page.getByRole('button', { name: 'Open session menu' }),
+  ).toBeVisible()
+  await expect(page).toHaveTitle(`Overview – ${applicationName}`)
+  await expect(page.locator('head title')).toHaveCount(1)
+  await expect(page.getByRole('main')).toHaveCount(1)
 })

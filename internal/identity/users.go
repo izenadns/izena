@@ -218,7 +218,7 @@ func (s *UserService) ResetPassword(ctx context.Context, actor authz.Principal, 
 			return err
 		}
 		identity := LocalIdentity{UserID: current.ID, Email: current.Email}
-		return userPasswordError(s.passwords.ReplacePassword(ctx, identity, password))
+		return userPasswordError(s.passwords.ReplacePassword(ctx, identity, password, false))
 	})
 }
 

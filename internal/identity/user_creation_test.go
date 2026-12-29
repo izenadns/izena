@@ -44,7 +44,7 @@ func TestUserCreationFinishesCredentialsBeforeConcurrentDeletion(t *testing.T) {
 	passwords := &pausedUserPasswordCreate{entered: make(chan LocalIdentity, 1), resume: make(chan struct{})}
 	locker := &testPasswordLocker{}
 	revoker := &userSessionRevokerFake{}
-	service, err := NewUserService(repository, passwords, userAuthorizerFake{}, newUserRelationshipsFake(), revoker, []string{"local"}, locker)
+	service, err := NewUserService(repository, passwords, userAuthorizerFake{}, &userRelationshipsFake{}, revoker, []string{"local"}, locker)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,59 +93,29 @@ func TestUserCreationFinishesCredentialsBeforeConcurrentDeletion(t *testing.T) {
 	}
 }
 
-func TestUserCreationRejectsActorDisabledWhileWaitingForMutationLock(t *testing.T) {
-	for _, kind := range []string{"local", "oidc"} {
-		t.Run(kind, func(t *testing.T) {
-			repository, passwords := &userRepositoryFake{}, &userPasswordFake{}
-			activity := &userPrincipalActivityFake{enabled: true}
-			locker := &testPasswordLocker{before: func() { activity.enabled = false }}
-			authorizer, err := authz.NewRequestAuthorizer((&userAdministrationChecker{}).ResourceRole, activity.AllowsBrowserPrincipal, unavailableTestCredential, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			revoker := &userSessionRevokerFake{}
-			service, err := NewUserService(repository, passwords, authorizer, newUserRelationshipsFake(), revoker, []string{kind}, locker)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var password []byte
-			if kind == "local" {
-				password = []byte("a temporary password")
-			}
-			_, err = service.CreateWithProvider(t.Context(), authz.User(uuid.New()), "person@example.test", "Example Person", kind, password)
-			if !errors.Is(err, authz.ErrForbidden) {
-				t.Fatalf("creation after actor disable = %v, want forbidden", err)
-			}
-			if len(repository.users) != 0 || len(passwords.created) != 0 {
-				t.Fatal("disabled actor created an identity")
-			}
-		})
+func TestUserCreationRechecksAdministrationInsideLock(t *testing.T) {
+	repository, passwords := &userRepositoryFake{}, &userPasswordFake{}
+	authorizer := &userAuthorizerFake{}
+	locker := &testPasswordLocker{before: func() { authorizer.err = authz.ErrForbidden }}
+	service, err := NewUserService(repository, passwords, authorizer, &userRelationshipsFake{}, &userSessionRevokerFake{}, []string{"oidc"}, locker)
+	if err != nil {
+		t.Fatal(err)
 	}
-}
-
-type userCreationPasswords struct {
-	userPasswordFake
-	identities map[string]LocalIdentity
-}
-
-func (p *userCreationPasswords) Create(_ context.Context, identity LocalIdentity, _ []byte) error {
-	if _, exists := p.identities[identity.Email]; exists {
-		return ErrIdentityExists
+	_, err = service.CreateWithProvider(t.Context(), authz.User(uuid.New()), "person@example.test", "Example Person", "oidc", nil)
+	if !errors.Is(err, authz.ErrForbidden) || len(repository.users) != 0 {
+		t.Fatalf("creation after access was revoked = %v, reserved %d identities", err, len(repository.users))
 	}
-	p.identities[identity.Email] = identity
-	return nil
 }
 
 func TestFailedLocalUserCreationPreservesAnotherUsersCredential(t *testing.T) {
-	foreign := LocalIdentity{UserID: uuid.New(), Email: "person@example.test"}
 	repository := &userRepositoryFake{}
-	passwords := &userCreationPasswords{identities: map[string]LocalIdentity{foreign.Email: foreign}}
+	passwords := &userPasswordFake{fail: ErrIdentityExists}
 	service := newTestUserService(t, repository, passwords, userAuthorizerFake{})
-	_, err := service.CreateWithProvider(t.Context(), authz.User(uuid.New()), foreign.Email, "New identity", "local", []byte(uuid.NewString()))
+	_, err := service.CreateWithProvider(t.Context(), authz.User(uuid.New()), "person@example.test", "New identity", "local", []byte(uuid.NewString()))
 	if !errors.Is(err, ErrUserExists) || len(repository.users) != 0 {
 		t.Fatalf("foreign credential conflict = %v; remaining new users=%d", err, len(repository.users))
 	}
-	if passwords.identities[foreign.Email] != foreign {
-		t.Fatal("creation changed another user's credential")
+	if len(passwords.deleted) != 0 || len(passwords.updated) != 0 {
+		t.Fatal("conflict cleanup tried to change another user's credential")
 	}
 }

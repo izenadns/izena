@@ -9,7 +9,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"testing"
 	"time"
 
@@ -22,7 +21,7 @@ import (
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/config"
 	"github.com/izenadns/izena/internal/db"
-
+	"github.com/izenadns/izena/internal/dbtest"
 	"github.com/izenadns/izena/internal/identity"
 	"github.com/izenadns/izena/internal/secrets"
 	"github.com/izenadns/izena/internal/serviceaccount"
@@ -37,13 +36,30 @@ func (r interruptedTokenDelete) DeleteAPIToken(context.Context, uuid.UUID) error
 	return r.err
 }
 
-type interruptedMachineRevocation struct {
-	serviceaccount.CredentialAuthority
-	err error
+type interruptedGrantDeletion struct {
+	identity.UserRelationships
+	failure error
 }
 
-func (r interruptedMachineRevocation) RevokeMachineCredential(context.Context, uuid.UUID) error {
-	return r.err
+func (g interruptedGrantDeletion) DeletePrincipalGrants(ctx context.Context, principal authz.Principal) error {
+	if err := g.UserRelationships.DeletePrincipalGrants(ctx, principal); err != nil {
+		return err
+	}
+	return g.failure
+}
+
+type interruptedMachineRevocation struct {
+	serviceaccount.CredentialAuthority
+	failure error
+	calls   int
+}
+
+func (a *interruptedMachineRevocation) RevokeMachineCredential(ctx context.Context, id uuid.UUID) error {
+	a.calls++
+	if a.calls == 2 {
+		return a.failure
+	}
+	return a.CredentialAuthority.RevokeMachineCredential(ctx, id)
 }
 
 type inProcessBrowserTransport struct{ http.Handler }
@@ -57,19 +73,9 @@ func (transport inProcessBrowserTransport) RoundTrip(request *http.Request) (*ht
 }
 
 func TestPersonalCredentialsUseRealDexAndOpenFGA(t *testing.T) {
-	dsn := os.Getenv("IZENA_TEST_DATABASE_URL")
+	dsn := db.TestDatabaseURL(t)
 	ctx := t.Context()
-	pool, err := db.NewPool(dsn, config.DatabaseConfig{MaxConns: 4, MinConns: 1, StartupTimeout: 20 * time.Second, QueryTimeout: 5 * time.Second, ConnMaxLifetime: time.Minute, ConnMaxIdleTime: time.Minute})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := pool.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = pool.Close(context.Background()) })
-	if err := pool.Migrate(ctx); err != nil {
-		t.Fatal(err)
-	}
+	pool := dbtest.Open(t, dsn, 4)
 	providers := []string{"local", "oidc"}
 	directory, err := identity.NewDirectory(pool, providers)
 	if err != nil {
@@ -88,13 +94,13 @@ func TestPersonalCredentialsUseRealDexAndOpenFGA(t *testing.T) {
 		t.Fatal(err)
 	}
 	administration := access.NewAdministration(authorization, pool)
-	const issuerOrigin = "https://izena.example.test"
+	const issuerOrigin = "https://app.example.test"
 	masterKey, err := secrets.NewMasterKey(make([]byte, secrets.MasterKeySize))
 	if err != nil {
 		t.Fatal(err)
 	}
 	authentication, err := dex.NewRuntime(dsn, 20*time.Second, pool, issuerOrigin, masterKey, config.IdentityProvidersConfig{}, config.SessionConfig{
-		IdleTimeout: time.Hour, AbsoluteTimeout: 12 * time.Hour, PasswordMinLength: 12, PasswordMaxLength: 72,
+		IdleTimeout: time.Hour, AbsoluteTimeout: 12 * time.Hour, LoginStateTimeout: 10 * time.Minute, PasswordMinLength: 12, PasswordMaxLength: 72,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -137,6 +143,7 @@ func TestPersonalCredentialsUseRealDexAndOpenFGA(t *testing.T) {
 	if _, err := pool.CreateEnvironment(ctx, db.EnvironmentRecord{ID: environmentID, Name: "Personal credential fixture", CreatedAt: environmentCreatedAt, UpdatedAt: environmentCreatedAt}); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = pool.DeleteEnvironment(context.WithoutCancel(ctx), environmentID) })
 	resource := authz.Environment(environmentID)
 	if err := authorization.ChangeEnvironmentGrant(ctx, owner, "", authz.RelationAdmin, resource.EnvironmentID, nil, nil); err != nil {
 		t.Fatal(err)
@@ -152,11 +159,7 @@ func TestPersonalCredentialsUseRealDexAndOpenFGA(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dexHandler, err := authentication.Handler()
-	if err != nil {
-		t.Fatal(err)
-	}
-	app := newHTTPServer(&config.Config{PublicURL: issuerOrigin}, ctx, httpDependencies{Authentication: dexHandler, Sessions: sessions, PersonalTokens: personal})
+	app := newHTTPServer(&config.Config{PublicURL: issuerOrigin}, ctx, httpDependencies{Authentication: authentication.Handler(), Sessions: sessions, PersonalTokens: personal})
 	login := func(t *testing.T, id uuid.UUID) (context.Context, integrationBrowser) {
 		t.Helper()
 		browser := newIntegrationBrowser(t, issuerOrigin)
@@ -183,13 +186,14 @@ func TestPersonalCredentialsUseRealDexAndOpenFGA(t *testing.T) {
 		http.MethodPost, "/api/v1/users/me/tokens", api.CreatePersonalTokenJSONRequestBody{
 			Name: "personal fixture", Grants: []api.PersonalTokenGrant{grant},
 		}, ownerSession.CSRFToken, http.StatusCreated))
-	if created.Token == nil || len(created.Grants) != 1 || created.Grants[0] != grant {
+	if created.Token == nil || created.UserId != ownerID || len(created.Grants) != 1 || created.Grants[0] != grant {
 		t.Fatal("credential creation did not return the access token and its requested scope")
 	}
 	listed := decodeResponse[[]api.PersonalToken](t, ownerBrowser.request(http.MethodGet, "/api/v1/users/me/tokens", nil, "", http.StatusOK))
-	if len(listed) != 1 || len(listed[0].Grants) != 1 || listed[0].Grants[0] != grant {
+	if len(listed) != 1 || listed[0].Id != created.Id || listed[0].UserId != ownerID || len(listed[0].Grants) != 1 || listed[0].Grants[0] != grant {
 		t.Fatal("the persisted credential scope did not round-trip through the list endpoint")
 	}
+	tokenID, raw := created.Id, *created.Token
 	requestAuthorizer, err := authz.NewRequestAuthorizer(authorization.ResourceRole, allowsBrowserPrincipal, pool.ActiveAPIToken, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -207,11 +211,11 @@ func TestPersonalCredentialsUseRealDexAndOpenFGA(t *testing.T) {
 	}
 	// Restoring credential metadata must preserve its disabled state while
 	// the corresponding Dex credential remains valid.
-	disabled, err := personal.SetStatus(ownerCtx, created.Id, false)
+	disabled, err := personal.SetStatus(ownerCtx, tokenID, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := pool.DeleteAPIToken(ctx, created.Id); err != nil {
+	if err := pool.DeleteAPIToken(ctx, tokenID); err != nil {
 		t.Fatal(err)
 	}
 	if err := pool.CreateAPIToken(ctx, disabled); err != nil {
@@ -221,15 +225,15 @@ func TestPersonalCredentialsUseRealDexAndOpenFGA(t *testing.T) {
 	if err != nil || restored.DisabledAt == nil || !restored.DisabledAt.Equal(*disabled.DisabledAt) {
 		t.Fatalf("restored disabled credential = %+v, %v", restored, err)
 	}
-	if _, err := authenticate(*created.Token); !errors.Is(err, serviceaccount.ErrBearerAuthentication) {
+	if _, err := authenticate(raw); !errors.Is(err, serviceaccount.ErrBearerAuthentication) {
 		t.Fatal("restored disabled credential was accepted", err)
 	}
-	if _, err := personal.SetStatus(ownerCtx, created.Id, true); err != nil {
+	if _, err := personal.SetStatus(ownerCtx, tokenID, true); err != nil {
 		t.Fatal(err)
 	}
-	principal, err := authenticate(*created.Token)
-	if err != nil || principal.ID != owner.ID || principal.CredentialID != created.Id {
-		t.Fatal("real Dex proof did not resolve its owner and credential ceiling")
+	principal, err := authenticate(raw)
+	if err != nil || principal.ID != owner.ID || principal.CredentialID != tokenID {
+		t.Fatal("real Dex proof did not resolve its owner and credential ID")
 	}
 	if err := requestAuthorizer.Authorize(ctx, principal, authz.RelationViewer, resource); err != nil {
 		t.Fatal(err)
@@ -464,7 +468,7 @@ func TestPersonalCredentialsUseRealDexAndOpenFGA(t *testing.T) {
 			t.Fatalf("directory reads blocked behind a mutation lock: %v", err)
 		}
 		failure := errors.New("credential authority unavailable")
-		interrupted, err := serviceaccount.NewGlobalService(pool, pool, requestAuthorizer, mutationLocker, administration, interruptedMachineRevocation{authentication, failure})
+		interrupted, err := serviceaccount.NewGlobalService(pool, pool, requestAuthorizer, mutationLocker, administration, &interruptedMachineRevocation{CredentialAuthority: authentication, failure: failure})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -478,7 +482,13 @@ func TestPersonalCredentialsUseRealDexAndOpenFGA(t *testing.T) {
 		if err != nil || len(pending) != 2 {
 			t.Fatalf("credentials retained for retry = %v, %v", pending, err)
 		}
+		live := 0
 		for _, token := range pending {
+			if ok, err := authentication.MachineCredentialExists(ctx, token.ID); err != nil {
+				t.Fatal(err)
+			} else if ok {
+				live++
+			}
 			if token.DisabledAt != nil {
 				t.Fatal("account deletion changed the credential's disabled timestamp")
 			}
@@ -489,11 +499,14 @@ func TestPersonalCredentialsUseRealDexAndOpenFGA(t *testing.T) {
 				t.Fatalf("credential enable during account deletion = %v, want conflict", err)
 			}
 		}
+		if live != 1 {
+			t.Fatalf("expected one native client awaiting cleanup, got %d", live)
+		}
 		if _, err := accounts.SetStatus(adminCtx, admin, account.ID, true); !errors.Is(err, serviceaccount.ErrServiceAccountStatusConflict) {
 			t.Fatalf("enable during deletion = %v, want conflict", err)
 		}
-		if _, err := pool.SetGlobalServiceAccountStatus(ctx, account.ID, "active", nil); err == nil {
-			t.Fatal("database allowed permanent deletion to be reversed")
+		if _, err := pool.SetGlobalServiceAccountStatus(ctx, account.ID, "active", nil); !errors.Is(err, db.ErrServiceAccountNotFound) {
+			t.Fatal("database accepted reversal of terminal deletion", err)
 		}
 		if _, err := accounts.CreateToken(adminCtx, admin, account.ID, "revive"); !errors.Is(err, serviceaccount.ErrServiceAccountStatusConflict) {
 			t.Fatalf("credential issuance during deletion = %v, want conflict", err)
@@ -506,6 +519,11 @@ func TestPersonalCredentialsUseRealDexAndOpenFGA(t *testing.T) {
 		}
 		if rows, err := pool.ListAPITokensByServiceAccount(ctx, account.ID); err != nil || len(rows) != 0 {
 			t.Fatalf("retry retained credential references: %d, %v", len(rows), err)
+		}
+		for _, token := range pending {
+			if ok, err := authentication.MachineCredentialExists(ctx, token.ID); err != nil || ok {
+				t.Fatal("retry retained a Dex client", err)
+			}
 		}
 	})
 	t.Run("external session is revoked before its binding can be cleaned up", func(t *testing.T) {
@@ -586,26 +604,26 @@ func TestPersonalCredentialsUseRealDexAndOpenFGA(t *testing.T) {
 	if _, err := userService.Disable(adminCtx, admin, ownerID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := authentication.MachineTokenID(ctx, *created.Token); err != nil {
+	if _, err := authentication.MachineTokenID(ctx, raw); err != nil {
 		t.Fatal("disabling the owner removed the credential from Dex")
 	}
-	if _, err := authenticate(*created.Token); err == nil {
+	if _, err := authenticate(raw); err == nil {
 		t.Fatal("disabled owner's personal credential was accepted")
 	}
 	if _, err := userService.Enable(adminCtx, admin, ownerID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := authenticate(*created.Token); err == nil {
+	if _, err := authenticate(raw); err == nil {
 		t.Fatal("re-enabling the owner automatically enabled a disabled credential")
 	}
-	if _, err := personal.SetStatus(ownerCtx, created.Id, true); !errors.Is(err, session.ErrSessionExpired) {
+	if _, err := personal.SetStatus(ownerCtx, tokenID, true); !errors.Is(err, session.ErrSessionExpired) {
 		t.Fatalf("mutation reusing expired browser proof = %v, want expired session", err)
 	}
 	ownerCtx, _ = login(t, ownerID)
-	if _, err := personal.SetStatus(ownerCtx, created.Id, true); err != nil {
+	if _, err := personal.SetStatus(ownerCtx, tokenID, true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := authenticate(*created.Token); err != nil {
+	if _, err := authenticate(raw); err != nil {
 		t.Fatal("re-enabled personal credential was rejected")
 	}
 	if err := userService.Delete(ownerCtx, owner, adminID); !errors.Is(err, authz.ErrForbidden) {
@@ -626,13 +644,63 @@ func TestPersonalCredentialsUseRealDexAndOpenFGA(t *testing.T) {
 	if err := authorization.ChangeEnvironmentGrant(ctx, admin, "", authz.RelationOwner, resource.EnvironmentID, nil, nil); err != nil {
 		t.Fatal(err)
 	}
+	groupID := uuid.New()
+	if err := authorization.ReplaceGroupMembers(ctx, groupID, map[authz.Principal]bool{owner: true}); err != nil {
+		t.Fatal(err)
+	}
+	failure := errors.New("lost grant deletion response")
+	interrupted, err := identity.NewUserService(pool, authentication, requestAuthorizer,
+		interruptedGrantDeletion{administration, failure}, credentialRevoker, providers, mutationLocker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := interrupted.Delete(adminCtx, admin, ownerID); !errors.Is(err, failure) {
+		t.Fatal("grant deletion failure was hidden", err)
+	}
+	if memberships, err := authorization.ReadEnvironmentGrants(ctx, resource.EnvironmentID, owner); err != nil || len(memberships) != 0 {
+		t.Fatal("grant deletion did not remove the membership", err)
+	}
+	if memberships, err := authorization.ListGroupMembers(ctx, groupID); err != nil || len(memberships) != 0 {
+		t.Fatal("grant deletion did not remove the group membership", err)
+	}
+	if _, err := userService.Enable(adminCtx, admin, ownerID); !errors.Is(err, identity.ErrUserDeleting) {
+		t.Fatal("interrupted deletion could be reversed", err)
+	}
+	if _, err := authenticate(raw); err == nil {
+		t.Fatal("deleting user's token remained usable")
+	}
+	if id, err := authentication.MachineTokenID(ctx, raw); err != nil || id != tokenID {
+		t.Fatal("native cleanup preceded confirmed grant deletion", err)
+	}
+	// Retry past the confirmed grant deletion with the native store unavailable.
+	unavailable := errors.New("credential cleanup unavailable")
+	blocked, err := identity.NewCredentialRevoker(pool, &personalRevocationAuthority{Runtime: authentication, err: unavailable})
+	if err != nil {
+		t.Fatal(err)
+	}
+	retrying, err := identity.NewUserService(pool, authentication, requestAuthorizer, administration, blocked, providers, mutationLocker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := retrying.Delete(adminCtx, admin, ownerID); !errors.Is(err, unavailable) {
+		t.Fatal("deletion hid a failed cleanup", err)
+	}
+	if current, err := pool.UserByID(ctx, ownerID); err != nil || current.Status != db.IdentityStatusDeleting {
+		t.Fatalf("failed deletion state = %q, %v", current.Status, err)
+	}
+	if token, err := pool.APITokenByID(ctx, tokenID); err != nil || token.DisabledAt != nil {
+		t.Fatalf("pending deletion changed the credential's disabled timestamp: %v, %v", token.DisabledAt, err)
+	}
+	if _, err := pool.ActiveAPIToken(ctx, tokenID, false); !errors.Is(err, db.ErrAPITokenNotFound) {
+		t.Fatalf("credential of a deleting user = %v; want not found", err)
+	}
 	if err := userService.Delete(adminCtx, admin, ownerID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := pool.UserByID(ctx, ownerID); !errors.Is(err, db.ErrUserNotFound) {
 		t.Fatal("deleted user remains in the directory", err)
 	}
-	if _, err := authentication.MachineTokenID(ctx, *created.Token); err == nil {
+	if _, err := authentication.MachineTokenID(ctx, raw); err == nil {
 		t.Fatal("deleted user's Dex credential is still valid")
 	}
 	if tokens, err := pool.ListAPITokensByUser(ctx, ownerID); err != nil || len(tokens) != 0 {
@@ -641,6 +709,9 @@ func TestPersonalCredentialsUseRealDexAndOpenFGA(t *testing.T) {
 
 	if memberships, err := authorization.ReadEnvironmentGrants(ctx, resource.EnvironmentID, owner); err != nil || len(memberships) != 0 {
 		t.Fatal("deleted user's memberships remain", err)
+	}
+	if memberships, err := authorization.ListGroupMembers(ctx, groupID); err != nil || len(memberships) != 0 {
+		t.Fatal("deleted user's group memberships remain", err)
 	}
 }
 

@@ -18,7 +18,7 @@ import (
 
 func testLDAPProvider() *config.LDAPProvider {
 	return &config.LDAPProvider{
-		Host: "ldap.example.test:636", BindDN: "cn=izena,dc=example,dc=test", BindPasswordFile: "/provider-secret", BindPassword: secrets.NewSecret([]byte(uuid.NewString())),
+		Host: "ldap.example.test:636", BindDN: "cn=app,dc=example,dc=test", BindPasswordFile: "/provider-secret", BindPassword: secrets.NewSecret([]byte(uuid.NewString())),
 		UserSearch: config.LDAPUserSearch{BaseDN: "ou=people,dc=example,dc=test", IDAttr: "entryUUID", EmailAttr: "mail", NameAttr: "cn"},
 	}
 }
@@ -34,7 +34,7 @@ func TestLDAPProviderAdapterKeepsTLSAndTheConfiguredIdentityAttributes(t *testin
 	}
 }
 
-func TestDisabledProviderRevokesOnlyItsSessions(t *testing.T) {
+func TestChangingLDAPHostKeepsSessionsUntilProviderDisabled(t *testing.T) {
 	i := newMemoryIssuer(t)
 	store, err := i.openStorage(t.Context())
 	if err != nil {
@@ -49,8 +49,21 @@ func TestDisabledProviderRevokesOnlyItsSessions(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	i.providers.PasswordMethodOrder = []string{"local"}
+	i.providers.LDAP.Host = "new-ldap.example.test:636"
 	configured, err := i.providerStorage(t.Context(), store, i.EnabledProviders())
+	if err != nil {
+		t.Fatal(err)
+	}
+	connector, err := configured.GetConnector(t.Context(), "ldap")
+	var ldap dexldap.Config
+	if err != nil || json.Unmarshal(connector.Config, &ldap) != nil || ldap.Host != i.providers.LDAP.Host {
+		t.Fatal("LDAP host change lost the original connector or kept its old endpoint")
+	}
+	if sessions, err := store.ListAuthSessions(t.Context()); err != nil || len(sessions) != 2 {
+		t.Fatal("a hostname change revoked active sessions", err)
+	}
+	i.providers.PasswordMethodOrder = []string{"local"}
+	configured, err = i.providerStorage(t.Context(), store, i.EnabledProviders())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +79,7 @@ func TestDisabledProviderRevokesOnlyItsSessions(t *testing.T) {
 func TestOIDCProviderAdapterKeepsVerificationAndPKCE(t *testing.T) {
 	i := newMemoryIssuer(t)
 	provider := &config.OIDCProvider{
-		Issuer: "https://id.example.test/tenant", ClientID: "izena", ClientSecretFile: "/provider-secret", ClientSecret: secrets.NewSecret([]byte(uuid.NewString())),
+		Issuer: "https://id.example.test/tenant", ClientID: "app", ClientSecretFile: "/provider-secret", ClientSecret: secrets.NewSecret([]byte(uuid.NewString())),
 	}
 	prepared := i.oidcConnector(provider)
 	var settings dexoidc.Config
@@ -78,14 +91,18 @@ func TestOIDCProviderAdapterKeepsVerificationAndPKCE(t *testing.T) {
 	}
 }
 
-func TestIdentityLogBoundaryNeverForwardsProviderPayloads(t *testing.T) {
-	secret := uuid.NewString()
+func TestIdentityLoggerFiltersNativeDiagnostics(t *testing.T) {
 	var output bytes.Buffer
-	logger := identityLogger(slog.New(slog.NewJSONHandler(&output, nil))).With("inherited", secret).WithGroup(secret)
-	logger.ErrorContext(t.Context(), secret)
-	logger.ErrorContext(t.Context(), "failed to rotate keys", "err", errors.New(secret), "token", secret)
-	if logged := output.String(); strings.Count(logged, "\n") != 1 || strings.Contains(logged, secret) ||
-		!strings.Contains(logged, `"msg":"failed to rotate keys"`) || !strings.Contains(logged, `"component":"dex"`) {
-		t.Fatal("Dex logging did not isolate the signing-key diagnostic from untrusted data")
+	private := uuid.NewString()
+	logger := identityLogger(slog.New(slog.NewJSONHandler(&output, nil))).With("inherited", private).WithGroup(private)
+	logger.ErrorContext(t.Context(), private)
+	logger.ErrorContext(t.Context(), "failed to rotate keys", "err", errors.New(private), "token", private)
+	logger.WarnContext(t.Context(), "failed to parse provider metadata", "metadata", private)
+	logger.ErrorContext(t.Context(), "garbage collection failed", "query", private)
+	logged := output.String()
+	if strings.Count(logged, "\n") != 3 || strings.Contains(logged, private) ||
+		!strings.Contains(logged, "failed to rotate keys") || !strings.Contains(logged, "failed to parse provider metadata") ||
+		!strings.Contains(logged, "garbage collection failed") || strings.Count(logged, `"component":"dex"`) != 3 {
+		t.Fatal("expected only the reviewed Dex diagnostics stripped of all native attributes")
 	}
 }

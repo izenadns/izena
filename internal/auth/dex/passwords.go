@@ -13,7 +13,7 @@ import (
 
 // Create retries safely without replacing an existing user's password.
 func (a *Runtime) Create(ctx context.Context, identity directory.LocalIdentity, password []byte) error {
-	store, hash, err := a.preparePassword(identity, password)
+	store, hash, err := a.preparePassword(ctx, identity, password)
 	if err != nil {
 		return err
 	}
@@ -33,7 +33,7 @@ func (a *Runtime) Create(ctx context.Context, identity directory.LocalIdentity, 
 // Delete removes a local credential and its native identity after session
 // revocation. A missing credential is expected when retrying partial cleanup.
 func (a *Runtime) Delete(ctx context.Context, identity directory.LocalIdentity) error {
-	store, err := a.localStore(identity)
+	store, err := a.localStore(ctx, identity)
 	if err != nil {
 		return err
 	}
@@ -51,10 +51,10 @@ func (a *Runtime) Delete(ctx context.Context, identity directory.LocalIdentity) 
 	return dexLifecycleError(directory.ErrIdentityConflict, err)
 }
 
-// Exists verifies that the Dex identity for an Izena user is still present
-// and bound to the expected stable user ID, without returning password material.
+// Exists verifies that the local Dex identity is still bound to the expected
+// user ID without returning password material.
 func (a *Runtime) Exists(ctx context.Context, identity directory.LocalIdentity) (bool, error) {
-	store, err := a.localStore(identity)
+	store, err := a.localStore(ctx, identity)
 	if err != nil {
 		return false, err
 	}
@@ -79,7 +79,10 @@ func passwordBinding(ctx context.Context, store dexstorage.Storage, identity dir
 	}
 }
 
-func (a *Runtime) localStore(identity directory.LocalIdentity) (dexstorage.Storage, error) {
+func (a *Runtime) localStore(ctx context.Context, identity directory.LocalIdentity) (dexstorage.Storage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, dexLifecycleError(directory.ErrPasswordUnavailable, err)
+	}
 	if !identity.Valid() {
 		return nil, directory.ErrInvalidIdentity
 	}
@@ -97,8 +100,8 @@ func (a *Runtime) ValidatePassword(password []byte) error {
 	return directory.ValidateLocalPassword(password, a.sessionConfig.PasswordMinLength, a.sessionConfig.PasswordMaxLength)
 }
 
-func (a *Runtime) preparePassword(identity directory.LocalIdentity, password []byte) (dexstorage.Storage, []byte, error) {
-	store, err := a.localStore(identity)
+func (a *Runtime) preparePassword(ctx context.Context, identity directory.LocalIdentity, password []byte) (dexstorage.Storage, []byte, error) {
+	store, err := a.localStore(ctx, identity)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -109,12 +112,15 @@ func (a *Runtime) preparePassword(identity directory.LocalIdentity, password []b
 	if err != nil {
 		return nil, nil, directory.ErrInvalidPassword
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, dexLifecycleError(directory.ErrPasswordUnavailable, err)
+	}
 	return store, hash, nil
 }
 
 // ReplacePassword changes the credential at the identity's current address.
-func (a *Runtime) ReplacePassword(ctx context.Context, identity directory.LocalIdentity, password []byte) error {
-	store, hash, err := a.preparePassword(identity, password)
+func (a *Runtime) ReplacePassword(ctx context.Context, identity directory.LocalIdentity, password []byte, mustDiffer bool) error {
+	store, hash, err := a.preparePassword(ctx, identity, password)
 	if err != nil {
 		return err
 	}
@@ -124,13 +130,25 @@ func (a *Runtime) ReplacePassword(ctx context.Context, identity directory.LocalI
 		if current.UserID != identity.UserID.String() {
 			return current, directory.ErrIdentityConflict
 		}
+		if mustDiffer {
+			err := bcrypt.CompareHashAndPassword(current.Hash, password)
+			if err == nil {
+				return current, directory.ErrInvalidPassword
+			}
+			if !errors.Is(err, bcrypt.ErrMismatchedHashAndPassword) {
+				return current, directory.ErrPasswordUnavailable
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return current, err
+		}
 		current.Hash = hash
 		return current, nil
 	})
 	switch {
 	case errors.Is(err, dexstorage.ErrNotFound):
 		return directory.ErrIdentityMissing
-	case errors.Is(err, directory.ErrIdentityConflict):
+	case errors.Is(err, directory.ErrIdentityConflict), errors.Is(err, directory.ErrInvalidPassword):
 		return err
 	default:
 		return dexLifecycleError(directory.ErrPasswordUnavailable, err)

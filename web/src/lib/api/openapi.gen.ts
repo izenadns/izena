@@ -238,6 +238,7 @@ export interface PasswordChangeRequest {
   /**
      * @minLength 1
      * @maxLength 72
+     * @pattern ^[^\r\n]*$
      */
   new_password: string;
 }
@@ -291,6 +292,7 @@ export interface UserCreateRequest {
      * Required for local users. Must be omitted for OIDC and LDAP users.
      * @minLength 1
      * @maxLength 72
+     * @pattern ^[^\r\n]*$
      */
   password?: string;
 }
@@ -308,6 +310,7 @@ export interface PasswordResetRequest {
   /**
      * @minLength 1
      * @maxLength 72
+     * @pattern ^[^\r\n]*$
      */
   password: string;
 }
@@ -3281,7 +3284,7 @@ export const getChangeMyPasswordUrl = () => {
 }
 
 /**
- * Cookie-authenticated requests must include the X-CSRF-Token header returned by GET /session.
+ * Send the csrf_token field from GET /session in the X-CSRF-Token header. A required password change must use a different password.
  */
 export const changeMyPassword = async (passwordChangeRequest: PasswordChangeRequest, options?: Parameters<typeof apiFetch>[1]): Promise<void> => {
 
@@ -3346,7 +3349,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type ChangeMyPasswordMutationError = ErrorType<Problem | ContentTooLargeResponse>
     export type ChangeMyPasswordMutationVariables = {data: PasswordChangeRequest}
 
-    /** Cookie-authenticated requests must include the X-CSRF-Token header returned by GET /session. */
+    /** Send the csrf_token field from GET /session in the X-CSRF-Token header. A required password change must use a different password. */
 export const useChangeMyPassword = <TError = ErrorType<Problem | ContentTooLargeResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof changeMyPassword>>, TError,ChangeMyPasswordMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<

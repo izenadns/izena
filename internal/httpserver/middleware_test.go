@@ -99,7 +99,7 @@ func TestClassifyErrorSanitizesKnownFailures(t *testing.T) {
 		{ErrAuthenticationRequired, 401, "authentication_required"},
 		{session.ErrActivityUnavailable, 503, "authentication_unavailable"},
 		{session.ErrCSRF, 403, "csrf_failed"},
-		{identity.ErrPasswordChangeRequired, 403, "password_change_required"},
+		{session.ErrPasswordChangeRequired, 403, "password_change_required"},
 		{identity.ErrInvalidUserInput, 400, "invalid_request"},
 		{group.ErrInvalid, 400, "invalid_request"},
 		{identity.ErrInvalidUser, 500, "internal_error"},

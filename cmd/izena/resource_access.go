@@ -8,7 +8,6 @@ import (
 	"github.com/izenadns/izena/internal/auth/session"
 	"github.com/izenadns/izena/internal/authz"
 	"github.com/izenadns/izena/internal/db"
-	"github.com/izenadns/izena/internal/identity"
 	"github.com/izenadns/izena/internal/locking"
 )
 
@@ -38,15 +37,8 @@ func (l resourceAccess) WithResourceAccess(ctx context.Context, actor authz.Prin
 		if !ok || authz.User(browser.User.ID) != actor {
 			return authz.ErrForbidden
 		}
-		current, err := l.sessions.Recheck(ctx, browser)
-		if err != nil {
+		if err := l.sessions.CheckRead(ctx, browser); err != nil {
 			return mutationSessionError{err}
-		}
-		if current.User.MustChangePassword {
-			return mutationSessionError{identity.ErrPasswordChangeRequired}
-		}
-		if current.User.Status != "active" {
-			return authz.ErrForbidden
 		}
 	}
 	return check(ctx)

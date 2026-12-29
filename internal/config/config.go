@@ -399,7 +399,7 @@ func loadBootstrap(get lookupEnv, read readFile, passwordMin, passwordMax int) (
 	if err != nil {
 		return BootstrapConfig{}, Secret{}, err
 	}
-	if environmentName == "" {
+	if environmentName == "" || !utf8.ValidString(environmentName) || utf8.RuneCountInString(environmentName) > 200 {
 		return BootstrapConfig{}, Secret{}, configError(EnvBootstrapEnvironmentName, ErrInvalid)
 	}
 	accountName, err := optional(get, EnvBootstrapServiceAccountName, "")
