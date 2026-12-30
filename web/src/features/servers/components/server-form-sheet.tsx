@@ -90,11 +90,12 @@ export function ServerFormSheet({
           },
         })
       } else if (server) {
-        const data: ServerPatch = {}
-        if (nameChanged) data.name = name
-        if (connection.settings || connection.secrets)
-          data.connection = connection
-        if (!data.name && !data.connection) {
+        let data: ServerPatch
+        if (connection.settings || connection.secrets) {
+          data = nameChanged ? { name, connection } : { connection }
+        } else if (nameChanged && name) {
+          data = { name }
+        } else {
           close()
           return
         }

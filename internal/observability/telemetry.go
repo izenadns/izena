@@ -46,10 +46,7 @@ func NewTelemetry(ctx context.Context, cfg config.TelemetryConfig, info buildinf
 	if !cfg.Traces.Enabled && !cfg.Metrics.Enabled && !cfg.Logs.Enabled && !cfg.Prometheus.Enabled {
 		return telemetry, nil
 	}
-	// The SDK reports export failures through the process-wide handler and
-	// configuration problems through its internal logger. Both defaults print
-	// dependency errors and variable values, such as malformed headers,
-	// verbatim.
+	// Route both export failures and SDK diagnostics through the same safe logger.
 	handler := newErrorHandler(logger)
 	otel.SetErrorHandler(handler)
 	otel.SetLogger(logr.New(errorLogSink{handler: handler}))

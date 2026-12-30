@@ -48,7 +48,9 @@ generate: ## Regenerate committed API types.
 
 generate-check: ## Regenerate sources and fail when committed output is stale.
 	@$(MAKE) generate
-	@git diff --exit-code HEAD -- api/openapi.yaml api/oapi-codegen.yaml internal/api web/src/lib/api/openapi.gen.ts
+	@git diff --exit-code HEAD -- api/openapi.yaml api/oapi-codegen.yaml internal/api web/src/lib/api/openapi.gen
+	@untracked="$$(git ls-files --others --exclude-standard -- web/src/lib/api/openapi.gen)" || exit $$?; \
+	test -z "$$untracked" || { printf 'Untracked generated files:\n%s\n' "$$untracked" >&2; exit 1; }
 
 fmt: fmt-backend fmt-frontend ## Format Go and frontend source files.
 

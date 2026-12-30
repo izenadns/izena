@@ -2,4 +2,4 @@
 
 # Generated, committed sources. Change their inputs and run `make generate`.
 /internal/api/openapi.gen.go linguist-generated=true
-/web/src/lib/api/openapi.gen.ts linguist-generated=true
+/web/src/lib/api/openapi.gen/** linguist-generated=true

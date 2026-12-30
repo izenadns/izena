@@ -15,8 +15,6 @@ import (
 func newPrometheusTelemetry(t *testing.T) *Telemetry {
 	t.Helper()
 	clearOTELEnv(t)
-	// A low SDK default must not merge distinct series into an overflow sample.
-	t.Setenv("OTEL_GO_X_CARDINALITY_LIMIT", "2")
 	telemetry, err := NewTelemetry(t.Context(), config.TelemetryConfig{Prometheus: config.PrometheusConfig{Enabled: true}}, testBuild, nil)
 	if err != nil {
 		t.Fatalf("NewTelemetry() error = %v", err)

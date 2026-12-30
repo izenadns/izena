@@ -8,7 +8,7 @@ import { useAppForm } from '@/components/forms/use-app-form'
 import { Button } from '@/components/ui/button'
 import { SheetFooter } from '@/components/ui/sheet'
 import { useStore } from '@tanstack/react-form'
-import type { GlobalServiceAccount } from '../api'
+import { identityDetailsPatch, type GlobalServiceAccount } from '../api'
 import {
   useCreateIdentityServiceAccount,
   useUpdateIdentityServiceAccount,
@@ -31,15 +31,13 @@ export function ServiceAccountFormSheet({
     onSubmit: async ({ value, formApi }) => {
       try {
         if (account) {
-          const body = {
-            ...(formApi.getFieldMeta('name')?.isDirty
-              ? { name: value.name }
-              : {}),
-            ...(formApi.getFieldMeta('description')?.isDirty
-              ? { description: value.description }
-              : {}),
-          }
-          if (Object.keys(body).length) {
+          const body = identityDetailsPatch(
+            formApi.getFieldMeta('name')?.isDirty ? value.name : undefined,
+            formApi.getFieldMeta('description')?.isDirty
+              ? value.description
+              : undefined,
+          )
+          if (body) {
             await update.mutateAsync({
               serviceAccountId: account.id,
               data: body,

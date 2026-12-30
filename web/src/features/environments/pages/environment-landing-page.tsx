@@ -224,7 +224,13 @@ export function EnvironmentLandingPage({
             ]
           : []),
       ]),
-    [hasManagementActions, remove.isPending, resetRemoval],
+    [
+      hasManagementActions,
+      remove.isPending,
+      resetRemoval,
+      setForm,
+      setRemoving,
+    ],
   )
   const table = useTable({
     features: tableFeatureSet,

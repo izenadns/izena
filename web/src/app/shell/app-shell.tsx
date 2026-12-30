@@ -12,7 +12,7 @@ import {
 } from '@/contexts/one-time-secret-guard/context'
 import { useSessionLifecycle } from '@/features/auth/hooks/use-session-lifecycle'
 import { SessionVerificationDialog } from '@/features/auth/components/session-verification-dialog'
-import { useIdentityNavigation } from '@/features/identities/queries'
+import { useIdentityNavigation } from '@/features/identities/hooks/use-identity-navigation'
 import { useEnvironmentContext } from '@/features/environments/hooks/use-environment-context'
 import { isUnauthorized } from '@/lib/api/errors'
 import { TopBar } from './top-bar'

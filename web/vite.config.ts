@@ -80,7 +80,7 @@ export default defineConfig({
       'playwright-report/',
       'test-results/',
       'pnpm-lock.yaml',
-      'src/lib/api/openapi.gen.ts',
+      'src/lib/api/openapi.gen/**',
       'src/routeTree.gen.ts',
     ],
   },
@@ -91,7 +91,7 @@ export default defineConfig({
       'coverage/',
       'playwright-report/',
       'test-results/',
-      'src/lib/api/openapi.gen.ts',
+      'src/lib/api/openapi.gen/**',
       'src/routeTree.gen.ts',
     ],
     overrides: [

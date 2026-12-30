@@ -17,7 +17,11 @@ import { userCatalogQueryOptions } from '@/features/users/queries'
 import { useStore } from '@tanstack/react-form'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
-import type { DirectoryGroupProvider, Group } from '../api'
+import {
+  identityDetailsPatch,
+  type DirectoryGroupProvider,
+  type Group,
+} from '../api'
 import {
   useCreateGroup,
   useDirectoryGroupMembers,
@@ -59,16 +63,14 @@ export function GroupFormSheet({
     onSubmit: async ({ value, formApi }) => {
       const name = value.name.trim()
       const description = value.description.trim()
-      const body = {
-        ...(formApi.getFieldMeta('name')?.isDirty ? { name } : {}),
-        ...(formApi.getFieldMeta('description')?.isDirty
-          ? { description }
-          : {}),
-      }
+      const body = identityDetailsPatch(
+        formApi.getFieldMeta('name')?.isDirty ? name : undefined,
+        formApi.getFieldMeta('description')?.isDirty ? description : undefined,
+      )
       const membersChanged =
         value.provider === 'local' &&
         formApi.getFieldMeta('member_ids')?.isDirty
-      if (savedGroupId && !Object.keys(body).length && !membersChanged) {
+      if (savedGroupId && !body && !membersChanged) {
         onClose()
         return
       }
@@ -91,7 +93,7 @@ export function GroupFormSheet({
           })
           groupId = id
           setSavedGroupId(id)
-        } else if (Object.keys(body).length > 0) {
+        } else if (body) {
           await update.mutateAsync({ groupId, data: body })
         }
         for (const field of ['name', 'description'] as const) {

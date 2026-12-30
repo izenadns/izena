@@ -4,7 +4,12 @@ export default defineConfig({
   izena: {
     input: '../api/openapi.yaml',
     output: {
-      target: 'src/lib/api/openapi.gen.ts',
+      // Separate modules let route-specific requests load with their pages.
+      mode: 'tags',
+      workspace: 'src/lib/api/openapi.gen',
+      target: 'operations',
+      clean: true,
+      schemas: { mode: 'single', path: './models.ts' },
       client: 'react-query',
       httpClient: 'fetch',
       headers: true,
@@ -19,7 +24,7 @@ export default defineConfig({
           },
         },
         fetch: { includeHttpResponseReturnType: false },
-        mutator: { path: 'src/lib/api/client.ts', name: 'apiFetch' },
+        mutator: { path: '../client.ts', name: 'apiFetch' },
       },
     },
   },

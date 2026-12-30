@@ -337,9 +337,7 @@ Set `OTEL_SDK_DISABLED=true` to disable both OTLP and Prometheus.
   `OTEL_EXPORTER_PROMETHEUS_PORT` to change the listener address.
 
 Prometheus keeps every series. OTLP keeps every observable gauge series
-and limits other instruments to 2,000 series per instrument. This policy
-overrides `OTEL_GO_X_CARDINALITY_LIMIT` so distinct audit counts retain
-their labels.
+and limits other instruments to 2,000 series per instrument.
 
 Scrape each replica separately. Request, job and audit finalization failure
 metrics are local to each process. One replica publishes `izena.audit.events`

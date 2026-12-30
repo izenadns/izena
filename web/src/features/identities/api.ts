@@ -5,6 +5,15 @@ export type DirectoryGroupProvider = api.DirectoryGroupProvider
 
 export type GlobalServiceAccount = api.GlobalServiceAccount
 
+export function identityDetailsPatch(
+  name: string | undefined,
+  description: string | undefined,
+) {
+  if (name === undefined)
+    return description === undefined ? undefined : { description }
+  return description === undefined ? { name } : { name, description }
+}
+
 type APIToken = api.APIToken
 
 type APITokenCreation = api.APITokenCreation

@@ -351,6 +351,7 @@ function IdentityDirectory({
       adminUnavailable,
       resetGrantAdministrator,
       resetRevokeAdministrator,
+      setGlobalAdminAction,
     ],
   )
   const userColumns = useMemo(
@@ -462,6 +463,9 @@ function IdentityDirectory({
       resetEnableUser,
       enableUser,
       resetDisableUser,
+      setUserForm,
+      setDisableUser,
+      setDeleteUser,
     ],
   )
   const groupColumns = useMemo(
@@ -534,7 +538,7 @@ function IdentityDirectory({
           },
         }),
       ]),
-    [renderAdminCell, resetRemoveGroup],
+    [renderAdminCell, resetRemoveGroup, setGroupForm, setDeleteGroup],
   )
   const accountColumns = useMemo(
     () =>
@@ -641,6 +645,9 @@ function IdentityDirectory({
       resetAccountStatus,
       changeAccountStatus,
       resetRemoveAccount,
+      setAccountForm,
+      setDisableAccount,
+      setDeleteAccount,
       onManageTokens,
     ],
   )
