@@ -81,7 +81,7 @@ export const getListAuditEventsUrl = (environmentId: string,
 }
 
 /**
- * Returns environment audit events. Whole-environment readers receive all history. Restricted readers see only events for their current parents or items.
+ * Returns environment audit events. Whole-environment readers receive all retained history. Restricted readers see only events for their current parents or items.
  */
 export const listAuditEvents = async (environmentId: string,
     params?: ListAuditEventsParams, options?: Parameters<typeof apiFetch>[1]): Promise<AuditPage> => {
@@ -139,7 +139,7 @@ export type ListAuditEventsInfiniteQueryResult = NonNullable<Awaited<ReturnType<
 export type ListAuditEventsInfiniteQueryError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>
 
 
-/** Returns environment audit events. Whole-environment readers receive all history. Restricted readers see only events for their current parents or items. */
+/** Returns environment audit events. Whole-environment readers receive all retained history. Restricted readers see only events for their current parents or items. */
 export function useListAuditEventsInfinite<TData = InfiniteData<Awaited<ReturnType<typeof listAuditEvents>>, ListAuditEventsParams['cursor']>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
  environmentId: string,
     params: undefined |  ListAuditEventsParams, options: { query:Partial<UseInfiniteQueryOptions<Awaited<ReturnType<typeof listAuditEvents>>, TError, TData, QueryKey, ListAuditEventsParams['cursor']>> & Pick<
@@ -151,7 +151,7 @@ export function useListAuditEventsInfinite<TData = InfiniteData<Awaited<ReturnTy
       >, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
   ):  DefinedUseInfiniteQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, InfiniteData<Awaited<ReturnType<typeof listAuditEvents>>, ListAuditEventsParams['cursor']>, TError> }
-/** Returns environment audit events. Whole-environment readers receive all history. Restricted readers see only events for their current parents or items. */
+/** Returns environment audit events. Whole-environment readers receive all retained history. Restricted readers see only events for their current parents or items. */
 export function useListAuditEventsInfinite<TData = InfiniteData<Awaited<ReturnType<typeof listAuditEvents>>, ListAuditEventsParams['cursor']>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
  environmentId: string,
     params?: ListAuditEventsParams, options?: { query?:Partial<UseInfiniteQueryOptions<Awaited<ReturnType<typeof listAuditEvents>>, TError, TData, QueryKey, ListAuditEventsParams['cursor']>> & Pick<
@@ -163,13 +163,13 @@ export function useListAuditEventsInfinite<TData = InfiniteData<Awaited<ReturnTy
       >, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
   ):  UseInfiniteQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, InfiniteData<Awaited<ReturnType<typeof listAuditEvents>>, ListAuditEventsParams['cursor']>, TError> }
-/** Returns environment audit events. Whole-environment readers receive all history. Restricted readers see only events for their current parents or items. */
+/** Returns environment audit events. Whole-environment readers receive all retained history. Restricted readers see only events for their current parents or items. */
 export function useListAuditEventsInfinite<TData = InfiniteData<Awaited<ReturnType<typeof listAuditEvents>>, ListAuditEventsParams['cursor']>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
  environmentId: string,
     params?: ListAuditEventsParams, options?: { query?:Partial<UseInfiniteQueryOptions<Awaited<ReturnType<typeof listAuditEvents>>, TError, TData, QueryKey, ListAuditEventsParams['cursor']>>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
   ):  UseInfiniteQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, InfiniteData<Awaited<ReturnType<typeof listAuditEvents>>, ListAuditEventsParams['cursor']>, TError> }
-/** Returns environment audit events. Whole-environment readers receive all history. Restricted readers see only events for their current parents or items. */
+/** Returns environment audit events. Whole-environment readers receive all retained history. Restricted readers see only events for their current parents or items. */
 export function useListAuditEventsInfinite<TData = InfiniteData<Awaited<ReturnType<typeof listAuditEvents>>, ListAuditEventsParams['cursor']>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
  environmentId: string,
     params?: ListAuditEventsParams, options?: { query?:Partial<UseInfiniteQueryOptions<Awaited<ReturnType<typeof listAuditEvents>>, TError, TData, QueryKey, ListAuditEventsParams['cursor']>>, request?: SecondParameter<typeof apiFetch>}
@@ -211,7 +211,7 @@ export type ListAuditEventsQueryResult = NonNullable<Awaited<ReturnType<typeof l
 export type ListAuditEventsQueryError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>
 
 
-/** Returns environment audit events. Whole-environment readers receive all history. Restricted readers see only events for their current parents or items. */
+/** Returns environment audit events. Whole-environment readers receive all retained history. Restricted readers see only events for their current parents or items. */
 export function useListAuditEvents<TData = Awaited<ReturnType<typeof listAuditEvents>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
  environmentId: string,
     params: undefined |  ListAuditEventsParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof listAuditEvents>>, TError, TData>> & Pick<
@@ -223,7 +223,7 @@ export function useListAuditEvents<TData = Awaited<ReturnType<typeof listAuditEv
       >, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
   ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listAuditEvents>>, TError> }
-/** Returns environment audit events. Whole-environment readers receive all history. Restricted readers see only events for their current parents or items. */
+/** Returns environment audit events. Whole-environment readers receive all retained history. Restricted readers see only events for their current parents or items. */
 export function useListAuditEvents<TData = Awaited<ReturnType<typeof listAuditEvents>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
  environmentId: string,
     params?: ListAuditEventsParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listAuditEvents>>, TError, TData>> & Pick<
@@ -235,13 +235,13 @@ export function useListAuditEvents<TData = Awaited<ReturnType<typeof listAuditEv
       >, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listAuditEvents>>, TError> }
-/** Returns environment audit events. Whole-environment readers receive all history. Restricted readers see only events for their current parents or items. */
+/** Returns environment audit events. Whole-environment readers receive all retained history. Restricted readers see only events for their current parents or items. */
 export function useListAuditEvents<TData = Awaited<ReturnType<typeof listAuditEvents>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
  environmentId: string,
     params?: ListAuditEventsParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listAuditEvents>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listAuditEvents>>, TError> }
-/** Returns environment audit events. Whole-environment readers receive all history. Restricted readers see only events for their current parents or items. */
+/** Returns environment audit events. Whole-environment readers receive all retained history. Restricted readers see only events for their current parents or items. */
 export function useListAuditEvents<TData = Awaited<ReturnType<typeof listAuditEvents>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
  environmentId: string,
     params?: ListAuditEventsParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listAuditEvents>>, TError, TData>>, request?: SecondParameter<typeof apiFetch>}
@@ -276,7 +276,7 @@ export const getListSystemAuditEventsUrl = (params?: ListSystemAuditEventsParams
 }
 
 /**
- * Only system administrators can retrieve the system audit history. This includes events across all environments.
+ * Only system administrators can retrieve retained audit events across all environments.
  * @summary List system-wide audit events
  */
 export const listSystemAuditEvents = async (params?: ListSystemAuditEventsParams, options?: Parameters<typeof apiFetch>[1]): Promise<AuditPage> => {
@@ -325,7 +325,7 @@ export type ListSystemAuditEventsQueryError = ErrorType<BadRequestResponse | Una
 
 
 /**
- * Only system administrators can retrieve the system audit history. This includes events across all environments.
+ * Only system administrators can retrieve retained audit events across all environments.
  * @summary List system-wide audit events
  */
 export function useListSystemAuditEvents<TData = Awaited<ReturnType<typeof listSystemAuditEvents>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ServiceUnavailableResponse>>(
@@ -339,7 +339,7 @@ export function useListSystemAuditEvents<TData = Awaited<ReturnType<typeof listS
  , queryClient?: QueryClient
   ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listSystemAuditEvents>>, TError> }
 /**
- * Only system administrators can retrieve the system audit history. This includes events across all environments.
+ * Only system administrators can retrieve retained audit events across all environments.
  * @summary List system-wide audit events
  */
 export function useListSystemAuditEvents<TData = Awaited<ReturnType<typeof listSystemAuditEvents>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ServiceUnavailableResponse>>(
@@ -353,7 +353,7 @@ export function useListSystemAuditEvents<TData = Awaited<ReturnType<typeof listS
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listSystemAuditEvents>>, TError> }
 /**
- * Only system administrators can retrieve the system audit history. This includes events across all environments.
+ * Only system administrators can retrieve retained audit events across all environments.
  * @summary List system-wide audit events
  */
 export function useListSystemAuditEvents<TData = Awaited<ReturnType<typeof listSystemAuditEvents>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ServiceUnavailableResponse>>(
@@ -361,7 +361,7 @@ export function useListSystemAuditEvents<TData = Awaited<ReturnType<typeof listS
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listSystemAuditEvents>>, TError> }
 /**
- * Only system administrators can retrieve the system audit history. This includes events across all environments.
+ * Only system administrators can retrieve retained audit events across all environments.
  * @summary List system-wide audit events
  */
 export function useListSystemAuditEvents<TData = Awaited<ReturnType<typeof listSystemAuditEvents>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | ServiceUnavailableResponse>>(
@@ -399,7 +399,7 @@ export const getListParentAuditEventsUrl = (environmentId: string,
 }
 
 /**
- * Whole-environment readers can see all history of this parent, including after removal. Restricted readers need live access to the parent or one of its items and see only their authorized history.
+ * Whole-environment readers can see all retained history of this parent, including after removal. Restricted readers need live access to the parent or one of its items and see only their authorized history.
  * @param parent Parent kind and identifier separated by a colon.
  */
 export const listParentAuditEvents = async (environmentId: string,
@@ -454,7 +454,7 @@ export type ListParentAuditEventsQueryError = ErrorType<BadRequestResponse | Una
 
 
 /**
- * Whole-environment readers can see all history of this parent, including after removal. Restricted readers need live access to the parent or one of its items and see only their authorized history.
+ * Whole-environment readers can see all retained history of this parent, including after removal. Restricted readers need live access to the parent or one of its items and see only their authorized history.
  * @param parent Parent kind and identifier separated by a colon.
  */
 export function useListParentAuditEvents<TData = Awaited<ReturnType<typeof listParentAuditEvents>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
@@ -470,7 +470,7 @@ export function useListParentAuditEvents<TData = Awaited<ReturnType<typeof listP
  , queryClient?: QueryClient
   ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listParentAuditEvents>>, TError> }
 /**
- * Whole-environment readers can see all history of this parent, including after removal. Restricted readers need live access to the parent or one of its items and see only their authorized history.
+ * Whole-environment readers can see all retained history of this parent, including after removal. Restricted readers need live access to the parent or one of its items and see only their authorized history.
  * @param parent Parent kind and identifier separated by a colon.
  */
 export function useListParentAuditEvents<TData = Awaited<ReturnType<typeof listParentAuditEvents>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
@@ -486,7 +486,7 @@ export function useListParentAuditEvents<TData = Awaited<ReturnType<typeof listP
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listParentAuditEvents>>, TError> }
 /**
- * Whole-environment readers can see all history of this parent, including after removal. Restricted readers need live access to the parent or one of its items and see only their authorized history.
+ * Whole-environment readers can see all retained history of this parent, including after removal. Restricted readers need live access to the parent or one of its items and see only their authorized history.
  * @param parent Parent kind and identifier separated by a colon.
  */
 export function useListParentAuditEvents<TData = Awaited<ReturnType<typeof listParentAuditEvents>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
@@ -496,7 +496,7 @@ export function useListParentAuditEvents<TData = Awaited<ReturnType<typeof listP
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listParentAuditEvents>>, TError> }
 /**
- * Whole-environment readers can see all history of this parent, including after removal. Restricted readers need live access to the parent or one of its items and see only their authorized history.
+ * Whole-environment readers can see all retained history of this parent, including after removal. Restricted readers need live access to the parent or one of its items and see only their authorized history.
  * @param parent Parent kind and identifier separated by a colon.
  */
 export function useListParentAuditEvents<TData = Awaited<ReturnType<typeof listParentAuditEvents>>, TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | ServiceUnavailableResponse>>(
@@ -535,7 +535,7 @@ export const getListEnvironmentAuditFilterChoicesUrl = (environmentId: string,
 }
 
 /**
- * Returns distinct choices from the complete authorized audit history,
+ * Returns distinct choices from retained events the caller can read,
  * independently of event pagination. Each dimension ignores its own
  * filter and respects the others. Actor choices ignore both actor and
  * actor_kind. Parent choices ignore parent.
@@ -602,7 +602,7 @@ export type ListEnvironmentAuditFilterChoicesQueryError = ErrorType<BadRequestRe
 
 
 /**
- * Returns distinct choices from the complete authorized audit history,
+ * Returns distinct choices from retained events the caller can read,
  * independently of event pagination. Each dimension ignores its own
  * filter and respects the others. Actor choices ignore both actor and
  * actor_kind. Parent choices ignore parent.
@@ -632,7 +632,7 @@ export function useListEnvironmentAuditFilterChoices<TData = Awaited<ReturnType<
  , queryClient?: QueryClient
   ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listEnvironmentAuditFilterChoices>>, TError> }
 /**
- * Returns distinct choices from the complete authorized audit history,
+ * Returns distinct choices from retained events the caller can read,
  * independently of event pagination. Each dimension ignores its own
  * filter and respects the others. Actor choices ignore both actor and
  * actor_kind. Parent choices ignore parent.
@@ -662,7 +662,7 @@ export function useListEnvironmentAuditFilterChoices<TData = Awaited<ReturnType<
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listEnvironmentAuditFilterChoices>>, TError> }
 /**
- * Returns distinct choices from the complete authorized audit history,
+ * Returns distinct choices from retained events the caller can read,
  * independently of event pagination. Each dimension ignores its own
  * filter and respects the others. Actor choices ignore both actor and
  * actor_kind. Parent choices ignore parent.
@@ -686,7 +686,7 @@ export function useListEnvironmentAuditFilterChoices<TData = Awaited<ReturnType<
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listEnvironmentAuditFilterChoices>>, TError> }
 /**
- * Returns distinct choices from the complete authorized audit history,
+ * Returns distinct choices from retained events the caller can read,
  * independently of event pagination. Each dimension ignores its own
  * filter and respects the others. Actor choices ignore both actor and
  * actor_kind. Parent choices ignore parent.
@@ -738,7 +738,7 @@ export const getListSystemAuditFilterChoicesUrl = (params: ListSystemAuditFilter
 }
 
 /**
- * Returns distinct choices from the complete authorized audit history,
+ * Returns distinct choices from retained events the caller can read,
  * independently of event pagination. Each dimension ignores its own
  * filter and respects the others. Actor choices ignore both actor and
  * actor_kind. Parent choices ignore parent.
@@ -799,7 +799,7 @@ export type ListSystemAuditFilterChoicesQueryError = ErrorType<BadRequestRespons
 
 
 /**
- * Returns distinct choices from the complete authorized audit history,
+ * Returns distinct choices from retained events the caller can read,
  * independently of event pagination. Each dimension ignores its own
  * filter and respects the others. Actor choices ignore both actor and
  * actor_kind. Parent choices ignore parent.
@@ -825,7 +825,7 @@ export function useListSystemAuditFilterChoices<TData = Awaited<ReturnType<typeo
  , queryClient?: QueryClient
   ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listSystemAuditFilterChoices>>, TError> }
 /**
- * Returns distinct choices from the complete authorized audit history,
+ * Returns distinct choices from retained events the caller can read,
  * independently of event pagination. Each dimension ignores its own
  * filter and respects the others. Actor choices ignore both actor and
  * actor_kind. Parent choices ignore parent.
@@ -851,7 +851,7 @@ export function useListSystemAuditFilterChoices<TData = Awaited<ReturnType<typeo
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listSystemAuditFilterChoices>>, TError> }
 /**
- * Returns distinct choices from the complete authorized audit history,
+ * Returns distinct choices from retained events the caller can read,
  * independently of event pagination. Each dimension ignores its own
  * filter and respects the others. Actor choices ignore both actor and
  * actor_kind. Parent choices ignore parent.
@@ -871,7 +871,7 @@ export function useListSystemAuditFilterChoices<TData = Awaited<ReturnType<typeo
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listSystemAuditFilterChoices>>, TError> }
 /**
- * Returns distinct choices from the complete authorized audit history,
+ * Returns distinct choices from retained events the caller can read,
  * independently of event pagination. Each dimension ignores its own
  * filter and respects the others. Actor choices ignore both actor and
  * actor_kind. Parent choices ignore parent.

@@ -75,7 +75,7 @@ func TestLoad(t *testing.T) {
 		if err != nil || encryptionKey != expectedKey {
 			t.Fatalf("encryption key mismatch")
 		}
-		if cfg.HTTP != (HTTPConfig{
+		if cfg.AuditRetention != 90*24*time.Hour || cfg.HTTP != (HTTPConfig{
 			Addr: ":8080", ShutdownTimeout: 30 * time.Second, ReadHeaderTimeout: 5 * time.Second,
 			ReadTimeout: 30 * time.Second, WriteTimeout: time.Minute, IdleTimeout: 2 * time.Minute, MaxRequestBodyBytes: 1 << 20,
 		}) || cfg.Database != (DatabaseConfig{
@@ -146,6 +146,7 @@ func TestLoad(t *testing.T) {
 			{EnvBootstrapAdminPasswordFile, write("short", "abc"), ErrInvalid},
 			{EnvBootstrapAdminPasswordFile, write("long", strings.Repeat("x", 73)), ErrInvalid},
 			{EnvBootstrapAdminEmail, "Name <user@example.test>", ErrInvalid},
+			{EnvAuditRetentionDays, "19", ErrInvalid}, {EnvAuditRetentionDays, "106752", ErrInvalid},
 			{EnvShutdownTimeout, "0s", ErrInvalid}, {EnvOTELExporterPrometheusPort, "99999", ErrInvalid},
 			{EnvHTTPAddr, "localhost:0", ErrInvalid}, {EnvHTTPWriteTimeout, "4s", ErrInvalid},
 			{EnvDatabaseMaxConns, "1", ErrInvalid}, {EnvDatabaseMinConns, "13", ErrConflict},
@@ -228,6 +229,16 @@ func TestLoad(t *testing.T) {
 		prometheus := PrometheusConfig{Enabled: true, Address: "0.0.0.0:9464"}
 		if other.Telemetry != (TelemetryConfig{Traces: grpc, Metrics: grpc, Prometheus: prometheus}) {
 			t.Fatalf("telemetry overrides were not loaded: %+v", other.Telemetry)
+		}
+		for _, days := range []int{0, 20, 365} {
+			overrides[EnvAuditRetentionDays] = fmt.Sprint(days)
+			cfg, err := loadFrom(overrides, readSecretFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.AuditRetention != time.Duration(days)*24*time.Hour {
+				t.Errorf("audit retention = %v, want %d days", cfg.AuditRetention, days)
+			}
 		}
 	})
 

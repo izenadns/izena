@@ -111,6 +111,9 @@ func TestWriterFiltersMetadataOnStartAndCompletion(t *testing.T) {
 		store.events[0].Status != string(StatusStarted) || store.events[0].CompletedAt != nil {
 		t.Fatal("start did not persist a single correlated pending event")
 	}
+	if handle.ID.Version() != 7 {
+		t.Fatalf("audit event ID version = %d, want 7", handle.ID.Version())
+	}
 	var started map[string]string
 	if err := json.Unmarshal(store.events[0].Details, &started); err != nil {
 		t.Fatal(err)

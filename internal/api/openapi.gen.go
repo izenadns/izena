@@ -946,7 +946,7 @@ type ActionResult struct {
 // ActionResultStatus defines model for ActionResult.Status.
 type ActionResultStatus string
 
-// AuditEvent Identifiers and captured names survive resource deletion. Multiline names are omitted from audit events.
+// AuditEvent Events retain identifiers and captured names after resource deletion. The retention period starts at created_at and defaults to 90 days. Multiline names are omitted.
 type AuditEvent struct {
 	Action             string              `json:"action"`
 	ActorEmail         *string             `json:"actor_email"`

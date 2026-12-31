@@ -299,6 +299,48 @@ func TestAuditEventsFinalizeAndPreserveHistoricalData(t *testing.T) {
 	})
 }
 
+func TestAuditRetentionUsesCreationTime(t *testing.T) {
+	p := repository(t)
+	tx, err := p.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(t.Context()) }()
+	ctx := db.WithTransaction(t.Context(), tx)
+	now, err := p.DatabaseTime(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const retention = 20 * 24 * time.Hour
+	actor := uuid.New()
+	for _, status := range []string{"started", "failed", "succeeded"} {
+		for _, age := range []time.Duration{retention - time.Minute, retention + time.Minute} {
+			event := db.AuditEventRecord{
+				ID: uuid.New(), ActorKind: "user", ActorID: &actor, Action: "identity.group.create", ResourceType: "group",
+				Status: status, RequestID: uuid.NewString(), Details: []byte("{}"), CreatedAt: now.Add(-age),
+			}
+			if status != "started" {
+				event.CompletedAt = &now
+			}
+			if _, err := p.CreateAuditEvent(ctx, event); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		keep time.Duration
+		want int
+	}{{0, 6}, {retention, 3}} {
+		if err := p.CleanupAuditEvents(ctx, tc.keep, func(context.Context) error { return errors.New("unexpected continuation") }); err != nil {
+			t.Fatal(err)
+		}
+		events, err := p.ListAuditEvents(ctx, db.AuditEventFilter{ActorID: &actor, Limit: 10})
+		if err != nil || len(events) != tc.want || events[tc.want-1].CreatedAt.Before(now.Add(-retention)) && tc.keep != 0 {
+			t.Fatalf("retention %v kept unexpected history (%d events): %v", tc.keep, len(events), err)
+		}
+	}
+}
+
 func TestAuditFiltersUseHistoricalSnapshotsAndStableCursors(t *testing.T) {
 	p := repository(t)
 	ctx := t.Context()

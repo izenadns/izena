@@ -18,6 +18,7 @@ const (
 	EnvDatabaseConnMaxIdleTime           = "IZENA_DATABASE_CONN_MAX_IDLE_TIME"
 	EnvDatabaseStartupTimeout            = "IZENA_DATABASE_STARTUP_TIMEOUT"
 	EnvDatabaseQueryTimeout              = "IZENA_DATABASE_QUERY_TIMEOUT"
+	EnvAuditRetentionDays                = "IZENA_AUDIT_RETENTION_DAYS"
 	EnvSessionIdleTimeout                = "IZENA_SESSION_IDLE_TIMEOUT"
 	EnvSessionAbsoluteTimeout            = "IZENA_SESSION_ABSOLUTE_TIMEOUT"
 	EnvLoginStateTimeout                 = "IZENA_LOGIN_STATE_TIMEOUT"

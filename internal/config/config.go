@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/mail"
 	"net/netip"
@@ -52,6 +53,7 @@ type Config struct {
 	TrustedProxies []netip.Prefix `json:"trusted_proxies"`
 	Database       DatabaseConfig `json:"database"`
 	resourceConfig
+	AuditRetention    time.Duration           `json:"audit_retention"`
 	Session           SessionConfig           `json:"session"`
 	Bootstrap         BootstrapConfig         `json:"bootstrap"`
 	Logging           LoggingConfig           `json:"logging"`
@@ -212,6 +214,11 @@ func load(get lookupEnv, read readFile) (*Config, error) {
 			return nil, err
 		}
 	}
+	// Keep the full 20-day dashboard window. Zero disables expiration.
+	auditDays, err := integer(get, EnvAuditRetentionDays, 90, 0, math.MaxInt64/int64(24*time.Hour))
+	if err != nil || auditDays != 0 && auditDays < 20 {
+		return nil, configError(EnvAuditRetentionDays, ErrInvalid)
+	}
 	sessionConfig, err := loadSession(get)
 	if err != nil {
 		return nil, err
@@ -253,6 +260,7 @@ func load(get lookupEnv, read readFile) (*Config, error) {
 		TrustedProxies:                trustedProxies,
 		Database:                      database,
 		resourceConfig:                resources,
+		AuditRetention:                time.Duration(auditDays) * 24 * time.Hour,
 		Session:                       sessionConfig,
 		Bootstrap:                     bootstrapConfig,
 		Logging:                       loggingConfig,

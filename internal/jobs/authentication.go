@@ -25,13 +25,6 @@ type authenticationWorker struct {
 	queue *db.JobQueue
 }
 
-func authenticationCleanup() *river.PeriodicJob {
-	return river.NewPeriodicJob(river.PeriodicInterval(authenticationInterval), func() (river.JobArgs, *river.InsertOpts) {
-		// A leadership change may schedule the same tick again.
-		return authenticationArgs{}, &river.InsertOpts{Queue: controlQueue, MaxAttempts: 1, UniqueOpts: river.UniqueOpts{ByPeriod: authenticationInterval}}
-	}, &river.PeriodicJobOpts{ID: authenticationArgs{}.Kind(), RunOnStart: true})
-}
-
 func (w *authenticationWorker) Work(ctx context.Context, _ *river.Job[authenticationArgs]) (err error) {
 	defer sanitizeFailure(&err, errAuthentication)
 	return w.pool.CleanupAuthenticationMetadata(ctx, func(ctx context.Context) error {

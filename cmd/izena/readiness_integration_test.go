@@ -45,7 +45,7 @@ func TestProductionReadinessTracksRequiredDatastores(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = issuer.Close(ctx) }()
-	queue := jobs.New(p, nil)
+	queue := jobs.New(p, nil, 0)
 	defer func() { _ = queue.Close(ctx) }()
 	readiness := observability.NewReadiness(queue.Ready, authorization.Ready, issuer.Ready)
 	httpServer := newHTTPServer(&config.Config{}, ctx, httpDependencies{Readiness: readiness})

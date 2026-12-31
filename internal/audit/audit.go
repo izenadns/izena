@@ -478,7 +478,10 @@ func (w *Writer) Record(ctx context.Context, input Input, status Status, errorCo
 		input.Details["credential_id"] = input.Actor.CredentialID.String()
 	}
 	details := Details(input.Details).json(input.Action)
-	id := uuid.New()
+	id, err := uuid.NewV7()
+	if err != nil {
+		return Event{}, errors.Join(ErrAuditUnavailable, err)
+	}
 	createdAt := w.now()
 	var completedAt *time.Time
 	if status != StatusStarted {

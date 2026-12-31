@@ -45,11 +45,12 @@ type sweepWorker struct {
 }
 
 type Config struct {
-	Providers     []string
-	HealthTimeout time.Duration
-	ActionTimeout time.Duration
-	Key           secrets.MasterKey
-	Metrics       *observability.Metrics
+	AuditRetention time.Duration
+	Providers      []string
+	HealthTimeout  time.Duration
+	ActionTimeout  time.Duration
+	Key            secrets.MasterKey
+	Metrics        *observability.Metrics
 }
 
 // Queue runs background jobs and coalesces cache maintenance per process.
@@ -62,7 +63,7 @@ type Queue struct {
 // NewDNS gives each connector its own share of the background worker capacity.
 func NewDNS(pool *db.Pool, service providerService, reports *census.Reports, config Config) *Queue {
 	sweep := &sweepWorker{pool: pool, providers: config.Providers}
-	sweep.queue = New(pool, config.Metrics, func(settings *river.Config) []string {
+	sweep.queue = New(pool, config.Metrics, config.AuditRetention, func(settings *river.Config) []string {
 		workers := settings.Workers
 		river.AddWorker(workers, sweep)
 		river.AddWorker(workers, &serverWorker{pool: pool, service: service, reports: reports, healthTimeout: config.HealthTimeout})

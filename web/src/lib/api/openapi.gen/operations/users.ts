@@ -870,7 +870,7 @@ export const useUpdateUser = <TError = ErrorType<Problem | ContentTooLargeRespon
 }
 
 /**
- * Permanently remove another user, their grants, group membership, browser sessions and personal credentials. Audit history is retained. External identity-provider accounts are not deleted and may sign in again as a new user.
+ * Permanently remove another user, their grants, group membership, browser sessions and personal credentials. Audit events follow the configured retention period. External identity-provider accounts are not deleted and may sign in again as a new user.
  */
 export const deleteUser = async (userId: string, options?: Parameters<typeof apiFetch>[1]): Promise<void> => {
 
@@ -921,7 +921,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type DeleteUserMutationError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | Problem | ServiceUnavailableResponse>
     export type DeleteUserMutationVariables = {userId: string}
 
-    /** Permanently remove another user, their grants, group membership, browser sessions and personal credentials. Audit history is retained. External identity-provider accounts are not deleted and may sign in again as a new user. */
+    /** Permanently remove another user, their grants, group membership, browser sessions and personal credentials. Audit events follow the configured retention period. External identity-provider accounts are not deleted and may sign in again as a new user. */
 export const useDeleteUser = <TError = ErrorType<BadRequestResponse | UnauthorizedResponse | ForbiddenResponse | NotFoundResponse | Problem | ServiceUnavailableResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof deleteUser>>, TError,DeleteUserMutationVariables, TContext>, request?: SecondParameter<typeof apiFetch>}
  , queryClient?: QueryClient): UseMutationResult<

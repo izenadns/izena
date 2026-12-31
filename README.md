@@ -301,7 +301,13 @@ group creations. The filter choices endpoint requires a `dimension`.
 To list actors for those same events, request
 `GET /api/v1/audit-filter-choices?dimension=actor&action=identity.group.create&status=succeeded`.
 
-Historical identifiers survive deletion. For bearer requests, `actor_id`
+Audit events expire after 90 days by default. Set `IZENA_AUDIT_RETENTION_DAYS`
+to at least 20 to preserve the dashboard window, or `0` to keep all history.
+Use the same value on every replica. Cleanup runs hourly and at startup
+unless it already ran in the same UTC hour. It permanently deletes expired
+events of every status based on `created_at`.
+
+Historical identifiers survive resource deletion. For bearer requests, `actor_id`
 identifies the owner and `details.credential_id` identifies the credential
 used. An event that remains `started` has an unknown outcome. Check the
 current resource state before repeating an operation.
@@ -341,7 +347,7 @@ and limits other instruments to 2,000 series per instrument.
 
 Scrape each replica separately. Request, job and audit finalization failure
 metrics are local to each process. One replica publishes `izena.audit.events`
-for the installation, grouped by action, resource type, status, environment ID
+for retained events, grouped by action, resource type, status, environment ID
 and environment name. Counts refresh every five minutes. Check
 `izena.census.audit.observed` for the last successful sample and
 `izena.census.publisher.epoch` for publisher changes.

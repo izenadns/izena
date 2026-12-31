@@ -740,7 +740,7 @@ paths:
     delete:
       operationId: deleteUser
       tags: [users]
-      description: Permanently remove another user, their grants, group membership, browser sessions and personal credentials. Audit history is retained. External identity-provider accounts are not deleted and may sign in again as a new user.
+      description: Permanently remove another user, their grants, group membership, browser sessions and personal credentials. Audit events follow the configured retention period. External identity-provider accounts are not deleted and may sign in again as a new user.
       responses:
         '204': { description: The user and its access credentials were deleted. }
         '400': { $ref: '#/components/responses/BadRequest' }
@@ -2498,7 +2498,7 @@ paths:
     get:
       operationId: listAuditEvents
       tags: [audit]
-      description: Returns environment audit events. Whole-environment readers receive all history. Restricted readers see only events for their current parents or items.
+      description: Returns environment audit events. Whole-environment readers receive all retained history. Restricted readers see only events for their current parents or items.
       security:
         - browserSession: []
         - serviceAccountBearer: []
@@ -2532,7 +2532,7 @@ paths:
       operationId: listSystemAuditEvents
       tags: [audit]
       summary: List system-wide audit events
-      description: Only system administrators can retrieve the system audit history. This includes events across all environments.
+      description: Only system administrators can retrieve retained audit events across all environments.
       security:
         - browserSession: []
         - serviceAccountBearer: []
@@ -2569,7 +2569,7 @@ paths:
     get:
       operationId: listParentAuditEvents
       tags: [audit]
-      description: Whole-environment readers can see all history of this parent, including after removal. Restricted readers need live access to the parent or one of its items and see only their authorized history.
+      description: Whole-environment readers can see all retained history of this parent, including after removal. Restricted readers need live access to the parent or one of its items and see only their authorized history.
       security:
         - browserSession: []
         - serviceAccountBearer: []
@@ -2606,7 +2606,7 @@ paths:
       tags: [audit]
       summary: List contextual environment audit filter choices
       description: |
-        Returns distinct choices from the complete authorized audit history,
+        Returns distinct choices from retained events the caller can read,
         independently of event pagination. Each dimension ignores its own
         filter and respects the others. Actor choices ignore both actor and
         actor_kind. Parent choices ignore parent.
@@ -2657,7 +2657,7 @@ paths:
       tags: [audit]
       summary: List contextual system audit filter choices
       description: |
-        Returns distinct choices from the complete authorized audit history,
+        Returns distinct choices from retained events the caller can read,
         independently of event pagination. Each dimension ignores its own
         filter and respects the others. Actor choices ignore both actor and
         actor_kind. Parent choices ignore parent.
@@ -4545,7 +4545,7 @@ components:
           x-go-type-skip-optional-pointer: true
     AuditEvent:
       type: object
-      description: Identifiers and captured names survive resource deletion. Multiline names are omitted from audit events.
+      description: Events retain identifiers and captured names after resource deletion. The retention period starts at created_at and defaults to 90 days. Multiline names are omitted.
       additionalProperties: false
       required: [id, actor_kind, action, resource_type, status, request_id, details, created_at]
       properties:

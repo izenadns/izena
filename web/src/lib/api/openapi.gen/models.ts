@@ -1494,7 +1494,7 @@ export type AuditEventStatus = 'started' | 'succeeded' | 'failed';
 export type AuditEventDetails = {[key: string]: string};
 
 /**
- * Identifiers and captured names survive resource deletion. Multiline names are omitted from audit events.
+ * Events retain identifiers and captured names after resource deletion. The retention period starts at created_at and defaults to 90 days. Multiline names are omitted.
  */
 export interface AuditEvent {
   id: string;

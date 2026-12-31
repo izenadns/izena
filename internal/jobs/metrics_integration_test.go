@@ -25,7 +25,7 @@ func TestMetricPublisherHandover(t *testing.T) {
 	checkPublisherHandover(t, func(_ *db.Pool, env db.EnvironmentRecord) publisherFixture {
 		return publisherFixture{
 			publisher: func(pool *db.Pool) *census.Publisher { return census.NewPublisher(pool) },
-			queue:     func(pool *db.Pool, metrics *observability.Metrics) *db.JobQueue { return New(pool, metrics) },
+			queue:     func(pool *db.Pool, metrics *observability.Metrics) *db.JobQueue { return New(pool, metrics, 0) },
 			sample:    env.Name,
 		}
 	})

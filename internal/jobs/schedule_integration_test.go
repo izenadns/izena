@@ -25,12 +25,13 @@ func (drainArgs) Kind() string { return "test_scheduled_drain" }
 
 func TestMaintenanceSurvivesLeaderLoss(t *testing.T) {
 	const childFlag = "IZENA_TEST_MAINTENANCE_CHILD"
+	const retention = 365 * 24 * time.Hour
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	databaseURL := db.PostgreSQLTestURL(t)
 	if os.Getenv(childFlag) == "1" {
 		pool := dbtest.Open(t, databaseURL, 2)
-		queue := New(pool, nil)
+		queue := New(pool, nil, retention)
 		if err := queue.Start(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -65,6 +66,13 @@ func TestMaintenanceSurvivesLeaderLoss(t *testing.T) {
 		}
 	}
 	seed(257)
+	// One audit event is inside the configured window. The rest need two batches.
+	if _, err := probe.Exec(ctx, `insert into izena_app.audit_events (id, actor_kind, action, resource_type, status, request_id, created_at)
+		select gen_random_uuid(), 'system', 'identity.group.create', 'group', 'started', 'maintenance-audit-' || i,
+			now() - case when i = 0 then interval '364 days' else interval '366 days' end
+		from generate_series(0, 257) i`); err != nil {
+		t.Fatal(err)
+	}
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -100,19 +108,22 @@ func TestMaintenanceSurvivesLeaderLoss(t *testing.T) {
 		for {
 			var leader string
 			var pending, completed int
+			var auditOK bool
 			err := probe.QueryRow(ctx, `select
 				coalesce((select leader_id from izena_app.river_leader where expires_at>now() limit 1),''),
+				(select count(*) = 1 and min(request_id) = 'maintenance-audit-0'
+				 from izena_app.audit_events where request_id like 'maintenance-audit-%'),
 				(select count(*) from izena_app.login_states where browser_flow_hash = sha256('maintenance'::bytea)),
-				(select count(*) from izena_app.river_job where kind=$1 and state='completed' and id > $2)`, authenticationArgs{}.Kind(), after).Scan(&leader, &pending, &completed)
+				(select count(*) from izena_app.river_job where kind=$1 and state='completed' and id > $2)`, authenticationArgs{}.Kind(), after).Scan(&leader, &auditOK, &pending, &completed)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if leader != "" && leader != previous && pending == 0 && completed >= minimum {
+			if leader != "" && leader != previous && auditOK && pending == 0 && completed >= minimum {
 				return leader
 			}
 			select {
 			case <-ctx.Done():
-				t.Fatalf("maintenance stalled with %d pending rows and %d completed jobs", pending, completed)
+				t.Fatalf("maintenance stalled: audit retained correctly=%v, pending logins=%d, completed jobs=%d", auditOK, pending, completed)
 			case <-time.After(100 * time.Millisecond):
 			}
 		}
@@ -120,11 +131,14 @@ func TestMaintenanceSurvivesLeaderLoss(t *testing.T) {
 	original := waitForSweep("", initial, 2)
 	// Two ticks alone must not satisfy the continuation check. River marks
 	// periodic jobs in metadata, while the transactional enqueue has no marker.
-	var continued bool
-	err = probe.QueryRow(ctx, `select exists(select 1 from izena_app.river_job
-		where kind=$1 and state='completed' and id > $2 and not (metadata ? 'periodic'))`, authenticationArgs{}.Kind(), initial).Scan(&continued)
-	if err != nil || !continued {
-		t.Fatal("missing transactionally queued continuation", err)
+	var continued, shared bool
+	err = probe.QueryRow(ctx, `select
+		exists(select 1 from izena_app.river_job
+			where kind=$1 and state='completed' and id > $2 and not (metadata ? 'periodic')),
+		exists(select 1 from izena_app.river_job where id > $2 and kind in ($1,$3)
+			group by queue having count(distinct kind) > 1)`, authenticationArgs{}.Kind(), initial, auditArgs{}.Kind()).Scan(&continued, &shared)
+	if err != nil || !continued || shared {
+		t.Fatalf("authentication continuation=%v, audit and auth share queue=%v: %v", continued, shared, err)
 	}
 	// RunOnStart and the continuation have both finished. Verify the interval
 	// triggers a new pass without relying on another leadership change.
@@ -135,7 +149,7 @@ func TestMaintenanceSurvivesLeaderLoss(t *testing.T) {
 	}
 	const slots = 2
 	started := make(chan struct{}, slots)
-	queue := New(pool, nil, func(config *river.Config) []string {
+	queue := New(pool, nil, retention, func(config *river.Config) []string {
 		config.Queues[drainArgs{}.Kind()] = river.QueueConfig{MaxWorkers: slots}
 		river.AddWorker(config.Workers, river.WorkFunc(func(ctx context.Context, _ *river.Job[drainArgs]) error {
 			started <- struct{}{}

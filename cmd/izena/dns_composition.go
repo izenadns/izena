@@ -74,7 +74,8 @@ func dnsResources(loadConnectors connectorLoader) resourceLoader {
 				return resourceServices{}, err
 			}
 			queue := jobs.NewDNS(pool, serverService, reports, jobs.Config{
-				Providers: providerIDs, ActionTimeout: cfg.DNS.MutationTimeout, HealthTimeout: cfg.DNS.HealthTimeout, Key: database.workKey, Metrics: metrics,
+				AuditRetention: cfg.AuditRetention,
+				Providers:      providerIDs, ActionTimeout: cfg.DNS.MutationTimeout, HealthTimeout: cfg.DNS.HealthTimeout, Key: database.workKey, Metrics: metrics,
 			})
 			zoneService, err := dns.NewService(serverService, dns.Options{
 				EditKey: database.masterKey, WorkKey: database.workKey, ActionTimeout: cfg.DNS.MutationTimeout, Audit: deps.audits,

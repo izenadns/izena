@@ -18,7 +18,7 @@ const controlQueue = "izena_control_v1"
 
 // New always installs control-plane cleanup. Workloads add their queues and
 // identify the workers that must stop scheduling when the application drains.
-func New(pool *db.Pool, metrics *observability.Metrics, configure ...func(*river.Config) []string) *db.JobQueue {
+func New(pool *db.Pool, metrics *observability.Metrics, auditRetention time.Duration, configure ...func(*river.Config) []string) *db.JobQueue {
 	workers := river.NewWorkers()
 	cleanup := &authenticationWorker{pool: pool}
 	river.AddWorker(workers, cleanup)
@@ -26,9 +26,16 @@ func New(pool *db.Pool, metrics *observability.Metrics, configure ...func(*river
 		Workers:       workers,
 		Queues:        map[string]river.QueueConfig{controlQueue: {MaxWorkers: 1}},
 		FetchCooldown: 100 * time.Millisecond,
-		PeriodicJobs:  []*river.PeriodicJob{authenticationCleanup()},
+		PeriodicJobs:  []*river.PeriodicJob{periodicCleanup(authenticationArgs{}, controlQueue, authenticationInterval)},
 	}
 	scheduled := []string{(authenticationArgs{}).Kind()}
+	audit := &auditWorker{pool: pool, retention: auditRetention}
+	if auditRetention > 0 {
+		river.AddWorker(workers, audit)
+		settings.Queues[auditQueue] = river.QueueConfig{MaxWorkers: 1}
+		settings.PeriodicJobs = append(settings.PeriodicJobs, periodicCleanup(auditArgs{}, auditQueue, time.Hour))
+		scheduled = append(scheduled, auditQueue)
+	}
 	for _, register := range configure {
 		scheduled = append(scheduled, register(&settings)...)
 	}
@@ -46,7 +53,15 @@ func New(pool *db.Pool, metrics *observability.Metrics, configure ...func(*river
 		return err
 	})}
 	cleanup.queue = db.NewJobQueue(pool, settings)
+	audit.queue = cleanup.queue
 	return cleanup.queue
+}
+
+func periodicCleanup(args river.JobArgs, queue string, interval time.Duration) *river.PeriodicJob {
+	return river.NewPeriodicJob(river.PeriodicInterval(interval), func() (river.JobArgs, *river.InsertOpts) {
+		// A leadership change may schedule the same tick again.
+		return args, &river.InsertOpts{Queue: queue, MaxAttempts: 1, UniqueOpts: river.UniqueOpts{ByPeriod: interval}}
+	}, &river.PeriodicJobOpts{ID: args.Kind(), RunOnStart: true})
 }
 
 // River persists worker errors and panics. Never copy a dependency's message
