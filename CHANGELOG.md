@@ -1,5 +1,58 @@
 # Changelog
 
+## [0.2.0](https://github.com/izenadns/izena/compare/v0.1.0...v0.2.0) (2026-12-31)
+
+
+### ⚠ BREAKING CHANGES
+
+* enforce scoped grants and coordinate openfga bootstrap
+* unify database configuration and preserve connection ownership
+* discover zone replicas and fail over shared storage endpoints
+* enforce provider request budgets and conditional dns writes
+
+### Features
+
+* add configurable audit retention ([3af8a38](https://github.com/izenadns/izena/commit/3af8a386ffab0a0889c0fcd4f5c6e902d5dbfd2b))
+* coalesce zone reads and share short-lived results across replicas ([9889992](https://github.com/izenadns/izena/commit/98899924292e876c8159784e8fa09409154f3f0c))
+* coordinate dns operations and shared reports across replicas ([a8c3468](https://github.com/izenadns/izena/commit/a8c3468f995f105b53801fb60354b4d744e0cee7))
+* discover zone replicas and fail over shared storage endpoints ([d445daa](https://github.com/izenadns/izena/commit/d445daa494fb3552e56eae13a6e1d2ea3d1889bc))
+* enforce provider request budgets and conditional dns writes ([47a3317](https://github.com/izenadns/izena/commit/47a3317a87430bbdb2a03b18329717529654c573))
+* instrument the application and provide development telemetry ([f51eeab](https://github.com/izenadns/izena/commit/f51eeab54300963c7bcdbe4bdcbe91ed98854d37))
+* publish a platform census and scope dashboard and audit access ([4563926](https://github.com/izenadns/izena/commit/4563926b80dee12872a8bfda112ca906eedd5d3f))
+
+
+### Bug Fixes
+
+* bound authentication work and coordinate browser sessions ([2caefec](https://github.com/izenadns/izena/commit/2caefece090a1570f9a24ad31f59f82f8dfdba83))
+* enforce scoped grants and coordinate openfga bootstrap ([5cae396](https://github.com/izenadns/izena/commit/5cae396789f8351345d05d89ae5108dd6be50e77))
+* unify database configuration and preserve connection ownership ([fbfd93f](https://github.com/izenadns/izena/commit/fbfd93f48526856492454c66593a9eeb7c5563e3))
+
+
+### Performance
+
+* reduce provider requests for dns census and zone reads ([dfdda22](https://github.com/izenadns/izena/commit/dfdda22b65d901cb0cf9f76a8deee7f10f3cfbc8))
+
+
+### Refactoring
+
+* simplify browser workflows and shared controls ([1f5c253](https://github.com/izenadns/izena/commit/1f5c2533553a692732d3fa8c54ffb14912f0b155))
+
+
+### Tests
+
+* isolate development databases and simplify integration fixtures ([7eb58eb](https://github.com/izenadns/izena/commit/7eb58eb9e3ffdf3fde092bedba2543e78d4a17ac))
+
+
+### Build
+
+* update application and development dependencies ([98aeda7](https://github.com/izenadns/izena/commit/98aeda7f56e88cd5557c0fea937bbc6277fc11eb))
+* update go and refresh dependency locks ([d3a2693](https://github.com/izenadns/izena/commit/d3a26932978ac2aff196754d5b3ed1e82e4d49d2))
+
+
+### CI
+
+* verify release tags and avoid duplicate binary artifacts ([e5234af](https://github.com/izenadns/izena/commit/e5234af06c0a4288c8ab5a5358904212853db175))
+
 ## 0.1.0 (2026-12-06)
 
 
